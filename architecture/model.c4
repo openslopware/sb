@@ -79,11 +79,12 @@ model {
 
     audio = container 'sb-audio' {
       #accepted
-      description 'Player adapter: one playbin3; sample-exact seeks, gapless looping of a region (segment seeks), latency-compensated position; maps bus messages onto the Player events. GStreamer terms stay inside this crate.'
-      technology 'gstreamer-rs, playbin3'
+      description 'Player adapter: decodes each file into memory and feeds one long-lived output pipeline from its own cursor, so seeks, loop wraps and loop changes are sample-exact and gapless; latency-compensated position. GStreamer terms stay inside this crate.'
+      technology 'gstreamer-rs, appsrc deck'
       link ./adr/0003-independent-decoding.md 'ADR-0003'
       link ./adr/0008-sample-frame-timeline.md 'ADR-0008'
-      metadata { adr 'ADR-0003, ADR-0008' }
+      link ./adr/0009-player-in-memory-deck.md 'ADR-0009'
+      metadata { adr 'ADR-0003, ADR-0008, ADR-0009' }
     }
 
     analysis = container 'sb-analysis' {
@@ -260,7 +261,7 @@ model {
   }
 
   sb.library -> fs 'read_dir, metadata'
-  sb.audio -> gst 'drives playbin3'
+  sb.audio -> gst 'decodes into memory, feeds output'
   sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
   sb.analysis.engine -> sb.analysis.policy 'select(kind, candidates, known) per stage' {
     technology 'SelectionPolicy'

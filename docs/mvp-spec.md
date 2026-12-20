@@ -218,7 +218,7 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `sb-app` | application core / state machine, keymap, seek math, debounce | `sb-core` |
 | `sb-egui` | GUI frontend | `sb-core` |
 | `sb-library` | `Library` adapter (fs) | `sb-core` |
-| `sb-audio` | `Player` adapter (playbin3) | `sb-core` |
+| `sb-audio` | `Player` adapter (in-memory decode, ADR-0009) | `sb-core` |
 | `sb-analysis` | `Analysis` adapter, pure Rust: registry, staged planner, `FirstListed` policy, facet cache, fan-out | `sb-core` |
 | `sb-decode-gst` | `GstDecoder` (one decode, tee + appsink per `AudioSpec`) and `GstProbe` (Discoverer → `Properties`) | `sb-core` |
 | `sb-analyzer-peaks` | `Analyzer` plugin: waveform min/max buckets, pure Rust | `sb-core` |

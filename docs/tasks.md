@@ -94,7 +94,8 @@ unreadable dirs, and 10k entries (time budget asserted loosely).
 
 **Owns:** `crates/sb-audio/**` · **Depends:** T0
 
-- A single `playbin3`; `video-sink` set to `fakesink`; the audio sink comes from `SB_AUDIO_SINK`
+- Superseded by ADR-0009 during T2: the player decodes into memory and feeds its own output
+  pipeline. Original sketch: a single `playbin3`; `video-sink` set to `fakesink`; the audio sink comes from `SB_AUDIO_SINK`
   (default `autoaudiosink`). `GstPlayer::new(sink: EventSink)`. `load` goes READY → set `uri` →
   PAUSED/PLAYING; a bus watch on its own thread emits `Loaded{frames, sample_rate}`,
   `PlaybackEnded` (on EOS), `PlayerError`. Map every GStreamer concept onto the `Player`

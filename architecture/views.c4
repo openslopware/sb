@@ -51,7 +51,7 @@ views {
     sb.app -> sb.app 'move cursor, arm 80 ms debounce'
     sb.app -> sb.audio 'load(path) + play'
     sb.app -> sb.analysis.engine 'request(path, [Properties, Peaks], Interactive)'
-    sb.audio -> gst 'playbin3 READY → PLAYING'
+    sb.audio -> gst 'decode into memory, start output'
     sb.analysis.engine -> sb.decodeGst 'stage 1: probe (Discoverer)'
     sb.analysis.engine -> sb.app 'FacetReady(Properties)'
     sb.analysis.engine -> sb.decodeGst 'stage 2: decode once, all specs'

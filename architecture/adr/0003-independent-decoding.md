@@ -1,6 +1,7 @@
 # ADR-0003: Playback and analysis decode independently
 
-- Status: accepted
+- Status: accepted; MVP implementation note amended by ADR-0009 (the player renders from its
+  own in-memory decode instead of `playbin3`)
 - Date: 2026-12-20
 - View: adr_0003 (`architecture/images/adr/adr_0003.png`)
 

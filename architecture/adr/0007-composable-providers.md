@@ -1,6 +1,7 @@
 # ADR-0007: Composable decoders and analyzers; GStreamer as one provider among others
 
-- Status: accepted
+- Status: accepted; "Playback is out of scope" amended by ADR-0009 (`sb-audio` no longer uses
+  `playbin3`; playback still stays outside the provider roles)
 - Date: 2026-12-20
 - View: adr_0007 (`architecture/images/adr/adr_0007.png`)
 - Amends: ADR-0006 (engine internals: decoding and property extraction move behind traits)

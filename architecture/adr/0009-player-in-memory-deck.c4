@@ -1,0 +1,11 @@
+views {
+  view adr_0009 {
+    title 'ADR-0009: the player renders from its own in-memory decode'
+    include sb.app, sb.audio, sb.analysis, sb.decodeGst, gst, sink, fs
+    exclude * -> * where kind is depends
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+  }
+}
