@@ -1,6 +1,6 @@
 //! Display strings derived from the view model.
 
-use sb_core::{AudioProps, NowPlaying};
+use sb_core::{AudioProps, Basis, NowPlaying, TempoReading};
 
 /// `m:ss.mmm` for a frame count at `rate`.
 pub(crate) fn time(frames: u64, rate: u32) -> String {
@@ -43,6 +43,43 @@ pub(crate) fn properties(p: &AudioProps) -> String {
     parts.join(" · ")
 }
 
+/// The properties line with the tempo appended, or whichever of the two is known.
+pub(crate) fn details(np: &NowPlaying) -> Option<String> {
+    let parts: Vec<String> = np
+        .properties
+        .as_ref()
+        .map(properties)
+        .into_iter()
+        .chain(tempo(&np.tempo))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// `127.9 BPM · name 128`, `127.9 BPM`, or `128 BPM (name)`.
+pub(crate) fn tempo(readings: &[TempoReading]) -> Option<String> {
+    let bpm_of = |basis| {
+        readings
+            .iter()
+            .find(|r| r.tempo.basis == basis)
+            .map(|r| bpm(r.tempo.bpm))
+    };
+    match (bpm_of(Basis::Signal), bpm_of(Basis::Name)) {
+        (Some(signal), Some(name)) => Some(format!("{signal} BPM · name {name}")),
+        (Some(signal), None) => Some(format!("{signal} BPM")),
+        (None, Some(name)) => Some(format!("{name} BPM (name)")),
+        (None, None) => None,
+    }
+}
+
+/// Rounded to 0.1 with a trailing `.0` dropped.
+fn bpm(bpm: f32) -> String {
+    let text = format!("{bpm:.1}");
+    match text.strip_suffix(".0") {
+        Some(whole) => whole.to_string(),
+        None => text,
+    }
+}
+
 /// The file length, preferring the player's figure over the analysed one.
 pub(crate) fn total_frames(np: &NowPlaying) -> Option<u64> {
     np.frames
@@ -74,7 +111,7 @@ pub(crate) fn abbreviate(name: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sb_core::{Codec, Frame, PlayState};
+    use sb_core::{Codec, Frame, PlayState, Tempo};
     use std::path::PathBuf;
 
     fn now_playing(position: u64, frames: Option<u64>, rate: Option<u32>) -> NowPlaying {
@@ -87,7 +124,49 @@ mod tests {
             sample_rate: rate,
             properties: None,
             peaks: None,
+            tempo: Vec::new(),
         }
+    }
+
+    fn reading(bpm: f32, basis: Basis) -> TempoReading {
+        TempoReading {
+            tempo: Tempo { bpm, basis },
+            confidence: None,
+        }
+    }
+
+    #[test]
+    fn bpm_rounds_to_a_tenth_and_drops_a_whole_tenth() {
+        assert_eq!(bpm(127.94), "127.9");
+        assert_eq!(bpm(127.96), "128");
+        assert_eq!(bpm(128.0), "128");
+        assert_eq!(bpm(90.5), "90.5");
+    }
+
+    #[test]
+    fn tempo_labels_the_name_reading() {
+        let signal = reading(127.91, Basis::Signal);
+        let name = reading(128.0, Basis::Name);
+        assert_eq!(tempo(&[signal, name]).unwrap(), "127.9 BPM · name 128");
+        assert_eq!(tempo(&[signal]).unwrap(), "127.9 BPM");
+        assert_eq!(tempo(&[name]).unwrap(), "128 BPM (name)");
+        assert_eq!(tempo(&[]), None);
+    }
+
+    #[test]
+    fn details_appends_tempo_to_the_properties() {
+        let mut np = now_playing(0, None, None);
+        assert_eq!(details(&np), None);
+        np.tempo = vec![reading(120.0, Basis::Signal)];
+        assert_eq!(details(&np).unwrap(), "120 BPM");
+        np.properties = Some(AudioProps {
+            sample_rate: 48_000,
+            channels: 1,
+            bit_depth: None,
+            frames: None,
+            codec: Codec::Opus,
+        });
+        assert_eq!(details(&np).unwrap(), "48 kHz · mono · Opus · 120 BPM");
     }
 
     #[test]

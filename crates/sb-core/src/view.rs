@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::analysis::{AudioProps, Peaks};
+use crate::analysis::{AudioProps, Peaks, Tempo};
 use crate::input::{Input, Pane};
 use crate::timeline::Frame;
 
@@ -111,6 +111,15 @@ pub struct NowPlaying {
     /// One field per facet; `None` until the facet arrives.
     pub properties: Option<AudioProps>,
     pub peaks: Option<Arc<Peaks>>,
+    /// At most one reading per [`Basis`](crate::Basis), the `Signal` reading first.
+    pub tempo: Vec<TempoReading>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TempoReading {
+    pub tempo: Tempo,
+    /// The provider's confidence in `0.0..=1.0`; `None` when it does not estimate one.
+    pub confidence: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

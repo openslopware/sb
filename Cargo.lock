@@ -3450,6 +3450,7 @@ dependencies = [
 name = "sb-app"
 version = "0.1.0"
 dependencies = [
+ "log",
  "sb-core",
 ]
 

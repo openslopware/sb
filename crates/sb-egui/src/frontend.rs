@@ -424,8 +424,8 @@ fn transport(ui: &mut Ui, view: &ViewModel, scrub: &mut Option<f32>, out: &mut V
                     PlayState::Paused => glyph::PAUSED,
                     PlayState::Stopped => glyph::STOPPED,
                 });
-                if let Some(props) = &np.properties {
-                    ui.label(format::properties(props));
+                if let Some(details) = format::details(np) {
+                    ui.label(details);
                 }
             }
             None => {

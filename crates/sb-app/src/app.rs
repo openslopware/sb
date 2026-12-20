@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sb_core::{
-    Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Clock, EntryKind,
+    Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
     Library, ListView, Modal, NowPlaying, Pane, Peaks, PlayState, Player, Priority, Region,
     Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, Status,
-    StoreError, TreeRow, ViewModel,
+    StoreError, Tempo, TempoReading, TreeRow, ViewModel,
 };
 
 use crate::keymap::{Context, Keymap};
@@ -87,6 +87,7 @@ struct Current {
     pending_seek: Option<Frame>,
     properties: Option<AudioProps>,
     peaks: Option<Arc<Peaks>>,
+    tempo: Vec<TempoReading>,
 }
 
 impl Current {
@@ -354,7 +355,7 @@ impl App {
         self.ports.player.load(&path, play);
         self.ports.analysis.request(
             &path,
-            &[FacetKind::Properties, FacetKind::Peaks],
+            &[FacetKind::Properties, FacetKind::Peaks, FacetKind::Tempo],
             Priority::Interactive,
         );
         self.current = Some(Current {
@@ -369,6 +370,7 @@ impl App {
             pending_seek: None,
             properties: None,
             peaks: None,
+            tempo: Vec::new(),
         });
     }
 
@@ -729,12 +731,18 @@ impl App {
                     self.say(Level::Error, text);
                 }
             }
-            AdapterEvent::FacetReady { path, value, .. } => {
+            AdapterEvent::FacetReady {
+                path,
+                value,
+                provenance,
+            } => {
                 if let Some(cur) = current_for(&mut self.current, &path) {
                     match value {
                         FacetValue::Peaks(peaks) => cur.peaks = Some(peaks),
                         FacetValue::Properties(props) => cur.properties = Some(props),
-                        FacetValue::Tempo(_) => {}
+                        FacetValue::Tempo(tempo) => {
+                            record_tempo(&mut cur.tempo, tempo, provenance.confidence)
+                        }
                     }
                 }
             }
@@ -747,7 +755,11 @@ impl App {
                     let what = match kind {
                         FacetKind::Peaks => "waveform",
                         FacetKind::Properties => "properties",
-                        FacetKind::Tempo => "tempo",
+                        // One-shots and names without a BPM have no tempo; that is not a fault.
+                        FacetKind::Tempo => {
+                            log::debug!("no tempo for {}: {message}", path.display());
+                            return;
+                        }
                     };
                     let text = format!("no {what} for {}: {message}", display_name(&path));
                     self.say(Level::Warn, text);
@@ -944,6 +956,13 @@ fn current_for<'a>(current: &'a mut Option<Current>, path: &Path) -> Option<&'a 
     current.as_mut().filter(|c| c.path == path)
 }
 
+/// Inserts or replaces the reading of `tempo.basis`, keeping the `Signal` reading first.
+fn record_tempo(readings: &mut Vec<TempoReading>, tempo: Tempo, confidence: Option<f32>) {
+    readings.retain(|r| r.tempo.basis != tempo.basis);
+    readings.push(TempoReading { tempo, confidence });
+    readings.sort_by_key(|r| r.tempo.basis != Basis::Signal);
+}
+
 fn now_playing(cur: &Current) -> NowPlaying {
     let (frames, sample_rate) = match cur.media {
         Media::Ready { frames, rate } => (frames, Some(rate)),
@@ -962,6 +981,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
         sample_rate,
         properties: cur.properties.clone(),
         peaks: cur.peaks.clone(),
+        tempo: cur.tempo.clone(),
     }
 }
 

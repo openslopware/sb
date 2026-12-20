@@ -405,6 +405,7 @@ fn canned_view() -> ViewModel {
                 codec: Codec::Wav,
             }),
             peaks: Some(Arc::new(synthetic_peaks())),
+            tempo: Vec::new(),
         }),
         root,
         focus: Pane::Tree,

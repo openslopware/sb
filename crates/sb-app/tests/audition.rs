@@ -67,7 +67,7 @@ fn holding_down_across_20_files_loads_only_the_last_one() {
         h.analysis.requests(),
         [AnalysisRequest {
             path: path("f20.wav"),
-            kinds: vec![FacetKind::Properties, FacetKind::Peaks],
+            kinds: vec![FacetKind::Properties, FacetKind::Peaks, FacetKind::Tempo],
             priority: Priority::Interactive,
         }]
     );

@@ -50,5 +50,5 @@ pub use shelf::{AddOutcome, Shelf, ShelfError, ShelfItem, ShelfName, ShelfSet};
 pub use timeline::{Frame, InvalidRegion, Region};
 pub use view::{
     AppHandle, EntryKind, Level, ListView, Modal, NowPlaying, PickerItem, PlayState, ShelfRow,
-    Status, TreeRow, ViewModel,
+    Status, TempoReading, TreeRow, ViewModel,
 };
