@@ -37,7 +37,9 @@ pub(crate) mod glyph {
     ];
 }
 
-const WAVEFORM_HEIGHT: f32 = 72.0;
+const WAVEFORM_MIN_HEIGHT: f32 = 48.0;
+const TRANSPORT_DEFAULT_HEIGHT: f32 = 120.0;
+const TRANSPORT_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 80.0..=640.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 
@@ -143,10 +145,13 @@ impl Frontend {
         let animating = view.animating;
 
         Panel::bottom("status").show(ui, |ui| status_line(ui, view));
-        Panel::bottom("transport").show(ui, |ui| {
-            transport(ui, view, &mut self.scrub, &mut out);
-        });
         // Side panels default to a 2 px vertical margin; the central panel uses 8 px all round.
+        Panel::bottom("transport")
+            .frame(egui::Frame::central_panel(ui.style()))
+            .resizable(true)
+            .default_size(TRANSPORT_DEFAULT_HEIGHT)
+            .size_range(TRANSPORT_HEIGHT_RANGE)
+            .show(ui, |ui| transport(ui, view, &mut self.scrub, &mut out));
         Panel::right("shelves")
             .frame(egui::Frame::central_panel(ui.style()))
             .default_size(300.0)
@@ -422,8 +427,8 @@ fn transport(ui: &mut Ui, view: &ViewModel, scrub: &mut Option<f32>, out: &mut V
         });
     });
 
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), WAVEFORM_HEIGHT), Sense::hover());
+    let height = ui.available_height().max(WAVEFORM_MIN_HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let response = ui.interact(rect, Id::unique(WAVEFORM_ID), Sense::click_and_drag());
     let np = view.now_playing.as_ref();
 
