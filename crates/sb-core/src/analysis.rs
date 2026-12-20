@@ -184,7 +184,8 @@ pub struct ProviderInfo {
     pub cost: Cost,
 }
 
-/// Scheduling hint. File analyzers marked `Expensive` run after the decode stage.
+/// Scheduling hint. File analyzers marked `Expensive` run after the decodes; stream analyzers get
+/// one decode per cost, cheapest first, so a slower one never delays a cheaper one's facet.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cost {
     Cheap,

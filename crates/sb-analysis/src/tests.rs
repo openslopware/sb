@@ -197,6 +197,49 @@ fn one_decode_feeds_every_stream_analyzer_its_own_spec() {
     );
 }
 
+#[test]
+fn a_cheap_stream_analyzer_reports_from_its_own_decode_before_a_slower_one() {
+    let a = Path::new("/a.wav");
+    let decoder = decoder_for(&[a]);
+    let half_rate = AudioSpec {
+        rate: Some(24_000),
+        channels: Channels::Mono,
+    };
+    let tempo = FacetValue::Tempo(Tempo {
+        bpm: 120.0,
+        basis: Basis::Signal,
+    });
+    let registry = Registry::builder()
+        .decoder(Arc::new(decoder.clone()))
+        .analyzer(Arc::new(
+            FakeAnalyzerFactory::new("tempo", TEMPO, half_rate, Ok(tempo.into()))
+                .with_cost(Cost::Moderate),
+        ))
+        .analyzer(Arc::new(
+            peaks_analyzer("peaks", Ok(peaks())).with_cost(Cost::Cheap),
+        ))
+        .providers(TEMPO, ["tempo"])
+        .providers(PEAKS, ["peaks"])
+        .build()
+        .unwrap();
+    let rig = rig(registry, Arc::new(FirstListed));
+
+    rig.request(a, &[TEMPO, PEAKS]);
+
+    assert_eq!(
+        rig.take(2),
+        [ready(a, PEAKS, "peaks"), ready(a, TEMPO, "tempo")],
+        "the cheap facet first, though requested second"
+    );
+    assert_eq!(rig.rest(), []);
+    let specs: Vec<_> = decoder.calls().into_iter().map(|c| c.specs).collect();
+    assert_eq!(
+        specs,
+        [vec![AudioSpec::MONO], vec![half_rate]],
+        "one decode per tier"
+    );
+}
+
 /// FirstListed plus a record of what `known` held at each `select`.
 #[derive(Default)]
 struct KnownRecorder {

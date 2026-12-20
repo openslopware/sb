@@ -1,9 +1,10 @@
-//! The analysis engine (ADR-0006, ADR-0007): the `Analysis` adapter over a [`Registry`] of
+//! The analysis engine (ADR-0006, ADR-0007, ADR-0013): the `Analysis` adapter over a [`Registry`] of
 //! decoders, stream analyzers and file analyzers, chosen per facet by a `SelectionPolicy`.
 //!
 //! Per request, the planner answers each facet from the cache (keyed by path, size, mtime,
-//! provider id and provider version), then runs cheap file analyzers, then one decode feeding
-//! every selected stream analyzer, then expensive file analyzers. Every provider the policy picks
+//! provider id and provider version), then runs cheap file analyzers, then one decode per
+//! stream-analyzer cost tier, cheapest first, each reported as it ends, then expensive file
+//! analyzers. Every provider the policy picks
 //! runs once, and each one that produces the facet reports it. The policy is asked again after
 //! each round with failed providers marked; once it picks nothing new the facet is settled, and
 //! `FacetFailed` is emitted only if no provider produced it.

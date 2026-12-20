@@ -1,8 +1,8 @@
 //! The staged planner: one request, run to completion or cancellation on the worker thread.
 //!
 //! Each round asks the policy for every facet still owed, answers what the cache holds, then
-//! runs the earliest stage that has work: cheap file analyzers, one decode shared by every
-//! stream analyzer, expensive file analyzers. A facet is settled once the policy picks no
+//! runs the earliest stage that has work: cheap file analyzers, one decode shared by the
+//! cheapest tier of picked stream analyzers, expensive file analyzers. A facet is settled once the policy picks no
 //! provider that has not run for it yet. Each round settles a facet or runs a provider that had
 //! not run for its facet, so the loop ends.
 
@@ -267,6 +267,12 @@ impl Ctx<'_> {
                 Role::File(analyzer) => plan.cheap.push((pick, analyzer.as_ref())),
             }
         }
+        // One decode per cost tier, cheapest first (ADR-0013): a slower analyzer must not hold up
+        // the facets of a cheaper one. The rest stay owed and are picked again next round.
+        let cost = |(pick, _): &(Pick, _)| self.registry.provider(pick.provider).info.cost;
+        if let Some(cheapest) = plan.decode.iter().map(cost).min() {
+            plan.decode.retain(|entry| cost(entry) == cheapest);
+        }
         plan
     }
 
@@ -317,7 +323,7 @@ impl Ctx<'_> {
         attempts
     }
 
-    /// One decode for every picked stream analyzer: the first decoder that accepts the file,
+    /// One decode for the given stream analyzers: the first decoder that accepts the file,
     /// then the next on failure, each attempt with fresh analyzers.
     fn run_decode(&self, picks: &[(Pick, &dyn AnalyzerFactory)]) -> Vec<Attempt> {
         let mut last_error = String::from("no decoder accepts the file");

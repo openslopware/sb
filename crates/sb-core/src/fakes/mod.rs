@@ -552,6 +552,12 @@ impl FakeAnalyzerFactory {
         }
     }
 
+    /// `Cost::Moderate` unless set here.
+    pub fn with_cost(mut self, cost: crate::Cost) -> Self {
+        self.info.cost = cost;
+        self
+    }
+
     /// Frames each finished analyzer received, one entry per `finish` call.
     pub fn frames_seen(&self) -> Vec<u64> {
         lock(&self.frames_seen).clone()
