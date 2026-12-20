@@ -842,10 +842,12 @@ impl App {
             };
             self.keymap.help(&[pane, Context::Global])
         });
-        let animating = self.current.as_ref().is_some_and(|c| {
-            c.pending_seek.is_some()
-                || (c.transport == Transport::Playing && c.media != Media::Failed)
-        });
+        // A pending audition fires only from `tick`, and the frontend ticks only while animating.
+        let animating = self.audition.is_some()
+            || self.current.as_ref().is_some_and(|c| {
+                c.pending_seek.is_some()
+                    || (c.transport == Transport::Playing && c.media != Media::Failed)
+            });
         ViewModel {
             root: self.tree.root().to_path_buf(),
             focus: self.focus,

@@ -79,7 +79,7 @@ impl Harness {
         self.frontend.take_keyboard(&mut raw.events);
         let frontend = &mut self.frontend;
         let mut output = self.ctx.run_ui(raw, |ui| {
-            frontend.app.tick();
+            frontend.logic(ui.ctx());
             frontend.show(ui);
         });
         output.textures_delta.clear();
@@ -280,6 +280,27 @@ fn quitting_closes_the_window() {
             .commands
             .contains(&ViewportCommand::Close)
     );
+}
+
+#[test]
+fn closing_the_window_dispatches_quit_once() {
+    let mut h = Harness::new();
+    h.take_log();
+    let mut raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)),
+        ..Default::default()
+    };
+    raw.viewports
+        .entry(ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let frontend = &mut h.frontend;
+    let _ = h.ctx.run_ui(raw.clone(), |ui| frontend.logic(ui.ctx()));
+    assert_eq!(actions(&h.take_log()), [Action::Quit]);
+    let frontend = &mut h.frontend;
+    let _ = h.ctx.run_ui(raw, |ui| frontend.logic(ui.ctx()));
+    assert!(h.take_log().is_empty(), "quit is sent once");
 }
 
 #[test]

@@ -128,6 +128,15 @@ impl Frontend {
         });
     }
 
+    /// Runs once per pass before `show`. A window closed by the platform becomes
+    /// `Action::Quit`, so the core saves its settings before the process exits.
+    pub(crate) fn logic(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.app.should_quit() {
+            self.app.dispatch(Input::Action(Action::Quit));
+        }
+        self.app.tick();
+    }
+
     pub(crate) fn show(&mut self, ui: &mut Ui) {
         let mut out = Vec::new();
         let view = self.app.view();
@@ -170,8 +179,8 @@ impl eframe::App for Frontend {
         self.take_keyboard(&mut raw_input.events);
     }
 
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.app.tick();
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.logic(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {

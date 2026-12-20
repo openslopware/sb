@@ -274,3 +274,16 @@ fn a_new_file_replaces_the_previous_one() {
     );
     assert_eq!(h.view().now_playing.as_ref().unwrap().path, path("f02.wav"));
 }
+
+#[test]
+fn a_pending_audition_keeps_the_view_animating_until_it_fires() {
+    let mut h = setup(&numbered(3)).build();
+    assert!(!h.view().animating);
+    h.press(Key::Down);
+    assert!(
+        h.view().animating,
+        "the frontend must keep ticking for the debounce to fire"
+    );
+    h.settle();
+    assert_eq!(h.loads(), [path("f01.wav")]);
+}
