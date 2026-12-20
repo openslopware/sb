@@ -7,13 +7,13 @@ Status of the first iteration against spec §11 (quality bar) and §12 (acceptan
 
 The user ran the app on their desktop against their own music library and judged it good enough
 for the first iteration. They reported one defect, unequal padding between the tree and shelves
-panes, which is fixed in `f3f585a`. The automated gates below are green. Everything listed under
-"Not yet confirmed" still needs a deliberate check on a real desktop.
+panes, which is fixed in `f3f585a`. The automated gates below are green, and the user confirmed
+every remaining desktop check (see "Confirmed on a real desktop"). The MVP is accepted.
 
 ## Automated gates
 
 `make check` (fmt, clippy with `-D warnings` on all targets and features, all tests) passes with
-274 tests across the workspace.
+276 tests across the workspace.
 
 The end-to-end test `crates/samplebrowser/tests/end_to_end.rs` runs the real adapters through
 the binary's own `compose`, with the player rendering into the test capture instead of a device.
@@ -59,22 +59,23 @@ Not measured: device output latency, and egui frame time with 10k visible rows.
 | Step | Status |
 |---|---|
 | Open a nested library with the mouse untouched | confirmed by the user |
-| Walk files in a row, hearing each | confirmed by the user in general; the 50-file walk not done deliberately |
+| Walk files in a row, hearing each | confirmed by the user, including holding Down through many files |
 | Seek by small and large steps | covered by the end-to-end test |
 | Add files to two shelves, creating one inline, remove one | covered by the end-to-end test |
 | Export both shelves; flat copies with clash suffixes on disk | covered by the end-to-end test |
 | A looped drum loop repeats without an audible gap | confirmed by the user by ear, with a one-period 480 Hz sine (100 samples at 48 kHz) looped against a continuous reference; bit-exact in the conformance kit |
-| A two-finger swipe over the waveform scrubs smoothly; a click jumps | not yet confirmed |
+| A two-finger swipe over the waveform scrubs smoothly; a click jumps | confirmed by the user |
 | Shelves, last-used shelf and root restored after a restart | covered by the end-to-end test |
 
-## Not yet confirmed on a real desktop
+## Confirmed on a real desktop
 
-- Touchpad scrubbing sends pixel deltas and feels right; the mouse wheel steps by notches.
+The user reported all of these as passing:
+
+- The loop is gapless through the audio device.
+- Touchpad scrubbing over the waveform works, and the mouse wheel steps by notches.
 - Holding Down through many files starts one audition only after the cursor rests.
-- Closing the window with the window manager's button saves settings (the code path is tested,
-  the real close event is not).
-- The shelves pane opens at its intended width. In the user's first screenshot it took about 60%
-  of the window, against a 300 px default.
+- Closing the window with the window manager's button saves settings.
+- The shelves pane opens at its intended width.
 
 ## Known limits of this iteration
 
