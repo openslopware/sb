@@ -146,7 +146,9 @@ impl Frontend {
         Panel::bottom("transport").show(ui, |ui| {
             transport(ui, view, &mut self.scrub, &mut out);
         });
+        // Side panels default to a 2 px vertical margin; the central panel uses 8 px all round.
         Panel::right("shelves")
+            .frame(egui::Frame::central_panel(ui.style()))
             .default_size(300.0)
             .show(ui, |ui| shelves_pane(ui, view, &mut self.shelves, &mut out));
         let pitch = CentralPanel::default()
