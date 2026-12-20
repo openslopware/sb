@@ -63,13 +63,12 @@ Not measured: device output latency, and egui frame time with 10k visible rows.
 | Seek by small and large steps | covered by the end-to-end test |
 | Add files to two shelves, creating one inline, remove one | covered by the end-to-end test |
 | Export both shelves; flat copies with clash suffixes on disk | covered by the end-to-end test |
-| A looped drum loop repeats without an audible gap | bit-exact in the conformance kit; not yet confirmed by ear |
+| A looped drum loop repeats without an audible gap | confirmed by the user by ear, with a one-period 480 Hz sine (100 samples at 48 kHz) looped against a continuous reference; bit-exact in the conformance kit |
 | A two-finger swipe over the waveform scrubs smoothly; a click jumps | not yet confirmed |
 | Shelves, last-used shelf and root restored after a restart | covered by the end-to-end test |
 
 ## Not yet confirmed on a real desktop
 
-- The loop sounds gapless through the actual audio device.
 - Touchpad scrubbing sends pixel deltas and feels right; the mouse wheel steps by notches.
 - Holding Down through many files starts one audition only after the cursor rests.
 - Closing the window with the window manager's button saves settings (the code path is tested,
