@@ -1,0 +1,263 @@
+//! The single event path from adapters to the core (ADR-0005).
+//!
+//! The composition root calls [`event_channel`] once, hands a clone of the [`EventSink`] to every
+//! adapter, the [`EventQueue`] to the core and the [`WakeSlot`] to the frontend.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender};
+
+use crate::analysis::{FacetKind, FacetValue, Provenance};
+use crate::ports::ExportReport;
+use crate::shelf::ShelfName;
+use crate::view::EntryKind;
+
+/// Everything adapters report back to the core.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdapterEvent {
+    /// Answer to `Library::list`. `Err` when the directory as a whole could not be read.
+    DirListed {
+        dir: PathBuf,
+        result: Result<Vec<DirEntry>, String>,
+    },
+    /// The player opened `path`. `frames` is `None` when the length is unknown.
+    Loaded {
+        path: PathBuf,
+        frames: Option<u64>,
+        sample_rate: u32,
+    },
+    /// Playback reached the end of `path` with no loop region set.
+    PlaybackEnded {
+        path: PathBuf,
+    },
+    PlayerError {
+        path: PathBuf,
+        message: String,
+    },
+    FacetReady {
+        path: PathBuf,
+        value: FacetValue,
+        provenance: Provenance,
+    },
+    /// Every candidate provider for `kind` failed.
+    FacetFailed {
+        path: PathBuf,
+        kind: FacetKind,
+        message: String,
+    },
+    ExportProgress {
+        shelf: ShelfName,
+        done: usize,
+        total: usize,
+    },
+    ExportDone {
+        shelf: ShelfName,
+        report: ExportReport,
+    },
+}
+
+/// A directory or audio file in a listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub path: PathBuf,
+    /// The display name (final path component, lossily decoded).
+    pub name: String,
+    pub kind: EntryKind,
+}
+
+type WakeFn = Box<dyn Fn() + Send + Sync>;
+
+/// Adapter-side handle: queues an event and wakes the frontend in one call.
+///
+/// Guarantees:
+/// - events emitted through one sink (and its clones, from one thread) arrive in emit order;
+///   events from different threads may interleave;
+/// - `emit` never blocks and never fails: the queue is unbounded, so adapters throttle
+///   high-rate events themselves;
+/// - every successful `emit` calls the wake function, if one is set;
+/// - once the [`EventQueue`] is dropped, `emit` does nothing (and does not wake).
+#[derive(Clone)]
+pub struct EventSink {
+    sender: Sender<AdapterEvent>,
+    wake: Arc<OnceLock<WakeFn>>,
+}
+
+impl EventSink {
+    pub fn emit(&self, event: AdapterEvent) {
+        if self.sender.send(event).is_err() {
+            return;
+        }
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+}
+
+impl fmt::Debug for EventSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventSink")
+            .field("wake_set", &self.wake.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Core-side receiver.
+#[derive(Debug)]
+pub struct EventQueue {
+    receiver: Receiver<AdapterEvent>,
+}
+
+impl EventQueue {
+    /// Every event queued so far, without blocking. The core calls this from `tick`.
+    pub fn drain(&self) -> impl Iterator<Item = AdapterEvent> + '_ {
+        self.receiver.try_iter()
+    }
+
+    /// Waits up to `timeout` for the next event. For tests and tooling (conformance checks,
+    /// end-to-end tests); the core never blocks and uses [`EventQueue::drain`].
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<AdapterEvent> {
+        self.receiver.recv_timeout(timeout).ok()
+    }
+}
+
+/// Frontend-side slot for the wake function, settable once the frontend exists.
+///
+/// Until it is set, events queue silently. Only the first `set` takes effect.
+#[derive(Clone)]
+pub struct WakeSlot {
+    wake: Arc<OnceLock<WakeFn>>,
+}
+
+impl WakeSlot {
+    /// `wake` runs on the emitting adapter's thread, so it must be cheap and must not call
+    /// back into the core. It means "state may have changed, call `tick`".
+    pub fn set(&self, wake: impl Fn() + Send + Sync + 'static) {
+        if self.wake.set(Box::new(wake)).is_err() {
+            log::warn!("WakeSlot::set called twice; keeping the first wake function");
+        }
+    }
+}
+
+impl fmt::Debug for WakeSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WakeSlot")
+            .field("set", &self.wake.get().is_some())
+            .finish()
+    }
+}
+
+pub fn event_channel() -> (EventSink, EventQueue, WakeSlot) {
+    let (sender, receiver) = crossbeam_channel::unbounded();
+    let wake = Arc::new(OnceLock::new());
+    (
+        EventSink {
+            sender,
+            wake: wake.clone(),
+        },
+        EventQueue { receiver },
+        WakeSlot { wake },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    fn ended(n: usize) -> AdapterEvent {
+        AdapterEvent::PlaybackEnded {
+            path: PathBuf::from(format!("/{n}")),
+        }
+    }
+
+    fn counting_wake(slot: &WakeSlot) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        slot.set(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        count
+    }
+
+    #[test]
+    fn events_from_one_sender_arrive_in_emit_order() {
+        let (sink, queue, _wake) = event_channel();
+        let other = sink.clone();
+        let a = thread::spawn(move || (0..500).for_each(|n| sink.emit(ended(n))));
+        let b = thread::spawn(move || (1000..1500).for_each(|n| other.emit(ended(n))));
+        a.join().unwrap();
+        b.join().unwrap();
+        let paths: Vec<usize> = queue
+            .drain()
+            .map(|e| match e {
+                AdapterEvent::PlaybackEnded { path } => {
+                    path.to_str().unwrap()[1..].parse().unwrap()
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let from_a: Vec<_> = paths.iter().copied().filter(|&n| n < 1000).collect();
+        let from_b: Vec<_> = paths.iter().copied().filter(|&n| n >= 1000).collect();
+        assert_eq!(from_a, (0..500).collect::<Vec<_>>(), "sender A order");
+        assert_eq!(from_b, (1000..1500).collect::<Vec<_>>(), "sender B order");
+    }
+
+    #[test]
+    fn every_emit_wakes_once_set() {
+        let (sink, queue, slot) = event_channel();
+        let wakes = counting_wake(&slot);
+        sink.emit(ended(1));
+        sink.clone().emit(ended(2));
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(queue.drain().count(), 2);
+    }
+
+    #[test]
+    fn emit_before_set_queues_without_waking() {
+        let (sink, queue, slot) = event_channel();
+        sink.emit(ended(1));
+        let wakes = counting_wake(&slot);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            0,
+            "set does not replay earlier emits"
+        );
+        assert_eq!(queue.drain().collect::<Vec<_>>(), [ended(1)]);
+    }
+
+    #[test]
+    fn only_the_first_wake_function_is_kept() {
+        let (sink, _queue, slot) = event_channel();
+        let first = counting_wake(&slot);
+        let second = counting_wake(&slot);
+        sink.emit(ended(1));
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn emit_after_the_queue_is_dropped_is_a_silent_no_op() {
+        let (sink, queue, slot) = event_channel();
+        let wakes = counting_wake(&slot);
+        drop(queue);
+        sink.emit(ended(1));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "no wake without a queue");
+    }
+
+    #[test]
+    fn drain_does_not_block_and_recv_timeout_waits() {
+        let (sink, queue, _slot) = event_channel();
+        assert_eq!(queue.drain().count(), 0, "empty drain returns at once");
+        assert_eq!(queue.recv_timeout(Duration::from_millis(10)), None);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            sink.emit(ended(7));
+        });
+        assert_eq!(queue.recv_timeout(Duration::from_secs(5)), Some(ended(7)));
+        t.join().unwrap();
+    }
+}

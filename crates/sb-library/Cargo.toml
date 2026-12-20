@@ -1,0 +1,15 @@
+[package]
+name = "sb-library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sb-core.workspace = true
+natord.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

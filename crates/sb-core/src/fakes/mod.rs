@@ -1,0 +1,802 @@
+//! In-memory implementations of every port and provider role (feature `fakes`).
+//!
+//! Every fake is a cheap `Clone` handle over shared state: keep one clone in the test to script
+//! behaviour and inspect recorded calls, and hand another (boxed) to the code under test.
+//!
+//! Fakes that report through events take an [`EventSink`] and emit synchronously inside the
+//! port call when a reply is scripted, so the event is queued before the call returns and shows
+//! up on the next `tick`. Tests can also emit any event themselves through their own clone of
+//! the sink.
+
+mod demo;
+
+pub use demo::DemoApp;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::analysis::{
+    Analyzer, AnalyzerFactory, AudioProps, AudioSpec, BlockSink, CancelToken, Channels,
+    DecodeError, Decoder, FacetKind, FacetValue, FileAnalyzer, Priority, Provenance, ProviderInfo,
+};
+use crate::event::{AdapterEvent, DirEntry, EventSink};
+use crate::ports::{
+    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, SettingsStore, ShelfStore,
+    StoreError,
+};
+use crate::settings::Settings;
+use crate::shelf::ShelfSet;
+use crate::signals::Signal;
+use crate::timeline::{Frame, Region};
+use crate::view::EntryKind;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `Library` over an in-memory tree. `list` emits `DirListed` immediately; an unknown directory
+/// yields `Err("no such directory")`.
+#[derive(Clone)]
+pub struct FakeLibrary {
+    sink: EventSink,
+    state: Arc<Mutex<LibraryState>>,
+}
+
+#[derive(Default)]
+struct LibraryState {
+    dirs: HashMap<PathBuf, Result<Vec<DirEntry>, String>>,
+    requests: Vec<PathBuf>,
+}
+
+impl FakeLibrary {
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            state: Arc::default(),
+        }
+    }
+
+    /// Builds the tree from file paths relative to `root` (e.g. `"drums/kicks/kick_01.wav"`);
+    /// intermediate directories are created. Listings put directories first, then files, each
+    /// sorted by lowercase name (plain, not natural, order).
+    pub fn with_files(sink: EventSink, root: &Path, files: &[&str]) -> Self {
+        let library = Self::new(sink);
+        let mut tree: HashMap<PathBuf, Vec<DirEntry>> = HashMap::new();
+        tree.entry(root.to_path_buf()).or_default();
+        for file in files {
+            let path = root.join(file);
+            let mut child = path.clone();
+            let mut kind = EntryKind::File;
+            while let Some(parent) = child.parent().filter(|_| child != root) {
+                let entries = tree.entry(parent.to_path_buf()).or_default();
+                if !entries.iter().any(|e| e.path == child) {
+                    entries.push(entry(&child, kind));
+                }
+                child = parent.to_path_buf();
+                kind = EntryKind::Dir;
+            }
+        }
+        for (dir, mut entries) in tree {
+            entries.sort_by_key(|e| (e.kind == EntryKind::File, e.name.to_lowercase()));
+            library.insert_dir(dir, entries);
+        }
+        library
+    }
+
+    pub fn insert_dir(&self, dir: impl Into<PathBuf>, entries: Vec<DirEntry>) {
+        lock(&self.state).dirs.insert(dir.into(), Ok(entries));
+    }
+
+    pub fn insert_error(&self, dir: impl Into<PathBuf>, message: impl Into<String>) {
+        lock(&self.state)
+            .dirs
+            .insert(dir.into(), Err(message.into()));
+    }
+
+    /// Every `list` call, in order.
+    pub fn requests(&self) -> Vec<PathBuf> {
+        lock(&self.state).requests.clone()
+    }
+}
+
+fn entry(path: &Path, kind: EntryKind) -> DirEntry {
+    DirEntry {
+        path: path.to_path_buf(),
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        kind,
+    }
+}
+
+impl Library for FakeLibrary {
+    fn list(&self, dir: &Path) {
+        let result = {
+            let mut state = lock(&self.state);
+            state.requests.push(dir.to_path_buf());
+            state
+                .dirs
+                .get(dir)
+                .cloned()
+                .unwrap_or_else(|| Err("no such directory".into()))
+        };
+        self.sink.emit(AdapterEvent::DirListed {
+            dir: dir.to_path_buf(),
+            result,
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayerCall {
+    Load { path: PathBuf, play: bool },
+    Play,
+    Pause,
+    Stop,
+    Seek(Frame),
+    SetLoop(Option<Region>),
+}
+
+/// What [`FakePlayer`] emits when a file is loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoadReply {
+    /// Emit nothing; the test emits `Loaded` or `PlayerError` itself.
+    Silent,
+    Loaded {
+        frames: Option<u64>,
+        sample_rate: u32,
+    },
+    Error(String),
+}
+
+/// `Player` that records calls. `position()` is scripted: `load` and `stop` set it to frame 0,
+/// `seek` to the target (unclamped), and [`FakePlayer::set_position`] to anything.
+#[derive(Clone)]
+pub struct FakePlayer {
+    sink: EventSink,
+    state: Arc<Mutex<PlayerState>>,
+}
+
+struct PlayerState {
+    calls: Vec<PlayerCall>,
+    position: Option<Frame>,
+    default_reply: LoadReply,
+    replies: HashMap<PathBuf, LoadReply>,
+}
+
+impl FakePlayer {
+    /// Replies `LoadReply::Silent` until scripted otherwise.
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            state: Arc::new(Mutex::new(PlayerState {
+                calls: Vec::new(),
+                position: None,
+                default_reply: LoadReply::Silent,
+                replies: HashMap::new(),
+            })),
+        }
+    }
+
+    /// The reply for every path without a per-path reply.
+    pub fn set_load_reply(&self, reply: LoadReply) {
+        lock(&self.state).default_reply = reply;
+    }
+
+    pub fn set_load_reply_for(&self, path: impl Into<PathBuf>, reply: LoadReply) {
+        lock(&self.state).replies.insert(path.into(), reply);
+    }
+
+    pub fn set_position(&self, position: Option<Frame>) {
+        lock(&self.state).position = position;
+    }
+
+    pub fn calls(&self) -> Vec<PlayerCall> {
+        lock(&self.state).calls.clone()
+    }
+
+    /// Returns and clears the recorded calls.
+    pub fn take_calls(&self) -> Vec<PlayerCall> {
+        std::mem::take(&mut lock(&self.state).calls)
+    }
+
+    fn record(&self, call: PlayerCall) -> MutexGuard<'_, PlayerState> {
+        let mut state = lock(&self.state);
+        state.calls.push(call);
+        state
+    }
+}
+
+impl Player for FakePlayer {
+    fn load(&mut self, path: &Path, play: bool) {
+        let reply = {
+            let mut state = self.record(PlayerCall::Load {
+                path: path.to_path_buf(),
+                play,
+            });
+            state.position = Some(Frame(0));
+            state
+                .replies
+                .get(path)
+                .unwrap_or(&state.default_reply)
+                .clone()
+        };
+        let path = path.to_path_buf();
+        match reply {
+            LoadReply::Silent => {}
+            LoadReply::Loaded {
+                frames,
+                sample_rate,
+            } => self.sink.emit(AdapterEvent::Loaded {
+                path,
+                frames,
+                sample_rate,
+            }),
+            LoadReply::Error(message) => {
+                self.sink.emit(AdapterEvent::PlayerError { path, message })
+            }
+        }
+    }
+
+    fn play(&mut self) {
+        drop(self.record(PlayerCall::Play));
+    }
+
+    fn pause(&mut self) {
+        drop(self.record(PlayerCall::Pause));
+    }
+
+    fn stop(&mut self) {
+        self.record(PlayerCall::Stop).position = Some(Frame(0));
+    }
+
+    fn seek(&mut self, to: Frame) {
+        self.record(PlayerCall::Seek(to)).position = Some(to);
+    }
+
+    fn set_loop(&mut self, region: Option<Region>) {
+        drop(self.record(PlayerCall::SetLoop(region)));
+    }
+
+    fn position(&self) -> Option<Frame> {
+        lock(&self.state).position
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalysisRequest {
+    pub path: PathBuf,
+    pub kinds: Vec<FacetKind>,
+    pub priority: Priority,
+}
+
+/// `Analysis` that records requests. For each requested kind with a scripted reply it emits
+/// `FacetReady` (provider `"fake"`, version `"1"`) or `FacetFailed` immediately; unscripted
+/// kinds get no reply.
+#[derive(Clone)]
+pub struct FakeAnalysis {
+    sink: EventSink,
+    state: Arc<Mutex<AnalysisState>>,
+}
+
+#[derive(Default)]
+struct AnalysisState {
+    requests: Vec<AnalysisRequest>,
+    cancel_background_calls: usize,
+    replies: HashMap<FacetKind, Result<FacetValue, String>>,
+}
+
+impl FakeAnalysis {
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            state: Arc::default(),
+        }
+    }
+
+    pub fn script(&self, kind: FacetKind, reply: Result<FacetValue, String>) {
+        lock(&self.state).replies.insert(kind, reply);
+    }
+
+    pub fn requests(&self) -> Vec<AnalysisRequest> {
+        lock(&self.state).requests.clone()
+    }
+
+    pub fn cancel_background_calls(&self) -> usize {
+        lock(&self.state).cancel_background_calls
+    }
+}
+
+impl Analysis for FakeAnalysis {
+    fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority) {
+        let replies: Vec<_> = {
+            let mut state = lock(&self.state);
+            state.requests.push(AnalysisRequest {
+                path: path.to_path_buf(),
+                kinds: kinds.to_vec(),
+                priority,
+            });
+            kinds
+                .iter()
+                .filter_map(|k| state.replies.get(k).map(|r| (*k, r.clone())))
+                .collect()
+        };
+        for (kind, reply) in replies {
+            let path = path.to_path_buf();
+            self.sink.emit(match reply {
+                Ok(value) => AdapterEvent::FacetReady {
+                    path,
+                    value,
+                    provenance: Provenance {
+                        provider: "fake".into(),
+                        version: "1".into(),
+                        confidence: None,
+                    },
+                },
+                Err(message) => AdapterEvent::FacetFailed {
+                    path,
+                    kind,
+                    message,
+                },
+            });
+        }
+    }
+
+    fn cancel_background(&self) {
+        lock(&self.state).cancel_background_calls += 1;
+    }
+}
+
+/// What [`FakeDecoder`] does for a path.
+#[derive(Clone, Debug)]
+pub enum DecodeScript {
+    /// Decode this signal; `props()` of the signal are reported as the source properties.
+    Audio(Signal),
+    Fail(DecodeError),
+    /// Block until the cancel token is set, then return `Err(Cancelled)`. For supersede tests.
+    HangUntilCancelled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodeCall {
+    pub path: PathBuf,
+    pub specs: Vec<AudioSpec>,
+    pub range: Option<Region>,
+}
+
+/// `Decoder` over scripted in-memory signals. `can_decode` is true for scripted paths only.
+///
+/// Honours every `Decoder` guarantee: one stream per spec, `Channels::Mono` downmix,
+/// nearest-neighbour resampling for `rate: Some(_)`, `range` in source frames, and the cancel
+/// token between blocks (`block_frames` source frames per block, default 1024).
+#[derive(Clone)]
+pub struct FakeDecoder {
+    info: ProviderInfo,
+    block_frames: usize,
+    state: Arc<Mutex<DecoderState>>,
+}
+
+#[derive(Default)]
+struct DecoderState {
+    files: HashMap<PathBuf, DecodeScript>,
+    calls: Vec<DecodeCall>,
+}
+
+impl FakeDecoder {
+    pub fn new(id: &str) -> Self {
+        Self {
+            info: ProviderInfo {
+                id: id.into(),
+                version: "1".into(),
+                produces: Vec::new(),
+                cost: crate::Cost::Moderate,
+            },
+            block_frames: 1024,
+            state: Arc::default(),
+        }
+    }
+
+    pub fn with_block_frames(mut self, block_frames: usize) -> Self {
+        assert!(block_frames > 0);
+        self.block_frames = block_frames;
+        self
+    }
+
+    pub fn insert(&self, path: impl Into<PathBuf>, script: DecodeScript) {
+        lock(&self.state).files.insert(path.into(), script);
+    }
+
+    pub fn calls(&self) -> Vec<DecodeCall> {
+        lock(&self.state).calls.clone()
+    }
+}
+
+/// `signal` reshaped per `spec`: downmixed and/or nearest-neighbour resampled.
+fn reshape(signal: &Signal, spec: &AudioSpec) -> Signal {
+    let mut out = match spec.channels {
+        Channels::Mono => signal.to_mono(),
+        Channels::Native => signal.clone(),
+    };
+    if let Some(rate) = spec.rate.filter(|&r| r != signal.sample_rate) {
+        let ch = usize::from(out.channels);
+        let frames = out.frames() * u64::from(rate) / u64::from(signal.sample_rate);
+        out.samples = (0..frames)
+            .flat_map(|i| {
+                let src = (i * u64::from(signal.sample_rate) / u64::from(rate)) as usize;
+                out.samples[src * ch..(src + 1) * ch].to_vec()
+            })
+            .collect();
+        out.sample_rate = rate;
+    }
+    out
+}
+
+impl Decoder for FakeDecoder {
+    fn info(&self) -> ProviderInfo {
+        self.info.clone()
+    }
+
+    fn can_decode(&self, path: &Path) -> bool {
+        lock(&self.state).files.contains_key(path)
+    }
+
+    fn decode(
+        &self,
+        path: &Path,
+        specs: &[AudioSpec],
+        range: Option<Region>,
+        sink: &mut dyn BlockSink,
+        cancel: &CancelToken,
+    ) -> Result<AudioProps, DecodeError> {
+        let script = {
+            let mut state = lock(&self.state);
+            state.calls.push(DecodeCall {
+                path: path.to_path_buf(),
+                specs: specs.to_vec(),
+                range,
+            });
+            state.files.get(path).cloned()
+        };
+        let signal = match script {
+            None => return Err(DecodeError::Unsupported(path.display().to_string())),
+            Some(DecodeScript::Fail(err)) => return Err(err),
+            Some(DecodeScript::HangUntilCancelled) => {
+                while !cancel.is_cancelled() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                return Err(DecodeError::Cancelled);
+            }
+            Some(DecodeScript::Audio(signal)) => signal,
+        };
+        let props = signal.props();
+        sink.begin(&props);
+        let total = signal.frames();
+        let (start, end) = range.map_or((0, total), |r| {
+            (r.start().0.min(total), r.end().0.min(total))
+        });
+        let ch = usize::from(signal.channels);
+        let ranged = Signal {
+            samples: signal.samples[start as usize * ch..end as usize * ch].to_vec(),
+            ..signal
+        };
+        let streams: Vec<Signal> = specs.iter().map(|spec| reshape(&ranged, spec)).collect();
+        let mut offset = 0u64;
+        while offset < ranged.frames() {
+            if cancel.is_cancelled() {
+                return Err(DecodeError::Cancelled);
+            }
+            let next = (offset + self.block_frames as u64).min(ranged.frames());
+            for (index, stream) in streams.iter().enumerate() {
+                let ratio = |f: u64| f * stream.frames() / ranged.frames();
+                let sch = usize::from(stream.channels);
+                let block =
+                    &stream.samples[ratio(offset) as usize * sch..ratio(next) as usize * sch];
+                if !block.is_empty() {
+                    sink.block(index, block);
+                }
+            }
+            offset = next;
+        }
+        Ok(props)
+    }
+}
+
+/// `AnalyzerFactory` whose analyzers count the frames they receive and finish with a scripted
+/// result. Useful for planner tests; the analyzers do no DSP.
+#[derive(Clone)]
+pub struct FakeAnalyzerFactory {
+    info: ProviderInfo,
+    kind: FacetKind,
+    input: AudioSpec,
+    result: Result<FacetValue, String>,
+    frames_seen: Arc<Mutex<Vec<u64>>>,
+}
+
+impl FakeAnalyzerFactory {
+    /// `info.produces` is `[kind]`.
+    pub fn new(
+        id: &str,
+        kind: FacetKind,
+        input: AudioSpec,
+        result: Result<FacetValue, String>,
+    ) -> Self {
+        Self {
+            info: ProviderInfo {
+                id: id.into(),
+                version: "1".into(),
+                produces: vec![kind],
+                cost: crate::Cost::Moderate,
+            },
+            kind,
+            input,
+            result,
+            frames_seen: Arc::default(),
+        }
+    }
+
+    /// Frames each finished analyzer received, one entry per `finish` call.
+    pub fn frames_seen(&self) -> Vec<u64> {
+        lock(&self.frames_seen).clone()
+    }
+}
+
+impl AnalyzerFactory for FakeAnalyzerFactory {
+    fn info(&self) -> ProviderInfo {
+        self.info.clone()
+    }
+
+    fn create(&self) -> Box<dyn Analyzer> {
+        Box::new(FakeAnalyzer {
+            factory: self.clone(),
+            channels: 1,
+            frames: 0,
+        })
+    }
+}
+
+struct FakeAnalyzer {
+    factory: FakeAnalyzerFactory,
+    channels: usize,
+    frames: u64,
+}
+
+impl Analyzer for FakeAnalyzer {
+    fn kind(&self) -> FacetKind {
+        self.factory.kind
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn input(&self) -> AudioSpec {
+        self.factory.input
+    }
+
+    fn begin(&mut self, props: &AudioProps) {
+        self.channels = match self.factory.input.channels {
+            Channels::Mono => 1,
+            Channels::Native => usize::from(props.channels),
+        };
+    }
+
+    fn process(&mut self, block: &[f32]) {
+        self.frames += (block.len() / self.channels) as u64;
+    }
+
+    fn finish(&mut self) -> Result<FacetValue, String> {
+        lock(&self.factory.frames_seen).push(self.frames);
+        self.factory.result.clone()
+    }
+}
+
+/// `FileAnalyzer` with one scripted result for every path; records the paths it analysed.
+#[derive(Clone)]
+pub struct FakeFileAnalyzer {
+    info: ProviderInfo,
+    result: Result<Vec<FacetValue>, String>,
+    calls: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl FakeFileAnalyzer {
+    pub fn new(info: ProviderInfo, result: Result<Vec<FacetValue>, String>) -> Self {
+        Self {
+            info,
+            result,
+            calls: Arc::default(),
+        }
+    }
+
+    pub fn calls(&self) -> Vec<PathBuf> {
+        lock(&self.calls).clone()
+    }
+}
+
+impl FileAnalyzer for FakeFileAnalyzer {
+    fn info(&self) -> ProviderInfo {
+        self.info.clone()
+    }
+
+    fn analyze(&self, path: &Path, _cancel: &CancelToken) -> Result<Vec<FacetValue>, String> {
+        lock(&self.calls).push(path.to_path_buf());
+        self.result.clone()
+    }
+}
+
+/// `Exporter` that records jobs. With auto-complete on, each job immediately emits one
+/// `ExportProgress { done: total, total }` and an `ExportDone` reporting every item copied.
+#[derive(Clone)]
+pub struct FakeExporter {
+    sink: EventSink,
+    state: Arc<Mutex<(Vec<ExportJob>, bool)>>,
+}
+
+impl FakeExporter {
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            state: Arc::default(),
+        }
+    }
+
+    pub fn set_auto_complete(&self, on: bool) {
+        lock(&self.state).1 = on;
+    }
+
+    pub fn jobs(&self) -> Vec<ExportJob> {
+        lock(&self.state).0.clone()
+    }
+}
+
+impl Exporter for FakeExporter {
+    fn export(&self, job: ExportJob) {
+        let auto = {
+            let mut state = lock(&self.state);
+            state.0.push(job.clone());
+            state.1
+        };
+        if auto {
+            let total = job.items.len();
+            self.sink.emit(AdapterEvent::ExportProgress {
+                shelf: job.shelf.clone(),
+                done: total,
+                total,
+            });
+            self.sink.emit(AdapterEvent::ExportDone {
+                shelf: job.shelf,
+                report: ExportReport {
+                    copied: total,
+                    ..ExportReport::default()
+                },
+            });
+        }
+    }
+}
+
+/// In-memory store for shelves ([`MemShelfStore`]) or settings ([`MemSettingsStore`]).
+#[derive(Clone)]
+pub struct MemStore<T> {
+    state: Arc<Mutex<MemStoreState<T>>>,
+}
+
+struct MemStoreState<T> {
+    value: T,
+    corrupt_backup: Option<PathBuf>,
+    fail_saves: bool,
+    saves: usize,
+}
+
+pub type MemShelfStore = MemStore<ShelfSet>;
+pub type MemSettingsStore = MemStore<Settings>;
+
+impl<T: Clone> MemStore<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MemStoreState {
+                value,
+                corrupt_backup: None,
+                fail_saves: false,
+                saves: 0,
+            })),
+        }
+    }
+
+    /// Makes every `load` fail with `StoreError::Corrupt { backup, .. }`.
+    pub fn set_corrupt(&self, backup: impl Into<PathBuf>) {
+        lock(&self.state).corrupt_backup = Some(backup.into());
+    }
+
+    /// Makes every `save` fail with an I/O error and keep the stored value.
+    pub fn set_fail_saves(&self, fail: bool) {
+        lock(&self.state).fail_saves = fail;
+    }
+
+    /// The value as last saved (or as constructed).
+    pub fn stored(&self) -> T {
+        lock(&self.state).value.clone()
+    }
+
+    pub fn save_count(&self) -> usize {
+        lock(&self.state).saves
+    }
+
+    fn load_value(&self) -> Result<T, StoreError> {
+        let state = lock(&self.state);
+        match &state.corrupt_backup {
+            Some(backup) => Err(StoreError::Corrupt {
+                backup: backup.clone(),
+                reason: "scripted corruption".into(),
+            }),
+            None => Ok(state.value.clone()),
+        }
+    }
+
+    fn save_value(&self, value: &T) -> Result<(), StoreError> {
+        let mut state = lock(&self.state);
+        if state.fail_saves {
+            return Err(StoreError::Io(std::io::Error::other(
+                "scripted save failure",
+            )));
+        }
+        state.value = value.clone();
+        state.saves += 1;
+        Ok(())
+    }
+}
+
+impl ShelfStore for MemStore<ShelfSet> {
+    fn load(&self) -> Result<ShelfSet, StoreError> {
+        self.load_value()
+    }
+
+    fn save(&self, shelves: &ShelfSet) -> Result<(), StoreError> {
+        self.save_value(shelves)
+    }
+}
+
+impl SettingsStore for MemStore<Settings> {
+    fn load(&self) -> Result<Settings, StoreError> {
+        self.load_value()
+    }
+
+    fn save(&self, settings: &Settings) -> Result<(), StoreError> {
+        self.save_value(settings)
+    }
+}
+
+/// A clock that only moves when told to.
+#[derive(Clone)]
+pub struct ManualClock {
+    now: Arc<Mutex<Instant>>,
+}
+
+impl ManualClock {
+    pub fn new() -> Self {
+        Self {
+            now: Arc::new(Mutex::new(Instant::now())),
+        }
+    }
+
+    pub fn advance(&self, by: Duration) {
+        *lock(&self.now) += by;
+    }
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        *lock(&self.now)
+    }
+}
+
+#[cfg(test)]
+mod tests;

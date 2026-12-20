@@ -1,0 +1,20 @@
+[package]
+name = "sb-decode-gst"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sb-core.workspace = true
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-audio.workspace = true
+gstreamer-pbutils.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+sb-core = { workspace = true, features = ["conformance"] }
+hound.workspace = true
+tempfile.workspace = true

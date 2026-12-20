@@ -1,0 +1,13 @@
+[package]
+name = "sb-analyzer-peaks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sb-core.workspace = true
+
+[dev-dependencies]
+sb-core = { workspace = true, features = ["test-signals"] }

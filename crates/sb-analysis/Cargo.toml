@@ -1,0 +1,16 @@
+[package]
+name = "sb-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sb-core.workspace = true
+crossbeam-channel.workspace = true
+lru.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+sb-core = { workspace = true, features = ["fakes"] }

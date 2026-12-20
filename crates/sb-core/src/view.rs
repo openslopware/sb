@@ -1,0 +1,151 @@
+//! Core → frontend output: the `ViewModel` and the [`AppHandle`] that produces it (ADR-0005).
+//!
+//! The view model is presentation-ready: names are display strings, lists carry their cursor, and
+//! the frontend never computes positions. Redraw strategy is the frontend's choice.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::analysis::{AudioProps, Peaks};
+use crate::input::{Input, Pane};
+use crate::timeline::Frame;
+
+/// The application core as seen by a frontend. Runs on the frontend's thread and never blocks
+/// on slow work.
+pub trait AppHandle {
+    fn dispatch(&mut self, input: Input);
+    /// Drains adapter events, fires timers and reads the playhead. Returns whether the view
+    /// changed. Call it on every wake-up and on every frame while `view().animating`.
+    fn tick(&mut self) -> bool;
+    fn view(&self) -> &ViewModel;
+    fn should_quit(&self) -> bool;
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ViewModel {
+    pub root: PathBuf,
+    pub focus: Pane,
+    pub tree: ListView<TreeRow>,
+    pub shelves: ListView<ShelfRow>,
+    pub now_playing: Option<NowPlaying>,
+    pub modal: Option<Modal>,
+    /// `Some` while the help overlay is open: `(keys, description)` rows for the active context.
+    pub help: Option<Vec<(String, String)>>,
+    pub status: Option<Status>,
+    pub autoplay: bool,
+    pub looping: bool,
+    /// The view changes continuously (the playhead while playing), so the frontend should keep
+    /// calling `tick` and redrawing at a rate of its choice.
+    pub animating: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListView<T> {
+    pub rows: Vec<T>,
+    /// `None` only when `rows` is empty.
+    pub cursor: Option<usize>,
+}
+
+impl<T> Default for ListView<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            cursor: None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EntryKind {
+    Dir,
+    File,
+}
+
+/// One visible row of the flattened tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeRow {
+    /// 0 for children of the root.
+    pub depth: u16,
+    pub name: String,
+    pub kind: EntryKind,
+    /// Directories only.
+    pub expanded: bool,
+    /// Directories only: a listing was requested and has not arrived yet.
+    pub loading: bool,
+    /// Names of the shelves this file sits on, in shelf display order.
+    pub shelves: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShelfRow {
+    Shelf {
+        name: String,
+        count: usize,
+        expanded: bool,
+        last_used: bool,
+    },
+    /// A member of the expanded shelf above it.
+    Member {
+        name: String,
+        /// The file no longer exists; the member is kept and shown with a warning.
+        missing: bool,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PlayState {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NowPlaying {
+    pub path: PathBuf,
+    pub name: String,
+    pub state: PlayState,
+    pub position: Frame,
+    /// From the player once loaded; `None` until then (or if the player cannot tell).
+    pub frames: Option<u64>,
+    pub sample_rate: Option<u32>,
+    /// One field per facet; `None` until the facet arrives.
+    pub properties: Option<AudioProps>,
+    pub peaks: Option<Arc<Peaks>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Modal {
+    ShelfPicker {
+        filter: String,
+        items: Vec<PickerItem>,
+        selected: usize,
+    },
+    Confirm {
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PickerItem {
+    Shelf {
+        name: String,
+        count: usize,
+    },
+    /// Offered last when the filter text matches no shelf exactly.
+    NewShelf {
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    pub text: String,
+    pub level: Level,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}

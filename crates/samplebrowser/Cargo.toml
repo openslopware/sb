@@ -1,0 +1,28 @@
+[package]
+name = "samplebrowser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sb-core.workspace = true
+sb-app.workspace = true
+sb-egui.workspace = true
+sb-library.workspace = true
+sb-audio.workspace = true
+sb-analysis.workspace = true
+sb-decode-gst.workspace = true
+sb-analyzer-peaks.workspace = true
+sb-shelves.workspace = true
+sb-export.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+gstreamer.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+hound.workspace = true
+tempfile.workspace = true

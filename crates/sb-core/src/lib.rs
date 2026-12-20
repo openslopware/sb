@@ -1,0 +1,54 @@
+//! Contracts for samplebrowser: domain types, ports, provider roles and the `AppHandle` that
+//! frontends drive (ADR-0001).
+//!
+//! Every other crate depends on this one and nothing else (the binary excepted). Contracts use
+//! domain vocabulary only; each adapter maps its backend onto the guarantees stated here.
+//!
+//! - [`input`] and [`view`]: frontend ↔ core (`Input` in, `ViewModel` out, [`AppHandle`]).
+//! - [`timeline`]: sample frames as the one timeline (ADR-0008).
+//! - [`event`]: the adapter → core event path (ADR-0005).
+//! - [`ports`]: what the core asks of the outside world, with each port's guarantees.
+//! - [`analysis`]: facets and the decoder / analyzer / file-analyzer roles (ADR-0006, ADR-0007).
+//! - [`shelf`] and [`settings`]: pure domain logic and persisted shapes.
+//!
+//! Feature-gated test support:
+//! - `test-signals`: [`signals`], generated signals and an analyzer driver.
+//! - `fakes`: [`fakes`], in-memory implementations of every port and the `DemoApp` frontend
+//!   stand-in (implies `test-signals`).
+//! - `conformance`: [`conformance`], fixtures and the checks every `Player` and `Decoder`
+//!   must pass (implies `test-signals`).
+
+pub mod analysis;
+pub mod event;
+pub mod input;
+pub mod ports;
+pub mod settings;
+pub mod shelf;
+pub mod timeline;
+pub mod view;
+
+#[cfg(feature = "conformance")]
+pub mod conformance;
+#[cfg(feature = "fakes")]
+pub mod fakes;
+#[cfg(feature = "test-signals")]
+pub mod signals;
+
+pub use analysis::{
+    Analyzer, AnalyzerFactory, AudioProps, AudioSpec, BlockSink, CancelToken, Candidate, Channels,
+    Codec, Cost, DecodeError, Decoder, FacetKind, FacetValue, FileAnalyzer, PeakBucket, Peaks,
+    Priority, Provenance, ProviderInfo, SelectionPolicy,
+};
+pub use event::{AdapterEvent, DirEntry, EventQueue, EventSink, WakeSlot, event_channel};
+pub use input::{Action, Input, Key, KeyPress, Mods, Pane};
+pub use ports::{
+    Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, Player,
+    SettingsStore, ShelfStore, StoreError, SystemClock,
+};
+pub use settings::{SeekStep, SeekStepError, Settings};
+pub use shelf::{AddOutcome, Shelf, ShelfError, ShelfItem, ShelfName, ShelfSet};
+pub use timeline::{Frame, InvalidRegion, Region};
+pub use view::{
+    AppHandle, EntryKind, Level, ListView, Modal, NowPlaying, PickerItem, PlayState, ShelfRow,
+    Status, TreeRow, ViewModel,
+};

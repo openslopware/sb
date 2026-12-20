@@ -1,0 +1,135 @@
+//! Frontend → core input. Frontends translate native events into toolkit-neutral key presses, text,
+//! or semantic actions carrying normalised values; all position arithmetic happens in the core.
+
+/// Everything a frontend can send to [`AppHandle::dispatch`](crate::AppHandle::dispatch).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    /// Resolved by the core's context-aware keymap.
+    Key(KeyPress),
+    /// Typed text; the core only consumes it while a text-accepting modal (the shelf picker) is open.
+    Text(String),
+    /// Bypasses the keymap: mouse and touchpad input, and frontend reports such as page size.
+    Action(Action),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeyPress {
+    pub key: Key,
+    pub mods: Mods,
+}
+
+impl KeyPress {
+    pub fn new(key: Key, mods: Mods) -> Self {
+        Self { key, mods }
+    }
+
+    pub fn plain(key: Key) -> Self {
+        Self::new(key, Mods::NONE)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Mods {
+    pub const NONE: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
+    pub const CTRL: Mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    pub const SHIFT: Mods = Mods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+}
+
+/// A key, independent of any toolkit.
+///
+/// Letters are case-sensitive: Shift+s arrives as `Char('S')`, with `mods.shift` set as well when
+/// the frontend knows it. The keymap matches on the character for `Char` keys and ignores
+/// `shift` there, so frontends need not normalise it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    Char(char),
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Enter,
+    Esc,
+    Tab,
+    Backspace,
+    Delete,
+    Space,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Pane {
+    #[default]
+    Tree,
+    Shelves,
+}
+
+/// Semantic commands: the keymap's output, and direct input from pointer devices.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    CursorUp,
+    CursorDown,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+    /// Directory: expand or collapse. File: play from the start. Shelf: expand or collapse.
+    Activate,
+    CollapseOrParent,
+    /// A click on a row; `index` is into that pane's `ListView::rows`.
+    SelectRow {
+        pane: Pane,
+        index: usize,
+    },
+    TogglePlay,
+    Restart,
+    Stop,
+    ToggleLoop,
+    ToggleAutoplay,
+    SeekStep {
+        forward: bool,
+        large: bool,
+    },
+    /// Click or drag in the waveform; `0.0..=1.0` of the file, clamped by the core.
+    SeekToFraction(f32),
+    /// Pixel scroll delta divided by the waveform width (horizontal and vertical summed,
+    /// right/down positive). The core applies sensitivity and inversion.
+    SeekByWidthFraction(f32),
+    /// Wheel notches (line deltas); positive is forward. One notch is one small step.
+    SeekLines(f32),
+    /// Number of tree rows the frontend can show; used for PageUp/PageDown.
+    SetPageSize(usize),
+    FocusNext,
+    OpenShelfPicker,
+    AddToLastShelf,
+    PickerConfirm,
+    /// Ctrl+1…Ctrl+9: add to shelf N (1-based) of the unfiltered picker list.
+    PickerQuickPick(u8),
+    Delete,
+    ConfirmYes,
+    ConfirmNo,
+    ExportShelf,
+    Cancel,
+    ToggleHelp,
+    Quit,
+}

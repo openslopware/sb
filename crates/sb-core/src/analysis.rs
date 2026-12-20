@@ -1,0 +1,273 @@
+//! Facets and the provider roles of the analysis engine (ADR-0006, ADR-0007).
+//!
+//! A facet is one typed fact about a file (its waveform peaks, its stream properties). Facets come
+//! from three provider roles: a [`Decoder`] turns a file into raw PCM, an [`Analyzer`] turns PCM
+//! into a facet, and a [`FileAnalyzer`] turns a path straight into facets. A [`SelectionPolicy`]
+//! decides which providers run. The interchange format between decoder and analyzers is
+//! interleaved `f32` samples in `-1.0..=1.0`, shaped by an [`AudioSpec`].
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::timeline::Region;
+
+/// Closed on purpose: a new facet needs a core change and a rendering in every frontend.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FacetKind {
+    Peaks,
+    Properties,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FacetValue {
+    Peaks(Arc<Peaks>),
+    Properties(AudioProps),
+}
+
+impl FacetValue {
+    pub fn kind(&self) -> FacetKind {
+        match self {
+            FacetValue::Peaks(_) => FacetKind::Peaks,
+            FacetValue::Properties(_) => FacetKind::Properties,
+        }
+    }
+}
+
+/// Which provider produced a facet. `version` is the provider's version (part of cache keys).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Provenance {
+    pub provider: String,
+    pub version: String,
+    /// `None` when the provider measures rather than estimates.
+    pub confidence: Option<f32>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Priority {
+    /// The file under the cursor. A new Interactive request supersedes earlier ones.
+    Interactive,
+    /// Library indexing at idle priority. Accepted but not scheduled in the MVP.
+    Background,
+}
+
+/// A whole-file waveform overview, mono.
+///
+/// Bucket `i` of `n` covers source frames `[i * frames / n, (i + 1) * frames / n)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Peaks {
+    pub buckets: Vec<PeakBucket>,
+    /// Source frames the buckets span (at the source rate, even if the analyzer resampled).
+    pub frames: u64,
+}
+
+/// Sample extremes of one bucket, each in `-1.0..=1.0`, `min <= max`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct PeakBucket {
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Stream properties of a file at its native format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioProps {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// `None` for formats without a fixed sample width (lossy codecs).
+    pub bit_depth: Option<u16>,
+    /// Source frames after priming removal; `None` when unknown before a full decode.
+    pub frames: Option<u64>,
+    pub codec: Codec,
+}
+
+/// Normalised codec names; backends map their own identifiers onto these.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Codec {
+    Wav,
+    Aiff,
+    Flac,
+    Mp3,
+    Vorbis,
+    Opus,
+    Aac,
+    Alac,
+    /// Anything else, as a short lowercase name chosen by the adapter.
+    Other(String),
+}
+
+impl fmt::Display for Codec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Codec::Wav => "WAV",
+            Codec::Aiff => "AIFF",
+            Codec::Flac => "FLAC",
+            Codec::Mp3 => "MP3",
+            Codec::Vorbis => "Vorbis",
+            Codec::Opus => "Opus",
+            Codec::Aac => "AAC",
+            Codec::Alac => "ALAC",
+            Codec::Other(name) => name,
+        };
+        f.write_str(name)
+    }
+}
+
+/// The PCM shape an analyzer wants. Decoders deliver exactly this shape, converting as needed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AudioSpec {
+    /// `None` = the source rate.
+    pub rate: Option<u32>,
+    pub channels: Channels,
+}
+
+impl AudioSpec {
+    pub const NATIVE: AudioSpec = AudioSpec {
+        rate: None,
+        channels: Channels::Native,
+    };
+    pub const MONO: AudioSpec = AudioSpec {
+        rate: None,
+        channels: Channels::Mono,
+    };
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Channels {
+    /// Downmixed to one channel (mean of all channels).
+    Mono,
+    /// The source channel count, interleaved.
+    Native,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderInfo {
+    /// Unique within a registry; selection policies and provider lists refer to it.
+    pub id: String,
+    /// Bumping it invalidates cached facets from this provider.
+    pub version: String,
+    /// Facets this provider can produce. Empty for decoders.
+    pub produces: Vec<FacetKind>,
+    pub cost: Cost,
+}
+
+/// Scheduling hint. File analyzers marked `Expensive` run after the decode stage.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Cost {
+    Cheap,
+    Moderate,
+    Expensive,
+}
+
+/// Cooperative cancellation shared between the engine and a running provider.
+///
+/// Providers check it between blocks (or periodically) and return early once it is set; a
+/// cancelled decode returns `Err(DecodeError::Cancelled)`.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Idempotent; visible to every clone.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Receives decoded PCM.
+pub trait BlockSink {
+    /// Called once, before any block, with the source's native properties.
+    fn begin(&mut self, props: &AudioProps);
+    /// `spec` indexes the `specs` slice passed to [`Decoder::decode`]; `data` is interleaved per
+    /// that spec and always holds whole frames. Blocks of one spec arrive in frame order.
+    fn block(&mut self, spec: usize, data: &[f32]);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DecodeError {
+    #[error("unsupported file: {0}")]
+    Unsupported(String),
+    #[error("decode cancelled")]
+    Cancelled,
+    #[error("decode failed: {0}")]
+    Failed(String),
+}
+
+/// Source role: file → raw PCM, one stream per requested [`AudioSpec`], from a single decode.
+///
+/// Guarantees, checked by `conformance::check_decoder`:
+/// - frame numbering per ADR-0008 (priming removed, native rate);
+/// - with `range: Some(r)` the first delivered frame of every stream is `r.start` and delivery
+///   stops at `r.end` (exclusive, clamped to the file); `None` = the whole file from frame 0;
+/// - [`BlockSink::begin`] precedes every block; the returned props describe the source, with
+///   `frames` set to the source's total frame count;
+/// - `cancel` is honoured promptly with `Err(DecodeError::Cancelled)`;
+/// - `decode` blocks the calling thread (the engine runs it on a worker).
+pub trait Decoder: Send + Sync {
+    fn info(&self) -> ProviderInfo;
+    /// Cheap: extension or magic sniff, no decoding.
+    fn can_decode(&self, path: &Path) -> bool;
+    fn decode(
+        &self,
+        path: &Path,
+        specs: &[AudioSpec],
+        range: Option<Region>,
+        sink: &mut dyn BlockSink,
+        cancel: &CancelToken,
+    ) -> Result<AudioProps, DecodeError>;
+}
+
+/// Filter role: PCM → one facet. Pure DSP, no I/O. One instance analyses one file.
+pub trait Analyzer: Send {
+    fn kind(&self) -> FacetKind;
+    /// Bumping it invalidates cached facets.
+    fn version(&self) -> u32;
+    fn input(&self) -> AudioSpec;
+    /// `props` are the source's native properties (`sample_rate` = source rate), so analyzers
+    /// fed resampled audio can report positions in source frames.
+    fn begin(&mut self, props: &AudioProps);
+    /// Interleaved per [`Analyzer::input`], whole frames, any block size; results must not
+    /// depend on how the stream was split into blocks.
+    fn process(&mut self, block: &[f32]);
+    fn finish(&mut self) -> Result<FacetValue, String>;
+}
+
+pub trait AnalyzerFactory: Send + Sync {
+    fn info(&self) -> ProviderInfo;
+    fn create(&self) -> Box<dyn Analyzer>;
+}
+
+/// Whole-file role: path → facets (probes, name parsers, external tools). Blocks the calling
+/// thread; honours `cancel`.
+pub trait FileAnalyzer: Send + Sync {
+    fn info(&self) -> ProviderInfo;
+    fn analyze(&self, path: &Path, cancel: &CancelToken) -> Result<Vec<FacetValue>, String>;
+}
+
+/// A provider the policy may pick for a facet; `failed` = it already failed for this file.
+#[derive(Copy, Clone, Debug)]
+pub struct Candidate<'a> {
+    pub info: &'a ProviderInfo,
+    pub failed: bool,
+}
+
+/// Decides which providers run for a facet, given what is already known about the file.
+pub trait SelectionPolicy: Send + Sync {
+    /// `false` = `select` ignores `known`, so the planner need not wait for earlier stages.
+    fn uses_known(&self) -> bool;
+    /// Provider ids to run next for `kind`, in order; empty = skip the facet.
+    /// `candidates` follow the configured provider order for `kind`.
+    fn select(
+        &self,
+        kind: FacetKind,
+        candidates: &[Candidate],
+        known: &[FacetValue],
+    ) -> Vec<String>;
+}

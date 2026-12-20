@@ -1,0 +1,129 @@
+//! Ports: what the core needs from the outside world (ADR-0001, ADR-0005).
+//!
+//! Adapters receive an [`EventSink`](crate::EventSink) at construction. Port calls return
+//! immediately and report results as [`AdapterEvent`](crate::AdapterEvent)s, except
+//! [`ShelfStore`] and [`SettingsStore`], which load and save synchronously (small files).
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::analysis::{FacetKind, Priority};
+use crate::settings::Settings;
+use crate::shelf::{ShelfItem, ShelfName, ShelfSet};
+use crate::timeline::{Frame, Region};
+
+/// Directory listings.
+///
+/// `list` returns at once; the adapter later emits `DirListed { dir, .. }` with the filtered,
+/// sorted entries (spec §2): directories first, then audio files, natural case-insensitive
+/// order, hidden entries and symlinked directories excluded. A request for a directory that is
+/// already pending is not listed twice.
+pub trait Library {
+    fn list(&self, dir: &Path);
+}
+
+/// Playback of one file at a time. Whatever the backend, an implementation guarantees
+/// (ADR-0008, checked by `conformance::check_player`):
+///
+/// - `load` replaces the current file, clears the loop region, and never reports events for a
+///   replaced file. It emits `Loaded { frames, sample_rate }` once the file is ready, or
+///   `PlayerError`. With `play == false` the file is ready to play from frame 0, paused.
+/// - `seek(f)` is sample-exact, clamps to `[0, frames]` and keeps the play state. Right after
+///   a seek while paused, `position() == Some(f)`, and `play` resumes with exactly frame `f`.
+///   Of several pending seeks the newest wins. Seeks before the file is ready are applied once
+///   it is.
+/// - `position()` is cheap and non-blocking. While playing it is the frame currently heard,
+///   compensated for output latency (approximate, for the playhead). `None` = nothing loaded.
+/// - `set_loop(Some(r))` loops `r` gaplessly: frame `r.end - 1` is followed directly by
+///   `r.start`, with no gap, click or dropped frame, and no `PlaybackEnded`. Setting, changing
+///   or clearing the region takes effect without interrupting playback. `None` = play to the
+///   end of the file, then emit `PlaybackEnded`.
+/// - `stop` halts playback and rewinds to frame 0; the file stays loaded.
+/// - Every call returns immediately.
+pub trait Player {
+    fn load(&mut self, path: &Path, play: bool);
+    fn play(&mut self);
+    fn pause(&mut self);
+    fn stop(&mut self);
+    fn seek(&mut self, to: Frame);
+    fn set_loop(&mut self, region: Option<Region>);
+    fn position(&self) -> Option<Frame>;
+}
+
+/// Facet requests (ADR-0006/0007).
+///
+/// The adapter emits one `FacetReady` per requested kind as soon as it is known, or
+/// `FacetFailed` once every candidate provider for that kind has failed. A new `Interactive`
+/// request supersedes earlier Interactive requests (latest wins: superseded requests report
+/// nothing more), except a request identical to the one in flight, which is kept.
+pub trait Analysis {
+    fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority);
+    fn cancel_background(&self);
+}
+
+/// Shelf export (spec §7). `export` returns at once; the adapter emits throttled
+/// `ExportProgress` events (at most 20 per second) and finally one `ExportDone`.
+pub trait Exporter {
+    fn export(&self, job: ExportJob);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportJob {
+    pub shelf: ShelfName,
+    pub items: Vec<ShelfItem>,
+    /// The shelf's own directory (`<export_root>/<sanitised name>`); created if missing.
+    pub target_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportReport {
+    pub copied: usize,
+    /// The target already existed with the same size.
+    pub skipped: usize,
+    pub failed: Vec<ExportFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportFailure {
+    pub source: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The file could not be parsed. It was moved to `backup`; the caller starts from empty
+    /// shelves or default settings.
+    #[error("corrupt file moved to {backup}: {reason}")]
+    Corrupt { backup: PathBuf, reason: String },
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Loads and saves shelves synchronously. A missing file loads as an empty set.
+pub trait ShelfStore {
+    fn load(&self) -> Result<ShelfSet, StoreError>;
+    /// Atomic: a failed save leaves the previous file intact.
+    fn save(&self, shelves: &ShelfSet) -> Result<(), StoreError>;
+}
+
+/// Loads and saves settings synchronously. A missing file loads as defaults.
+pub trait SettingsStore {
+    fn load(&self) -> Result<Settings, StoreError>;
+    /// Atomic: a failed save leaves the previous file intact.
+    fn save(&self, settings: &Settings) -> Result<(), StoreError>;
+}
+
+/// Time source for debounce and timers, injectable for deterministic tests.
+pub trait Clock {
+    fn now(&self) -> Instant;
+}
+
+/// The real clock.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
