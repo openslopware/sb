@@ -134,8 +134,8 @@ The prototype ran on playbin3, outside the crate, and has since been deleted:
 
 The adapter's own tests compare every rendered frame bit for bit against the float WAV source:
 
-- `check_player`: paused seek then play to the end, whole-file loop, inner loop [5001, 9000),
-  replacement.
+- `check_player`: paused seek then play to the end, seek after the end then play, whole-file
+  loop, inner loop [5001, 9000), replacement.
 - Enabling the loop mid-play.
 - Enabling it in the last 16 ms of a 4000-frame file. A mutation check showed this test fails
   when the resume branch is replaced by a flush.
@@ -220,6 +220,8 @@ All 8 consecutive full runs passed, as did 4 concurrent runs of `player.rs`.
 2. Resolved in sb-core: `play()` after `PlaybackEnded` restarts from frame 0.
 3. Resolved in sb-core: a seek past the loop region plays to the file end, then wraps.
 4. Resolved in sb-core: `position()` before `Loaded` and after `PlayerError` is specified.
+5. Resolved in sb-core: the end of playback pauses the player, so a seek after `PlaybackEnded`
+   stays paused.
 
 ## New dependencies
 

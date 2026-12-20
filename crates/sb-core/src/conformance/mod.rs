@@ -645,6 +645,8 @@ fn player_fixtures(dir: &FixtureDir) -> Result<(Fixture, Fixture), ConformanceEr
 ///   channel count;
 /// - after `seek(S)` while paused, `position() == Some(S)`; `play` then renders exactly the
 ///   source from frame `S` to the end, and `PlaybackEnded` follows;
+/// - after `PlaybackEnded`, `seek(S)` renders nothing and emits nothing, with
+///   `position() == Some(S)`; `play` then renders exactly the source from `S` to the end;
 /// - with `set_loop(Some(r))`, for the whole file and for an inner region, at least three
 ///   periods render as `source[r.start + i % r.frames()]` bit-exactly, with no `PlaybackEnded`;
 /// - after a `load` replaces a playing file, no event names the replaced file.
@@ -654,6 +656,7 @@ pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
     let dir = FixtureDir::new().map_err(setup_error)?;
     let (impulse, noise) = player_fixtures(&dir)?;
     check_seek_and_end(make, &impulse)?;
+    check_seek_after_end(make, &impulse)?;
     for region in [
         Region::whole(noise.spec.frames).expect("non-empty fixture"),
         Region::new(Frame(5_001), Frame(9_000)).expect("valid region"),
@@ -664,9 +667,6 @@ pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
 }
 
 fn check_seek_and_end(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
-    let Content::Impulse { at } = fixture.spec.content else {
-        unreachable!("impulse fixture")
-    };
     let start = 20_000;
     let mut s = Session::new(make, "seek while paused, then play to the end");
     s.load_paused(fixture)?;
@@ -679,56 +679,115 @@ fn check_seek_and_end(make: MakePlayer, fixture: &Fixture) -> Result<(), Conform
         "position after a paused seek",
         || format!("position() = {position:?}, expected Some(Frame({start}))"),
     )?;
-    s.pump();
+    s.play_to_end(fixture)?;
+    s.ensure_rendered_from(fixture, start)
+}
+
+/// After `PlaybackEnded`, `seek(S)` keeps the player paused at `S`; `play` then renders exactly
+/// the source from `S` to the end.
+fn check_seek_after_end(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
+    let start = 20_000;
+    let mut s = Session::new(make, "seek after the end, then play");
+    s.load_paused(fixture)?;
+    s.player.seek(Frame(fixture.spec.frames - 1_000));
+    s.play_to_end(fixture)?;
     s.captured.clear();
     let from = s.events.len();
-    s.player.play();
-    s.wait_event(
-        from,
-        "PlaybackEnded at the end without a loop",
-        |e| matches!(e, AdapterEvent::PlaybackEnded { path } if path == &fixture.path),
-    )?;
-    s.pump();
+    s.player.seek(Frame(start));
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        s.pump();
+    }
     let ch = usize::from(fixture.spec.channels);
-    let found = impulse_frames(&s.captured, ch);
     ensure(
-        found.first() == Some(&(at - start)),
+        s.captured.is_empty() && s.events.len() == from,
         &s.check,
-        "first rendered frame after a paused seek",
+        "paused after a seek following PlaybackEnded",
         || {
             format!(
-                "impulse rendered at frames {found:?}, expected at {} (so playback began at frame {})",
-                at - start,
-                found
-                    .first()
-                    .map_or("?".into(), |f| (at as i64 - *f as i64).to_string())
+                "{} frames rendered and events {:?} before play",
+                s.captured.len() / ch,
+                &s.events[from..]
             )
         },
     )?;
-    let expected = &fixture.signal.samples[start as usize * ch..];
-    let rendered = s.captured.len() / ch;
+    let position = s.player.position();
     ensure(
-        rendered == expected.len() / ch,
+        position == Some(Frame(start)),
         &s.check,
-        "every frame from the seek target to the end is rendered once",
-        || {
-            format!(
-                "{rendered} frames rendered, expected {}",
-                expected.len() / ch
-            )
-        },
+        "position after a seek following PlaybackEnded",
+        || format!("position() = {position:?}, expected Some(Frame({start}))"),
     )?;
-    let mismatch = s
-        .captured
-        .iter()
-        .zip(expected)
-        .position(|(a, b)| a.to_bits() != b.to_bits());
-    ensure(mismatch.is_none(), &s.check, "bit-exact rendering", || {
-        format!(
-            "first differing sample at frame {}",
-            mismatch.unwrap_or(0) / ch
+    s.play_to_end(fixture)?;
+    s.ensure_rendered_from(fixture, start)
+}
+
+impl Session {
+    /// Plays until `PlaybackEnded`, keeping only what renders after `play`.
+    fn play_to_end(&mut self, fixture: &Fixture) -> Result<(), ConformanceError> {
+        self.pump();
+        self.captured.clear();
+        let from = self.events.len();
+        self.player.play();
+        self.wait_event(
+            from,
+            "PlaybackEnded at the end without a loop",
+            |e| matches!(e, AdapterEvent::PlaybackEnded { path } if path == &fixture.path),
+        )?;
+        self.pump();
+        Ok(())
+    }
+
+    fn ensure_rendered_from(&self, fixture: &Fixture, start: u64) -> Result<(), ConformanceError> {
+        let Content::Impulse { at } = fixture.spec.content else {
+            unreachable!("impulse fixture")
+        };
+        let ch = usize::from(fixture.spec.channels);
+        let found = impulse_frames(&self.captured, ch);
+        ensure(
+            found.first() == Some(&(at - start)),
+            &self.check,
+            "first rendered frame after a paused seek",
+            || {
+                format!(
+                    "impulse rendered at frames {found:?}, expected at {} (so playback began at frame {})",
+                    at - start,
+                    found
+                        .first()
+                        .map_or("?".into(), |f| (at as i64 - *f as i64).to_string())
+                )
+            },
+        )?;
+        let expected = &fixture.signal.samples[start as usize * ch..];
+        let rendered = self.captured.len() / ch;
+        ensure(
+            rendered == expected.len() / ch,
+            &self.check,
+            "every frame from the seek target to the end is rendered once",
+            || {
+                format!(
+                    "{rendered} frames rendered, expected {}",
+                    expected.len() / ch
+                )
+            },
+        )?;
+        let mismatch = self
+            .captured
+            .iter()
+            .zip(expected)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        ensure(
+            mismatch.is_none(),
+            &self.check,
+            "bit-exact rendering",
+            || {
+                format!(
+                    "first differing sample at frame {}",
+                    mismatch.unwrap_or(0) / ch
+                )
+            },
         )
-    })
+    }
 }
 
 fn check_loop(make: MakePlayer, fixture: &Fixture, region: Region) -> Result<(), ConformanceError> {

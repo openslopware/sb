@@ -224,6 +224,7 @@ enum Fault {
     SeekOffByOne,
     LoopDropsFrame,
     StaleEvents,
+    ResumeOnSeekAfterEnd,
 }
 
 struct Loaded {
@@ -303,6 +304,13 @@ impl Player for RefPlayer {
     fn seek(&mut self, to: Frame) {
         let mut s = self.0.lock().unwrap();
         let extra = u64::from(s.fault == Fault::SeekOffByOne);
+        let at_end = s
+            .file
+            .as_ref()
+            .is_some_and(|f| s.position >= (f.samples.len() / f.channels) as u64);
+        if at_end && s.fault == Fault::ResumeOnSeekAfterEnd {
+            s.playing = true;
+        }
         s.position = to.0 + extra;
     }
 
@@ -373,6 +381,10 @@ fn check_player_catches_each_broken_guarantee() {
         (Fault::SeekOffByOne, "position after a paused seek"),
         (Fault::LoopDropsFrame, "gapless loop"),
         (Fault::StaleEvents, "no events for a replaced file"),
+        (
+            Fault::ResumeOnSeekAfterEnd,
+            "paused after a seek following PlaybackEnded",
+        ),
     ] {
         let err = check_player(&RefPlayer::make(fault)).expect_err(property);
         assert_eq!(err.property, property, "{err}");

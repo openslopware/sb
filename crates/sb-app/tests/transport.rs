@@ -403,13 +403,16 @@ fn seeking_after_the_end_leaves_the_file_paused_at_the_target() {
     h.tick();
     h.act(Action::SeekToFraction(0.5));
     h.tick();
-    assert_eq!(
-        h.player.calls(),
-        [PlayerCall::Pause, PlayerCall::Seek(Frame(220_500))]
-    );
+    assert_eq!(h.player.take_calls(), [PlayerCall::Seek(Frame(220_500))]);
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().state,
         PlayState::Paused
+    );
+    h.press(Key::Space);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Play],
+        "play resumes from the seek target"
     );
 }
 

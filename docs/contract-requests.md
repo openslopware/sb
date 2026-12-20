@@ -7,8 +7,7 @@ Format: `- [ ] <crate>: <what> — <why>`
 
 ## Open
 
-- [ ] sb-audio: specify `seek()` after `PlaybackEnded` — sb-audio keeps its playing flag after the
-  end, so such a seek resumes playback; sb-app pauses first. Not decided yet.
+None.
 
 ## Resolved
 
@@ -24,6 +23,9 @@ Format: `- [ ] <crate>: <what> — <why>`
 - [x] sb-audio, sb-app: player behaviour after the end, for a seek outside the loop, `position()`
   before `Loaded`, and estimated `Loaded.frames` — documented on `Player` as sb-audio implements
   it.
+- [x] sb-audio, sb-app: `seek()` after `PlaybackEnded` — the player is paused at the end; a seek
+  keeps it paused and `play` resumes from the target. Checked by `check_player`; sb-app's
+  workaround deleted.
 
 ## Declined
 

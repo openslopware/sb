@@ -380,6 +380,8 @@ impl Worker {
                     return;
                 }
                 open.end = End::Ended;
+                open.playing = false;
+                self.output.set_playing(false);
                 let seq = self.seq;
                 let mut deck = deck::lock(&self.deck);
                 let end = Frame(deck.feed.cursor());

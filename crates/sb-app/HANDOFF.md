@@ -129,7 +129,7 @@ sb_egui::run(Box::new(app), wake)
   separate the two cases.
 - Placing the cursor at startup does not audition the first row, so nothing plays on launch.
 - After the end of a file, `Space` or `0` replays from frame 0. A seek after the end leaves the
-  file paused at the target (the app calls `pause` before `seek`).
+  file paused at the target, and `Space` resumes from there.
 - `0` restarts and also resumes when paused or stopped. `Enter` on the loaded file does the same
   without reloading.
 - Confirm keys (`y`/`Enter`, `n`) are not in the spec. Picker `Backspace` maps to `Action::Delete`
@@ -157,6 +157,7 @@ sb_egui::run(Box::new(app), wake)
    shapes are `Library::exists(&Path) -> bool` or a `missing` result from a stat request. Local
    workaround: `Ports::file_exists: Box<dyn Fn(&Path) -> bool>`.
 3. Resolved in sb-core: `play()` after `PlaybackEnded` restarts from frame 0.
+4. Resolved in sb-core: a seek after `PlaybackEnded` keeps the player paused at the target.
 
 ## New dependencies
 

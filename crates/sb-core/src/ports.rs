@@ -34,7 +34,9 @@ pub trait Library {
 ///   is known) and keeps the play state. Right after a seek while paused,
 ///   `position() == Some(f)`, and `play` resumes with exactly frame `f`. Of several pending
 ///   seeks the newest wins. Seeks before the file is ready are applied once it is.
-/// - `play` after `PlaybackEnded` restarts from frame 0.
+/// - Reaching the end without a loop emits `PlaybackEnded` and leaves the player paused at the
+///   end, `position() == Some(length)`. A `seek(f)` after that keeps it paused at `f`, and
+///   `play` resumes from `f`; `play` with no seek since `PlaybackEnded` restarts from frame 0.
 /// - `position()` is cheap and non-blocking. While playing it is the frame currently heard,
 ///   compensated for output latency (approximate, for the playhead). Between `load` and
 ///   `Loaded` it is `Some(Frame(0))`, or the newest pending seek target. `None` = nothing

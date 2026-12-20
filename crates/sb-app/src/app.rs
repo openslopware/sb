@@ -472,9 +472,7 @@ impl App {
         let Some(to) = cur.pending_seek.take() else {
             return false;
         };
-        // After the end the player's play state is unspecified; a seek leaves the file paused.
         if cur.transport == Transport::Ended {
-            player.pause();
             cur.transport = Transport::Paused;
         }
         player.seek(to);
