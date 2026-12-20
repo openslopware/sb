@@ -13,7 +13,7 @@ use std::thread;
 
 use sb_core::{
     AdapterEvent, Analyzer, AnalyzerFactory, AudioProps, AudioSpec, BlockSink, CancelToken,
-    Candidate, DecodeError, FacetKind, FacetValue, FileAnalyzer, Provenance, ProviderInfo,
+    Candidate, DecodeError, Facet, FacetKind, FacetValue, FileAnalyzer, Provenance, ProviderInfo,
     SelectionPolicy,
 };
 
@@ -47,12 +47,16 @@ struct Plan<'r> {
 struct Attempt {
     provider: ProviderIdx,
     kinds: Vec<FacetKind>,
-    result: Result<Vec<FacetValue>, String>,
+    result: Result<Vec<Facet>, String>,
 }
 
 impl Attempt {
-    fn value(&self, kind: FacetKind) -> Option<&FacetValue> {
-        self.result.as_ref().ok()?.iter().find(|v| v.kind() == kind)
+    fn facet(&self, kind: FacetKind) -> Option<&Facet> {
+        self.result
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|f| f.value.kind() == kind)
     }
 }
 
@@ -97,9 +101,9 @@ pub(crate) fn run(
         for pick in &picks {
             let info = &registry.provider(pick.provider).info;
             let key = FacetKey::new(info, pick.kind);
-            if let Some(value) = stamp.as_ref().and_then(|s| store.get(s, &key)) {
-                ctx.ready(info, value.clone());
-                known.push(value);
+            if let Some(facet) = stamp.as_ref().and_then(|s| store.get(s, &key)) {
+                known.push(facet.value.clone());
+                ctx.ready(info, facet);
                 owed.retain(|o| o.kind != pick.kind);
                 answered = true;
             }
@@ -133,7 +137,7 @@ fn settle(
 ) {
     let info = &registry.provider(attempt.provider).info;
     for kind in &attempt.kinds {
-        if attempt.value(*kind).is_some() {
+        if attempt.facet(*kind).is_some() {
             owed.retain(|o| o.kind != *kind);
         } else if let Some(o) = owed.iter_mut().find(|o| o.kind == *kind) {
             let error = match &attempt.result {
@@ -145,15 +149,15 @@ fn settle(
             o.last_error = Some(format!("{}: {error}", info.id));
         }
     }
-    let Ok(values) = attempt.result else { return };
-    for value in values
+    let Ok(facets) = attempt.result else { return };
+    for facet in facets
         .into_iter()
-        .filter(|v| info.produces.contains(&v.kind()))
+        .filter(|f| info.produces.contains(&f.value.kind()))
     {
+        known.push(facet.value.clone());
         if let Some(stamp) = stamp {
-            store.put(stamp, FacetKey::new(info, value.kind()), value.clone());
+            store.put(stamp, FacetKey::new(info, facet.value.kind()), facet);
         }
-        known.push(value);
     }
 }
 
@@ -318,20 +322,20 @@ impl Ctx<'_> {
     fn announce(&self, attempt: &Attempt) {
         let info = &self.registry.provider(attempt.provider).info;
         for &kind in &attempt.kinds {
-            if let Some(value) = attempt.value(kind) {
-                self.ready(info, value.clone());
+            if let Some(facet) = attempt.facet(kind) {
+                self.ready(info, facet.clone());
             }
         }
     }
 
-    fn ready(&self, info: &ProviderInfo, value: FacetValue) {
+    fn ready(&self, info: &ProviderInfo, facet: Facet) {
         self.reporter.emit(AdapterEvent::FacetReady {
             path: self.path.to_path_buf(),
-            value,
+            value: facet.value,
             provenance: Provenance {
                 provider: info.id.clone(),
                 version: info.version.clone(),
-                confidence: None,
+                confidence: facet.confidence,
             },
         });
     }
@@ -371,7 +375,7 @@ impl FanOut {
                 kinds: vec![pick.kind],
                 result: guarded(|| analyzer.finish())
                     .and_then(|r| r)
-                    .map(|value| vec![value]),
+                    .map(|facet| vec![facet]),
             })
             .collect()
     }

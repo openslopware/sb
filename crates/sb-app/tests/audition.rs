@@ -138,10 +138,12 @@ fn with_autoplay_off_the_file_is_loaded_paused_and_still_analysed() {
 #[test]
 fn now_playing_shows_the_player_length_and_the_facets_of_the_current_file() {
     let mut h = setup(&numbered(2)).build();
+    h.analysis.script(
+        FacetKind::Properties,
+        Ok(FacetValue::Properties(props()).into()),
+    );
     h.analysis
-        .script(FacetKind::Properties, Ok(FacetValue::Properties(props())));
-    h.analysis
-        .script(FacetKind::Peaks, Ok(FacetValue::Peaks(peaks())));
+        .script(FacetKind::Peaks, Ok(FacetValue::Peaks(peaks()).into()));
     h.press(Key::Down);
     h.settle();
     let np = h.view().now_playing.clone().expect("now playing");

@@ -5,7 +5,7 @@
 
 use std::f64::consts::TAU;
 
-use crate::analysis::{Analyzer, AudioProps, Codec, FacetValue};
+use crate::analysis::{Analyzer, AudioProps, Codec, Facet};
 
 /// Interleaved samples, `samples.len() == frames * channels`.
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +92,32 @@ pub fn impulse(at: u64, sample_rate: u32, channels: u16, frames: u64) -> Signal 
     )
 }
 
+/// A click on every beat of `bpm`, from frame 0: beat `k` starts at frame
+/// `round(k * 60 * sample_rate / bpm)`. Each click is a 10 ms 1 kHz sine burst with peak `0.8`
+/// and an exponential decay; the rest is silence. Identical on every channel.
+pub fn click_track(bpm: f64, sample_rate: u32, channels: u16, frames: u64) -> Signal {
+    let rate = f64::from(sample_rate);
+    let beat = 60.0 * rate / bpm;
+    let click = (0.010 * rate).round() as u64;
+    let step = TAU * 1_000.0 / rate;
+    // Decays to about 1 % of the peak by the end of the burst.
+    let decay = -4.6 / click as f64;
+    let mut mono = vec![0.0f32; frames as usize];
+    let mut k = 0u64;
+    loop {
+        let start = (k as f64 * beat).round() as u64;
+        if start >= frames {
+            break;
+        }
+        for n in 0..click.min(frames - start) {
+            let t = n as f64;
+            mono[(start + n) as usize] = (0.8 * (step * t).sin() * (decay * t).exp()) as f32;
+        }
+        k += 1;
+    }
+    Signal::from_mono(mono.into_iter(), sample_rate, channels)
+}
+
 struct Lcg(u64);
 
 impl Lcg {
@@ -116,7 +142,7 @@ pub fn drive(
     props: &AudioProps,
     signal: &Signal,
     block_frames: usize,
-) -> Result<FacetValue, String> {
+) -> Result<Facet, String> {
     assert!(block_frames > 0, "block_frames must be positive");
     analyzer.begin(props);
     for block in signal
@@ -167,6 +193,31 @@ mod tests {
         assert_eq!(s.to_mono().samples, [0.5, 0.5]);
     }
 
+    #[test]
+    fn click_track_clicks_start_on_the_beat_frames() {
+        let (bpm, rate, frames) = (130.0, 44_100, 3 * 44_100);
+        let s = click_track(bpm, rate, 2, frames);
+        assert_eq!(s.frames(), frames);
+        let starts: Vec<u64> = (0..)
+            .map(|k: u64| (k as f64 * 60.0 * f64::from(rate) / bpm).round() as u64)
+            .take_while(|&f| f < frames)
+            .collect();
+        assert_eq!(starts.len(), 7);
+        // A burst is 441 frames long and its sine is 0 only at its first frame.
+        let mut sounding = vec![false; frames as usize];
+        for &start in &starts {
+            for n in start + 1..start + 441 {
+                sounding[n as usize] = true;
+            }
+        }
+        let mono = s.to_mono();
+        let actual: Vec<bool> = mono.samples.iter().map(|&x| x != 0.0).collect();
+        assert!(actual == sounding, "clicks start on the beat frames");
+        let max = mono.samples.iter().copied().fold(f32::MIN, f32::max);
+        assert!(max <= 0.8 && max > 0.7, "max {max}");
+        assert_eq!(s.samples[20], s.samples[21], "channels agree");
+    }
+
     struct Recorder {
         blocks: Vec<usize>,
         frames_hint: Option<u64>,
@@ -185,7 +236,7 @@ mod tests {
         fn process(&mut self, block: &[f32]) {
             self.blocks.push(block.len());
         }
-        fn finish(&mut self) -> Result<FacetValue, String> {
+        fn finish(&mut self) -> Result<Facet, String> {
             Err("recorder".into())
         }
     }

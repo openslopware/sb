@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use lru::LruCache;
-use sb_core::{FacetKind, FacetValue, ProviderInfo};
+use sb_core::{Facet, FacetKind, ProviderInfo};
 
 /// A file's identity as the cache sees it: a rewrite changes size or mtime and misses.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -45,15 +45,16 @@ impl FacetKey {
 }
 
 /// Facet storage owned by the engine's worker. The seam where a persistent index (SQLite,
-/// ADR-0006) replaces the in-memory LRU.
+/// ADR-0006) replaces the in-memory LRU. Stores the confidence with the value, so a hit reports
+/// what the provider reported.
 pub(crate) trait FacetStore: Send {
-    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<FacetValue>;
-    fn put(&mut self, file: &FileStamp, key: FacetKey, value: FacetValue);
+    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<Facet>;
+    fn put(&mut self, file: &FileStamp, key: FacetKey, facet: Facet);
 }
 
 /// Least-recently-used over files; every facet of an evicted file goes with it.
 pub(crate) struct LruFacetStore {
-    files: LruCache<FileStamp, HashMap<FacetKey, FacetValue>>,
+    files: LruCache<FileStamp, HashMap<FacetKey, Facet>>,
 }
 
 impl LruFacetStore {
@@ -65,21 +66,21 @@ impl LruFacetStore {
 }
 
 impl FacetStore for LruFacetStore {
-    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<FacetValue> {
+    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<Facet> {
         self.files.get(file)?.get(key).cloned()
     }
 
-    fn put(&mut self, file: &FileStamp, key: FacetKey, value: FacetValue) {
+    fn put(&mut self, file: &FileStamp, key: FacetKey, facet: Facet) {
         self.files
             .get_or_insert_mut(file.clone(), HashMap::new)
-            .insert(key, value);
+            .insert(key, facet);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sb_core::{Codec, Cost};
+    use sb_core::{Codec, Cost, FacetValue};
 
     fn stamp(name: &str) -> FileStamp {
         FileStamp {
@@ -101,14 +102,14 @@ mod tests {
         )
     }
 
-    fn value() -> FacetValue {
-        FacetValue::Properties(sb_core::AudioProps {
+    fn value() -> Facet {
+        Facet::from(FacetValue::Properties(sb_core::AudioProps {
             sample_rate: 48_000,
             channels: 2,
             bit_depth: Some(16),
             frames: Some(10),
             codec: Codec::Wav,
-        })
+        }))
     }
 
     #[test]

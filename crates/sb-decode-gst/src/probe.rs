@@ -6,7 +6,9 @@ use std::time::Duration;
 use gstreamer as gst;
 use gstreamer_pbutils as gst_pbutils;
 use gstreamer_pbutils::prelude::*;
-use sb_core::{AudioProps, CancelToken, Cost, FacetKind, FacetValue, FileAnalyzer, ProviderInfo};
+use sb_core::{
+    AudioProps, CancelToken, Cost, Facet, FacetKind, FacetValue, FileAnalyzer, ProviderInfo,
+};
 
 use crate::codec::{bit_depth, codec_of};
 
@@ -46,7 +48,7 @@ impl FileAnalyzer for GstProbe {
         }
     }
 
-    fn analyze(&self, path: &Path, cancel: &CancelToken) -> Result<Vec<FacetValue>, String> {
+    fn analyze(&self, path: &Path, cancel: &CancelToken) -> Result<Vec<Facet>, String> {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
@@ -81,14 +83,17 @@ impl FileAnalyzer for GstProbe {
         let codec = codec_of(chain.iter().map(AsRef::as_ref));
 
         let sample_rate = audio.sample_rate();
-        Ok(vec![FacetValue::Properties(AudioProps {
-            sample_rate,
-            channels: u16::try_from(audio.channels()).unwrap_or(u16::MAX),
-            bit_depth: bit_depth(&codec, audio.depth()),
-            frames: info
-                .duration()
-                .map(|d| crate::frames_from_ns(d.nseconds(), sample_rate)),
-            codec,
-        })])
+        Ok(vec![
+            FacetValue::Properties(AudioProps {
+                sample_rate,
+                channels: u16::try_from(audio.channels()).unwrap_or(u16::MAX),
+                bit_depth: bit_depth(&codec, audio.depth()),
+                frames: info
+                    .duration()
+                    .map(|d| crate::frames_from_ns(d.nseconds(), sample_rate)),
+                codec,
+            })
+            .into(),
+        ])
     }
 }

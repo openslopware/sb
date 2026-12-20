@@ -1,10 +1,10 @@
-//! Facets and the provider roles of the analysis engine (ADR-0006, ADR-0007).
+//! Facets and the provider roles of the analysis engine (ADR-0006, ADR-0007, ADR-0012).
 //!
-//! A facet is one typed fact about a file (its waveform peaks, its stream properties). Facets come
-//! from three provider roles: a [`Decoder`] turns a file into raw PCM, an [`Analyzer`] turns PCM
-//! into a facet, and a [`FileAnalyzer`] turns a path straight into facets. A [`SelectionPolicy`]
-//! decides which providers run. The interchange format between decoder and analyzers is
-//! interleaved `f32` samples in `-1.0..=1.0`, shaped by an [`AudioSpec`].
+//! A facet is one typed fact about a file (its waveform peaks, its stream properties, its tempo).
+//! Facets come from three provider roles: a [`Decoder`] turns a file into raw PCM, an [`Analyzer`]
+//! turns PCM into a facet, and a [`FileAnalyzer`] turns a path straight into facets. A
+//! [`SelectionPolicy`] decides which providers run. The interchange format between decoder and
+//! analyzers is interleaved `f32` samples in `-1.0..=1.0`, shaped by an [`AudioSpec`].
 
 use std::fmt;
 use std::path::Path;
@@ -18,12 +18,14 @@ use crate::timeline::Region;
 pub enum FacetKind {
     Peaks,
     Properties,
+    Tempo,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FacetValue {
     Peaks(Arc<Peaks>),
     Properties(AudioProps),
+    Tempo(Tempo),
 }
 
 impl FacetValue {
@@ -31,8 +33,38 @@ impl FacetValue {
         match self {
             FacetValue::Peaks(_) => FacetKind::Peaks,
             FacetValue::Properties(_) => FacetKind::Properties,
+            FacetValue::Tempo(_) => FacetKind::Tempo,
         }
     }
+}
+
+/// What a provider returns: a value and, for estimates, a confidence in `0.0..=1.0`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Facet {
+    pub value: FacetValue,
+    pub confidence: Option<f32>,
+}
+
+impl From<FacetValue> for Facet {
+    fn from(value: FacetValue) -> Self {
+        Facet {
+            value,
+            confidence: None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Tempo {
+    pub bpm: f32,
+    pub basis: Basis,
+}
+
+/// Where a value comes from: measured from the audio or claimed by metadata.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Basis {
+    Signal,
+    Name,
 }
 
 /// Which provider produced a facet. `version` is the provider's version (part of cache keys).
@@ -40,7 +72,7 @@ impl FacetValue {
 pub struct Provenance {
     pub provider: String,
     pub version: String,
-    /// `None` when the provider measures rather than estimates.
+    /// The provider's [`Facet::confidence`]: `None` when it measures rather than estimates.
     pub confidence: Option<f32>,
 }
 
@@ -235,7 +267,7 @@ pub trait Analyzer: Send {
     /// Interleaved per [`Analyzer::input`], whole frames, any block size; results must not
     /// depend on how the stream was split into blocks.
     fn process(&mut self, block: &[f32]);
-    fn finish(&mut self) -> Result<FacetValue, String>;
+    fn finish(&mut self) -> Result<Facet, String>;
 }
 
 pub trait AnalyzerFactory: Send + Sync {
@@ -247,7 +279,7 @@ pub trait AnalyzerFactory: Send + Sync {
 /// thread; honours `cancel`.
 pub trait FileAnalyzer: Send + Sync {
     fn info(&self) -> ProviderInfo;
-    fn analyze(&self, path: &Path, cancel: &CancelToken) -> Result<Vec<FacetValue>, String>;
+    fn analyze(&self, path: &Path, cancel: &CancelToken) -> Result<Vec<Facet>, String>;
 }
 
 /// A provider the policy may pick for a facet; `failed` = it already failed for this file.

@@ -11,15 +11,15 @@ use std::time::{Duration, Instant, SystemTime};
 use sb_core::fakes::{DecodeScript, FakeAnalyzerFactory, FakeDecoder, FakeFileAnalyzer};
 use sb_core::signals::{Signal, sine};
 use sb_core::{
-    AdapterEvent, Analysis, AudioProps, AudioSpec, BlockSink, CancelToken, Candidate, Channels,
-    Cost, DecodeError, Decoder, EventQueue, FacetKind, FacetValue, FileAnalyzer, PeakBucket, Peaks,
-    Priority, ProviderInfo, Region, SelectionPolicy, event_channel,
+    AdapterEvent, Analysis, AudioProps, AudioSpec, Basis, BlockSink, CancelToken, Candidate,
+    Channels, Cost, DecodeError, Decoder, EventQueue, Facet, FacetKind, FacetValue, FileAnalyzer,
+    PeakBucket, Peaks, Priority, ProviderInfo, Region, SelectionPolicy, Tempo, event_channel,
 };
 
 use crate::cache::{FacetKey, FacetStore, FileStamp, LruFacetStore};
 use crate::{Engine, FirstListed, Registry, RegistryError};
 
-use FacetKind::{Peaks as PEAKS, Properties as PROPS};
+use FacetKind::{Peaks as PEAKS, Properties as PROPS, Tempo as TEMPO};
 
 const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(150);
@@ -37,11 +37,11 @@ fn info(id: &str, produces: &[FacetKind], cost: Cost) -> ProviderInfo {
     }
 }
 
-fn properties() -> FacetValue {
-    FacetValue::Properties(signal().props())
+fn properties() -> Facet {
+    FacetValue::Properties(signal().props()).into()
 }
 
-fn peaks() -> FacetValue {
+fn peaks_value() -> FacetValue {
     FacetValue::Peaks(Arc::new(Peaks {
         buckets: vec![PeakBucket {
             min: -0.5,
@@ -51,11 +51,15 @@ fn peaks() -> FacetValue {
     }))
 }
 
-fn probe(id: &str, result: Result<Vec<FacetValue>, String>) -> FakeFileAnalyzer {
+fn peaks() -> Facet {
+    peaks_value().into()
+}
+
+fn probe(id: &str, result: Result<Vec<Facet>, String>) -> FakeFileAnalyzer {
     FakeFileAnalyzer::new(info(id, &[PROPS], Cost::Cheap), result)
 }
 
-fn peaks_analyzer(id: &str, result: Result<FacetValue, String>) -> FakeAnalyzerFactory {
+fn peaks_analyzer(id: &str, result: Result<Facet, String>) -> FakeAnalyzerFactory {
     FakeAnalyzerFactory::new(id, PEAKS, AudioSpec::MONO, result)
 }
 
@@ -281,7 +285,7 @@ impl FileAnalyzer for NeedsConcurrentDecode {
         info("probe", &[PROPS], Cost::Cheap)
     }
 
-    fn analyze(&self, _path: &Path, _cancel: &CancelToken) -> Result<Vec<FacetValue>, String> {
+    fn analyze(&self, _path: &Path, _cancel: &CancelToken) -> Result<Vec<Facet>, String> {
         let deadline = Instant::now() + Duration::from_secs(2);
         while self.decoder.calls().is_empty() {
             if Instant::now() > deadline {
@@ -503,7 +507,7 @@ impl FileAnalyzer for Panics {
         info("panics", &[PROPS], Cost::Cheap)
     }
 
-    fn analyze(&self, _path: &Path, _cancel: &CancelToken) -> Result<Vec<FacetValue>, String> {
+    fn analyze(&self, _path: &Path, _cancel: &CancelToken) -> Result<Vec<Facet>, String> {
         panic!("probe bug");
     }
 }
@@ -828,13 +832,67 @@ fn a_new_size_misses_the_cache() {
 struct SharedStore(Arc<Mutex<LruFacetStore>>);
 
 impl FacetStore for SharedStore {
-    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<FacetValue> {
+    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<Facet> {
         self.0.lock().unwrap().get(file, key)
     }
 
-    fn put(&mut self, file: &FileStamp, key: FacetKey, value: FacetValue) {
-        self.0.lock().unwrap().put(file, key, value);
+    fn put(&mut self, file: &FileStamp, key: FacetKey, facet: Facet) {
+        self.0.lock().unwrap().put(file, key, facet);
     }
+}
+
+#[test]
+fn provenance_carries_the_provider_confidence_fresh_and_cached() {
+    let file = TempFile::new("confidence");
+    let tempo = FacetValue::Tempo(Tempo {
+        bpm: 128.0,
+        basis: Basis::Name,
+    });
+    let name_parser = FakeFileAnalyzer::new(
+        info("name", &[TEMPO], Cost::Cheap),
+        Ok(vec![Facet {
+            value: tempo.clone(),
+            confidence: Some(0.25),
+        }]),
+    );
+    let stream = peaks_analyzer(
+        "peaks",
+        Ok(Facet {
+            value: peaks_value(),
+            confidence: Some(0.5),
+        }),
+    );
+    let registry = Registry::builder()
+        .decoder(Arc::new(decoder_for(&[&file.path])))
+        .file_analyzer(Arc::new(name_parser.clone()))
+        .analyzer(Arc::new(stream.clone()))
+        .providers(TEMPO, ["name"])
+        .providers(PEAKS, ["peaks"])
+        .build()
+        .unwrap();
+    let rig = rig(registry, Arc::new(FirstListed));
+    let confidences = || {
+        rig.request(&file.path, &[TEMPO, PEAKS]);
+        let mut got: Vec<(FacetKind, Option<f32>)> = (0..2)
+            .map(|_| match rig.queue.recv_timeout(WAIT) {
+                Some(AdapterEvent::FacetReady {
+                    value, provenance, ..
+                }) => (value.kind(), provenance.confidence),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        got.sort_by_key(|(kind, _)| format!("{kind:?}"));
+        got
+    };
+    let expected = vec![(PEAKS, Some(0.5)), (TEMPO, Some(0.25))];
+
+    assert_eq!(confidences(), expected, "fresh");
+    assert_eq!(confidences(), expected, "from the cache");
+    assert_eq!(
+        (name_parser.calls().len(), stream.frames_seen().len()),
+        (1, 1),
+        "second request served from the cache"
+    );
 }
 
 #[test]

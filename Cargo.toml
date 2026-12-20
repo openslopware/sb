@@ -18,6 +18,8 @@ sb-audio = { path = "crates/sb-audio" }
 sb-analysis = { path = "crates/sb-analysis" }
 sb-decode-gst = { path = "crates/sb-decode-gst" }
 sb-analyzer-peaks = { path = "crates/sb-analyzer-peaks" }
+sb-analyzer-tempo = { path = "crates/sb-analyzer-tempo" }
+sb-extract-filename = { path = "crates/sb-extract-filename" }
 sb-shelves = { path = "crates/sb-shelves" }
 sb-export = { path = "crates/sb-export" }
 
@@ -44,3 +46,4 @@ lru = "0.19.2"
 natord = "1.0.9"
 hound = "3.5.1"
 tempfile = "3.27.0"
+rustfft = "6.4.1"

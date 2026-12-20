@@ -2,7 +2,9 @@ use std::num::NonZeroUsize;
 
 use sb_analyzer_peaks::PeaksAnalyzerFactory;
 use sb_core::signals::{Signal, drive, impulse, noise, silence, sine};
-use sb_core::{AnalyzerFactory, AudioProps, AudioSpec, FacetKind, FacetValue, PeakBucket, Peaks};
+use sb_core::{
+    AnalyzerFactory, AudioProps, AudioSpec, Facet, FacetKind, FacetValue, PeakBucket, Peaks,
+};
 
 const RATE: u32 = 8_000;
 const BLOCK_SIZES: [usize; 3] = [1, 64, 4096];
@@ -20,7 +22,10 @@ fn peaks(buckets: usize, signal: &Signal, hint: Option<u64>, block: usize) -> Pe
     };
     let mut analyzer = factory(buckets).create();
     match drive(analyzer.as_mut(), &props, signal, block) {
-        Ok(FacetValue::Peaks(p)) => (*p).clone(),
+        Ok(Facet {
+            value: FacetValue::Peaks(p),
+            confidence: None,
+        }) => (*p).clone(),
         other => panic!("expected peaks, got {other:?}"),
     }
 }

@@ -734,6 +734,7 @@ impl App {
                     match value {
                         FacetValue::Peaks(peaks) => cur.peaks = Some(peaks),
                         FacetValue::Properties(props) => cur.properties = Some(props),
+                        FacetValue::Tempo(_) => {}
                     }
                 }
             }
@@ -746,6 +747,7 @@ impl App {
                     let what = match kind {
                         FacetKind::Peaks => "waveform",
                         FacetKind::Properties => "properties",
+                        FacetKind::Tempo => "tempo",
                     };
                     let text = format!("no {what} for {}: {message}", display_name(&path));
                     self.say(Level::Warn, text);

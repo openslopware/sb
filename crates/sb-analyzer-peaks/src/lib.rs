@@ -8,8 +8,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use sb_core::{
-    Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Cost, FacetKind, FacetValue, PeakBucket,
-    Peaks, ProviderInfo,
+    Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Cost, Facet, FacetKind, FacetValue,
+    PeakBucket, Peaks, ProviderInfo,
 };
 
 const VERSION: &str = "1";
@@ -88,7 +88,7 @@ impl Analyzer for PeaksAnalyzer {
         }
     }
 
-    fn finish(&mut self) -> Result<FacetValue, String> {
+    fn finish(&mut self) -> Result<Facet, String> {
         let frames = self.frames;
         let buckets = match self.hinted.take() {
             Some(hinted) if hinted.total == frames => hinted.buckets,
@@ -98,7 +98,8 @@ impl Analyzer for PeaksAnalyzer {
         Ok(FacetValue::Peaks(Arc::new(Peaks {
             buckets: buckets.into_iter().map(Extremes::into_bucket).collect(),
             frames,
-        })))
+        }))
+        .into())
     }
 }
 

@@ -2,13 +2,18 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use sb_core::conformance::{Content, FixtureDir, FixtureSpec, Format};
-use sb_core::{AudioProps, CancelToken, Codec, Cost, FacetKind, FacetValue, FileAnalyzer};
+use sb_core::{AudioProps, CancelToken, Codec, Cost, Facet, FacetKind, FacetValue, FileAnalyzer};
 use sb_decode_gst::GstProbe;
 
 fn probe(path: &Path) -> Result<AudioProps, String> {
     let facets = GstProbe::new().analyze(path, &CancelToken::new())?;
     match facets.as_slice() {
-        [FacetValue::Properties(props)] => Ok(props.clone()),
+        [
+            Facet {
+                value: FacetValue::Properties(props),
+                confidence: None,
+            },
+        ] => Ok(props.clone()),
         other => panic!("expected one Properties facet, got {other:?}"),
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::analysis::{AudioSpec, Codec};
+use crate::analysis::{AudioSpec, Basis, Codec, FacetValue, Tempo};
 use crate::event::{EventQueue, event_channel};
 use crate::input::{Action, Input, Key, KeyPress, Pane};
 use crate::shelf::{ShelfItem, ShelfName};
@@ -111,6 +111,41 @@ fn fake_analysis_replies_only_for_scripted_kinds() {
             path: "/a.wav".into(),
             kind: FacetKind::Properties,
             message: "no probe".into()
+        }]
+    );
+}
+
+#[test]
+fn fake_analysis_reports_the_scripted_confidence() {
+    let (sink, queue) = channel();
+    let analysis = FakeAnalysis::new(sink);
+    let value = FacetValue::Tempo(Tempo {
+        bpm: 128.0,
+        basis: Basis::Signal,
+    });
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: value.clone(),
+            confidence: Some(0.75),
+        }),
+    );
+    analysis.request(
+        Path::new("/a.wav"),
+        &[FacetKind::Tempo],
+        Priority::Interactive,
+    );
+    let events: Vec<_> = queue.drain().collect();
+    assert_eq!(
+        events,
+        [AdapterEvent::FacetReady {
+            path: "/a.wav".into(),
+            value,
+            provenance: Provenance {
+                provider: "fake".into(),
+                version: "1".into(),
+                confidence: Some(0.75),
+            },
         }]
     );
 }

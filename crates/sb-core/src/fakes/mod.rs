@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::analysis::{
     Analyzer, AnalyzerFactory, AudioProps, AudioSpec, BlockSink, CancelToken, Channels,
-    DecodeError, Decoder, FacetKind, FacetValue, FileAnalyzer, Priority, Provenance, ProviderInfo,
+    DecodeError, Decoder, Facet, FacetKind, FileAnalyzer, Priority, Provenance, ProviderInfo,
 };
 use crate::event::{AdapterEvent, DirEntry, EventSink};
 use crate::ports::{
@@ -275,7 +275,8 @@ pub struct AnalysisRequest {
 }
 
 /// `Analysis` that records requests. For each requested kind with a scripted reply it emits
-/// `FacetReady` (provider `"fake"`, version `"1"`) or `FacetFailed` immediately; unscripted
+/// `FacetReady` (provider `"fake"`, version `"1"`, the scripted confidence) or `FacetFailed`
+/// immediately; unscripted
 /// kinds get no reply.
 #[derive(Clone)]
 pub struct FakeAnalysis {
@@ -287,7 +288,7 @@ pub struct FakeAnalysis {
 struct AnalysisState {
     requests: Vec<AnalysisRequest>,
     cancel_background_calls: usize,
-    replies: HashMap<FacetKind, Result<FacetValue, String>>,
+    replies: HashMap<FacetKind, Result<Facet, String>>,
 }
 
 impl FakeAnalysis {
@@ -298,7 +299,7 @@ impl FakeAnalysis {
         }
     }
 
-    pub fn script(&self, kind: FacetKind, reply: Result<FacetValue, String>) {
+    pub fn script(&self, kind: FacetKind, reply: Result<Facet, String>) {
         lock(&self.state).replies.insert(kind, reply);
     }
 
@@ -328,13 +329,13 @@ impl Analysis for FakeAnalysis {
         for (kind, reply) in replies {
             let path = path.to_path_buf();
             self.sink.emit(match reply {
-                Ok(value) => AdapterEvent::FacetReady {
+                Ok(facet) => AdapterEvent::FacetReady {
                     path,
-                    value,
+                    value: facet.value,
                     provenance: Provenance {
                         provider: "fake".into(),
                         version: "1".into(),
-                        confidence: None,
+                        confidence: facet.confidence,
                     },
                 },
                 Err(message) => AdapterEvent::FacetFailed {
@@ -512,18 +513,13 @@ pub struct FakeAnalyzerFactory {
     info: ProviderInfo,
     kind: FacetKind,
     input: AudioSpec,
-    result: Result<FacetValue, String>,
+    result: Result<Facet, String>,
     frames_seen: Arc<Mutex<Vec<u64>>>,
 }
 
 impl FakeAnalyzerFactory {
     /// `info.produces` is `[kind]`.
-    pub fn new(
-        id: &str,
-        kind: FacetKind,
-        input: AudioSpec,
-        result: Result<FacetValue, String>,
-    ) -> Self {
+    pub fn new(id: &str, kind: FacetKind, input: AudioSpec, result: Result<Facet, String>) -> Self {
         Self {
             info: ProviderInfo {
                 id: id.into(),
@@ -584,7 +580,7 @@ impl Analyzer for FakeAnalyzer {
         self.frames += (block.len() / self.channels) as u64;
     }
 
-    fn finish(&mut self) -> Result<FacetValue, String> {
+    fn finish(&mut self) -> Result<Facet, String> {
         lock(&self.factory.frames_seen).push(self.frames);
         self.factory.result.clone()
     }
@@ -594,12 +590,12 @@ impl Analyzer for FakeAnalyzer {
 #[derive(Clone)]
 pub struct FakeFileAnalyzer {
     info: ProviderInfo,
-    result: Result<Vec<FacetValue>, String>,
+    result: Result<Vec<Facet>, String>,
     calls: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl FakeFileAnalyzer {
-    pub fn new(info: ProviderInfo, result: Result<Vec<FacetValue>, String>) -> Self {
+    pub fn new(info: ProviderInfo, result: Result<Vec<Facet>, String>) -> Self {
         Self {
             info,
             result,
@@ -617,7 +613,7 @@ impl FileAnalyzer for FakeFileAnalyzer {
         self.info.clone()
     }
 
-    fn analyze(&self, path: &Path, _cancel: &CancelToken) -> Result<Vec<FacetValue>, String> {
+    fn analyze(&self, path: &Path, _cancel: &CancelToken) -> Result<Vec<Facet>, String> {
         lock(&self.calls).push(path.to_path_buf());
         self.result.clone()
     }
