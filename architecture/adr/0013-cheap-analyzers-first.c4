@@ -1,0 +1,8 @@
+views {
+  view adr_0013 {
+    title 'ADR-0013: cheap stream analyzers get their own decode first'
+    include sb.app, sb.analysis.engine, sb.decodeGst, sb.peaks, sb.tempo
+    exclude * -> * where kind is depends
+    autoLayout LeftRight
+  }
+}

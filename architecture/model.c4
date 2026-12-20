@@ -97,8 +97,9 @@ model {
 
       engine = component 'Engine / scheduler' {
         #accepted
-        description 'Interactive lane (current selection, latest wins; MVP) and background lane (library indexing, idle priority; post-MVP). Stages: file analyzers, one decode feeding all stream analyzers, expensive file analyzers; falls back on failure.'
+        description 'Interactive lane (current selection, latest wins; MVP) and background lane (library indexing, idle priority; post-MVP). Stages: file analyzers, one decode per stream-analyzer cost tier, cheapest first and each reported as it ends (ADR-0013), expensive file analyzers; falls back on failure.'
         technology 'Rust, worker threads'
+        link ./adr/0013-cheap-analyzers-first.md 'ADR-0013'
       }
       policy = component 'Selection policy' {
         #accepted
