@@ -1,6 +1,6 @@
 # ADR-0009: The player renders from its own in-memory decode
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-20
 - View: adr_0009 (`architecture/images/adr/adr_0009.png`)
 - Amends: ADR-0003 (its MVP implementation note), ADR-0007 ("Playback is out of scope")
