@@ -226,7 +226,7 @@ model {
   sb.bin -> sb.egui 'launches with AppHandle, Theme, Layout'
   sb.bin -> sb.configFile 'reads [theme], [layout] at startup'
   sb.bin -> sb.shelves 'saves [layout] on exit' {
-    #proposed
+    #accepted
     technology 'TomlSettingsStore::save_table'
     link ./adr/0011-frontend-layout-in-config.md 'ADR-0011'
     metadata { adr 'ADR-0011' }

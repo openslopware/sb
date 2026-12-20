@@ -1,6 +1,6 @@
 # ADR-0011: The frontend's pane layout is saved in the config file
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-20
 - View: adr_0011 (`architecture/images/adr/adr_0011.png`)
 - Extends: ADR-0010
