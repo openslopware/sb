@@ -9,7 +9,9 @@ publish.workspace = true
 [dependencies]
 sb-core.workspace = true
 eframe.workspace = true
-egui.workspace = true
+# Bundles the symbol glyphs the UI draws (play state, tree markers, warnings), so they never
+# depend on which system fonts are installed.
+egui = { workspace = true, features = ["monochrome_emoji_fonts"] }
 log.workspace = true
 
 [dev-dependencies]

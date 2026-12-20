@@ -1,0 +1,476 @@
+//! Headless UI tests: real egui passes with synthetic `RawInput`, no window and no GPU.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use egui::{
+    Context, Event, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
+    RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
+};
+use sb_core::fakes::DemoApp;
+use sb_core::{Action, AppHandle, Input, Key, KeyPress, Mods, Pane, ViewModel};
+
+use super::*;
+
+/// Wraps `DemoApp` and records every input the frontend dispatches.
+struct Recorder {
+    inner: DemoApp,
+    log: Rc<RefCell<Vec<Input>>>,
+}
+
+impl AppHandle for Recorder {
+    fn dispatch(&mut self, input: Input) {
+        self.log.borrow_mut().push(input.clone());
+        self.inner.dispatch(input);
+    }
+    fn tick(&mut self) -> bool {
+        self.inner.tick()
+    }
+    fn view(&self) -> &ViewModel {
+        self.inner.view()
+    }
+    fn should_quit(&self) -> bool {
+        self.inner.should_quit()
+    }
+}
+
+struct Harness {
+    ctx: Context,
+    frontend: Frontend,
+    log: Rc<RefCell<Vec<Input>>>,
+    time: f64,
+    size: egui::Vec2,
+    pointer: Pos2,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_size(vec2(1200.0, 800.0))
+    }
+
+    fn with_size(size: egui::Vec2) -> Self {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let app = Recorder {
+            inner: DemoApp::new(),
+            log: log.clone(),
+        };
+        let mut h = Self {
+            ctx: Context::default(),
+            frontend: Frontend::new(Box::new(app)),
+            log,
+            time: 0.0,
+            size,
+            pointer: Pos2::ZERO,
+        };
+        h.settle();
+        h
+    }
+
+    /// One frame, as eframe runs it: keyboard hook, `tick`, then the UI pass.
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.time += 0.05;
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        self.frontend.take_keyboard(&mut raw.events);
+        let frontend = &mut self.frontend;
+        let mut output = self.ctx.run_ui(raw, |ui| {
+            frontend.app.tick();
+            frontend.show(ui);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..3 {
+            self.frame(vec![]);
+        }
+    }
+
+    fn take_log(&self) -> Vec<Input> {
+        std::mem::take(&mut *self.log.borrow_mut())
+    }
+
+    fn view(&self) -> &ViewModel {
+        self.frontend.app.view()
+    }
+
+    fn rect(&self, id: Id) -> Rect {
+        self.ctx
+            .read_response(id)
+            .unwrap_or_else(|| panic!("no widget {id:?} in the last frame"))
+            .rect
+    }
+
+    fn press(&mut self, at: Pos2) {
+        self.pointer = at;
+        self.frame(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+
+    fn move_to(&mut self, at: Pos2) {
+        self.pointer = at;
+        self.frame(vec![Event::PointerMoved(at)]);
+    }
+
+    fn release(&mut self) {
+        let at = self.pointer;
+        self.frame(vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.press(at);
+        self.release();
+    }
+
+    fn wheel(&mut self, at: Pos2, unit: MouseWheelUnit, delta: egui::Vec2) {
+        self.move_to(at);
+        self.frame(vec![Event::MouseWheel {
+            unit,
+            delta,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+}
+
+fn key(key: egui::Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn text(s: &str) -> Event {
+    Event::Text(s.into())
+}
+
+fn actions(log: &[Input]) -> Vec<Action> {
+    log.iter()
+        .filter_map(|i| match i {
+            Input::Action(a) => Some(a.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rendered_text(output: &FullOutput) -> String {
+    fn collect(shape: &Shape, out: &mut String) {
+        match shape {
+            Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut out);
+    }
+    out
+}
+
+#[test]
+fn letters_open_the_picker_and_following_text_filters_it_in_the_same_frame() {
+    let mut h = Harness::new();
+    h.take_log();
+    h.frame(vec![
+        text("s"),
+        text("one"),
+        key(egui::Key::Space),
+        text(" "),
+    ]);
+    assert_eq!(
+        h.take_log(),
+        vec![
+            Input::Key(KeyPress::plain(Key::Char('s'))),
+            Input::Text("one".into()),
+            Input::Text(" ".into()),
+        ]
+    );
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(shown.contains("> one _"), "filter shown: {shown}");
+    assert!(
+        shown.contains("one shots (3)"),
+        "matching shelf shown: {shown}"
+    );
+}
+
+#[test]
+fn picker_lists_quick_pick_numbers_and_new_shelf_entry() {
+    let mut h = Harness::new();
+    h.frame(vec![text("s")]);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("1  drum loops (2)"), "{shown}");
+    assert!(shown.contains("2  one shots (3)"), "{shown}");
+    h.frame(vec![text("hats")]);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("+ New shelf \"hats\""), "{shown}");
+}
+
+#[test]
+fn keyboard_events_never_reach_egui() {
+    let mut h = Harness::new();
+    h.take_log();
+    let mut events = vec![
+        key(egui::Key::Tab),
+        key(egui::Key::ArrowDown),
+        text("j"),
+        Event::PointerMoved(pos2(5.0, 5.0)),
+    ];
+    h.frontend.take_keyboard(&mut events);
+    assert_eq!(events, vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+    assert_eq!(
+        h.take_log(),
+        vec![
+            Input::Key(KeyPress::plain(Key::Tab)),
+            Input::Key(KeyPress::plain(Key::Down)),
+            Input::Key(KeyPress::plain(Key::Char('j'))),
+        ]
+    );
+}
+
+#[test]
+fn ctrl_q_is_sent_as_a_key() {
+    let mut h = Harness::new();
+    h.take_log();
+    h.frame(vec![Event::Key {
+        key: egui::Key::Q,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::CTRL,
+    }]);
+    assert_eq!(
+        h.take_log(),
+        vec![Input::Key(KeyPress::new(Key::Char('q'), Mods::CTRL))]
+    );
+}
+
+#[test]
+fn quitting_closes_the_window() {
+    let mut h = Harness::new();
+    let output = h.frame(vec![text("q")]);
+    assert!(
+        output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::Close)
+    );
+}
+
+#[test]
+fn clicking_a_row_selects_it_and_double_click_activates() {
+    let mut h = Harness::new();
+    let row = h.rect(row_id(Pane::Tree, 5)).center();
+    h.take_log();
+    h.click(row);
+    assert_eq!(
+        actions(&h.take_log()),
+        vec![Action::SelectRow {
+            pane: Pane::Tree,
+            index: 5
+        }]
+    );
+    h.click(row);
+    assert_eq!(actions(&h.take_log()), vec![Action::Activate]);
+
+    let shelf = h.rect(row_id(Pane::Shelves, 2)).center();
+    h.frame(vec![]);
+    h.time += 1.0;
+    h.click(shelf);
+    assert_eq!(
+        actions(&h.take_log()),
+        vec![Action::SelectRow {
+            pane: Pane::Shelves,
+            index: 2
+        }]
+    );
+    assert_eq!(h.view().focus, Pane::Shelves);
+}
+
+#[test]
+fn pressing_and_dragging_in_the_waveform_seeks_to_fractions() {
+    let mut h = Harness::new();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = |f: f32| pos2(wave.left() + f * wave.width(), wave.center().y);
+    h.take_log();
+    h.press(at(0.25));
+    h.move_to(at(0.5));
+    h.move_to(at(0.5));
+    h.move_to(at(2.0));
+    h.release();
+    let seeks: Vec<f32> = actions(&h.take_log())
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SeekToFraction(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeks.len(), 3, "one seek per distinct position: {seeks:?}");
+    assert!((seeks[0] - 0.25).abs() < 1e-3, "{seeks:?}");
+    assert!((seeks[1] - 0.5).abs() < 1e-3, "{seeks:?}");
+    assert_eq!(seeks[2], 1.0, "clamped past the right edge");
+}
+
+#[test]
+fn scrolling_over_the_waveform_seeks_and_over_the_tree_does_not() {
+    let mut h = Harness::new();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.take_log();
+    h.wheel(
+        wave.center(),
+        MouseWheelUnit::Point,
+        vec2(0.0, -wave.width() / 4.0),
+    );
+    h.wheel(wave.center(), MouseWheelUnit::Line, vec2(0.0, -2.0));
+    let seeks = actions(&h.take_log());
+    assert_eq!(seeks.len(), 2, "{seeks:?}");
+    let Action::SeekByWidthFraction(f) = seeks[0] else {
+        panic!("{seeks:?}");
+    };
+    assert!((f - 0.25).abs() < 1e-4, "{f}");
+    assert_eq!(seeks[1], Action::SeekLines(2.0));
+
+    let row = h.rect(row_id(Pane::Tree, 0)).center();
+    h.wheel(row, MouseWheelUnit::Line, vec2(0.0, -2.0));
+    assert_eq!(actions(&h.take_log()), vec![]);
+}
+
+#[test]
+fn page_size_is_reported_when_it_changes() {
+    let mut h = Harness::with_size(vec2(1200.0, 800.0));
+    let Some(Action::SetPageSize(tall)) = actions(&h.take_log()).pop() else {
+        panic!("no page size reported");
+    };
+    assert!(tall > 10, "{tall}");
+    h.settle();
+    assert_eq!(
+        actions(&h.take_log()),
+        vec![],
+        "unchanged size is not resent"
+    );
+
+    h.size = vec2(1200.0, 400.0);
+    h.settle();
+    let after: Vec<Action> = actions(&h.take_log());
+    assert!(
+        matches!(after.as_slice(), [Action::SetPageSize(n)] if *n < tall),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn cursor_moving_out_of_view_scrolls_the_tree() {
+    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    let last = h.view().tree.rows.len() - 1;
+    let wave_top = h.rect(Id::unique(WAVEFORM_ID)).top();
+    while h.view().tree.cursor != Some(last) {
+        h.frame(vec![key(egui::Key::ArrowDown)]);
+    }
+    h.settle();
+    let row = h.rect(row_id(Pane::Tree, last));
+    assert!(
+        row.bottom() <= wave_top,
+        "last row {row:?} hidden behind the transport at {wave_top}"
+    );
+}
+
+#[test]
+fn keep_in_view_scrolls_minimally() {
+    assert_eq!(keep_in_view(2, 20.0, 0.0, 100.0), None);
+    assert_eq!(keep_in_view(5, 20.0, 0.0, 100.0), Some(20.0));
+    assert_eq!(keep_in_view(1, 20.0, 60.0, 100.0), Some(20.0));
+    assert_eq!(keep_in_view(0, 20.0, 0.0, 10.0), None);
+}
+
+#[test]
+fn layout_shows_tree_badges_shelves_transport_and_status() {
+    let mut h = Harness::new();
+    let shown = rendered_text(&h.frame(vec![]));
+    for expected in [
+        "root: /home/demo/samples",
+        "kick_02.wav",
+        "⏺one shots",
+        "⏺drum loops ⏺one shots",
+        "… loading",
+        "SHELVES",
+        "⚠ hat_x.wav missing",
+        "44.1 kHz · 24 bit · stereo · WAV",
+        "demo mode: canned data",
+        "autoplay on",
+        "loop off",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "missing {expected:?} in:\n{shown}"
+        );
+    }
+}
+
+#[test]
+fn help_overlay_lists_rows() {
+    let mut h = Harness::new();
+    h.frame(vec![text("?")]);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("Shift+Left / Shift+Right"), "{shown}");
+    assert!(shown.contains("seek, large step"), "{shown}");
+}
+
+#[test]
+fn repaints_continuously_only_while_animating() {
+    let mut h = Harness::new();
+    assert!(h.view().animating, "DemoApp starts playing");
+    let output = h.frame(vec![]);
+    assert_eq!(
+        output.viewport_output[&ViewportId::ROOT].repaint_delay,
+        Duration::ZERO
+    );
+
+    h.frame(vec![key(egui::Key::Space)]);
+    assert!(!h.view().animating);
+    h.settle();
+    let output = h.frame(vec![]);
+    assert!(
+        output.viewport_output[&ViewportId::ROOT].repaint_delay > Duration::from_secs(1),
+        "idle UI must not spin: {:?}",
+        output.viewport_output[&ViewportId::ROOT].repaint_delay
+    );
+}
+
+#[test]
+fn every_glyph_is_in_the_default_fonts() {
+    let ctx = Context::default();
+    ctx.run_ui(RawInput::default(), |_| {})
+        .textures_delta
+        .clear();
+    for g in glyph::ALL {
+        assert!(
+            ctx.fonts_mut(|f| f.has_glyphs(&FontId::proportional(14.0), g)),
+            "missing glyph {g:?}"
+        );
+    }
+}

@@ -1,0 +1,140 @@
+# sb-egui handoff (T7)
+
+egui/eframe frontend. It renders `sb_core::ViewModel` and translates keyboard, pointer and
+scroll input into `sb_core::Input`. It holds no application logic and computes no positions.
+
+## Entry point
+
+```rust
+pub fn run(app: Box<dyn AppHandle>, wake: WakeSlot, options: sb_egui::NativeOptions) -> sb_egui::Result
+```
+
+`NativeOptions` and `Result` are re-exports of `eframe`'s, so T8 needs no direct eframe dependency.
+`run` installs `wake.set(|| ctx.request_repaint())` from the eframe creation context.
+
+Demo: `cargo run -p sb-egui --example demo` runs the UI on `sb_core::fakes::DemoApp` (the `fakes`
+feature comes from the dev-dependency, no `--features` needed).
+
+## Modules
+
+- `input.rs` holds the pure egui event to `Input` mapping (`route`, `wheel_seek`, `fraction_at`).
+- `frontend.rs` holds `Frontend` (the `eframe::App`), layout, list virtualisation and scroll-follow.
+- `waveform.rs` holds the min/max column reduction and the painter.
+- `format.rs` holds display strings (time, stream properties, badge abbreviation).
+- `frontend/tests.rs` holds headless UI tests: real egui passes over synthetic `RawInput`, no window, no GPU.
+
+## Layout (spec §3)
+
+- Bottom panel: status line, coloured by `Level` (info text, warn, error).
+- Bottom panel above it: transport. Name, `m:ss.mmm / m:ss.mmm`, play state glyph, stream
+  properties (`44.1 kHz · 24 bit · stereo · WAV`), `loop on/off`, `autoplay on/off`; below it a
+  72 px waveform (min/max column per pixel, playhead line, "loading waveform…" while `peaks` is `None`).
+- Right panel (resizable, 300 px default): Shelves pane. Shelf rows show expand marker, name,
+  `★` for last-used, `(count)`; member rows are indented, missing members show `⚠ name missing`
+  in the warn colour.
+- Central panel: Tree pane with `root: <path>` header, virtualised rows (`ScrollArea::show_rows`),
+  16 px indent per depth, `⏷`/`⏵` expand markers, `… loading` on directories being listed, and
+  shelf badges (`⏺name`, abbreviated to 12 chars) right-aligned.
+- The focused pane has a selection-coloured border; the cursor row is filled with the selection
+  colour in the focused pane and a weak fill in the other.
+- Modals (`egui::Modal`, dims and blocks the background): shelf picker (filter line, items,
+  selected item highlighted, `1`…`9` quick-pick numbers while the filter is empty, `+ New shelf "x"`),
+  confirm (the text only), help (keys / description grid from `view.help`).
+
+## Input mapping
+
+Keyboard events are removed from `RawInput` in `App::raw_input_hook`, before egui sees them, so
+egui widgets never react to arrows, Tab, Space or Enter. They are dispatched one event at a time,
+re-reading `view().modal` after each, so `s` followed by typed text in the same frame filters the
+picker that `s` just opened.
+
+| egui event | Picker closed | Picker open (text mode) |
+|---|---|---|
+| `Key` in `NAMED_KEYS` (arrows, PageUp/Down, Home/End, Enter, Esc, Tab, Backspace, Delete, Space), pressed or repeat | `Key(KeyPress(key, mods))` | same, except Space (it arrives as text) |
+| `Key` letter or digit with Ctrl | `Key(Char(lowercase), ctrl)`, e.g. Ctrl+q, Ctrl+3 | same |
+| `Key` letter or digit without Ctrl | consumed, nothing sent (the `Text` event carries it) | same |
+| `Key` released | consumed, nothing sent | same |
+| `Text(s)` | one `Key(Char(c))` per non-whitespace char, `shift` = `c.is_uppercase()`, `alt` from the modifier state | `Text(s)` |
+| `Paste(s)` | consumed | `Text(s)` |
+| `Copy`, `Cut` | consumed | consumed |
+| waveform press / drag | `SeekToFraction(x / width)` clamped to 0..1, on press and on every new position while held | (modal blocks pointer) |
+| `MouseWheel { unit: Point }` over waveform | `SeekByWidthFraction(-(dx + dy) / width)` | |
+| `MouseWheel { unit: Line }` over waveform | `SeekLines(-(dx + dy))` | |
+| `MouseWheel { unit: Page }` over waveform | `SeekByWidthFraction(-(dx + dy))` (a page is one width) | |
+| wheel over tree / shelves | native `ScrollArea` scrolling, no seek | |
+| row click | `SelectRow { pane, index }` | |
+| row double-click | `Activate` (the first click already sent `SelectRow`) | |
+| tree viewport height changes | `SetPageSize(floor(viewport / row pitch))`, only when the value changes | |
+
+Letters come from `Text` because it honours the keyboard layout and Shift (`S`, `G`, `?`).
+egui-winit sends no `Text` while Ctrl is held, which is why Ctrl chords come from `Key`.
+
+Scroll sign: egui reports how content moves, so a wheel notch towards the user is `dy < 0`.
+Negating the sum makes wheel-down and scroll-right forward, matching `SeekByWidthFraction`'s
+"right/down positive". With natural touchpad scrolling that means swiping up or left moves
+forward. `invert_scroll` in the core flips it.
+
+## Redraw policy (ADR-0005)
+
+- Wake-up from an adapter: `ctx.request_repaint()`, which runs one pass.
+- Every pass: `App::logic` calls `tick()`, then `App::ui` renders `view()`.
+- While `view().animating`: `request_repaint()` every pass, so the window redraws at the display
+  rate (vsync). Otherwise egui only repaints on input and wake-ups (the idle test asserts a repaint
+  delay above 1 s).
+- Pointer inputs collected during a pass are dispatched at its end and request one more repaint
+  so their effect shows next frame. Keyboard inputs are dispatched before the pass and show in it.
+- `should_quit()` sends `ViewportCommand::Close`.
+
+## Verification
+
+`CARGO_TARGET_DIR=target/t7 cargo clippy -p sb-egui --all-targets --all-features -- -D warnings`
+is clean (this compiles the demo example), `cargo fmt -p sb-egui --check` is clean, and
+`cargo test -p sb-egui --all-features` passes 39 tests.
+
+Verified headlessly (real egui passes with synthetic input over `DemoApp`): key table and
+modifier handling, text vs key routing, text mode, keys removed from egui's input, Ctrl+q,
+quit closes the viewport, row click and double-click, waveform press/drag with clamping and
+dedupe, wheel point/line over the waveform vs over the tree, page size reporting and resend on
+resize, cursor kept in view after moving past the viewport, rendered text for tree, badges,
+shelves, missing members, properties, status, flags, picker and help, continuous repaint only
+while animating, and every symbol glyph present in the bundled fonts.
+
+Not verified (needs a display; the sandbox has none):
+
+- Nothing was looked at. Colours, spacing, panel proportions, glyph rendering and the waveform
+  look are unchecked.
+- The demo example compiles but was never run.
+- Real winit input: that a Wayland touchpad produces `Point` deltas and a mouse wheel `Line`
+  deltas (task T7 asks for this check), the scroll direction feel, key repeat while holding Down,
+  and that `Text` arrives for letters on the user's layout.
+- `egui::Modal` blocking pointer input behind it.
+- That wake-ups from another thread repaint the window promptly.
+
+## Known gaps
+
+- The confirm modal shows only its text; the `ViewModel` does not say which keys confirm or
+  cancel (see contract requests). `?` shows them if the core's help rows include them.
+- Picker items cannot be clicked (no `Action` selects a picker index); keyboard only.
+- Clicking a modal's backdrop does nothing.
+- Shelf-pane row clicks map the same way as tree rows; there is no mouse expand/collapse beyond
+  double-click `Activate`.
+- Window title is fixed to `samplebrowser`; the root path is shown in the tree header instead.
+
+## Deviations
+
+- `run` takes a third `options: NativeOptions` argument (tasks.md shows two), so T8 controls window
+  size and other eframe options.
+- Glyphs differ from the spec mockup: `⏷`/`⏵` instead of `▾`/`▸` and `⏺` instead of `●`. egui 0.38
+  bundles no symbol fonts unless `monochrome_emoji_fonts` is on, and even then `▾ ▸ ●` are missing.
+  A test pins every glyph the UI draws to the bundled fonts.
+
+## New dependencies
+
+None. `egui` gets the `monochrome_emoji_fonts` feature in this crate's `Cargo.toml` (bundles
+NotoEmoji and emoji-icon-font, already in `Cargo.lock` through `epaint_default_fonts`). T8 may
+move the feature into `[workspace.dependencies]`. `log` stays declared but is unused.
+
+## Contract requests
+
+- `Modal::Confirm` could carry the confirm / cancel key labels (or a hint string) so the dialog
+  can tell the user how to answer without opening help. Not blocking.
