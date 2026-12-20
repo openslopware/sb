@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
-use sb_analysis::{Engine, FirstListed, Registry};
+use sb_analysis::{AllListed, ByKind, Engine, FirstListed, Registry};
 use sb_analyzer_peaks::PeaksAnalyzerFactory;
+use sb_analyzer_tempo::TempoAnalyzerFactory;
 use sb_app::{App, Ports, Startup};
 use sb_core::{
     EventQueue, EventSink, FacetKind, Player, Settings, SettingsStore, ShelfStore, StoreError,
@@ -16,6 +17,7 @@ use sb_core::{
 use sb_decode_gst::{GstDecoder, GstProbe};
 use sb_egui::{Layout, Theme};
 use sb_export::FsExporter;
+use sb_extract_filename::FileNameTempo;
 use sb_library::FsLibrary;
 use sb_shelves::{JsonShelfStore, TomlSettingsStore};
 use serde::de::DeserializeOwned;
@@ -73,20 +75,24 @@ impl Locations {
     }
 }
 
-/// The analysis engine with the MVP providers: `gst-probe` for properties, `peaks` for the
-/// waveform, chosen by `FirstListed`.
+/// The analysis engine: `gst-probe` for properties, `peaks` for the waveform, and for tempo both
+/// `filename` and `tempo`, so the name's claim and the detected value both reach the app.
 pub fn analysis(sink: EventSink) -> Engine {
     let registry = Registry::builder()
         .decoder(Arc::new(GstDecoder::new()))
         .file_analyzer(Arc::new(GstProbe::new()))
+        .file_analyzer(Arc::new(FileNameTempo))
         .analyzer(Arc::new(PeaksAnalyzerFactory {
             buckets: PEAK_BUCKETS,
         }))
+        .analyzer(Arc::new(TempoAnalyzerFactory::default()))
         .providers(FacetKind::Properties, ["gst-probe"])
         .providers(FacetKind::Peaks, ["peaks"])
+        .providers(FacetKind::Tempo, ["tempo", "filename"])
         .build()
         .expect("the built-in analysis registry is consistent");
-    Engine::new(sink, registry, Arc::new(FirstListed))
+    let policy = ByKind::new(FirstListed).with(FacetKind::Tempo, AllListed);
+    Engine::new(sink, registry, Arc::new(policy))
 }
 
 /// Builds the app from real adapters. Each store is loaded exactly once: after a corrupt file

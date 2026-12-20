@@ -44,6 +44,8 @@ pub enum Content {
     Impulse { at: u64 },
     /// Deterministic white noise at -6 dBFS (amplitude 0.5), independent per channel.
     Noise { seed: u64 },
+    /// [`signals::click_track`] at a whole-number tempo.
+    Clicks { bpm: u32 },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -129,6 +131,9 @@ pub fn write_fixture(path: &Path, spec: FixtureSpec) -> Result<Fixture, FixtureE
         }
         Content::Noise { seed } => {
             signals::noise(seed, 0.5, spec.sample_rate, spec.channels, spec.frames)
+        }
+        Content::Clicks { bpm } => {
+            signals::click_track(f64::from(bpm), spec.sample_rate, spec.channels, spec.frames)
         }
     };
     let ints: Vec<i16> = source.samples.iter().map(|&s| to_i16(s)).collect();

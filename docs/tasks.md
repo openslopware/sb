@@ -296,8 +296,8 @@ the UI is checked manually through the demo. Verify on Wayland that a touchpad p
 
 `sb-tui` (ratatui) frontend · `/` fuzzy filter across the tree · drag a file from the tree to a DAW
 · ADR-0006 follow-ups: Background lane + library indexer (recursive walk in `sb-library`), SQLite
-metadata index, `sb-analyzer-tempo`, `sb-analyzer-key`, `sb-analyzer-class`, filter/sort by BPM and
-key · ADR-0007 follow-ups: `sb-proc` + `sb-tool-*` CLI wrappers, `sb-extract-filename`, tag
+metadata index, `sb-analyzer-key`, `sb-analyzer-class`, filter/sort by BPM and
+key · ADR-0007 follow-ups: `sb-proc` + `sb-tool-*` CLI wrappers, key parsing in `sb-extract-filename`, tag
 extraction, `sb-decode-symphonia`, a smarter `SelectionPolicy` driven by earlier facets,
 `[analysis]` registry wiring in `config.toml`, a `samplebrowser analyze` subcommand emitting JSON
 lines · rebindable keymap from config · shelf rename · multiple roots ·

@@ -1,6 +1,8 @@
 # ADR-0012: Tempo from the signal and from the file name, both kept
 
-- Status: accepted
+- Status: accepted; loop-snap tolerance amended in implementation to a quarter beat instead of
+  2 % (a relative tolerance snapped 30 s of 174 BPM clicks to 176; see
+  `crates/sb-analyzer-tempo/HANDOFF.md`)
 - Date: 2026-12-20
 - View: adr_0012 (`architecture/images/adr/adr_0012.png`)
 - Extends: ADR-0006, ADR-0007 (first facet with several providers and a confidence)
