@@ -35,6 +35,7 @@ pub(crate) struct Colors {
     pub playhead: Color32,
     pub background: Color32,
     pub text: Color32,
+    pub font: FontId,
 }
 
 pub(crate) fn paint(
@@ -65,17 +66,17 @@ pub(crate) fn paint(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "loading waveform…",
-                FontId::proportional(13.0),
+                colors.font.clone(),
                 colors.text,
             );
         }
     }
     if let Some(p) = progress {
         let x = rect.left() + p * rect.width();
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(1.5, colors.playhead),
-        );
+        let line = [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())];
+        // A background-coloured halo keeps the playhead visible whatever the accent is.
+        painter.line_segment(line, Stroke::new(4.0, colors.background));
+        painter.line_segment(line, Stroke::new(1.5, colors.playhead));
     }
 }
 

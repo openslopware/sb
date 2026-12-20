@@ -84,6 +84,7 @@ fn audition_run(lib: &Path, seconds: f64, label: &str) {
         Cli {
             root: Some(dir),
             export_root: None,
+            config: None,
         },
         &locations(tmp.path()),
     );
@@ -132,6 +133,7 @@ fn spec_11_targets() {
             Cli {
                 root: Some(big.clone()),
                 export_root: None,
+                config: None,
             },
             &locations(tmp.path()),
         );

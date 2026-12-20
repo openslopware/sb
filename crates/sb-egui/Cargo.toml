@@ -11,6 +11,10 @@ sb-core.workspace = true
 eframe.workspace = true
 egui.workspace = true
 log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fontdb.workspace = true
 
 [dev-dependencies]
 sb-core = { workspace = true, features = ["fakes"] }
+toml.workspace = true

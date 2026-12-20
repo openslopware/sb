@@ -204,8 +204,12 @@ Settings keys: `export_root`, `seek_small`, `seek_large`, `scroll_sensitivity`,
 ## 9. Startup and CLI
 
 ```
-samplebrowser [ROOT] [--export-root DIR]
+samplebrowser [ROOT] [--export-root DIR] [--config FILE]
 ```
+
+`--config` replaces the default config path (§8). The `[theme]` table in that file sets the
+palette (Catppuccin `latte`, `frappe`, `macchiato`, `mocha`; default `mocha`), the accent colour,
+per-colour overrides and the fonts by family name. `docs/config.example.toml` lists every key.
 
 The root is `ROOT`, else `last_root` if it still exists, else `$HOME`. Logging goes through
 `env_logger` with a default filter of `samplebrowser=info,sb_=info`. (`RUST_LOG=` empty means

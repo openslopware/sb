@@ -68,6 +68,7 @@ fn browse_audition_shelve_export_and_restore() {
         Cli {
             root: Some(lib.clone()),
             export_root: None,
+            config: None,
         },
         &locations,
     );
@@ -232,8 +233,8 @@ fn browse_audition_shelve_export_and_restore() {
 fn a_vanished_last_root_falls_back_to_home_and_a_corrupt_store_still_starts() {
     let tmp = tempfile::tempdir().unwrap();
     let locations = locations(tmp.path());
-    fs::create_dir_all(locations.settings.parent().unwrap()).unwrap();
-    fs::write(&locations.settings, "last_root = \"/no/such/dir\"\n").unwrap();
+    fs::create_dir_all(locations.config.parent().unwrap()).unwrap();
+    fs::write(&locations.config, "last_root = \"/no/such/dir\"\n").unwrap();
     fs::create_dir_all(locations.shelves.parent().unwrap()).unwrap();
     fs::write(&locations.shelves, "{ not json").unwrap();
 

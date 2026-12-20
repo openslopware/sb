@@ -39,8 +39,8 @@ pub struct Startup {
     pub export_root: PathBuf,
     /// The results of `SettingsStore::load` and `ShelfStore::load`. On `Err` the core starts
     /// from defaults and shows a warning. After `StoreError::Corrupt` it saves as usual (the
-    /// store kept a backup); after any other error it never saves that store, so an unreadable
-    /// file is not overwritten.
+    /// store kept a backup); after any other error, `StoreError::Invalid` included, it never
+    /// saves that store, so an unreadable or hand-edited file is not overwritten.
     pub settings: Result<Settings, StoreError>,
     pub shelves: Result<ShelfSet, StoreError>,
 }

@@ -104,6 +104,10 @@ pub enum StoreError {
     /// shelves or default settings.
     #[error("corrupt file moved to {backup}: {reason}")]
     Corrupt { backup: PathBuf, reason: String },
+    /// The file could not be parsed and was left in place, because the user edits it by hand.
+    /// The caller starts from defaults and must not save to this store for the session.
+    #[error("{path} is invalid and was left in place: {reason}")]
+    Invalid { path: PathBuf, reason: String },
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -116,6 +120,9 @@ pub trait ShelfStore {
 }
 
 /// Loads and saves settings synchronously. A missing file loads as defaults.
+///
+/// The settings file is user-edited, so a file that fails to parse is never moved aside: `load`
+/// returns [`StoreError::Invalid`] and the file stays untouched.
 pub trait SettingsStore {
     fn load(&self) -> Result<Settings, StoreError>;
     /// Atomic: a failed save leaves the previous file intact.

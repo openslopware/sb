@@ -8,16 +8,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sb_core::StoreError;
 
+/// The file's bytes, or `None` when it does not exist.
+pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Reads `path` and parses it. A missing file yields `T::default()`. A file `parse` rejects is
 /// renamed to `<path>.corrupt-<unix-ts>` and reported as [`StoreError::Corrupt`].
-pub(crate) fn load<T: Default>(
+pub(crate) fn load_or_quarantine<T: Default>(
     path: &Path,
     parse: impl FnOnce(&[u8]) -> Result<T, String>,
 ) -> Result<T, StoreError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = read(path)? else {
+        return Ok(T::default());
     };
     match parse(&bytes) {
         Ok(value) => Ok(value),
@@ -50,8 +57,11 @@ fn quarantine(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Replaces `path` with `bytes` so that a crash or failure at any point leaves either the old or
-/// the new content, never a partial file. Creates missing parent directories.
+/// the new content, never a partial file. Creates missing parent directories. A symlinked file
+/// is replaced at its target, so the link (e.g. into a dotfiles repository) survives.
 pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let resolved = fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use common::*;
 use sb_core::{
-    AdapterEvent, AppHandle, ExportFailure, ExportJob, ExportReport, Key, Level, Settings,
+    Action, AdapterEvent, AppHandle, ExportFailure, ExportJob, ExportReport, Key, Level, Settings,
     ShelfItem, StoreError,
 };
 
@@ -146,6 +146,30 @@ fn a_corrupt_settings_store_starts_with_defaults_and_a_warning() {
         status.text.contains("config.toml.corrupt-1"),
         "{}",
         status.text
+    );
+}
+
+#[test]
+fn an_invalid_settings_file_is_never_saved_over() {
+    let invalid = StoreError::Invalid {
+        path: "/cfg/config.toml".into(),
+        reason: "line 3, column 7: expected `=`".into(),
+    };
+    let mut h = setup(FILES).settings_result(Err(invalid)).build();
+    assert!(h.view().autoplay, "default settings");
+    let status = h.view().status.clone().expect("warning");
+    assert_eq!(status.level, Level::Warn);
+    assert!(
+        status.text.contains("/cfg/config.toml") && status.text.contains("line 3, column 7"),
+        "{}",
+        status.text
+    );
+    h.ch('a');
+    h.act(Action::Quit);
+    assert_eq!(
+        h.settings_store.save_count(),
+        0,
+        "neither the startup root, a change nor quitting writes the file"
     );
 }
 

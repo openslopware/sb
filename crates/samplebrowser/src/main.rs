@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use samplebrowser::{Cli, Locations, compose};
+use samplebrowser::{Cli, Locations, compose, load_theme};
 use sb_audio::GstPlayer;
 
 fn main() -> ExitCode {
@@ -27,6 +27,7 @@ fn run(mut cli: Cli) -> Result<(), String> {
         .map(|p| std::path::absolute(&p).map_err(|e| format!("{}: {e}", p.display())))
         .transpose()?;
     let locations = Locations::platform().ok_or("no home directory is known")?;
+    let theme = load_theme(&cli.config_path(&locations));
 
     gstreamer::init().map_err(|e| format!("GStreamer is not available: {e}"))?;
     let (sink, queue, wake) = sb_core::event_channel();
@@ -34,13 +35,14 @@ fn run(mut cli: Cli) -> Result<(), String> {
         GstPlayer::new(sink.clone()).map_err(|e| format!("cannot open the audio output: {e}"))?;
     let app = compose(cli, &locations, Box::new(player), sink, queue);
 
-    let mut options = sb_egui::NativeOptions::default();
-    options.viewport = options
+    let mut native = sb_egui::NativeOptions::default();
+    native.viewport = native
         .viewport
         .with_title("samplebrowser")
         .with_app_id("samplebrowser")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([640.0, 400.0]);
+    let options = sb_egui::Options { native, theme };
     sb_egui::run(Box::new(app), wake, options).map_err(|e| format!("window: {e}"))
 }
 

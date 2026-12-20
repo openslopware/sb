@@ -139,7 +139,7 @@ fn row_label(r: &TreeRow) -> String {
 
 pub fn locations(dir: &Path) -> Locations {
     Locations {
-        settings: dir.join("config/config.toml"),
+        config: dir.join("config/config.toml"),
         shelves: dir.join("data/shelves.json"),
         home: dir.to_path_buf(),
         default_export_root: dir.join("export"),

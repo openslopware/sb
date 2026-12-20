@@ -193,7 +193,7 @@ impl eframe::App for Frontend {
 fn pane_frame(ui: &Ui, focused: bool) -> egui::Frame {
     let visuals = ui.visuals();
     let stroke = if focused {
-        Stroke::new(1.5, visuals.selection.stroke.color)
+        Stroke::new(1.5, visuals.selection.bg_fill)
     } else {
         Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color)
     };
@@ -455,6 +455,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, scrub: &mut Option<f32>, out: &mut V
         playhead: visuals.strong_text_color(),
         background: visuals.extreme_bg_color,
         text: visuals.weak_text_color(),
+        font: TextStyle::Body.resolve(ui.style()),
     };
     let peaks = np
         .and_then(|np| np.peaks.as_deref())

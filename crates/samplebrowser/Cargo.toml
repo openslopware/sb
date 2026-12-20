@@ -22,6 +22,8 @@ env_logger.workspace = true
 log.workspace = true
 gstreamer.workspace = true
 directories.workspace = true
+serde.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 sb-audio = { workspace = true, features = ["test-capture"] }

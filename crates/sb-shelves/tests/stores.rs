@@ -133,28 +133,157 @@ fn corrupt_shelves_are_quarantined_and_next_load_is_empty() {
 }
 
 #[test]
-fn corrupt_settings_are_quarantined_and_next_load_is_default() {
+fn invalid_settings_are_left_in_place_with_their_location() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("config.toml");
     let store = TomlSettingsStore::new(&path);
-    for garbage in ["seek_small = \"fast\"", "autoplay = = true"] {
-        assert_corrupt_is_quarantined(
-            &path,
-            garbage,
-            || store.load(),
-            |s| *s == Settings::default(),
+    for (text, at) in [
+        ("loop = true\nseek_small = \"fast\"\n", "line 2, column 14"),
+        ("# mine\nautoplay = = true\n", "line 2, column 12"),
+    ] {
+        fs::write(&path, text).unwrap();
+        let Err(StoreError::Invalid {
+            path: reported,
+            reason,
+        }) = store.load()
+        else {
+            panic!("{text:?} must be reported as Invalid");
+        };
+        assert_eq!(reported, path);
+        assert!(reason.starts_with(at), "{at} expected in {reason:?}");
+        assert!(!reason.contains('\n'), "one line: {reason:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text, "file untouched");
+        assert_eq!(dir_listing(tmp.path()), ["config.toml"], "no backup made");
+    }
+}
+
+#[test]
+fn settings_that_are_not_utf8_are_invalid_and_kept() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.toml");
+    fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+    let store = TomlSettingsStore::new(&path);
+    assert!(matches!(store.load(), Err(StoreError::Invalid { .. })));
+    assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
+}
+
+#[test]
+fn saving_over_a_file_that_no_longer_parses_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.toml");
+    fs::write(&path, "[theme\npalette = \"mocha\"\n").unwrap();
+    let store = TomlSettingsStore::new(&path);
+    assert!(matches!(
+        store.save(&sample_settings()),
+        Err(StoreError::Invalid { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "[theme\npalette = \"mocha\"\n"
+    );
+    assert_eq!(dir_listing(tmp.path()), ["config.toml"]);
+}
+
+const HAND_EDITED: &str = r##"# samplebrowser config, edited by hand
+
+# louder please
+autoplay = false   # keep this comment
+seek_small = "1%"
+custom_flag = "kept"
+
+[theme]
+palette = "mocha" # the dark one
+accent = "mauve"
+
+[theme.colors]
+blue = "#89b4fa"
+"##;
+
+#[test]
+fn saving_rewrites_only_the_settings_keys_and_keeps_everything_else() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.toml");
+    fs::write(&path, HAND_EDITED).unwrap();
+    let store = TomlSettingsStore::new(&path);
+    let mut settings = store.load().unwrap();
+    assert_eq!(settings.seek_small, "1%".parse::<SeekStep>().unwrap());
+    settings.autoplay = true;
+    settings.last_root = Some("/samples".into());
+    store.save(&settings).unwrap();
+
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(store.load().unwrap(), settings);
+    let expected_head = "# samplebrowser config, edited by hand\n\n# louder please\nautoplay = true   # keep this comment\nseek_small = \"1%\"\ncustom_flag = \"kept\"\n";
+    assert!(saved.starts_with(expected_head), "head changed:\n{saved}");
+    let tail = &HAND_EDITED[HAND_EDITED.find("\n[theme]").unwrap()..];
+    assert!(saved.ends_with(tail), "theme tables changed:\n{saved}");
+    for key in [
+        "seek_large",
+        "loop",
+        "audition_debounce_ms",
+        "last_root = \"/samples\"",
+    ] {
+        let at = saved
+            .find(key)
+            .unwrap_or_else(|| panic!("{key} missing:\n{saved}"));
+        assert!(
+            at < saved.find("[theme]").unwrap(),
+            "{key} must stay a top-level key, above the tables:\n{saved}"
         );
     }
 }
 
 #[test]
-fn settings_that_are_not_utf8_are_corrupt() {
+fn saving_unchanged_settings_leaves_a_hand_edited_file_byte_for_byte() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("config.toml");
-    fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
     let store = TomlSettingsStore::new(&path);
-    assert!(matches!(store.load(), Err(StoreError::Corrupt { .. })));
-    assert_eq!(store.load().unwrap(), Settings::default());
+    store.save(&sample_settings()).unwrap();
+    let mut text = fs::read_to_string(&path).unwrap();
+    text = format!("# top\n{text}\n[theme]\nfont = \"Iosevka\"\n");
+    fs::write(&path, &text).unwrap();
+    store.save(&store.load().unwrap()).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn a_cleared_option_is_removed_from_the_file() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.toml");
+    let store = TomlSettingsStore::new(&path);
+    store.save(&sample_settings()).unwrap();
+    let cleared = Settings {
+        export_root: None,
+        ..sample_settings()
+    };
+    store.save(&cleared).unwrap();
+    assert_eq!(store.load().unwrap(), cleared);
+    assert!(!fs::read_to_string(&path).unwrap().contains("export_root"));
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_through_a_symlink_keeps_the_link() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("dotfiles/config.toml");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, "[theme]\naccent = \"blue\"\n").unwrap();
+    let link = tmp.path().join("config.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    TomlSettingsStore::new(&link)
+        .save(&sample_settings())
+        .unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let saved = fs::read_to_string(&target).unwrap();
+    assert!(
+        saved.contains("accent = \"blue\"") && saved.contains("loop = true"),
+        "{saved}"
+    );
 }
 
 #[test]

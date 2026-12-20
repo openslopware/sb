@@ -1,0 +1,27 @@
+# samplebrowser config: $XDG_CONFIG_HOME/samplebrowser/config.toml, or pass --config FILE.
+# The app rewrites only the top-level settings keys below when it saves. Comments, [theme]
+# and unknown keys are kept. If this file does not parse, the app starts with defaults,
+# shows a warning, and does not write to it until the next start.
+
+# Settings (spec §8). Missing keys take these defaults.
+seek_small = "2%"            # Left/Right step: "N%" of the file or "Ns" seconds
+seek_large = "10%"           # Shift+Left/Right step
+scroll_sensitivity = 1.0     # touchpad scrubbing over the waveform; 1.0 = one width per file
+invert_scroll = false
+autoplay = true
+loop = false
+audition_debounce_ms = 80
+# export_root = "/home/me/Music/samplebrowser-export"   # unset = $XDG_MUSIC_DIR/samplebrowser-export
+# last_root = "/home/me/samples"                         # written by the app
+
+[theme]
+palette = "mocha"            # latte | frappe | macchiato | mocha
+accent = "mauve"             # any palette colour name: focus frame, cursor row, picker selection, waveform
+font = "JetBrains Mono"      # a family name from `fc-list : family` (case-insensitive); omit for the built-in font
+mono_font = "JetBrains Mono" # timecodes and key names; omit for the built-in monospace
+font_size = 14.0             # body text in points; omit for egui's default (13)
+
+# Optional overrides of single palette colours, by name, as "#rrggbb".
+[theme.colors]
+# base = "#11111b"
+# blue = "#89b4fa"
