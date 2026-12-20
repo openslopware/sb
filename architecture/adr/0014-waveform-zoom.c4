@@ -1,0 +1,8 @@
+views {
+  view adr_0014 {
+    title 'ADR-0014: waveform zoom in the frontend, detail from range peaks'
+    include user, sb.egui, sb.app, sb.analysis.engine, sb.decodeGst
+    exclude * -> * where not tag is #accepted
+    autoLayout LeftRight
+  }
+}
