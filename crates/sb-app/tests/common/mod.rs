@@ -1,0 +1,282 @@
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sb_app::{App, Ports, Startup};
+use sb_core::fakes::{
+    FakeAnalysis, FakeExporter, FakeLibrary, FakePlayer, LoadReply, ManualClock, MemSettingsStore,
+    MemShelfStore, PlayerCall,
+};
+use sb_core::{
+    Action, AppHandle, EventSink, Input, Key, KeyPress, Mods, Settings, ShelfItem, ShelfName,
+    ShelfSet, StoreError, ViewModel, event_channel,
+};
+
+pub const ROOT: &str = "/lib";
+pub const EXPORT_ROOT: &str = "/exports";
+pub const RATE: u32 = 44_100;
+/// Ten seconds at 44.1 kHz.
+pub const FRAMES: u64 = 441_000;
+
+pub fn path(rel: &str) -> PathBuf {
+    Path::new(ROOT).join(rel)
+}
+
+pub fn name(s: &str) -> ShelfName {
+    ShelfName::new(s).unwrap()
+}
+
+/// A shelf set built from `(shelf, [relative paths])`, in order.
+pub fn shelf_set(shelves: &[(&str, &[&str])]) -> ShelfSet {
+    let mut set = ShelfSet::new();
+    for (shelf, files) in shelves {
+        set.create(name(shelf)).unwrap();
+        for f in *files {
+            set.add(&name(shelf), ShelfItem::whole_file(path(f)))
+                .unwrap();
+        }
+    }
+    set
+}
+
+pub struct Setup {
+    files: Vec<&'static str>,
+    settings: Result<Settings, StoreError>,
+    shelves: Result<ShelfSet, StoreError>,
+    reply: LoadReply,
+    missing: Vec<PathBuf>,
+    root_error: Option<String>,
+}
+
+pub fn setup(files: &[&'static str]) -> Setup {
+    Setup {
+        files: files.to_vec(),
+        settings: Ok(Settings::default()),
+        shelves: Ok(ShelfSet::new()),
+        reply: LoadReply::Loaded {
+            frames: Some(FRAMES),
+            sample_rate: RATE,
+        },
+        missing: Vec::new(),
+        root_error: None,
+    }
+}
+
+impl Setup {
+    pub fn settings(mut self, settings: Settings) -> Self {
+        self.settings = Ok(settings);
+        self
+    }
+
+    pub fn settings_result(mut self, settings: Result<Settings, StoreError>) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    pub fn shelves(mut self, shelves: ShelfSet) -> Self {
+        self.shelves = Ok(shelves);
+        self
+    }
+
+    pub fn shelves_result(mut self, shelves: Result<ShelfSet, StoreError>) -> Self {
+        self.shelves = shelves;
+        self
+    }
+
+    pub fn load_reply(mut self, reply: LoadReply) -> Self {
+        self.reply = reply;
+        self
+    }
+
+    pub fn root_error(mut self, message: &str) -> Self {
+        self.root_error = Some(message.into());
+        self
+    }
+
+    /// Paths the file probe reports as absent.
+    pub fn missing(mut self, rel: &str) -> Self {
+        self.missing.push(path(rel));
+        self
+    }
+
+    /// Builds the app and ticks once, so the root listing is shown.
+    pub fn build(self) -> H {
+        let (sink, queue, _wake) = event_channel();
+        let library = FakeLibrary::with_files(sink.clone(), Path::new(ROOT), &self.files);
+        if let Some(message) = &self.root_error {
+            library.insert_error(ROOT, message.clone());
+        }
+        let player = FakePlayer::new(sink.clone());
+        player.set_load_reply(self.reply);
+        let analysis = FakeAnalysis::new(sink.clone());
+        let exporter = FakeExporter::new(sink.clone());
+        let shelf_store = MemShelfStore::new(self.shelves.as_ref().cloned().unwrap_or_default());
+        let settings_store =
+            MemSettingsStore::new(self.settings.as_ref().cloned().unwrap_or_default());
+        let clock = ManualClock::new();
+        let missing: Arc<Mutex<HashSet<PathBuf>>> =
+            Arc::new(Mutex::new(self.missing.into_iter().collect()));
+        let probe = missing.clone();
+        let ports = Ports {
+            library: Box::new(library.clone()),
+            player: Box::new(player.clone()),
+            analysis: Box::new(analysis.clone()),
+            exporter: Box::new(exporter.clone()),
+            shelf_store: Box::new(shelf_store.clone()),
+            settings_store: Box::new(settings_store.clone()),
+            clock: Box::new(clock.clone()),
+            file_exists: Box::new(move |p: &Path| !probe.lock().unwrap().contains(p)),
+        };
+        let startup = Startup {
+            root: PathBuf::from(ROOT),
+            export_root: PathBuf::from(EXPORT_ROOT),
+            settings: self.settings,
+            shelves: self.shelves,
+        };
+        let app = App::new(ports, startup, queue);
+        let mut h = H {
+            app,
+            sink,
+            library,
+            player,
+            analysis,
+            exporter,
+            shelf_store,
+            settings_store,
+            clock,
+            missing,
+        };
+        h.tick();
+        h
+    }
+}
+
+pub struct H {
+    pub app: App,
+    pub sink: EventSink,
+    pub library: FakeLibrary,
+    pub player: FakePlayer,
+    pub analysis: FakeAnalysis,
+    pub exporter: FakeExporter,
+    pub shelf_store: MemShelfStore,
+    pub settings_store: MemSettingsStore,
+    pub clock: ManualClock,
+    pub missing: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl H {
+    pub fn view(&self) -> &ViewModel {
+        self.app.view()
+    }
+
+    pub fn tick(&mut self) -> bool {
+        self.app.tick()
+    }
+
+    pub fn press(&mut self, key: Key) {
+        self.app.dispatch(Input::Key(KeyPress::plain(key)));
+    }
+
+    pub fn ch(&mut self, c: char) {
+        self.press(Key::Char(c));
+    }
+
+    pub fn shift(&mut self, key: Key) {
+        self.app
+            .dispatch(Input::Key(KeyPress::new(key, Mods::SHIFT)));
+    }
+
+    pub fn ctrl(&mut self, c: char) {
+        self.app
+            .dispatch(Input::Key(KeyPress::new(Key::Char(c), Mods::CTRL)));
+    }
+
+    pub fn text(&mut self, s: &str) {
+        self.app.dispatch(Input::Text(s.into()));
+    }
+
+    pub fn act(&mut self, action: Action) {
+        self.app.dispatch(Input::Action(action));
+    }
+
+    pub fn advance_ms(&mut self, ms: u64) {
+        self.clock.advance(Duration::from_millis(ms));
+    }
+
+    /// Lets the 80 ms audition debounce expire and processes the resulting events.
+    pub fn settle(&mut self) {
+        self.advance_ms(80);
+        self.tick();
+    }
+
+    /// Visible tree rows as `"  name"`, two spaces per depth level, with a trailing `/` for
+    /// directories.
+    pub fn tree(&self) -> Vec<String> {
+        self.view()
+            .tree
+            .rows
+            .iter()
+            .map(|r| {
+                let dir = if r.kind == sb_core::EntryKind::Dir {
+                    "/"
+                } else {
+                    ""
+                };
+                format!("{}{}{dir}", "  ".repeat(r.depth as usize), r.name)
+            })
+            .collect()
+    }
+
+    pub fn cursor_name(&self) -> String {
+        let v = self.view();
+        v.tree.rows[v.tree.cursor.expect("tree cursor")]
+            .name
+            .clone()
+    }
+
+    /// Moves the tree cursor down to the row named `name` without letting the debounce expire.
+    pub fn cursor_to(&mut self, name: &str) {
+        let index = self
+            .view()
+            .tree
+            .rows
+            .iter()
+            .position(|r| r.name == name)
+            .unwrap_or_else(|| panic!("no row {name}"));
+        self.act(Action::SelectRow {
+            pane: sb_core::Pane::Tree,
+            index,
+        });
+    }
+
+    /// Plays the file row `name` from the tree (Enter), lets it load, and clears recorded
+    /// player calls.
+    pub fn play(&mut self, name: &str) {
+        self.cursor_to(name);
+        self.act(Action::Activate);
+        self.tick();
+        self.player.take_calls();
+    }
+
+    pub fn loads(&self) -> Vec<PathBuf> {
+        self.player
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                PlayerCall::Load { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn status_text(&self) -> String {
+        self.view()
+            .status
+            .as_ref()
+            .map(|s| s.text.clone())
+            .unwrap_or_default()
+    }
+}

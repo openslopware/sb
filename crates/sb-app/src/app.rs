@@ -1,0 +1,985 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use sb_core::{
+    Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Clock, EntryKind,
+    EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
+    Library, ListView, Modal, NowPlaying, Pane, Peaks, PlayState, Player, Priority, Region,
+    Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, Status,
+    StoreError, TreeRow, ViewModel,
+};
+
+use crate::keymap::{Context, Keymap};
+use crate::seek;
+use crate::shelves::{Picker, ShelfPane, ShelfRowId, picker_items, sanitise_shelf_name};
+use crate::tree::Tree;
+
+/// Everything the core talks to. The composition root builds one adapter per port.
+pub struct Ports {
+    pub library: Box<dyn Library>,
+    pub player: Box<dyn Player>,
+    pub analysis: Box<dyn Analysis>,
+    pub exporter: Box<dyn Exporter>,
+    pub shelf_store: Box<dyn ShelfStore>,
+    pub settings_store: Box<dyn SettingsStore>,
+    pub clock: Box<dyn Clock>,
+    /// Whether a shelf member's file still exists, for the missing marker. Called when a shelf
+    /// is expanded, once per member; `|p| p.exists()` in production.
+    pub file_exists: Box<dyn Fn(&Path) -> bool>,
+}
+
+/// What the composition root resolved before the core starts.
+pub struct Startup {
+    /// The browse root (CLI argument, else `last_root`, else `$HOME`).
+    pub root: PathBuf,
+    /// Where shelves are exported (`--export-root`, else `settings.export_root`, else the
+    /// platform default). Not written back to the settings.
+    pub export_root: PathBuf,
+    /// The results of `SettingsStore::load` and `ShelfStore::load`. On `Err` the core starts
+    /// from defaults and shows a warning. After `StoreError::Corrupt` it saves as usual (the
+    /// store kept a backup); after any other error it never saves that store, so an unreadable
+    /// file is not overwritten.
+    pub settings: Result<Settings, StoreError>,
+    pub shelves: Result<ShelfSet, StoreError>,
+}
+
+const DEFAULT_PAGE_SIZE: usize = 10;
+
+/// What takes keyboard input. Pane focus is separate and survives modals.
+enum Mode {
+    Browse,
+    Picker(Picker),
+    /// Deleting this shelf awaits confirmation.
+    Confirm(ShelfName),
+    Help,
+}
+
+struct Audition {
+    path: PathBuf,
+    due: Instant,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Media {
+    Loading,
+    Ready { frames: Option<u64>, rate: u32 },
+    Failed,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Transport {
+    Playing,
+    Paused,
+    Stopped,
+    /// Reached the end without a loop; the playhead stays at the end.
+    Ended,
+}
+
+/// The file in the player.
+struct Current {
+    path: PathBuf,
+    media: Media,
+    transport: Transport,
+    position: Frame,
+    /// Target of seeks issued since the last tick; flushed as one `Player::seek`.
+    pending_seek: Option<Frame>,
+    properties: Option<AudioProps>,
+    peaks: Option<Arc<Peaks>>,
+}
+
+impl Current {
+    /// `(frames, sample_rate)` once the player has loaded the file and its length is known.
+    fn timeline(&self) -> Option<(u64, u32)> {
+        match self.media {
+            Media::Ready { frames, rate } => frames
+                .or_else(|| self.properties.as_ref()?.frames)
+                .map(|n| (n, rate)),
+            _ => None,
+        }
+    }
+
+    fn whole(&self) -> Option<Region> {
+        self.timeline().and_then(|(n, _)| Region::whole(n))
+    }
+}
+
+pub struct App {
+    ports: Ports,
+    queue: EventQueue,
+    keymap: Keymap,
+    settings: Settings,
+    settings_writable: bool,
+    export_root: PathBuf,
+    shelves: ShelfSet,
+    shelves_writable: bool,
+    tree: Tree,
+    shelf_pane: ShelfPane,
+    missing: HashSet<PathBuf>,
+    focus: Pane,
+    mode: Mode,
+    page_size: usize,
+    audition: Option<Audition>,
+    current: Option<Current>,
+    status: Option<Status>,
+    quit: bool,
+    view: ViewModel,
+}
+
+impl App {
+    /// Lists the root, and saves the settings if the root differs from `last_root`.
+    pub fn new(ports: Ports, startup: Startup, queue: EventQueue) -> Self {
+        let mut warnings = Vec::new();
+        let (settings, settings_writable) = loaded(startup.settings, "settings", &mut warnings);
+        let (shelves, shelves_writable) = loaded(startup.shelves, "shelves", &mut warnings);
+        let mut app = Self {
+            ports,
+            queue,
+            keymap: Keymap::default(),
+            settings,
+            settings_writable,
+            export_root: startup.export_root,
+            shelves,
+            shelves_writable,
+            tree: Tree::new(startup.root.clone()),
+            shelf_pane: ShelfPane::default(),
+            missing: HashSet::new(),
+            focus: Pane::Tree,
+            mode: Mode::Browse,
+            page_size: DEFAULT_PAGE_SIZE,
+            audition: None,
+            current: None,
+            status: None,
+            quit: false,
+            view: ViewModel::default(),
+        };
+        if !warnings.is_empty() {
+            app.say(Level::Warn, warnings.join("; "));
+        }
+        app.ports.library.list(&startup.root);
+        if app.settings.last_root.as_deref() != Some(startup.root.as_path()) {
+            app.settings.last_root = Some(startup.root);
+            app.save_settings();
+        }
+        app.view = app.derive_view();
+        app
+    }
+
+    fn contexts(&self) -> &'static [Context] {
+        match (&self.mode, self.focus) {
+            (Mode::Picker(_), _) => &[Context::Picker],
+            (Mode::Confirm(_), _) => &[Context::Confirm],
+            (Mode::Help, _) => &[Context::Help],
+            (Mode::Browse, Pane::Tree) => &[Context::Tree, Context::Global],
+            (Mode::Browse, Pane::Shelves) => &[Context::Shelves, Context::Global],
+        }
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::SetPageSize(rows) => self.page_size = rows.max(1),
+            Action::Quit => {
+                self.save_settings();
+                self.quit = true;
+            }
+            Action::SeekStep { .. }
+            | Action::SeekToFraction(_)
+            | Action::SeekByWidthFraction(_)
+            | Action::SeekLines(_) => self.seek(&action),
+            _ => match self.mode {
+                Mode::Browse => self.browse(action),
+                Mode::Picker(_) => self.picker(action),
+                Mode::Confirm(_) => self.confirm(action),
+                Mode::Help => {
+                    if matches!(action, Action::ToggleHelp | Action::Cancel) {
+                        self.mode = Mode::Browse;
+                    }
+                }
+            },
+        }
+    }
+
+    fn browse(&mut self, action: Action) {
+        let page = self.page_size as isize;
+        match action {
+            Action::CursorUp => self.move_by(-1),
+            Action::CursorDown => self.move_by(1),
+            Action::PageUp => self.move_by(-page),
+            Action::PageDown => self.move_by(page),
+            Action::First => self.select(0),
+            Action::Last => self.select(usize::MAX),
+            Action::SelectRow { pane, index } => {
+                self.focus = pane;
+                self.select(index);
+            }
+            Action::Activate => self.activate(),
+            Action::CollapseOrParent => self.collapse_or_parent(),
+            Action::TogglePlay => self.toggle_play(),
+            Action::Restart => self.restart(),
+            Action::Stop | Action::Cancel => self.stop(),
+            Action::ToggleLoop => self.toggle_loop(),
+            Action::ToggleAutoplay => {
+                self.settings.autoplay = !self.settings.autoplay;
+                self.save_settings();
+            }
+            Action::FocusNext => {
+                self.focus = match self.focus {
+                    Pane::Tree => Pane::Shelves,
+                    Pane::Shelves => Pane::Tree,
+                }
+            }
+            Action::OpenShelfPicker => self.open_picker(),
+            Action::AddToLastShelf => match self.shelves.last_used().map(|s| s.name().clone()) {
+                Some(name) => {
+                    if let Some(file) = self.selected_file() {
+                        self.add_to(&name, file);
+                    }
+                }
+                None => self.open_picker(),
+            },
+            Action::Delete => self.delete_in_shelves(),
+            Action::ExportShelf => self.export_selected_shelf(),
+            Action::ToggleHelp => self.mode = Mode::Help,
+            Action::PickerConfirm
+            | Action::PickerQuickPick(_)
+            | Action::ConfirmYes
+            | Action::ConfirmNo
+            | Action::SetPageSize(_)
+            | Action::Quit
+            | Action::SeekStep { .. }
+            | Action::SeekToFraction(_)
+            | Action::SeekByWidthFraction(_)
+            | Action::SeekLines(_) => {}
+        }
+    }
+
+    // ---- cursor and auditioning ----
+
+    fn move_by(&mut self, delta: isize) {
+        let cursor = match self.focus {
+            Pane::Tree => self.tree.cursor(),
+            Pane::Shelves => self.shelf_pane.cursor(&self.shelves),
+        };
+        if let Some(index) = cursor {
+            self.select(index.saturating_add_signed(delta));
+        }
+    }
+
+    fn select(&mut self, index: usize) {
+        let moved = match self.focus {
+            Pane::Tree => self.tree.set_cursor(index),
+            Pane::Shelves => self.shelf_pane.set_cursor(&self.shelves, index),
+        };
+        if moved {
+            self.landed();
+        }
+    }
+
+    /// The cursor arrived on a new row: arm the audition debounce for a file, cancel it otherwise.
+    fn landed(&mut self) {
+        let due = self.ports.clock.now() + self.settings.audition_debounce();
+        self.audition = self.selected_file().map(|path| Audition { path, due });
+    }
+
+    /// The audio file under the cursor of the focused pane.
+    fn selected_file(&self) -> Option<PathBuf> {
+        match self.focus {
+            Pane::Tree => self
+                .tree
+                .selected()
+                .filter(|r| r.entry.kind == EntryKind::File)
+                .map(|r| r.entry.path.clone()),
+            Pane::Shelves => match self.shelf_pane.selected(&self.shelves)? {
+                ShelfRowId::Member(_, item) => Some(item.path),
+                ShelfRowId::Shelf(_) => None,
+            },
+        }
+    }
+
+    fn activate(&mut self) {
+        if let Some(file) = self.selected_file() {
+            return self.play_from_start(file);
+        }
+        match self.focus {
+            Pane::Tree => {
+                if let Some(dir) = self.tree.toggle() {
+                    self.ports.library.list(&dir);
+                }
+            }
+            Pane::Shelves => {
+                if let Some(ShelfRowId::Shelf(name)) = self.shelf_pane.selected(&self.shelves) {
+                    self.shelf_pane.toggle(&self.shelves, &name);
+                    if self.shelf_pane.is_expanded(&name) {
+                        self.check_members(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collapse_or_parent(&mut self) {
+        let moved = match self.focus {
+            Pane::Tree => self.tree.collapse_or_parent(),
+            Pane::Shelves => {
+                let before = self.shelf_pane.cursor(&self.shelves);
+                if let Some(row) = self.shelf_pane.selected(&self.shelves) {
+                    self.shelf_pane.collapse(&self.shelves, row.shelf());
+                }
+                self.shelf_pane.cursor(&self.shelves) != before
+            }
+        };
+        if moved {
+            self.landed();
+        }
+    }
+
+    fn check_members(&mut self, name: &ShelfName) {
+        let Some(shelf) = self.shelves.get(name) else {
+            return;
+        };
+        for item in shelf.items() {
+            if (self.ports.file_exists)(&item.path) {
+                self.missing.remove(&item.path);
+            } else {
+                self.missing.insert(item.path.clone());
+            }
+        }
+    }
+
+    // ---- transport ----
+
+    /// Loads `path`, requests its facets and makes it the current file.
+    fn start(&mut self, path: PathBuf, play: bool) {
+        self.ports.player.load(&path, play);
+        self.ports.analysis.request(
+            &path,
+            &[FacetKind::Properties, FacetKind::Peaks],
+            Priority::Interactive,
+        );
+        self.current = Some(Current {
+            path,
+            media: Media::Loading,
+            transport: if play {
+                Transport::Playing
+            } else {
+                Transport::Paused
+            },
+            position: Frame(0),
+            pending_seek: None,
+            properties: None,
+            peaks: None,
+        });
+    }
+
+    fn play_from_start(&mut self, path: PathBuf) {
+        self.audition = None;
+        let loaded = self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.path == path && matches!(c.media, Media::Ready { .. }));
+        if loaded {
+            self.restart();
+        } else {
+            self.start(path, true);
+        }
+    }
+
+    /// The current file, unless it failed to load.
+    fn playable(&mut self) -> Option<&mut Current> {
+        self.current.as_mut().filter(|c| c.media != Media::Failed)
+    }
+
+    fn toggle_play(&mut self) {
+        let Some(transport) = self.playable().map(|c| c.transport) else {
+            return;
+        };
+        match transport {
+            Transport::Playing => {
+                self.ports.player.pause();
+                self.set_transport(Transport::Paused);
+            }
+            Transport::Paused | Transport::Stopped => {
+                self.flush_seek();
+                self.ports.player.play();
+                self.set_transport(Transport::Playing);
+            }
+            Transport::Ended => self.restart(),
+        }
+    }
+
+    fn restart(&mut self) {
+        let player = &mut self.ports.player;
+        let Some(cur) = self.current.as_mut().filter(|c| c.media != Media::Failed) else {
+            return;
+        };
+        cur.pending_seek = None;
+        player.seek(Frame(0));
+        cur.position = Frame(0);
+        if cur.transport != Transport::Playing {
+            player.play();
+            cur.transport = Transport::Playing;
+        }
+    }
+
+    fn stop(&mut self) {
+        let player = &mut self.ports.player;
+        let Some(cur) = self.current.as_mut().filter(|c| c.media != Media::Failed) else {
+            return;
+        };
+        player.stop();
+        cur.pending_seek = None;
+        cur.position = Frame(0);
+        cur.transport = Transport::Stopped;
+    }
+
+    fn set_transport(&mut self, transport: Transport) {
+        if let Some(cur) = self.current.as_mut() {
+            cur.transport = transport;
+        }
+    }
+
+    fn toggle_loop(&mut self) {
+        self.settings.looping = !self.settings.looping;
+        self.save_settings();
+        if let Some(region) = self.current.as_ref().and_then(Current::whole) {
+            self.ports
+                .player
+                .set_loop(self.settings.looping.then_some(region));
+        }
+    }
+
+    /// Records the target; the player gets one seek per tick (spec §5: a burst is coalesced).
+    fn seek(&mut self, action: &Action) {
+        let settings = &self.settings;
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        let Some((frames, rate)) = cur.timeline() else {
+            return;
+        };
+        let from = cur.pending_seek.unwrap_or(cur.position);
+        if let Some(to) = seek::target(action, from, frames, rate, settings) {
+            cur.pending_seek = Some(to);
+        }
+    }
+
+    fn flush_seek(&mut self) -> bool {
+        let player = &mut self.ports.player;
+        let Some(cur) = self.current.as_mut() else {
+            return false;
+        };
+        let Some(to) = cur.pending_seek.take() else {
+            return false;
+        };
+        // After the end the player's play state is unspecified; a seek leaves the file paused.
+        if cur.transport == Transport::Ended {
+            player.pause();
+            cur.transport = Transport::Paused;
+        }
+        player.seek(to);
+        cur.position = to;
+        true
+    }
+
+    fn read_playhead(&mut self) {
+        let player = &self.ports.player;
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        if !matches!(cur.media, Media::Ready { .. }) || cur.transport == Transport::Ended {
+            return;
+        }
+        if let Some(Frame(at)) = player.position() {
+            let end = cur.timeline().map_or(u64::MAX, |(n, _)| n);
+            cur.position = Frame(at.min(end));
+        }
+    }
+
+    // ---- shelves ----
+
+    fn open_picker(&mut self) {
+        match self.selected_file() {
+            Some(file) => self.mode = Mode::Picker(Picker::new(file, &self.shelves)),
+            None => self.say(Level::Info, "move the cursor onto a file to shelve it"),
+        }
+    }
+
+    fn picker(&mut self, action: Action) {
+        let Mode::Picker(picker) = &mut self.mode else {
+            return;
+        };
+        match action {
+            Action::CursorUp => picker.step(&self.shelves, -1),
+            Action::CursorDown => picker.step(&self.shelves, 1),
+            Action::Delete => {
+                picker.filter.pop();
+                picker.reselect(&self.shelves);
+            }
+            Action::PickerConfirm => {
+                let item = picker_items(&self.shelves, &picker.filter)
+                    .into_iter()
+                    .nth(picker.selected);
+                let file = picker.file.clone();
+                match item {
+                    Some(sb_core::PickerItem::Shelf { name, .. }) => {
+                        self.mode = Mode::Browse;
+                        if let Some(name) = self.shelves.find_case_insensitive(&name) {
+                            let name = name.name().clone();
+                            self.add_to(&name, file);
+                        }
+                    }
+                    Some(sb_core::PickerItem::NewShelf { name }) => {
+                        self.mode = Mode::Browse;
+                        self.create_and_add(&name, file);
+                    }
+                    None => {}
+                }
+            }
+            Action::PickerQuickPick(n) => {
+                let shelf = usize::from(n)
+                    .checked_sub(1)
+                    .and_then(|i| self.shelves.shelves().get(i))
+                    .map(|s| s.name().clone());
+                if let Some(name) = shelf {
+                    let file = picker.file.clone();
+                    self.mode = Mode::Browse;
+                    self.add_to(&name, file);
+                }
+            }
+            Action::Cancel => self.mode = Mode::Browse,
+            _ => {}
+        }
+    }
+
+    fn confirm(&mut self, action: Action) {
+        match action {
+            Action::ConfirmYes => {
+                if let Mode::Confirm(name) = std::mem::replace(&mut self.mode, Mode::Browse) {
+                    let before = self.shelf_pane.selected(&self.shelves);
+                    match self.shelves.delete(&name) {
+                        Ok(_) => self.shelves_changed(before, format!("deleted shelf \"{name}\"")),
+                        Err(e) => self.say(Level::Error, e.to_string()),
+                    }
+                }
+            }
+            Action::ConfirmNo | Action::Cancel => self.mode = Mode::Browse,
+            _ => {}
+        }
+    }
+
+    fn add_to(&mut self, name: &ShelfName, file: PathBuf) {
+        let before = self.shelf_pane.selected(&self.shelves);
+        let shown = display_name(&file);
+        match self.shelves.add(name, ShelfItem::whole_file(file)) {
+            Ok(AddOutcome::Added) => {
+                self.shelves_changed(before, format!("added {shown} to \"{name}\""))
+            }
+            Ok(AddOutcome::AlreadyPresent) => {
+                self.say(Level::Info, format!("{shown} is already on \"{name}\""))
+            }
+            Err(e) => self.say(Level::Error, e.to_string()),
+        }
+    }
+
+    fn create_and_add(&mut self, text: &str, file: PathBuf) {
+        let before = self.shelf_pane.selected(&self.shelves);
+        let shown = display_name(&file);
+        let created = ShelfName::new(text).and_then(|name| {
+            self.shelves.create(name.clone())?;
+            self.shelves.add(&name, ShelfItem::whole_file(file))?;
+            Ok(name)
+        });
+        match created {
+            Ok(name) => {
+                self.shelves_changed(before, format!("created \"{name}\" and added {shown}"))
+            }
+            Err(e) => self.say(Level::Error, e.to_string()),
+        }
+    }
+
+    fn delete_in_shelves(&mut self) {
+        if self.focus != Pane::Shelves {
+            return;
+        }
+        match self.shelf_pane.selected(&self.shelves) {
+            Some(ShelfRowId::Shelf(name)) => self.mode = Mode::Confirm(name),
+            Some(ShelfRowId::Member(name, item)) => {
+                if let Ok(true) = self.shelves.remove(&name, &item) {
+                    let text = format!("removed {} from \"{name}\"", display_name(&item.path));
+                    self.shelves_changed(Some(ShelfRowId::Member(name, item)), text);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// After every shelf mutation: keep the shelves cursor on its row, report, save.
+    fn shelves_changed(&mut self, before: Option<ShelfRowId>, message: String) {
+        self.shelf_pane.retarget(&self.shelves, before);
+        self.say(Level::Info, message);
+        if !self.shelves_writable {
+            return self.say(
+                Level::Warn,
+                "shelf changes are not saved: the shelves file could not be read at startup",
+            );
+        }
+        if let Err(e) = self.ports.shelf_store.save(&self.shelves) {
+            self.say(Level::Error, format!("could not save shelves: {e}"));
+        }
+    }
+
+    fn export_selected_shelf(&mut self) {
+        if self.focus != Pane::Shelves {
+            return;
+        }
+        let Some(shelf) = self
+            .shelf_pane
+            .selected(&self.shelves)
+            .and_then(|row| self.shelves.get(row.shelf()))
+        else {
+            return;
+        };
+        let name = shelf.name().clone();
+        if shelf.items().is_empty() {
+            return self.say(
+                Level::Info,
+                format!("\"{name}\" is empty, nothing to export"),
+            );
+        }
+        let target_dir = self.export_root.join(sanitise_shelf_name(name.as_str()));
+        let text = format!("exporting \"{name}\" to {}", target_dir.display());
+        self.ports.exporter.export(ExportJob {
+            shelf: name,
+            items: shelf.items().to_vec(),
+            target_dir,
+        });
+        self.say(Level::Info, text);
+    }
+
+    // ---- settings and status ----
+
+    fn save_settings(&mut self) {
+        if !self.settings_writable {
+            return;
+        }
+        if let Err(e) = self.ports.settings_store.save(&self.settings) {
+            self.say(Level::Error, format!("could not save settings: {e}"));
+        }
+    }
+
+    fn say(&mut self, level: Level, text: impl Into<String>) {
+        self.status = Some(Status {
+            text: text.into(),
+            level,
+        });
+    }
+
+    // ---- events ----
+
+    fn fire_audition(&mut self) {
+        let now = self.ports.clock.now();
+        if self.audition.as_ref().is_some_and(|a| a.due <= now)
+            && let Some(audition) = self.audition.take()
+        {
+            self.start(audition.path, self.settings.autoplay);
+        }
+    }
+
+    fn handle(&mut self, event: AdapterEvent) {
+        match event {
+            AdapterEvent::DirListed { dir, result } => {
+                if let Err(message) = self.tree.listed(&dir, result) {
+                    self.say(
+                        Level::Error,
+                        format!("cannot open {}: {message}", dir.display()),
+                    );
+                }
+            }
+            AdapterEvent::Loaded {
+                path,
+                frames,
+                sample_rate,
+            } => {
+                let looping = self.settings.looping;
+                if let Some(cur) = current_for(&mut self.current, &path) {
+                    cur.media = Media::Ready {
+                        frames,
+                        rate: sample_rate,
+                    };
+                    // Player::load clears the loop region.
+                    if looping && let Some(region) = cur.whole() {
+                        self.ports.player.set_loop(Some(region));
+                    }
+                }
+            }
+            AdapterEvent::PlaybackEnded { path } => {
+                if let Some(cur) = current_for(&mut self.current, &path) {
+                    cur.transport = Transport::Ended;
+                    cur.pending_seek = None;
+                    if let Some((frames, _)) = cur.timeline() {
+                        cur.position = Frame(frames);
+                    }
+                }
+            }
+            AdapterEvent::PlayerError { path, message } => {
+                if let Some(cur) = current_for(&mut self.current, &path) {
+                    cur.media = Media::Failed;
+                    cur.transport = Transport::Stopped;
+                    cur.pending_seek = None;
+                    let text = format!("cannot play {}: {message}", display_name(&path));
+                    self.say(Level::Error, text);
+                }
+            }
+            AdapterEvent::FacetReady { path, value, .. } => {
+                if let Some(cur) = current_for(&mut self.current, &path) {
+                    match value {
+                        FacetValue::Peaks(peaks) => cur.peaks = Some(peaks),
+                        FacetValue::Properties(props) => cur.properties = Some(props),
+                    }
+                }
+            }
+            AdapterEvent::FacetFailed {
+                path,
+                kind,
+                message,
+            } => {
+                if current_for(&mut self.current, &path).is_some() {
+                    let what = match kind {
+                        FacetKind::Peaks => "waveform",
+                        FacetKind::Properties => "properties",
+                    };
+                    let text = format!("no {what} for {}: {message}", display_name(&path));
+                    self.say(Level::Warn, text);
+                }
+            }
+            AdapterEvent::ExportProgress { shelf, done, total } => self.say(
+                Level::Info,
+                format!("exporting \"{shelf}\": {done}/{total}"),
+            ),
+            AdapterEvent::ExportDone { shelf, report } => {
+                let level = if report.failed.is_empty() {
+                    Level::Info
+                } else {
+                    Level::Warn
+                };
+                self.say(level, export_summary(&shelf, &report));
+            }
+        }
+    }
+
+    // ---- view ----
+
+    fn derive_view(&self) -> ViewModel {
+        let mut badges: HashMap<&Path, Vec<String>> = HashMap::new();
+        for shelf in self.shelves.shelves() {
+            for item in shelf.items() {
+                let names = badges.entry(item.path.as_path()).or_default();
+                if names.last().map(String::as_str) != Some(shelf.name().as_str()) {
+                    names.push(shelf.name().to_string());
+                }
+            }
+        }
+        let tree = ListView {
+            rows: self
+                .tree
+                .rows()
+                .iter()
+                .map(|row| {
+                    let path = row.entry.path.as_path();
+                    let dir = row.entry.kind == EntryKind::Dir;
+                    TreeRow {
+                        depth: row.depth,
+                        name: row.entry.name.clone(),
+                        kind: row.entry.kind,
+                        expanded: dir && self.tree.is_expanded(path),
+                        loading: dir && self.tree.is_loading(path),
+                        shelves: badges.get(path).cloned().unwrap_or_default(),
+                    }
+                })
+                .collect(),
+            cursor: self.tree.cursor(),
+        };
+        let last_used = self.shelves.last_used().map(|s| s.name());
+        let shelves = ListView {
+            rows: self
+                .shelf_pane
+                .rows(&self.shelves)
+                .into_iter()
+                .map(|row| match row {
+                    ShelfRowId::Shelf(name) => ShelfRow::Shelf {
+                        count: self.shelves.get(&name).map_or(0, |s| s.items().len()),
+                        expanded: self.shelf_pane.is_expanded(&name),
+                        last_used: last_used == Some(&name),
+                        name: name.to_string(),
+                    },
+                    ShelfRowId::Member(_, item) => ShelfRow::Member {
+                        name: display_name(&item.path),
+                        missing: self.missing.contains(&item.path),
+                    },
+                })
+                .collect(),
+            cursor: self.shelf_pane.cursor(&self.shelves),
+        };
+        let modal = match &self.mode {
+            Mode::Picker(p) => Some(Modal::ShelfPicker {
+                filter: p.filter.clone(),
+                items: picker_items(&self.shelves, &p.filter),
+                selected: p.selected,
+            }),
+            Mode::Confirm(name) => {
+                let count = self.shelves.get(name).map_or(0, |s| s.items().len());
+                Some(Modal::Confirm {
+                    text: format!("Delete shelf \"{name}\" with {count} files?"),
+                })
+            }
+            Mode::Browse | Mode::Help => None,
+        };
+        let help = matches!(self.mode, Mode::Help).then(|| {
+            let pane = match self.focus {
+                Pane::Tree => Context::Tree,
+                Pane::Shelves => Context::Shelves,
+            };
+            self.keymap.help(&[pane, Context::Global])
+        });
+        let animating = self.current.as_ref().is_some_and(|c| {
+            c.pending_seek.is_some()
+                || (c.transport == Transport::Playing && c.media != Media::Failed)
+        });
+        ViewModel {
+            root: self.tree.root().to_path_buf(),
+            focus: self.focus,
+            tree,
+            shelves,
+            now_playing: self.current.as_ref().map(now_playing),
+            modal,
+            help,
+            status: self.status.clone(),
+            autoplay: self.settings.autoplay,
+            looping: self.settings.looping,
+            animating,
+        }
+    }
+
+    fn refresh(&mut self) -> bool {
+        let view = self.derive_view();
+        let changed = view != self.view;
+        self.view = view;
+        changed
+    }
+}
+
+impl AppHandle for App {
+    fn dispatch(&mut self, input: Input) {
+        match input {
+            Input::Key(key) => {
+                if let Some(action) = self.keymap.resolve(self.contexts(), key) {
+                    self.apply(action);
+                }
+            }
+            Input::Text(text) => {
+                if let Mode::Picker(picker) = &mut self.mode {
+                    picker.filter.push_str(&text);
+                    picker.reselect(&self.shelves);
+                }
+            }
+            Input::Action(action) => self.apply(action),
+        }
+        self.refresh();
+    }
+
+    fn tick(&mut self) -> bool {
+        self.fire_audition();
+        let events: Vec<AdapterEvent> = self.queue.drain().collect();
+        for event in events {
+            self.handle(event);
+        }
+        // A real player may still report the old position right after a seek.
+        if !self.flush_seek() {
+            self.read_playhead();
+        }
+        self.refresh()
+    }
+
+    fn view(&self) -> &ViewModel {
+        &self.view
+    }
+
+    fn should_quit(&self) -> bool {
+        self.quit
+    }
+}
+
+/// The loaded value (or the default) and whether the store may be written.
+fn loaded<T: Default>(
+    result: Result<T, StoreError>,
+    what: &str,
+    warnings: &mut Vec<String>,
+) -> (T, bool) {
+    match result {
+        Ok(value) => (value, true),
+        Err(StoreError::Corrupt { backup, reason }) => {
+            warnings.push(format!(
+                "the {what} file was unreadable ({reason}) and was moved to {}; starting fresh",
+                backup.display()
+            ));
+            (T::default(), true)
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "could not read {what} ({e}); {what} changes will not be saved"
+            ));
+            (T::default(), false)
+        }
+    }
+}
+
+fn current_for<'a>(current: &'a mut Option<Current>, path: &Path) -> Option<&'a mut Current> {
+    current.as_mut().filter(|c| c.path == path)
+}
+
+fn now_playing(cur: &Current) -> NowPlaying {
+    let (frames, sample_rate) = match cur.media {
+        Media::Ready { frames, rate } => (frames, Some(rate)),
+        Media::Loading | Media::Failed => (None, None),
+    };
+    NowPlaying {
+        path: cur.path.clone(),
+        name: display_name(&cur.path),
+        state: match cur.transport {
+            Transport::Playing if cur.media != Media::Failed => PlayState::Playing,
+            Transport::Paused => PlayState::Paused,
+            Transport::Playing | Transport::Stopped | Transport::Ended => PlayState::Stopped,
+        },
+        position: cur.pending_seek.unwrap_or(cur.position),
+        frames,
+        sample_rate,
+        properties: cur.properties.clone(),
+        peaks: cur.peaks.clone(),
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+fn export_summary(shelf: &ShelfName, report: &ExportReport) -> String {
+    let mut text = format!(
+        "exported \"{shelf}\": {} copied, {} skipped, {} failed",
+        report.copied,
+        report.skipped,
+        report.failed.len()
+    );
+    if !report.failed.is_empty() {
+        let reasons: Vec<String> = report
+            .failed
+            .iter()
+            .map(|f| format!("{}: {}", f.source.display(), f.reason))
+            .collect();
+        text.push_str(&format!(" ({})", reasons.join("; ")));
+    }
+    text
+}

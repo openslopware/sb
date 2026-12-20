@@ -1,0 +1,292 @@
+//! The keymap: one table from `(Context, KeyPress)` to `Action` (spec §4). It also produces the
+//! help overlay, so the two cannot drift apart.
+
+use sb_core::{Action, Key, KeyPress, Mods};
+
+/// Where a key press is resolved. A modal context takes all keyboard input; otherwise the focused
+/// pane's context is tried before `Global`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Context {
+    Global,
+    Tree,
+    Shelves,
+    Picker,
+    Confirm,
+    Help,
+}
+
+struct Binding {
+    context: Context,
+    key: KeyPress,
+    action: Action,
+    help: &'static str,
+}
+
+pub(crate) struct Keymap {
+    bindings: Vec<Binding>,
+}
+
+impl Keymap {
+    /// The first binding of the first context, in order, that matches `key`.
+    pub(crate) fn resolve(&self, contexts: &[Context], key: KeyPress) -> Option<Action> {
+        contexts.iter().find_map(|&context| {
+            self.bindings
+                .iter()
+                .find(|b| b.context == context && matches(b.key, key))
+                .map(|b| b.action.clone())
+        })
+    }
+
+    /// `(keys, description)` rows for `contexts`, one per described action, keys joined by `/`.
+    pub(crate) fn help(&self, contexts: &[Context]) -> Vec<(String, String)> {
+        let mut rows: Vec<(Context, &str, Vec<String>)> = Vec::new();
+        for &context in contexts {
+            for b in self.bindings.iter().filter(|b| b.context == context) {
+                match rows
+                    .iter_mut()
+                    .find(|(c, help, _)| *c == context && *help == b.help)
+                {
+                    Some((_, _, keys)) => keys.push(label(b.key)),
+                    None => rows.push((context, b.help, vec![label(b.key)])),
+                }
+            }
+        }
+        rows.into_iter()
+            .map(|(_, help, keys)| (keys.join("/"), help.to_owned()))
+            .collect()
+    }
+}
+
+/// Letters are case-sensitive, so `shift` is ignored for `Char` keys (the character already
+/// carries it); every other modifier must match exactly.
+fn matches(bound: KeyPress, pressed: KeyPress) -> bool {
+    match (bound.key, pressed.key) {
+        (Key::Char(a), Key::Char(b)) => {
+            a == b && bound.mods.ctrl == pressed.mods.ctrl && bound.mods.alt == pressed.mods.alt
+        }
+        (a, b) => a == b && bound.mods == pressed.mods,
+    }
+}
+
+fn label(key: KeyPress) -> String {
+    let name = match key.key {
+        Key::Char(c) => c.to_string(),
+        Key::Up => "Up".into(),
+        Key::Down => "Down".into(),
+        Key::Left => "Left".into(),
+        Key::Right => "Right".into(),
+        Key::PageUp => "PageUp".into(),
+        Key::PageDown => "PageDown".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+        Key::Enter => "Enter".into(),
+        Key::Esc => "Esc".into(),
+        Key::Tab => "Tab".into(),
+        Key::Backspace => "Backspace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Space => "Space".into(),
+    };
+    let mut out = String::new();
+    if key.mods.ctrl {
+        out.push_str("Ctrl+");
+    }
+    if key.mods.alt {
+        out.push_str("Alt+");
+    }
+    if key.mods.shift && !matches!(key.key, Key::Char(_)) {
+        out.push_str("Shift+");
+    }
+    out + &name
+}
+
+const fn plain(key: Key) -> KeyPress {
+    KeyPress {
+        key,
+        mods: Mods::NONE,
+    }
+}
+
+const fn shift(key: Key) -> KeyPress {
+    KeyPress {
+        key,
+        mods: Mods::SHIFT,
+    }
+}
+
+const fn ctrl(key: Key) -> KeyPress {
+    KeyPress {
+        key,
+        mods: Mods::CTRL,
+    }
+}
+
+const fn ch(c: char) -> KeyPress {
+    plain(Key::Char(c))
+}
+
+impl Default for Keymap {
+    /// The default bindings of spec §4. Confirm keys (`y`/`Enter`, `n`) are not in the spec.
+    fn default() -> Self {
+        use Action::*;
+        use Context::*;
+        let mut bindings = Vec::new();
+        let mut bind = |context: Context, keys: &[KeyPress], action: Action, help| {
+            bindings.extend(keys.iter().map(|&key| Binding {
+                context,
+                key,
+                action: action.clone(),
+                help,
+            }));
+        };
+        let seek = |forward, large| SeekStep { forward, large };
+
+        bind(Global, &[plain(Key::Space)], TogglePlay, "play / pause");
+        bind(
+            Global,
+            &[plain(Key::Right)],
+            seek(true, false),
+            "seek forward",
+        );
+        bind(Global, &[plain(Key::Left)], seek(false, false), "seek back");
+        bind(
+            Global,
+            &[shift(Key::Right)],
+            seek(true, true),
+            "seek forward, large step",
+        );
+        bind(
+            Global,
+            &[shift(Key::Left)],
+            seek(false, true),
+            "seek back, large step",
+        );
+        bind(Global, &[ch('0')], Restart, "restart from the beginning");
+        bind(Global, &[plain(Key::Esc)], Cancel, "stop playback");
+        bind(Global, &[ch('L')], ToggleLoop, "toggle loop");
+        bind(Global, &[ch('a')], ToggleAutoplay, "toggle autoplay");
+        bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");
+        bind(Global, &[ch('?')], ToggleHelp, "help");
+        bind(Global, &[ch('q'), ctrl(Key::Char('q'))], Quit, "quit");
+
+        for pane in [Tree, Shelves] {
+            bind(pane, &[plain(Key::Down), ch('j')], CursorDown, "move down");
+            bind(pane, &[plain(Key::Up), ch('k')], CursorUp, "move up");
+        }
+        bind(Tree, &[plain(Key::PageDown)], PageDown, "page down");
+        bind(Tree, &[plain(Key::PageUp)], PageUp, "page up");
+        bind(Tree, &[plain(Key::Home), ch('g')], First, "first row");
+        bind(Tree, &[plain(Key::End), ch('G')], Last, "last row");
+        bind(
+            Tree,
+            &[plain(Key::Enter), ch('l')],
+            Activate,
+            "expand / collapse, or play from the start",
+        );
+        bind(
+            Tree,
+            &[ch('h'), plain(Key::Backspace)],
+            CollapseOrParent,
+            "collapse, or go to the parent",
+        );
+        bind(Tree, &[ch('s')], OpenShelfPicker, "add to a shelf");
+        bind(
+            Tree,
+            &[ch('S')],
+            AddToLastShelf,
+            "add to the last-used shelf",
+        );
+
+        bind(
+            Shelves,
+            &[plain(Key::Enter), ch('l')],
+            Activate,
+            "expand / collapse",
+        );
+        bind(Shelves, &[ch('h')], CollapseOrParent, "collapse");
+        bind(
+            Shelves,
+            &[ch('d'), plain(Key::Delete)],
+            Delete,
+            "remove member / delete shelf",
+        );
+        bind(Shelves, &[ch('E')], ExportShelf, "export shelf");
+
+        bind(Picker, &[plain(Key::Up)], CursorUp, "previous shelf");
+        bind(Picker, &[plain(Key::Down)], CursorDown, "next shelf");
+        bind(Picker, &[plain(Key::Enter)], PickerConfirm, "add");
+        bind(
+            Picker,
+            &[plain(Key::Backspace)],
+            Delete,
+            "delete the last filter character",
+        );
+        bind(Picker, &[plain(Key::Esc)], Cancel, "cancel");
+        for n in 1..=9u8 {
+            let digit = char::from(b'0' + n);
+            bind(
+                Picker,
+                &[ctrl(Key::Char(digit))],
+                PickerQuickPick(n),
+                "add to shelf N",
+            );
+        }
+
+        bind(Confirm, &[ch('y'), plain(Key::Enter)], ConfirmYes, "yes");
+        bind(Confirm, &[ch('n')], ConfirmNo, "no");
+        bind(Confirm, &[plain(Key::Esc)], Cancel, "cancel");
+
+        bind(Help, &[ch('?')], ToggleHelp, "close help");
+        bind(Help, &[plain(Key::Esc)], Cancel, "close help");
+
+        Self { bindings }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_context_binds_each_key_at_most_once() {
+        let map = Keymap::default();
+        for (i, a) in map.bindings.iter().enumerate() {
+            for b in &map.bindings[i + 1..] {
+                assert!(
+                    !(a.context == b.context && matches(a.key, b.key)),
+                    "{:?} binds {} twice",
+                    a.context,
+                    label(a.key)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shift_is_ignored_for_letters_but_not_for_other_keys() {
+        let map = Keymap::default();
+        let shifted_s = KeyPress::new(Key::Char('S'), Mods::SHIFT);
+        assert_eq!(
+            map.resolve(&[Context::Tree], shifted_s),
+            Some(Action::AddToLastShelf)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Global], KeyPress::new(Key::Space, Mods::SHIFT)),
+            None
+        );
+        assert_eq!(
+            map.resolve(&[Context::Tree], KeyPress::new(Key::Char('s'), Mods::CTRL)),
+            None,
+            "ctrl must match"
+        );
+    }
+
+    #[test]
+    fn help_groups_keys_of_one_action() {
+        let rows = Keymap::default().help(&[Context::Global]);
+        assert!(
+            rows.contains(&("q/Ctrl+q".into(), "quit".into())),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&("Shift+Left".into(), "seek back, large step".into())));
+    }
+}

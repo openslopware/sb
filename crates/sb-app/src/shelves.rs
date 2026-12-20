@@ -1,0 +1,200 @@
+//! The shelves pane rows, the picker, and export naming.
+
+use std::collections::HashSet;
+
+use sb_core::{PickerItem, ShelfItem, ShelfName, ShelfSet};
+
+/// Identity of a shelves-pane row. The view's `ShelfRow::Member` carries no path, so the app keeps
+/// this mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShelfRowId {
+    Shelf(ShelfName),
+    Member(ShelfName, ShelfItem),
+}
+
+impl ShelfRowId {
+    pub(crate) fn shelf(&self) -> &ShelfName {
+        match self {
+            ShelfRowId::Shelf(name) | ShelfRowId::Member(name, _) => name,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ShelfPane {
+    expanded: HashSet<ShelfName>,
+    cursor: usize,
+}
+
+impl ShelfPane {
+    /// Shelves in display order, each followed by its members when expanded.
+    pub(crate) fn rows(&self, set: &ShelfSet) -> Vec<ShelfRowId> {
+        let mut rows = Vec::new();
+        for shelf in set.shelves() {
+            rows.push(ShelfRowId::Shelf(shelf.name().clone()));
+            if self.expanded.contains(shelf.name()) {
+                rows.extend(
+                    shelf
+                        .items()
+                        .iter()
+                        .map(|item| ShelfRowId::Member(shelf.name().clone(), item.clone())),
+                );
+            }
+        }
+        rows
+    }
+
+    pub(crate) fn is_expanded(&self, name: &ShelfName) -> bool {
+        self.expanded.contains(name)
+    }
+
+    pub(crate) fn cursor(&self, set: &ShelfSet) -> Option<usize> {
+        let len = self.rows(set).len();
+        (len > 0).then(|| self.cursor.min(len - 1))
+    }
+
+    pub(crate) fn selected(&self, set: &ShelfSet) -> Option<ShelfRowId> {
+        let rows = self.rows(set);
+        let index = self.cursor.min(rows.len().checked_sub(1)?);
+        rows.into_iter().nth(index)
+    }
+
+    /// Clamps `index`; returns whether the cursor moved.
+    pub(crate) fn set_cursor(&mut self, set: &ShelfSet, index: usize) -> bool {
+        let Some(last) = self.rows(set).len().checked_sub(1) else {
+            return false;
+        };
+        let before = self.cursor(set);
+        self.cursor = index.min(last);
+        before != Some(self.cursor)
+    }
+
+    /// Expands a collapsed shelf, collapses an expanded one; the cursor stays on the shelf row.
+    pub(crate) fn toggle(&mut self, set: &ShelfSet, name: &ShelfName) {
+        if !self.expanded.remove(name) {
+            self.expanded.insert(name.clone());
+        }
+        self.focus_shelf(set, name);
+    }
+
+    pub(crate) fn collapse(&mut self, set: &ShelfSet, name: &ShelfName) {
+        self.expanded.remove(name);
+        self.focus_shelf(set, name);
+    }
+
+    fn focus_shelf(&mut self, set: &ShelfSet, name: &ShelfName) {
+        let target = ShelfRowId::Shelf(name.clone());
+        if let Some(index) = self.rows(set).iter().position(|r| *r == target) {
+            self.cursor = index;
+        }
+    }
+
+    /// After `set` changed: back onto the row `before` if it still exists, otherwise the same
+    /// index (the row that took its place), clamped.
+    pub(crate) fn retarget(&mut self, set: &ShelfSet, before: Option<ShelfRowId>) {
+        self.expanded.retain(|name| set.get(name).is_some());
+        let rows = self.rows(set);
+        if let Some(index) = before.and_then(|b| rows.iter().position(|r| *r == b)) {
+            self.cursor = index;
+        }
+        self.cursor = self.cursor.min(rows.len().saturating_sub(1));
+    }
+}
+
+/// Picker entries for `filter`: shelves whose name contains it (case-insensitive), then a new
+/// shelf entry unless the trimmed filter is empty or names an existing shelf exactly.
+pub(crate) fn picker_items(set: &ShelfSet, filter: &str) -> Vec<PickerItem> {
+    let needle = filter.trim().to_lowercase();
+    let mut items: Vec<PickerItem> = set
+        .shelves()
+        .iter()
+        .filter(|s| s.name().as_str().to_lowercase().contains(&needle))
+        .map(|s| PickerItem::Shelf {
+            name: s.name().to_string(),
+            count: s.items().len(),
+        })
+        .collect();
+    if let Ok(name) = ShelfName::new(filter)
+        && set.get(&name).is_none()
+    {
+        items.push(PickerItem::NewShelf {
+            name: name.to_string(),
+        });
+    }
+    items
+}
+
+/// The shelf picker's state; its items are derived from the shelf set and `filter`.
+pub(crate) struct Picker {
+    /// The file to add.
+    pub(crate) file: std::path::PathBuf,
+    pub(crate) filter: String,
+    pub(crate) selected: usize,
+}
+
+impl Picker {
+    /// Starts on the last-used shelf.
+    pub(crate) fn new(file: std::path::PathBuf, set: &ShelfSet) -> Self {
+        let selected = set
+            .last_used()
+            .and_then(|last| set.shelves().iter().position(|s| s.name() == last.name()))
+            .unwrap_or(0);
+        Self {
+            file,
+            filter: String::new(),
+            selected,
+        }
+    }
+
+    /// After the filter changed: an exact match if listed, else the first item.
+    pub(crate) fn reselect(&mut self, set: &ShelfSet) {
+        let exact = set.find_case_insensitive(&self.filter).map(|s| s.name());
+        self.selected = picker_items(set, &self.filter)
+            .iter()
+            .position(|item| {
+                matches!(item, PickerItem::Shelf { name, .. }
+                    if exact.is_some_and(|e| e.as_str() == name))
+            })
+            .unwrap_or(0);
+    }
+
+    pub(crate) fn step(&mut self, set: &ShelfSet, delta: isize) {
+        let last = picker_items(set, &self.filter).len().saturating_sub(1);
+        self.selected = self.selected.saturating_add_signed(delta).min(last);
+    }
+}
+
+/// The export directory name for a shelf (spec §7): each `/`, each `\0` and each leading `.`
+/// becomes `_`. Duplicates the rule `sb-export` applies (see HANDOFF.md, contract requests).
+pub(crate) fn sanitise_shelf_name(name: &str) -> String {
+    let rest = name.trim_start_matches('.');
+    let mut out = "_".repeat(name.len() - rest.len());
+    out.extend(
+        rest.chars()
+            .map(|c| if matches!(c, '/' | '\0') { '_' } else { c }),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitising_replaces_slashes_nuls_and_leading_dots() {
+        let cases = [
+            ("a/b", "a_b"),
+            ("..x", "__x"),
+            ("x.y", "x.y"),
+            (".hidden", "_hidden"),
+            ("a\0b", "a_b"),
+            ("../up", "___up"),
+            ("x..", "x.."),
+            ("Drum Loops", "Drum Loops"),
+            ("...", "___"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitise_shelf_name(input), expected, "{input:?}");
+        }
+    }
+}
