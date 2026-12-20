@@ -142,12 +142,12 @@ model {
       link ./adr/0007-composable-providers.md 'ADR-0007'
       metadata { adr 'ADR-0007' }
     }
-    extractName = container 'sb-extract-filename (post-MVP)' {
-      #planned
-      description 'FileAnalyzer: BPM and key parsed from file names, low confidence'
+    extractName = container 'sb-extract-filename' {
+      #accepted
+      description 'FileAnalyzer: BPM claimed by the file name or its parent directory (explicit bpm marker only). Key parsing follows with key detection.'
       technology 'Rust'
-      link ./adr/0007-composable-providers.md 'ADR-0007'
-      metadata { adr 'ADR-0007' }
+      link ./adr/0012-tempo-detection.md 'ADR-0012'
+      metadata { adr 'ADR-0007, ADR-0012' }
     }
 
     peaks = container 'sb-analyzer-peaks' {
@@ -157,12 +157,12 @@ model {
       link ./adr/0006-analysis-engine.md 'ADR-0006'
       metadata { adr 'ADR-0006' }
     }
-    tempo = container 'sb-analyzer-tempo (post-MVP)' {
-      #planned
-      description 'Analyzer: BPM + confidence. Candidates: aubio, own onset/autocorrelation.'
-      technology 'Rust, Analyzer SPI'
-      link ./adr/0006-analysis-engine.md 'ADR-0006'
-      metadata { adr 'ADR-0006' }
+    tempo = container 'sb-analyzer-tempo' {
+      #accepted
+      description 'Analyzer: BPM + confidence. Clean-room implementation from the papers (complex-domain onset detection, Davies & Plumbley comb filterbank + Viterbi tempo tracking), then snaps to a whole number of bars when the length fits a loop. Mono 44.1 kHz.'
+      technology 'Rust, rustfft, Analyzer SPI'
+      link ./adr/0012-tempo-detection.md 'ADR-0012'
+      metadata { adr 'ADR-0006, ADR-0012' }
     }
     keyDet = container 'sb-analyzer-key (post-MVP)' {
       #planned

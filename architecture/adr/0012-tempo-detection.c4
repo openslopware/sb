@@ -1,0 +1,9 @@
+views {
+  view adr_0012 {
+    title 'ADR-0012: tempo from the signal and from the file name, both kept'
+    include sb.egui, sb.app, sb.analysis.engine, sb.analysis.policy, sb.analysis.cache,
+      sb.decodeGst, sb.tempo, sb.extractName
+    exclude * -> * where kind is depends
+    autoLayout LeftRight
+  }
+}
