@@ -1,0 +1,532 @@
+//! The worker thread: owns both pipelines and the lifecycle state machine. Commands and bus
+//! messages arrive on one channel and are handled in order, so a message posted before a
+//! state change is always handled before anything that change causes.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use gstreamer as gst;
+use sb_core::{AdapterEvent, EventSink, Frame, Region};
+
+use crate::deck::{self, Deck, Feed, Playhead};
+use crate::pipeline::{Decoder, Output};
+
+/// How often the worker checks whether the tail of the file has been heard.
+const TAIL_POLL: Duration = Duration::from_millis(5);
+/// A starved sink stops advancing its position short of the end on some backends.
+const TAIL_STALL: Duration = Duration::from_millis(100);
+
+pub(crate) enum Msg {
+    Load {
+        seq: u64,
+        generation: u64,
+        path: PathBuf,
+        play: bool,
+    },
+    Command {
+        seq: u64,
+        command: Command,
+    },
+    Decoder {
+        generation: u64,
+        message: gst::Message,
+    },
+    Output {
+        epoch: u64,
+        message: gst::Message,
+    },
+    /// The feed reached the end of the file with no loop region.
+    Tail,
+    Shutdown,
+}
+
+/// Transport commands for the loaded file.
+pub(crate) enum Command {
+    Play,
+    Pause,
+    Stop,
+    Seek(Frame),
+    SetLoop(Option<Region>),
+}
+
+/// Emits events only for the newest load. `GstPlayer::load` advances the generation under the
+/// same lock, so once `load` returns no event for a replaced file can be emitted.
+pub(crate) struct Gate {
+    current: Mutex<u64>,
+    sink: EventSink,
+}
+
+impl Gate {
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            current: Mutex::new(0),
+            sink,
+        }
+    }
+
+    pub fn advance(&self) -> u64 {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        *current += 1;
+        *current
+    }
+
+    fn emit(&self, generation: u64, event: AdapterEvent) {
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if *current == generation {
+            self.sink.emit(event);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Track {
+    generation: u64,
+    path: PathBuf,
+}
+
+enum Phase {
+    Idle,
+    /// Decoding has started; the output waits for the decoder's format.
+    Opening(Opening),
+    Open(Open),
+    /// `PlayerError` was reported; commands are ignored until the next load.
+    Failed,
+}
+
+struct Opening {
+    track: Track,
+    decoder: Decoder,
+    play: bool,
+    seek: Option<Frame>,
+}
+
+struct Open {
+    track: Track,
+    /// Dropped once decoding completes.
+    decoder: Option<Decoder>,
+    rate: u32,
+    estimate: Option<u64>,
+    playing: bool,
+    /// `Loaded` was emitted (on the output's first preroll).
+    announced: bool,
+    flush: Flush,
+    end: End,
+}
+
+/// An output flush (or the initial preroll) is complete when the pipeline posts ASYNC_DONE.
+/// Seeks arriving meanwhile coalesce into `queued`: the newest wins.
+enum Flush {
+    Idle,
+    InFlight { queued: Option<Frame> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Feeding,
+    /// EOS was pushed into the output; the sink posts EOS once it has rendered everything.
+    Draining,
+    /// `PlaybackEnded` was emitted.
+    Ended,
+}
+
+pub(crate) struct Worker {
+    rx: Receiver<Msg>,
+    tx: Sender<Msg>,
+    deck: Arc<Mutex<Deck>>,
+    gate: Arc<Gate>,
+    output: Output,
+    phase: Phase,
+    /// Sequence number of the last command handled.
+    seq: u64,
+    /// Last heard output frame and when it last changed, while waiting for the tail.
+    tail_watch: Option<(u64, Instant)>,
+}
+
+impl Worker {
+    pub fn new(
+        rx: Receiver<Msg>,
+        tx: Sender<Msg>,
+        deck: Arc<Mutex<Deck>>,
+        gate: Arc<Gate>,
+        output: Output,
+    ) -> Self {
+        Self {
+            rx,
+            tx,
+            deck,
+            gate,
+            output,
+            phase: Phase::Idle,
+            seq: 0,
+            tail_watch: None,
+        }
+    }
+
+    pub fn run(mut self) {
+        loop {
+            let msg = if self.awaiting_tail() {
+                match self.rx.recv_timeout(TAIL_POLL) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match self.rx.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => break,
+                }
+            };
+            match msg {
+                Some(Msg::Shutdown) => break,
+                Some(Msg::Load {
+                    seq,
+                    generation,
+                    path,
+                    play,
+                }) => {
+                    self.seq = seq;
+                    self.load(Track { generation, path }, play);
+                }
+                Some(Msg::Command { seq, command }) => {
+                    self.seq = seq;
+                    self.command(command);
+                }
+                Some(Msg::Decoder {
+                    generation,
+                    message,
+                }) => self.decoder_message(generation, &message),
+                Some(Msg::Output { epoch, message }) if epoch == self.output.epoch() => {
+                    self.output_message(&message);
+                }
+                Some(Msg::Output { .. } | Msg::Tail) | None => {}
+            }
+            self.check_tail();
+            self.settle_playhead();
+        }
+        self.phase = Phase::Idle;
+        self.output.stop();
+    }
+
+    fn deck(&self) -> std::sync::MutexGuard<'_, Deck> {
+        deck::lock(&self.deck)
+    }
+
+    fn command(&mut self, command: Command) {
+        match &mut self.phase {
+            Phase::Idle | Phase::Failed => {
+                let seq = self.seq;
+                self.deck().set_playhead_if_current(seq, Playhead::Unloaded);
+            }
+            Phase::Opening(opening) => match command {
+                Command::Play => opening.play = true,
+                Command::Pause => opening.play = false,
+                Command::Stop => {
+                    opening.play = false;
+                    opening.seek = Some(Frame(0));
+                }
+                Command::Seek(to) => opening.seek = Some(to),
+                Command::SetLoop(region) => deck::lock(&self.deck).loop_region = region,
+            },
+            Phase::Open(open) => open.command(command, &self.output, &self.deck),
+        }
+    }
+
+    fn load(&mut self, track: Track, play: bool) {
+        self.output.stop();
+        // Dropping the old decoder stops its threads before the deck changes hands.
+        self.phase = Phase::Idle;
+        self.tail_watch = None;
+        self.deck().reset(track.generation);
+        match Decoder::open(
+            &track.path,
+            track.generation,
+            self.deck.clone(),
+            self.output.src.clone(),
+            self.tx.clone(),
+        ) {
+            Ok(decoder) => {
+                self.phase = Phase::Opening(Opening {
+                    track,
+                    decoder,
+                    play,
+                    seek: None,
+                });
+            }
+            Err(reason) => self.fail(&track, &reason),
+        }
+    }
+
+    fn current_track(&self) -> Option<&Track> {
+        match &self.phase {
+            Phase::Opening(o) => Some(&o.track),
+            Phase::Open(o) => Some(&o.track),
+            Phase::Idle | Phase::Failed => None,
+        }
+    }
+
+    fn fail(&mut self, track: &Track, reason: &str) {
+        log::warn!("{}: {reason}", track.path.display());
+        self.output.stop();
+        self.phase = Phase::Failed;
+        let seq = self.seq;
+        self.deck().set_playhead_if_current(seq, Playhead::Unloaded);
+        self.gate.emit(
+            track.generation,
+            AdapterEvent::PlayerError {
+                path: track.path.clone(),
+                message: reason.to_owned(),
+            },
+        );
+    }
+
+    fn decoder_message(&mut self, generation: u64, message: &gst::Message) {
+        if self.current_track().map(|t| t.generation) != Some(generation) {
+            return;
+        }
+        match message.view() {
+            gst::MessageView::AsyncDone(_) if matches!(self.phase, Phase::Opening(_)) => {
+                self.open();
+            }
+            gst::MessageView::Eos(_) => {
+                let mut deck = self.deck();
+                deck.pcm.complete = true;
+                if deck.live {
+                    deck.pump(&self.output.src);
+                }
+                drop(deck);
+                if let Phase::Open(open) = &mut self.phase {
+                    open.decoder = None;
+                }
+            }
+            gst::MessageView::Error(e) => {
+                let track = self.current_track().cloned().expect("checked above");
+                self.fail(&track, &e.error().to_string());
+            }
+            _ => {}
+        }
+    }
+
+    /// The decoder has prerolled: its format and length estimate are known, so start the output.
+    fn open(&mut self) {
+        let Phase::Opening(opening) = std::mem::replace(&mut self.phase, Phase::Idle) else {
+            return;
+        };
+        let Some(info) = opening.decoder.info() else {
+            return self.fail(&opening.track, "the decoder produced no audio format");
+        };
+        let estimate = opening.decoder.estimated_frames(info.rate());
+        let lead_bytes = {
+            let mut deck = self.deck();
+            // An empty file never delivers a buffer to fix the format.
+            let channels = u16::try_from(info.channels()).unwrap_or(u16::MAX);
+            deck.append(info.rate(), channels, std::iter::empty());
+            if let Some(frames) = estimate.filter(|_| deck.pcm.samples.is_empty()) {
+                // Bounded so a bogus estimate cannot reserve gigabytes up front.
+                let samples = frames.saturating_mul(u64::from(info.channels()));
+                deck.pcm.samples.reserve(samples.min(1 << 28) as usize);
+            }
+            let length = deck.length(estimate);
+            let start = opening.seek.map_or(0, |f| clamp(f, length).0);
+            deck.feed = Feed::at(start);
+            deck.lead_bytes()
+        };
+        if !self.output.start(&info, lead_bytes, opening.play) {
+            return self.fail(&opening.track, "the audio output refused the stream");
+        }
+        self.phase = Phase::Open(Open {
+            track: opening.track,
+            decoder: Some(opening.decoder),
+            rate: info.rate(),
+            estimate,
+            playing: opening.play,
+            announced: false,
+            flush: Flush::InFlight { queued: None },
+            end: End::Feeding,
+        });
+    }
+
+    fn output_message(&mut self, message: &gst::Message) {
+        match message.view() {
+            gst::MessageView::AsyncDone(_) => {
+                let Phase::Open(open) = &mut self.phase else {
+                    return;
+                };
+                if let Flush::InFlight { queued } = open.flush {
+                    open.flush = Flush::Idle;
+                    if let Some(to) = queued {
+                        open.start_flush(to, &self.output, &self.deck);
+                    }
+                }
+                if !open.announced {
+                    open.announced = true;
+                    let frames = deck::lock(&self.deck).length(open.estimate);
+                    self.gate.emit(
+                        open.track.generation,
+                        AdapterEvent::Loaded {
+                            path: open.track.path.clone(),
+                            frames,
+                            sample_rate: open.rate,
+                        },
+                    );
+                }
+            }
+            gst::MessageView::Eos(_) => {
+                let Phase::Open(open) = &mut self.phase else {
+                    return;
+                };
+                if open.end != End::Draining {
+                    return;
+                }
+                open.end = End::Ended;
+                let seq = self.seq;
+                let mut deck = deck::lock(&self.deck);
+                let end = Frame(deck.feed.cursor());
+                deck.set_playhead_if_current(seq, Playhead::Exact(end));
+                drop(deck);
+                self.gate.emit(
+                    open.track.generation,
+                    AdapterEvent::PlaybackEnded {
+                        path: open.track.path.clone(),
+                    },
+                );
+            }
+            gst::MessageView::Error(e) => {
+                if let Some(track) = self.current_track().cloned() {
+                    self.fail(&track, &format!("audio output: {}", e.error()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn awaiting_tail(&self) -> bool {
+        matches!(&self.phase, Phase::Open(open) if open.end == End::Feeding)
+            && self.deck().feed.tail_end().is_some()
+    }
+
+    /// Ends the output once everything fed has been heard. EOS is held back until then so that
+    /// a loop region set during the last moments of the file still continues seamlessly.
+    fn check_tail(&mut self) {
+        if !self.awaiting_tail() {
+            self.tail_watch = None;
+            return;
+        }
+        let Phase::Open(open) = &mut self.phase else {
+            return;
+        };
+        let out_end = deck::lock(&self.deck)
+            .feed
+            .tail_end()
+            .expect("awaiting_tail checked it");
+        // Mid-flush the sink may still report the old timeline's position.
+        if out_end > 0 && matches!(open.flush, Flush::InFlight { .. }) {
+            return;
+        }
+        let heard = self.output.heard_frames(open.rate).unwrap_or(0);
+        let now = Instant::now();
+        let stalled = open.playing
+            && match self.tail_watch {
+                Some((last, since)) if last == heard => now - since > TAIL_STALL,
+                _ => {
+                    self.tail_watch = Some((heard, now));
+                    false
+                }
+            };
+        if heard >= out_end || stalled {
+            let _ = self.output.src.end_of_stream();
+            open.end = End::Draining;
+            self.tail_watch = None;
+        }
+    }
+
+    fn settle_playhead(&mut self) {
+        if let Phase::Open(open) = &self.phase
+            && open.playing
+            && matches!(open.flush, Flush::Idle)
+            && open.end == End::Feeding
+        {
+            let seq = self.seq;
+            self.deck().set_playhead_if_current(seq, Playhead::Rolling);
+        }
+    }
+}
+
+fn clamp(frame: Frame, length: Option<u64>) -> Frame {
+    Frame(length.map_or(frame.0, |n| frame.0.min(n)))
+}
+
+impl Open {
+    fn command(&mut self, command: Command, output: &Output, deck: &Mutex<Deck>) {
+        match command {
+            Command::Play => {
+                self.playing = true;
+                if self.end == End::Ended {
+                    self.seek(Frame(0), output, deck);
+                }
+                output.set_playing(true);
+            }
+            Command::Pause => {
+                self.playing = false;
+                output.set_playing(false);
+            }
+            Command::Stop => {
+                self.playing = false;
+                output.set_playing(false);
+                self.seek(Frame(0), output, deck);
+            }
+            Command::Seek(to) => self.seek(to, output, deck),
+            Command::SetLoop(region) => self.set_loop(region, output, deck),
+        }
+    }
+
+    fn seek(&mut self, to: Frame, output: &Output, deck: &Mutex<Deck>) {
+        let to = clamp(to, deck::lock(deck).length(self.estimate));
+        match &mut self.flush {
+            Flush::InFlight { queued } => *queued = Some(to),
+            Flush::Idle => self.start_flush(to, output, deck),
+        }
+    }
+
+    fn start_flush(&mut self, to: Frame, output: &Output, deck: &Mutex<Deck>) {
+        deck::lock(deck).flush_target = Some(to.0);
+        self.end = End::Feeding;
+        self.flush = Flush::InFlight { queued: None };
+        if !output.flush() {
+            log::warn!("{}: the output refused a flush", self.track.path.display());
+            self.flush = Flush::Idle;
+        }
+    }
+
+    fn set_loop(&mut self, region: Option<Region>, output: &Output, deck: &Mutex<Deck>) {
+        let mut d = deck::lock(deck);
+        d.loop_region = region;
+        let Some(region) = region else {
+            return;
+        };
+        match (self.end, d.feed.tail_end()) {
+            (End::Feeding, Some(out_end)) => {
+                // Resuming continues the output timeline; that is seamless only while the sink
+                // still has unplayed audio (or is paused). A sink that already ran dry would
+                // treat the continuation as late, so restart instead.
+                drop(d);
+                let heard = output.heard_frames(self.rate).unwrap_or(0);
+                let mut d = deck::lock(deck);
+                if !self.playing || heard < out_end {
+                    d.feed.state = deck::FeedState::Running;
+                    d.pump(&output.src);
+                } else {
+                    drop(d);
+                    self.seek(region.start(), output, deck);
+                }
+            }
+            (End::Draining, _) => {
+                drop(d);
+                self.seek(region.start(), output, deck);
+            }
+            (End::Feeding, None) => d.pump(&output.src),
+            (End::Ended, _) => {}
+        }
+    }
+}

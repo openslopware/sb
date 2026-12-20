@@ -1,0 +1,244 @@
+# sb-audio handoff (T2)
+
+`GstPlayer` implements the `Player` port on GStreamer 1.28 (gstreamer-rs 0.25). It passes
+`sb_core::conformance::check_player` and its own port-level tests, all headless.
+
+## Public API
+
+- `GstPlayer::new(events: EventSink) -> Result<GstPlayer, InitError>`. Plays to `autoaudiosink`,
+  or to the `gst-launch` description in `SB_AUDIO_SINK` (for example `fakesink sync=true`).
+- `GstPlayer::with_capture(events) -> Result<(GstPlayer, Capture), InitError>`, behind feature
+  `test-capture`. `Capture` implements `sb_core::conformance::CaptureOutput`. It renders in real
+  time at the source rate and channel count.
+- `DEFAULT_SINK`, `InitError`.
+
+## Design
+
+tasks.md sketched one `playbin3` with segment seeks. That design cannot toggle a loop while
+playing (evidence below), which is the MVP's main loop use (spec §6). The adapter therefore
+uses two pipelines:
+
+- **Decoder**, one per `load`: `uridecodebin ! audioconvert ! appsink` (F32LE interleaved,
+  native rate and channels, `sync=false`). It decodes as fast as it can into memory. Buffers are
+  clipped to their segment, as audio sinks do.
+- **Output**, long-lived: `appsrc ! audioconvert ! audioresample ! <sink>`. A feed cursor into
+  the decoded samples pushes 10 ms blocks and keeps about 20 ms queued in `appsrc`. Playback
+  starts as soon as the first decoded buffers exist. It does not wait for the whole decode.
+
+Seeks, loop wraps and loop changes are all decisions about which decoded frame is pushed next.
+They are exact by construction, and no GStreamer seek precision is involved.
+
+### Data shapes
+
+- `Deck` (`deck.rs`), one `Mutex`. It holds the decoded `Pcm` (samples, rate, channels,
+  `complete`), the `loop_region`, the `Feed` and the `Playhead` read model.
+  - `Feed` has `cursor` (next source frame), `out` (output frames pushed since the last flush)
+    and `spans` (output frame -> source frame at each wrap, capped at 4096). Its `state` is
+    `Running` or `Tail { out_end }`.
+  - `Playhead` is `Unloaded`, `Exact(Frame)` or `Rolling`. `Rolling` asks the output pipeline
+    and maps the answer through `spans`.
+- The `Worker` lifecycle (`worker.rs`) is
+  `Phase = Idle | Opening(Opening) | Open(Open) | Failed`.
+  - `Opening` holds the decoder plus a pending `play` and `seek`, applied when the output
+    starts.
+  - `Open` holds `playing`, `announced` (`Loaded` sent), `flush: Idle | InFlight { queued }`
+    and `end: Feeding | Draining | Ended`.
+- `Gate` holds the load generation and the `EventSink`. `load()` advances the generation under
+  the same lock that `emit` checks, so once `load` returns no event for a replaced file can be
+  emitted.
+
+### Threads and what each owns
+
+- **Caller thread.** It runs the `Player` methods. It writes only the playhead (on `load`,
+  `seek` and `stop`), tagged with a command sequence number, and sends a message. `position()`
+  reads the playhead and, when `Rolling`, queries the output pipeline.
+- **Worker thread.** It owns both pipelines and the `Phase` state machine. Commands and bus
+  messages from both pipelines arrive on one channel, so they are handled in posting order.
+  - Output messages carry an epoch, which is bumped after each READY.
+  - Decoder messages carry the load generation.
+  - The worker overwrites the playhead only when the caller has written nothing newer than the
+    commands the worker has handled.
+- **Decoder streaming thread.** It appends samples to the deck (checking the generation) and
+  pumps.
+- **`appsrc` streaming thread.** It pumps on `need-data`. On `seek-data` it moves the feed to
+  the flush target, while `appsrc` is flushing and its task is stopped.
+
+Every pump pushes while holding the deck lock, so buffers leave in cursor order. A refused push
+(flushing or stopped) leaves the cursor where it was.
+
+## How each `Player` guarantee is met
+
+- **`load` replaces the file, clears the loop, never reports a replaced file.** The output goes
+  to READY, which joins its threads. Then the epoch is bumped, the old decoder goes to NULL and
+  the deck is reset. Events pass through `Gate`. Tests: the conformance replace check, and the
+  50-file load storm, after which only the last file's events appear.
+- **`Loaded { frames, sample_rate }` once ready.** It is emitted on the output's first preroll.
+  `frames` is the decoded count if decoding has finished by then, otherwise the decoder's
+  duration estimate. It is exact for WAV, AIFF and FLAC; see Lossy formats for the one
+  exception.
+- **Paused after `load(_, false)`.** The output prerolls paused at frame 0.
+- **`seek` is sample-exact, clamps, keeps the play state.** The worker sets the deck's flush
+  target and flush-seeks the output to time 0. `seek-data` moves the cursor. `position()`
+  returns the target at once from the caller-written playhead. The tests check the exact
+  rendered frame and frame count after a seek.
+- **Newest of several pending seeks wins.** Seeks during an in-flight flush coalesce into
+  `queued` and are applied on ASYNC_DONE.
+- **Seeks before ready apply once ready.** They are held in `Opening.seek`, and the output
+  starts at that frame.
+- **`position()` is cheap and non-blocking.** It takes one short mutex and at most one position
+  query. While playing, the audio sink's position query reports the frame heard, compensated
+  for latency.
+- **Gapless `set_loop`.** See the next section.
+- **`None` plays to the end, then `PlaybackEnded`.** See the next section.
+- **`stop` halts and rewinds to 0.** The output pauses and flushes to 0.
+- **Every call returns immediately.** Each call takes one short mutex and one channel send.
+  The storm test asserts 50 loads in under 200 ms.
+
+## Gapless looping
+
+`Deck::next_step` decides each push:
+
+- With a loop region, and the cursor at or before the region end, the limit is the region
+  end. Otherwise it is the end of the file.
+- At the limit, the cursor wraps to `region.start`. With no region it stops in
+  `Tail { out_end }`.
+- The output timeline never jumps. Output timestamps keep counting, so the sink sees one
+  continuous stream, and a wrap is a seamless sample splice. Only `spans` records the source
+  jump.
+- A cursor past the region end, as after seeking beyond it, plays to the end of the file and
+  then wraps. Spec §5 says seeking past N "wraps to the loop start if looping".
+
+A loop change applies from the cursor, which is about 20 ms ahead of the sink, plus the device
+buffer.
+
+EOS is held back. At `Tail` the worker polls the output position every 5 ms. It pushes EOS only
+when everything fed has been heard, or when the position has stalled for 100 ms while playing.
+So a loop enabled during the last moments of a file resumes the feed with no gap. A sample
+shorter than the device buffer is always in that state. If the sink had already run dry, the
+adapter flush-restarts at `region.start` instead, because continuing the timeline would hand
+the sink late buffers.
+
+### Evidence
+
+The prototype ran on playbin3, outside the crate, and has since been deleted:
+
+- **A.** A paused `FLUSH|ACCURATE` seek to frame 20000 rendered 24100 frames, bit-exact. EOS
+  carries the seek's seqnum.
+- **B.** Segment-seek loops of [5001, 9000) and of the whole file were bit-exact over 5
+  periods. SEGMENT_DONE does not carry the seek seqnum.
+- **C.** Toggling the loop on while playing in real time did not work. The stop-only segment
+  update arrived about 100 ms into a 0.5 s file. playbin3 had already demuxed the whole file
+  and sent EOS. Each re-arm seek returned SEGMENT_DONE about 20 µs later, and the output was
+  22050 frames instead of the 34047 expected. The demuxer runs seconds ahead of the sink, so
+  any loop decision made there comes too late.
+
+The adapter's own tests compare every rendered frame bit for bit against the float WAV source:
+
+- `check_player`: paused seek then play to the end, whole-file loop, inner loop [5001, 9000),
+  replacement.
+- Enabling the loop mid-play.
+- Enabling it in the last 16 ms of a 4000-frame file. A mutation check showed this test fails
+  when the resume branch is replaced by a flush.
+- Clearing the loop while looping. The output ends exactly at a pass boundary, then
+  `PlaybackEnded`.
+- Changing the region while looping.
+- Seeking to the end while looping, which wraps.
+
+## Lossy formats (measured, impulse at frame 22051 of a 44100-frame stereo file)
+
+| Format | Encoder | `Loaded.frames` | Frames rendered | Impulse offset |
+| --- | --- | --- | --- | --- |
+| MP3 | `lame` (gapless tag), `mpg123audiodec` | 44100 | 44100 | 0 |
+| Ogg Vorbis | `ffmpeg -c:a libvorbis`, `vorbisdec` | 44100 | 44101 | 0 |
+
+Priming is removed exactly for both. Vorbis decodes one frame more than the source length.
+`Loaded` reports the container's estimate (44100) because it is emitted before decoding
+finishes. From then on the adapter uses the decoded count (44101) for clamping and for the end
+of the file. The test asserts an offset within plus or minus 2 frames and prints the numbers.
+
+## Tests
+
+`CARGO_TARGET_DIR=target/t2 cargo test -p sb-audio --all-features` runs these. Without
+`test-capture`, only the unit tests and `device_sink` run.
+
+- `time` unit tests: the frame <-> nanosecond round trip is exact at 8 rates, and
+  element-computed (floored) timestamps round back to the same frame.
+- `tests/conformance.rs`: `check_player`.
+- `tests/player.rs`, 13 tests:
+  - Loaded length and rate for WAV16, WAV F32, AIFF and FLAC.
+  - An empty file.
+  - Enabling the loop mid-play, and in the tail.
+  - Clearing the loop.
+  - Changing the region.
+  - The load storm.
+  - Corrupt, non-audio and missing files, followed by recovery.
+  - A burst of paused seeks.
+  - A seek before ready.
+  - `stop`, and play after the end.
+  - Position tracking and seeking to the end.
+  - Lossy offsets.
+- `tests/device_sink.rs`: `SB_AUDIO_SINK` is honoured (`fakesink sync=true`, real-time end), and
+  an unknown sink is an `InitError`.
+
+All 8 consecutive full runs passed, as did 4 concurrent runs of `player.rs`.
+
+## Deviations from tasks.md
+
+- **No `playbin3` and no demuxer segment seeks.** See Evidence. Frames and nanoseconds convert
+  only on the output timeline: frames to ns round up, ns to frames round to nearest. The round
+  trip is exact.
+- **`new` returns `Result<GstPlayer, InitError>`.** GStreamer may be missing, or
+  `SB_AUDIO_SINK` may be invalid. T8 can show that instead of panicking.
+- **"Stale bus messages for a previous URI are dropped"** is implemented with per-load decoder
+  pipelines, the output epoch, and `Gate`. There are no URI comparisons.
+
+## Known gaps and risks
+
+- **Memory.** The whole decoded file is held as `f32`: frames × channels × 4 bytes. A
+  10-minute 48 kHz stereo file is about 230 MB. That is fine for samples but heavy for long
+  recordings. A bounded window around the cursor and the loop region would fix it, without
+  changing the contract.
+- **Not verified on a real device.** The sandbox has no audio device or PipeWire socket. These
+  are expectations, not measurements:
+  - Loop changes should be heard after about 20 ms plus the sink's buffer (`pulsesink` defaults
+    to 200 ms).
+  - The device sink should clip buffers to the segment the same way the capture does.
+  - T8 should listen to a loop toggle on a short one-shot and on a long file.
+- **End detection is position-based.** EOS is pushed when the heard position reaches the fed
+  end, or after a 100 ms stall. A backend whose position query misbehaves would delay
+  `PlaybackEnded` by up to that stall.
+- **Late loop enable.** A loop enabled after the sink has played every fed frame (the file
+  already ended audibly, but EOS is not yet out) restarts with a flush, which leaves a short gap.
+- **First audio stream only.** A format change mid-stream drops the changed buffers, with a
+  warning.
+- **Loaded before decode finishes.** For long lossy files, `Loaded.frames` is the container's
+  estimate (see Lossy formats).
+
+## Contract requests
+
+1. **`Loaded.frames` for lossy formats.**
+   - What: allow the length to be refined after `Loaded`, or state that it may be an estimate
+     for lossy formats.
+   - Why: Vorbis decodes 44101 frames where the container says 44100. Waiting for a full decode
+     before `Loaded` would delay auditioning of long lossy files.
+   - Workaround: report the estimate. Internally the decoded count wins once known, and the
+     whole-file loop region is clamped to it.
+2. **`play()` after `PlaybackEnded`.**
+   - What: specify whether it restarts.
+   - Why: the port does not say.
+   - Workaround: restart from frame 0, as most players do.
+3. **Seeking outside the loop region.**
+   - What: specify it in the `Player` docs.
+   - Why: only spec §5 covers seeking past N.
+   - Workaround: a cursor past `region.end` plays to the end of the file, then wraps to
+     `region.start`.
+4. **`position()` between `load` and `Loaded`.**
+   - What: specify it.
+   - Why: the port only says `None` means nothing loaded.
+   - Workaround: `Some(Frame(0))` (or the pending seek target) until `Loaded`, and `None` after
+     `PlayerError`.
+
+## New dependencies
+
+None. Feature `test-capture` enables `sb-core/conformance` for `CaptureOutput`. The integration
+tests that need it declare `required-features`.
