@@ -4,6 +4,7 @@
 //! immediately and report results as [`AdapterEvent`](crate::AdapterEvent)s, except
 //! [`ShelfStore`] and [`SettingsStore`], which load and save synchronously (small files).
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -69,6 +70,12 @@ pub trait Player {
 /// and runs again if there are none.
 pub trait Analysis {
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority);
+    /// Peaks over `region` of `path` in `buckets` buckets, mono, by the [`Peaks`](crate::Peaks)
+    /// bucket rule, answered with one `RangePeaksReady` (ADR-0014). Only the latest range request
+    /// is kept: a new one supersedes an earlier one still pending or running. Range requests run
+    /// concurrently with facet requests on their own worker, so neither waits for the other. They
+    /// are not cached, and a failure only logs.
+    fn request_range(&self, path: &Path, region: Region, buckets: NonZeroUsize);
     fn cancel_background(&self);
 }
 

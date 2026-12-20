@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use crate::analysis::{FacetKind, FacetValue, Provenance};
+use crate::analysis::{FacetKind, FacetValue, Provenance, RangePeaks};
 use crate::ports::ExportReport;
 use crate::shelf::ShelfName;
 use crate::view::EntryKind;
@@ -41,6 +41,11 @@ pub enum AdapterEvent {
         path: PathBuf,
         value: FacetValue,
         provenance: Provenance,
+    },
+    /// The answer to the latest `Analysis::request_range` for `path`.
+    RangePeaksReady {
+        path: PathBuf,
+        range: RangePeaks,
     },
     /// Every candidate provider for `kind` failed.
     FacetFailed {

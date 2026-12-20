@@ -1,6 +1,8 @@
 # ADR-0014: Waveform zoom lives in the frontend; detail comes from range peaks
 
-- Status: accepted
+- Status: accepted; scheduling amended in implementation: range requests run on their own
+  worker, concurrently with facet requests, so a zoom on a file still being analysed does not
+  wait for tempo detection and neither kind delays the other
 - Date: 2026-12-21
 - View: adr_0014 (`architecture/images/adr/adr_0014.png`)
 - Builds on: ADR-0008 (point 6: range requests for zoomed waveforms), ADR-0002 (frontend owns

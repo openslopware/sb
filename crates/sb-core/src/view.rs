@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::analysis::{AudioProps, Peaks, Tempo};
+use crate::analysis::{AudioProps, Peaks, RangePeaks, Tempo};
 use crate::input::{Input, Pane};
 use crate::timeline::Frame;
 
@@ -113,6 +113,8 @@ pub struct NowPlaying {
     pub peaks: Option<Arc<Peaks>>,
     /// At most one reading per [`Basis`](crate::Basis), the `Signal` reading first.
     pub tempo: Vec<TempoReading>,
+    /// The latest answer to `Action::ShowRange` for this file.
+    pub range_peaks: Option<RangePeaks>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

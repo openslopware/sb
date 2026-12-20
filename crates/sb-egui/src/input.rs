@@ -1,7 +1,9 @@
 //! Pure translation from egui events to sb-core inputs. Nothing here touches the `AppHandle`.
 
-use egui::{Event, Modifiers, MouseWheelUnit, Vec2};
+use egui::{Event, Modifiers, MouseWheelUnit};
 use sb_core::{Action, Input, Key, KeyPress, Mods};
+
+use crate::wave_view::{KEY_STEP, Zoom};
 
 /// egui keys with a fixed sb-core meaning. Letters, digits and symbols arrive as `Event::Text`
 /// (which honours the keyboard layout and Shift), except under Ctrl, where egui sends no text.
@@ -98,29 +100,78 @@ fn core_mods(m: Modifiers) -> Mods {
     }
 }
 
-/// The seek for a scroll over the waveform. egui reports how the *content* moves, so scrolling
-/// down or right (content moving up or left) yields negative deltas; both axes are summed and
-/// negated so that down/right is forward, as `Action::SeekByWidthFraction` expects.
-pub(crate) fn wheel_seek(unit: MouseWheelUnit, delta: Vec2, width: f32) -> Option<Action> {
-    let forward = -(delta.x + delta.y);
-    if forward == 0.0 {
-        return None;
+/// What a pointer event over the waveform does.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Gesture {
+    Zoom(f64),
+    Seek(Action),
+}
+
+/// Zoom of one wheel notch; two notches make one key step.
+const NOTCH_ZOOM: f64 = std::f64::consts::SQRT_2;
+/// Trackpad scroll worth one wheel notch of zoom.
+const POINTS_PER_NOTCH: f32 = 50.0;
+
+/// Classifies one event over the waveform. Zoom: ctrl+wheel in any unit, trackpad pinch, and
+/// mostly-vertical scrolls in points (two-finger trackpad scroll). Seek: everything else that
+/// scrolls. `share` is the visible fraction of the file, so one width of scrolling moves one
+/// visible width.
+///
+/// egui reports how the *content* moves: scrolling up or left gives positive deltas. Up zooms
+/// in, as in browsers; down or right seeks forward, as `Action::SeekByWidthFraction` expects.
+pub(crate) fn wave_gesture(event: &Event, width: f32, share: f32) -> Option<Gesture> {
+    let (unit, delta, modifiers) = match event {
+        Event::Zoom(factor) => return Some(Gesture::Zoom(f64::from(*factor))),
+        Event::MouseWheel {
+            unit,
+            delta,
+            modifiers,
+            ..
+        } => (*unit, *delta, *modifiers),
+        _ => return None,
+    };
+    let notches = |points: f32| match unit {
+        MouseWheelUnit::Point => points / POINTS_PER_NOTCH,
+        MouseWheelUnit::Line => points,
+        // One page is one waveform width of scrolling.
+        MouseWheelUnit::Page => points * width / POINTS_PER_NOTCH,
+    };
+    let zoom = |amount: f32| {
+        (amount != 0.0).then(|| Gesture::Zoom(NOTCH_ZOOM.powf(f64::from(notches(amount)))))
+    };
+    if modifiers.ctrl || modifiers.command {
+        return zoom(delta.x + delta.y);
     }
+    let forward = -(delta.x + delta.y);
+    let seek = |fraction: f32| Gesture::Seek(Action::SeekByWidthFraction(fraction * share));
     match unit {
-        MouseWheelUnit::Line => Some(Action::SeekLines(forward)),
-        MouseWheelUnit::Point if width > 0.0 => Some(Action::SeekByWidthFraction(forward / width)),
-        MouseWheelUnit::Point => None,
-        // One page is one waveform width.
-        MouseWheelUnit::Page => Some(Action::SeekByWidthFraction(forward)),
+        MouseWheelUnit::Point if delta.y.abs() > delta.x.abs() => zoom(delta.y),
+        MouseWheelUnit::Point => (delta.x != 0.0 && width > 0.0).then(|| seek(-delta.x / width)),
+        MouseWheelUnit::Line => {
+            (forward != 0.0).then_some(Gesture::Seek(Action::SeekLines(forward)))
+        }
+        MouseWheelUnit::Page => (forward != 0.0).then(|| seek(forward)),
     }
 }
 
-/// Position of `x` across a span starting at `left`, clamped to `0.0..=1.0`.
-pub(crate) fn fraction_at(x: f32, left: f32, width: f32) -> f32 {
-    if width <= 0.0 {
-        return 0.0;
-    }
-    ((x - left) / width).clamp(0.0, 1.0)
+/// Splits typed text into waveform zoom keys (`+` and `=` in, `-` out, `0` whole file) and the
+/// rest, which goes on to the core.
+pub(crate) fn split_zoom_keys(text: &str) -> (Vec<Zoom>, String) {
+    let mut zooms = Vec::new();
+    let rest = text
+        .chars()
+        .filter(|c| {
+            let zoom = match c {
+                '+' | '=' => Zoom::By(KEY_STEP),
+                '-' => Zoom::By(1.0 / KEY_STEP),
+                '0' => Zoom::Whole,
+                _ => return true,
+            };
+            zooms.push(zoom);
+            false
+        })
+        .collect();
+    (zooms, rest)
 }
 
 #[cfg(test)]
@@ -288,55 +339,124 @@ mod tests {
         assert_eq!(route(&wheel, NONE, false), Route::Egui);
     }
 
+    fn wheel(unit: MouseWheelUnit, x: f32, y: f32, modifiers: Modifiers) -> Event {
+        Event::MouseWheel {
+            unit,
+            delta: vec2(x, y),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers,
+        }
+    }
+
+    fn gesture(event: Event) -> Option<Gesture> {
+        wave_gesture(&event, 400.0, 0.5)
+    }
+
+    fn zoom_of(event: Event) -> f64 {
+        match gesture(event) {
+            Some(Gesture::Zoom(f)) => f,
+            other => panic!("expected a zoom, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn wheel_lines_become_notches_with_down_forward() {
-        assert_eq!(
-            wheel_seek(MouseWheelUnit::Line, vec2(0.0, -1.0), 400.0),
-            Some(Action::SeekLines(1.0))
-        );
-        assert_eq!(
-            wheel_seek(MouseWheelUnit::Line, vec2(0.0, 2.0), 400.0),
-            Some(Action::SeekLines(-2.0))
+    fn pinch_zooms_by_its_factor() {
+        assert_eq!(gesture(Event::Zoom(1.5)), Some(Gesture::Zoom(1.5)));
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_in_any_unit_with_up_zooming_in() {
+        for unit in [
+            MouseWheelUnit::Line,
+            MouseWheelUnit::Point,
+            MouseWheelUnit::Page,
+        ] {
+            assert!(
+                zoom_of(wheel(unit, 0.0, 1.0, Modifiers::CTRL)) > 1.0,
+                "{unit:?}"
+            );
+            assert!(
+                zoom_of(wheel(unit, 0.0, -1.0, Modifiers::CTRL)) < 1.0,
+                "{unit:?}"
+            );
+        }
+        assert!(zoom_of(wheel(MouseWheelUnit::Line, 0.0, 1.0, Modifiers::COMMAND)) > 1.0);
+        let two = zoom_of(wheel(MouseWheelUnit::Line, 0.0, 2.0, Modifiers::CTRL));
+        assert!(
+            (two - KEY_STEP).abs() < 1e-9,
+            "two notches are one key step: {two}"
         );
     }
 
     #[test]
-    fn touchpad_points_become_width_fractions_with_axes_summed() {
+    fn vertical_trackpad_scroll_zooms() {
+        let up = zoom_of(wheel(MouseWheelUnit::Point, 2.0, 50.0, NONE));
+        assert!((up - std::f64::consts::SQRT_2).abs() < 1e-9, "{up}");
+        assert!(zoom_of(wheel(MouseWheelUnit::Point, 0.0, -10.0, NONE)) < 1.0);
+    }
+
+    #[test]
+    fn horizontal_trackpad_scroll_seeks_by_visible_widths() {
         assert_eq!(
-            wheel_seek(MouseWheelUnit::Point, vec2(-30.0, -10.0), 400.0),
-            Some(Action::SeekByWidthFraction(0.1))
+            gesture(wheel(MouseWheelUnit::Point, -40.0, -10.0, NONE)),
+            Some(Gesture::Seek(Action::SeekByWidthFraction(0.05)))
         );
         assert_eq!(
-            wheel_seek(MouseWheelUnit::Point, vec2(0.0, 400.0), 400.0),
-            Some(Action::SeekByWidthFraction(-1.0))
+            gesture(wheel(MouseWheelUnit::Point, 400.0, 0.0, NONE)),
+            Some(Gesture::Seek(Action::SeekByWidthFraction(-0.5)))
         );
     }
 
     #[test]
-    fn degenerate_scrolls_produce_nothing() {
+    fn wheel_lines_seek_by_notches_with_down_forward() {
         assert_eq!(
-            wheel_seek(MouseWheelUnit::Point, vec2(5.0, -5.0), 400.0),
+            gesture(wheel(MouseWheelUnit::Line, 0.0, -1.0, NONE)),
+            Some(Gesture::Seek(Action::SeekLines(1.0)))
+        );
+        assert_eq!(
+            gesture(wheel(MouseWheelUnit::Line, 0.0, 2.0, NONE)),
+            Some(Gesture::Seek(Action::SeekLines(-2.0)))
+        );
+    }
+
+    #[test]
+    fn pages_seek_by_visible_widths() {
+        assert_eq!(
+            gesture(wheel(MouseWheelUnit::Page, 0.0, -1.0, NONE)),
+            Some(Gesture::Seek(Action::SeekByWidthFraction(0.5)))
+        );
+    }
+
+    #[test]
+    fn degenerate_scrolls_and_other_events_do_nothing() {
+        assert_eq!(gesture(wheel(MouseWheelUnit::Point, 0.0, 0.0, NONE)), None);
+        assert_eq!(gesture(wheel(MouseWheelUnit::Line, 1.0, -1.0, NONE)), None);
+        assert_eq!(
+            gesture(wheel(MouseWheelUnit::Line, 0.0, 0.0, Modifiers::CTRL)),
             None
         );
         assert_eq!(
-            wheel_seek(MouseWheelUnit::Point, vec2(0.0, -5.0), 0.0),
+            wave_gesture(&wheel(MouseWheelUnit::Point, 5.0, 0.0, NONE), 0.0, 1.0),
             None
         );
+        assert_eq!(gesture(Event::PointerMoved(egui::pos2(1.0, 2.0))), None);
     }
 
     #[test]
-    fn pages_are_waveform_widths() {
+    fn zoom_keys_are_split_from_typed_text() {
         assert_eq!(
-            wheel_seek(MouseWheelUnit::Page, vec2(0.0, -1.0), 400.0),
-            Some(Action::SeekByWidthFraction(1.0))
+            split_zoom_keys("a+=-0b"),
+            (
+                vec![
+                    Zoom::By(KEY_STEP),
+                    Zoom::By(KEY_STEP),
+                    Zoom::By(1.0 / KEY_STEP),
+                    Zoom::Whole
+                ],
+                "ab".to_string()
+            )
         );
-    }
-
-    #[test]
-    fn fraction_is_clamped() {
-        assert_eq!(fraction_at(150.0, 100.0, 200.0), 0.25);
-        assert_eq!(fraction_at(50.0, 100.0, 200.0), 0.0);
-        assert_eq!(fraction_at(400.0, 100.0, 200.0), 1.0);
-        assert_eq!(fraction_at(150.0, 100.0, 0.0), 0.0);
+        assert_eq!(split_zoom_keys("j"), (vec![], "j".to_string()));
     }
 }

@@ -7,6 +7,7 @@ mod frontend;
 mod input;
 mod layout;
 mod theme;
+mod wave_view;
 mod waveform;
 
 use std::cell::Cell;

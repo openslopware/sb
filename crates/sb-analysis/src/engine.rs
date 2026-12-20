@@ -5,11 +5,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use sb_core::{
-    AdapterEvent, Analysis, CancelToken, EventSink, FacetKind, Priority, SelectionPolicy,
+    AdapterEvent, Analysis, CancelToken, EventSink, FacetKind, Priority, Region, SelectionPolicy,
 };
 
 use crate::cache::{FacetStore, LruFacetStore};
 use crate::plan;
+use crate::range::{self, RangeRequest};
 use crate::registry::Registry;
 
 const CACHED_FILES: NonZeroUsize = NonZeroUsize::new(256).unwrap();
@@ -146,13 +147,53 @@ impl Reporter {
     }
 }
 
-/// The `Analysis` adapter: one worker thread runs one request at a time through the staged
-/// planner (see the crate docs).
+/// The range worker's state, kept apart from [`Lanes`] so neither worker waits for the other.
 ///
-/// Dropping the engine cancels the running job and joins the worker.
+/// As in [`Lanes`], every cancel and every emit happens under this lock.
+#[derive(Default)]
+struct RangeSlot {
+    /// At most one: a newer request replaces the pending one.
+    pending: Option<RangeRequest>,
+    running: Option<CancelToken>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Ranges {
+    slot: Mutex<RangeSlot>,
+    work: Condvar,
+}
+
+impl Ranges {
+    fn slot(&self) -> MutexGuard<'_, RangeSlot> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Blocks until there is a request or the engine is dropped.
+    fn next_job(&self) -> Option<(RangeRequest, CancelToken)> {
+        let mut slot = self.slot();
+        loop {
+            if slot.closed {
+                return None;
+            }
+            if let Some(request) = slot.pending.take() {
+                let cancel = CancelToken::new();
+                slot.running = Some(cancel.clone());
+                return Some((request, cancel));
+            }
+            slot = self.work.wait(slot).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The `Analysis` adapter: one worker thread runs one facet request at a time through the staged
+/// planner, a second runs range requests (see the crate docs).
+///
+/// Dropping the engine cancels the running jobs and joins both workers.
 pub struct Engine {
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
+    ranges: Arc<Ranges>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Engine {
@@ -171,13 +212,16 @@ impl Engine {
         policy: Arc<dyn SelectionPolicy>,
         mut store: Box<dyn FacetStore>,
     ) -> Self {
+        let registry = Arc::new(registry);
         let shared = Arc::new(Shared {
             lanes: Mutex::default(),
             work: Condvar::new(),
-            sink,
+            sink: sink.clone(),
         });
-        let worker = {
+        let ranges = Arc::new(Ranges::default());
+        let facet_worker = {
             let shared = shared.clone();
+            let registry = registry.clone();
             thread::Builder::new()
                 .name("sb-analysis".into())
                 .spawn(move || {
@@ -205,9 +249,31 @@ impl Engine {
                 })
                 .expect("spawn the analysis worker")
         };
+        let range_worker = {
+            let ranges = ranges.clone();
+            thread::Builder::new()
+                .name("sb-analysis-range".into())
+                .spawn(move || {
+                    while let Some((request, cancel)) = ranges.next_job() {
+                        let range = range::run(&request, &registry, &cancel);
+                        let mut slot = ranges.slot();
+                        slot.running = None;
+                        if let Some(range) = range
+                            && !cancel.is_cancelled()
+                        {
+                            sink.emit(AdapterEvent::RangePeaksReady {
+                                path: request.path,
+                                range,
+                            });
+                        }
+                    }
+                })
+                .expect("spawn the range worker")
+        };
         Self {
             shared,
-            worker: Some(worker),
+            ranges,
+            workers: vec![facet_worker, range_worker],
         }
     }
 }
@@ -228,6 +294,20 @@ impl Analysis for Engine {
         self.shared.work.notify_one();
     }
 
+    fn request_range(&self, path: &Path, region: Region, buckets: NonZeroUsize) {
+        let mut slot = self.ranges.slot();
+        slot.pending = Some(RangeRequest {
+            path: path.to_path_buf(),
+            region,
+            buckets,
+        });
+        if let Some(running) = &slot.running {
+            running.cancel();
+        }
+        drop(slot);
+        self.ranges.work.notify_one();
+    }
+
     fn cancel_background(&self) {
         self.shared.lanes().cancel_background();
     }
@@ -242,8 +322,16 @@ impl Drop for Engine {
                 running.cancel.cancel();
             }
         }
+        {
+            let mut slot = self.ranges.slot();
+            slot.closed = true;
+            if let Some(running) = &slot.running {
+                running.cancel();
+            }
+        }
         self.shared.work.notify_one();
-        if let Some(worker) = self.worker.take() {
+        self.ranges.work.notify_one();
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }

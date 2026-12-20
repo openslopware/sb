@@ -37,7 +37,7 @@ pub mod signals;
 pub use analysis::{
     Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Basis, BlockSink, CancelToken, Candidate,
     Channels, Codec, Cost, DecodeError, Decoder, Facet, FacetKind, FacetValue, FileAnalyzer,
-    PeakBucket, Peaks, Priority, Provenance, ProviderInfo, SelectionPolicy, Tempo,
+    PeakBucket, Peaks, Priority, Provenance, ProviderInfo, RangePeaks, SelectionPolicy, Tempo,
 };
 pub use event::{AdapterEvent, DirEntry, EventQueue, EventSink, WakeSlot, event_channel};
 pub use input::{Action, Input, Key, KeyPress, Mods, Pane};

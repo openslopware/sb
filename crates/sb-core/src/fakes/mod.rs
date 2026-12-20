@@ -13,6 +13,7 @@ mod demo;
 pub use demo::DemoApp;
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -286,6 +287,7 @@ pub struct FakeAnalysis {
 #[derive(Default)]
 struct AnalysisState {
     requests: Vec<AnalysisRequest>,
+    range_requests: Vec<(PathBuf, Region, NonZeroUsize)>,
     cancel_background_calls: usize,
     /// `Ok` holds one `(provider, facet)` per `FacetReady`, in emit order.
     replies: HashMap<FacetKind, Result<Vec<(String, Facet)>, String>>,
@@ -325,9 +327,20 @@ impl FakeAnalysis {
     pub fn cancel_background_calls(&self) -> usize {
         lock(&self.state).cancel_background_calls
     }
+
+    /// Recorded only; tests emit `RangePeaksReady` themselves.
+    pub fn range_requests(&self) -> Vec<(PathBuf, Region, NonZeroUsize)> {
+        lock(&self.state).range_requests.clone()
+    }
 }
 
 impl Analysis for FakeAnalysis {
+    fn request_range(&self, path: &Path, region: Region, buckets: NonZeroUsize) {
+        lock(&self.state)
+            .range_requests
+            .push((path.to_path_buf(), region, buckets));
+    }
+
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority) {
         let replies: Vec<_> = {
             let mut state = lock(&self.state);

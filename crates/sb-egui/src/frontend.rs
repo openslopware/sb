@@ -10,11 +10,13 @@ use sb_core::{
 };
 
 use std::cell::Cell;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use crate::Layout;
 use crate::format;
-use crate::input::{Route, fraction_at, route, wheel_seek};
+use crate::input::{Gesture, Route, route, split_zoom_keys, wave_gesture};
+use crate::wave_view::{self, Visible, WaveView, Zoom};
 use crate::waveform;
 
 pub(crate) mod glyph {
@@ -44,6 +46,12 @@ pub(crate) mod glyph {
 const WAVEFORM_MIN_HEIGHT: f32 = 48.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
+/// Zoom keys the frontend handles itself (ADR-0014), appended to the core's help rows.
+const ZOOM_HELP: [(&str, &str); 3] = [
+    ("+ / =", "zoom waveform in"),
+    ("-", "zoom waveform out"),
+    ("0", "show whole waveform"),
+];
 
 pub(crate) const WAVEFORM_ID: &str = "waveform";
 
@@ -97,8 +105,18 @@ pub(crate) struct Frontend {
     pub(crate) tree: ListScroll,
     shelves: ListScroll,
     page_size: Option<usize>,
-    /// The last fraction sent while the pointer is held on the waveform.
-    scrub: Option<f32>,
+    waveform: WaveformPane,
+}
+
+#[derive(Default)]
+struct WaveformPane {
+    view: WaveView,
+    /// Zoom keys typed since the last frame, applied once the waveform's width is known.
+    keys: Vec<Zoom>,
+    /// While the pointer is held on the waveform: the range it maps onto and the last fraction
+    /// sent. The range is frozen because each seek recentres the view, which would move the
+    /// frame under a still pointer and seek again every frame.
+    scrub: Option<(Visible, f64)>,
 }
 
 impl Frontend {
@@ -110,21 +128,31 @@ impl Frontend {
             tree: ListScroll::default(),
             shelves: ListScroll::default(),
             page_size: None,
-            scrub: None,
+            waveform: WaveformPane::default(),
         }
     }
 
     /// Removes keyboard events before egui sees them and dispatches their translation. Runs
-    /// event by event so that text typed right after `s` already lands in the picker.
+    /// event by event so that text typed right after `s` already lands in the picker. Zoom keys
+    /// typed while no modal is open stay in the frontend.
     pub(crate) fn take_keyboard(&mut self, events: &mut Vec<Event>) {
-        events.retain(|event| {
+        events.retain_mut(|event| {
             match event {
                 Event::ModifiersChanged(m) | Event::Key { modifiers: m, .. } => {
                     self.modifiers = *m;
                 }
                 _ => {}
             }
-            let text_mode = matches!(self.app.view().modal, Some(Modal::ShelfPicker { .. }));
+            let view = self.app.view();
+            let text_mode = matches!(view.modal, Some(Modal::ShelfPicker { .. }));
+            if view.modal.is_none()
+                && view.help.is_none()
+                && let Event::Text(text) = event
+            {
+                let (zooms, rest) = split_zoom_keys(text);
+                self.waveform.keys.extend(zooms);
+                *text = rest;
+            }
             match route(event, self.modifiers, text_mode) {
                 Route::Egui => true,
                 Route::Core(inputs) => {
@@ -156,7 +184,7 @@ impl Frontend {
             .resizable(true)
             .default_size(self.layout.get().waveform_pane_height)
             .size_range(Layout::WAVEFORM_PANE_HEIGHTS)
-            .show(ui, |ui| transport(ui, view, &mut self.scrub, &mut out))
+            .show(ui, |ui| transport(ui, view, &mut self.waveform, &mut out))
             .response
             .rect
             .height();
@@ -413,7 +441,7 @@ fn paint_shelf_row(ui: &Ui, rect: Rect, row: &ShelfRow, color: Color32) {
     }
 }
 
-fn transport(ui: &mut Ui, view: &ViewModel, scrub: &mut Option<f32>, out: &mut Vec<Input>) {
+fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut Vec<Input>) {
     ui.horizontal(|ui| {
         match &view.now_playing {
             Some(np) => {
@@ -441,30 +469,6 @@ fn transport(ui: &mut Ui, view: &ViewModel, scrub: &mut Option<f32>, out: &mut V
     let height = ui.available_height().max(WAVEFORM_MIN_HEIGHT);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let response = ui.interact(rect, Id::unique(WAVEFORM_ID), Sense::click_and_drag());
-    let np = view.now_playing.as_ref();
-
-    if response.is_pointer_button_down_on()
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        let f = fraction_at(pos.x, rect.left(), rect.width());
-        if *scrub != Some(f) {
-            *scrub = Some(f);
-            out.push(Input::Action(Action::SeekToFraction(f)));
-        }
-    } else {
-        *scrub = None;
-    }
-    if response.contains_pointer() {
-        ui.input(|i| {
-            out.extend(i.events.iter().filter_map(|e| match e {
-                Event::MouseWheel { unit, delta, .. } => {
-                    wheel_seek(*unit, *delta, rect.width()).map(Input::Action)
-                }
-                _ => None,
-            }));
-        });
-    }
-
     let visuals = ui.visuals();
     let colors = waveform::Colors {
         wave: visuals.selection.bg_fill,
@@ -473,15 +477,69 @@ fn transport(ui: &mut Ui, view: &ViewModel, scrub: &mut Option<f32>, out: &mut V
         text: visuals.weak_text_color(),
         font: TextStyle::Body.resolve(ui.style()),
     };
-    let peaks = np
-        .and_then(|np| np.peaks.as_deref())
-        .map(|p| &p.buckets[..]);
-    let progress = np.and_then(format::progress);
-    if np.is_some() {
-        waveform::paint(ui.painter(), rect, peaks, progress, &colors);
-    } else {
+    let mut zooms = std::mem::take(&mut pane.keys);
+    let Some(np) = view.now_playing.as_ref() else {
         ui.painter().rect_filled(rect, 2.0, colors.background);
+        return;
+    };
+    pane.view.follow_file(&np.path);
+    let Some(total) = format::total_frames(np).and_then(NonZeroU64::new) else {
+        waveform::paint(ui.painter(), rect, None, None, &colors);
+        return;
+    };
+    let width = rect.width();
+
+    if response.contains_pointer() {
+        let share = pane.view.visible(np.position, total, width).frames / total.get() as f64;
+        ui.input(|i| {
+            for gesture in i
+                .events
+                .iter()
+                .filter_map(|e| wave_gesture(e, width, share as f32))
+            {
+                match gesture {
+                    Gesture::Zoom(factor) => zooms.push(Zoom::By(factor)),
+                    Gesture::Seek(action) => out.push(Input::Action(action)),
+                }
+            }
+        });
     }
+    for zoom in zooms {
+        pane.view.zoom(zoom, total, width);
+    }
+    let following = pane.view.visible(np.position, total, width);
+
+    if response.is_pointer_button_down_on()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let held = pane.scrub.map_or(following, |(held, _)| held);
+        let f = held.frame_at(pos.x, rect.left(), width) / total.get() as f64;
+        if pane.scrub.map(|(_, sent)| sent) != Some(f) {
+            out.push(Input::Action(Action::SeekToFraction(f)));
+        }
+        pane.scrub = Some((held, f));
+    } else {
+        pane.scrub = None;
+    }
+    let visible = pane.scrub.map_or(following, |(held, _)| held);
+
+    let overview = np.peaks.as_deref();
+    if let Some(request) = pane.view.request(visible, width, total, overview) {
+        out.push(Input::Action(Action::ShowRange {
+            region: request.region,
+            buckets: request.buckets,
+        }));
+    }
+    let source = wave_view::source(overview, np.range_peaks.as_ref(), visible, width);
+    let position = (np.position.0.min(total.get())) as f64;
+    let playhead = visible.x_of(position, rect.left(), width);
+    waveform::paint(
+        ui.painter(),
+        rect,
+        source.map(|s| (s, visible)),
+        Some(playhead),
+        &colors,
+    );
 }
 
 fn flag(ui: &mut Ui, name: &str, on: bool) {
@@ -541,7 +599,11 @@ fn modals(ui: &Ui, view: &ViewModel) {
                 .num_columns(2)
                 .spacing(vec2(16.0, 4.0))
                 .show(ui, |ui| {
-                    for (keys, description) in rows {
+                    for (keys, description) in rows
+                        .iter()
+                        .map(|(k, d)| (k.as_str(), d.as_str()))
+                        .chain(ZOOM_HELP)
+                    {
                         ui.monospace(keys);
                         ui.label(description);
                         ui.end_row();

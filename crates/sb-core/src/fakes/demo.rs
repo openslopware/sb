@@ -215,9 +215,7 @@ impl DemoApp {
                 let n = if large { step * 5 } else { step };
                 self.seek_by(if forward { n } else { -n });
             }
-            Action::SeekToFraction(f) => {
-                self.seek_to((f64::from(f) * FRAMES as f64).round() as i64)
-            }
+            Action::SeekToFraction(f) => self.seek_to((f * FRAMES as f64).round() as i64),
             Action::SeekByWidthFraction(f) => {
                 self.seek_by((f64::from(f) * FRAMES as f64).round() as i64)
             }
@@ -406,6 +404,7 @@ fn canned_view() -> ViewModel {
             }),
             peaks: Some(Arc::new(synthetic_peaks())),
             tempo: Vec::new(),
+            range_peaks: None,
         }),
         root,
         focus: Pane::Tree,

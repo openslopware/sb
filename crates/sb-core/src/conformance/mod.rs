@@ -878,6 +878,7 @@ fn event_path(event: &AdapterEvent) -> Option<&Path> {
         | AdapterEvent::PlaybackEnded { path }
         | AdapterEvent::PlayerError { path, .. }
         | AdapterEvent::FacetReady { path, .. }
+        | AdapterEvent::RangePeaksReady { path, .. }
         | AdapterEvent::FacetFailed { path, .. } => Some(path),
         AdapterEvent::DirListed { dir, .. } => Some(dir),
         AdapterEvent::ExportProgress { .. } | AdapterEvent::ExportDone { .. } => None,

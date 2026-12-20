@@ -23,7 +23,7 @@ pub(crate) fn target(
             };
             relative(if forward { step } else { -step })
         }
-        Action::SeekToFraction(f) => f64::from(f) * n,
+        Action::SeekToFraction(f) => f * n,
         Action::SeekByWidthFraction(w) => {
             let sign = if settings.invert_scroll { -1.0 } else { 1.0 };
             relative(f64::from(w) * n * f64::from(settings.scroll_sensitivity) * sign)

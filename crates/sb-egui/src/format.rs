@@ -92,12 +92,6 @@ pub(crate) fn sample_rate(np: &NowPlaying) -> Option<u32> {
         .or(np.properties.as_ref().map(|p| p.sample_rate))
 }
 
-/// Playhead position as a fraction of the file, `None` while the length is unknown.
-pub(crate) fn progress(np: &NowPlaying) -> Option<f32> {
-    let total = total_frames(np).filter(|&t| t > 0)?;
-    Some((np.position.0 as f64 / total as f64).clamp(0.0, 1.0) as f32)
-}
-
 /// Shortens a shelf name for a tree-row badge.
 pub(crate) fn abbreviate(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
@@ -125,6 +119,7 @@ mod tests {
             properties: None,
             peaks: None,
             tempo: Vec::new(),
+            range_peaks: None,
         }
     }
 
@@ -206,16 +201,6 @@ mod tests {
             ..props
         };
         assert_eq!(properties(&lossy), "48 kHz · mono · Opus");
-    }
-
-    #[test]
-    fn progress_needs_a_length() {
-        assert_eq!(
-            progress(&now_playing(25, Some(100), Some(44_100))),
-            Some(0.25)
-        );
-        assert_eq!(progress(&now_playing(25, None, Some(44_100))), None);
-        assert_eq!(progress(&now_playing(200, Some(100), None)), Some(1.0));
     }
 
     #[test]

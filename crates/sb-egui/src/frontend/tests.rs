@@ -187,13 +187,23 @@ impl Harness {
     }
 
     fn wheel(&mut self, at: Pos2, unit: MouseWheelUnit, delta: egui::Vec2) {
+        self.wheel_with(at, unit, delta, Modifiers::NONE);
+    }
+
+    fn wheel_with(
+        &mut self,
+        at: Pos2,
+        unit: MouseWheelUnit,
+        delta: egui::Vec2,
+        modifiers: Modifiers,
+    ) {
         self.move_to(at);
         self.frame(vec![Event::MouseWheel {
             unit,
             delta,
             phase: TouchPhase::Move,
             source: MouseWheelSource::Unknown,
-            modifiers: Modifiers::NONE,
+            modifiers,
         }]);
     }
 }
@@ -390,7 +400,7 @@ fn pressing_and_dragging_in_the_waveform_seeks_to_fractions() {
     h.move_to(at(0.5));
     h.move_to(at(2.0));
     h.release();
-    let seeks: Vec<f32> = actions(&h.take_log())
+    let seeks: Vec<f64> = actions(&h.take_log())
         .into_iter()
         .filter_map(|a| match a {
             Action::SeekToFraction(f) => Some(f),
@@ -411,7 +421,7 @@ fn scrolling_over_the_waveform_seeks_and_over_the_tree_does_not() {
     h.wheel(
         wave.center(),
         MouseWheelUnit::Point,
-        vec2(0.0, -wave.width() / 4.0),
+        vec2(-wave.width() / 4.0, 0.0),
     );
     h.wheel(wave.center(), MouseWheelUnit::Line, vec2(0.0, -2.0));
     let seeks = actions(&h.take_log());
@@ -425,6 +435,87 @@ fn scrolling_over_the_waveform_seeks_and_over_the_tree_does_not() {
     let row = h.rect(row_id(Pane::Tree, 0)).center();
     h.wheel(row, MouseWheelUnit::Line, vec2(0.0, -2.0));
     assert_eq!(actions(&h.take_log()), vec![]);
+}
+
+fn range_requests(log: &[Input]) -> Vec<sb_core::Region> {
+    actions(log)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::ShowRange { region, .. } => Some(region),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn plus_zooms_the_waveform_outside_a_modal_and_types_in_the_shelf_picker() {
+    let mut h = Harness::new();
+    h.take_log();
+    h.frame(vec![text("+")]);
+    let log = h.take_log();
+    assert!(
+        log.iter().all(|i| !matches!(i, Input::Key(_))),
+        "zoom keys stay in the frontend: {log:?}"
+    );
+    let regions = range_requests(&log);
+    assert_eq!(regions.len(), 1, "zoomed past the overview: {log:?}");
+    assert_eq!(
+        regions[0].frames(),
+        52_920,
+        "three half-file widths, clamped"
+    );
+
+    h.frame(vec![text("0")]);
+    h.frame(vec![text("s")]);
+    h.take_log();
+    h.frame(vec![text("+")]);
+    assert_eq!(h.take_log(), vec![Input::Text("+".into())]);
+}
+
+#[test]
+fn ctrl_wheel_and_vertical_trackpad_scroll_zoom_the_waveform_not_the_ui() {
+    let mut h = Harness::new();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.take_log();
+    h.wheel_with(
+        wave.center(),
+        MouseWheelUnit::Line,
+        vec2(0.0, 2.0),
+        Modifiers::CTRL,
+    );
+    assert_eq!(range_requests(&h.take_log()).len(), 1);
+    assert_eq!(h.ctx.zoom_factor(), 1.0);
+
+    h.wheel(wave.center(), MouseWheelUnit::Point, vec2(0.0, 300.0));
+    let log = h.take_log();
+    assert_eq!(range_requests(&log).len(), 1, "finer buckets: {log:?}");
+    assert!(
+        actions(&log)
+            .iter()
+            .all(|a| matches!(a, Action::ShowRange { .. })),
+        "no seek: {log:?}"
+    );
+}
+
+#[test]
+fn clicking_a_zoomed_waveform_seeks_within_the_visible_range() {
+    let mut h = Harness::new();
+    h.frame(vec![text("++")]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.take_log();
+    h.click(pos2(wave.right() - 1.0, wave.center().y));
+    let seeks: Vec<f64> = actions(&h.take_log())
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SeekToFraction(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeks.len(), 1, "{seeks:?}");
+    assert!(
+        (seeks[0] - 0.25).abs() < 0.01,
+        "a quarter of the file shows from the start: {seeks:?}"
+    );
 }
 
 #[test]
@@ -505,6 +596,8 @@ fn help_overlay_lists_rows() {
     let shown = rendered_text(&h.frame(vec![]));
     assert!(shown.contains("Shift+Left / Shift+Right"), "{shown}");
     assert!(shown.contains("seek, large step"), "{shown}");
+    assert!(shown.contains("zoom waveform in"), "{shown}");
+    assert!(shown.contains("show whole waveform"), "{shown}");
 }
 
 #[test]
@@ -587,4 +680,23 @@ fn dragging_the_pane_edge_stores_the_new_height() {
     h.settle();
     let after = h.layout().waveform_pane_height;
     assert!((after - before - 100.0).abs() < 2.0, "{before} -> {after}");
+}
+
+#[test]
+fn holding_still_on_a_zoomed_waveform_seeks_once() {
+    let mut h = Harness::new();
+    h.frame(vec![text("++")]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = pos2(wave.right() - 50.0, wave.center().y);
+    h.take_log();
+    h.press(at);
+    for _ in 0..5 {
+        h.move_to(at);
+    }
+    h.release();
+    let seeks: Vec<_> = actions(&h.take_log())
+        .into_iter()
+        .filter(|a| matches!(a, Action::SeekToFraction(_)))
+        .collect();
+    assert_eq!(seeks.len(), 1, "{seeks:?}");
 }

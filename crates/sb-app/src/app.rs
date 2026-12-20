@@ -6,8 +6,8 @@ use std::time::Instant;
 use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
-    Library, ListView, Modal, NowPlaying, Pane, Peaks, PlayState, Player, Priority, Region,
-    Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, Status,
+    Library, ListView, Modal, NowPlaying, Pane, Peaks, PlayState, Player, Priority, RangePeaks,
+    Region, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, Status,
     StoreError, Tempo, TempoReading, TreeRow, ViewModel,
 };
 
@@ -88,6 +88,7 @@ struct Current {
     properties: Option<AudioProps>,
     peaks: Option<Arc<Peaks>>,
     tempo: Vec<TempoReading>,
+    range_peaks: Option<RangePeaks>,
 }
 
 impl Current {
@@ -180,6 +181,13 @@ impl App {
     fn apply(&mut self, action: Action) {
         match action {
             Action::SetPageSize(rows) => self.page_size = rows.max(1),
+            Action::ShowRange { region, buckets } => {
+                if let Some(cur) = &self.current {
+                    self.ports
+                        .analysis
+                        .request_range(&cur.path, region, buckets);
+                }
+            }
             Action::Quit => {
                 self.save_settings();
                 self.quit = true;
@@ -247,6 +255,7 @@ impl App {
             | Action::ConfirmYes
             | Action::ConfirmNo
             | Action::SetPageSize(_)
+            | Action::ShowRange { .. }
             | Action::Quit
             | Action::SeekStep { .. }
             | Action::SeekToFraction(_)
@@ -371,6 +380,7 @@ impl App {
             properties: None,
             peaks: None,
             tempo: Vec::new(),
+            range_peaks: None,
         });
     }
 
@@ -746,6 +756,11 @@ impl App {
                     }
                 }
             }
+            AdapterEvent::RangePeaksReady { path, range } => {
+                if let Some(cur) = current_for(&mut self.current, &path) {
+                    cur.range_peaks = Some(range);
+                }
+            }
             AdapterEvent::FacetFailed {
                 path,
                 kind,
@@ -982,6 +997,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
         properties: cur.properties.clone(),
         peaks: cur.peaks.clone(),
         tempo: cur.tempo.clone(),
+        range_peaks: cur.range_peaks.clone(),
     }
 }
 

@@ -10,15 +10,20 @@
 //! `FacetFailed` is emitted only if no provider produced it.
 //!
 //! Threads: the caller of [`Engine`]'s `Analysis` methods only updates the scheduling lanes.
-//! One worker thread owns the registry and the cache and runs one request at a time. When the
+//! One worker thread owns the cache and runs one facet request at a time. When the
 //! policy ignores `known`, the decode runs on a scoped second thread alongside the cheap file
 //! analyzers. A superseding request cancels the running job's `CancelToken`, which reaches the
 //! decoder and file analyzers; the job's later events are dropped.
+//!
+//! Range peaks (ADR-0014) bypass the planner, policy and cache and run on their own worker thread,
+//! concurrently with facet requests, so neither waits for the other. Only the latest range request
+//! is kept, and a newer one cancels a running one.
 
 mod cache;
 mod engine;
 mod plan;
 mod policy;
+mod range;
 mod registry;
 
 pub use engine::Engine;
