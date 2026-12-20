@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 sb-core.workspace = true
-log.workspace = true
 
 [dev-dependencies]
 sb-core = { workspace = true, features = ["fakes"] }

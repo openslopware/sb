@@ -19,8 +19,6 @@ log.workspace = true
 
 [dev-dependencies]
 sb-core = { workspace = true, features = ["conformance"] }
-hound.workspace = true
-tempfile.workspace = true
 
 [[test]]
 name = "player"

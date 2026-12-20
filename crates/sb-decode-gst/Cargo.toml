@@ -12,7 +12,6 @@ gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-audio.workspace = true
 gstreamer-pbutils.workspace = true
-log.workspace = true
 
 [dev-dependencies]
 sb-core = { workspace = true, features = ["conformance"] }

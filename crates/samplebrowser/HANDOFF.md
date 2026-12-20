@@ -1,0 +1,77 @@
+# samplebrowser handoff (T8)
+
+The binary is the real app: `cargo run --release -p samplebrowser -- <sample folder>`.
+
+## Layout
+
+- `src/lib.rs` holds `Cli` (clap, spec §9), `Locations` (store paths, `$HOME`, default export
+  root), `analysis(sink)` (the registry: `Properties: [gst-probe]`, `Peaks: [peaks]`, 4096
+  buckets, `FirstListed`) and `compose(cli, locations, player, sink, queue) -> App`.
+- `src/main.rs` sets up `env_logger` (`samplebrowser=info,sb_=info`), makes `ROOT` absolute
+  (it is stored as `last_root`) and rejects a non-directory, calls `gst::init`, builds
+  `GstPlayer::new` (an error exits 1 with the message), composes and calls `sb_egui::run`
+  (1280x800, min 640x400).
+- The player is a `compose` argument, so the tests run the binary's exact wiring with
+  `GstPlayer::with_capture`.
+
+Root: `ROOT`, else `last_root` if it is still a directory, else `$HOME`. Export root:
+`--export-root`, else `settings.export_root`, else `$XDG_MUSIC_DIR/samplebrowser-export`
+(`~/Music/...` when XDG has none). Each store is loaded once and the `Result` goes to `Startup`.
+
+## Integration risks
+
+| Risk | Outcome |
+|---|---|
+| Closing the window must dispatch `Action::Quit` | Was missing. `Frontend::logic` (sb-egui) now dispatches `Quit` when the viewport reports `close_requested` and the app has not quit yet. Test `closing_the_window_dispatches_quit_once`, mutation-checked. |
+| The frontend must tick while `animating` so coalesced seeks reach the player | Holds. eframe runs `raw_input_hook` (keys dispatched), then `logic` (tick), then `ui`; `show` requests a repaint every pass while `animating`, and pointer seeks dispatch at the end of a pass with a repaint. `pending_seek` keeps `animating` true. |
+| The audition debounce fires only from `tick` | Was broken: nothing scheduled a tick 80 ms after a cursor move, so a file played only on the next input. `animating` is now also true while an audition is pending (sb-app). Test `a_pending_audition_keeps_the_view_animating_until_it_fires`. |
+| `WakeSlot` set by `sb_egui::run` | Holds: set in the eframe creator closure. Events emitted earlier queue and are drained by the first `tick`. |
+
+## Tests
+
+- `tests/end_to_end.rs`: real adapters plus the real `App` via `compose`, scripted keys, a
+  generated fixture tree on a tempdir. Expands a nested dir, auditions (`Loaded` frames and
+  rate, properties, peaks, non-silent rendered audio), seeks by small and large steps to exact
+  frames, loops past the end of a 1 s file and ends once the loop is off, creates a shelf
+  inline, adds with `S`, adds to a second shelf, removes a member in the shelves pane, exports
+  both shelves and compares the flat copies byte for byte (`kick.wav`, `kick-2.wav`), toggles
+  autoplay, quits, restarts without `ROOT` and checks root, settings, shelves and last-used.
+  A second test covers a vanished `last_root` and a corrupt shelves file. Stable over 5 runs.
+- `tests/perf.rs` (ignored): spec §11 measurements, below.
+
+## Spec §11 performance (measured)
+
+`cargo test --release -p samplebrowser --test perf -- --ignored --nocapture`. Two runs, 10
+distinct files per row (no analysis cache hits), 16 cores, load average 3 to 8 from other work.
+Times start at the `tick` that fires the audition, after the 80 ms debounce. The test polls
+`tick` every 0.2 ms. The player renders into the `test-capture` sink in real time, not to a
+device.
+
+| Target | Measured (median, range over both runs) |
+|---|---|
+| Audition starts within 50 ms (1 s WAV) | first non-silent sample rendered 2.0 ms (1.5 to 5.5) |
+| Audition starts (10 s WAV) | 2.0 ms (1.7 to 2.0) |
+| Properties within 30 ms | 2.0 ms (1.5 to 4.5) |
+| Peaks for a 10 s WAV within 150 ms | 4.5 to 4.9 ms (4.1 to 5.2) |
+| 10k-entry directory does not stall | `Enter` to 10 001 rows in view 4.6 ms (3.9 to 5.3); slowest single `dispatch`/`tick` while listing and moving 0.7 ms (0.6 to 1.0) |
+
+The first run measured "first audible sample" before `Loaded`, because the previous file was
+still rendering. The harness now stops and checks for silence before each move.
+
+Not measured: device output latency (the sink's buffer adds to the audition figure on a real
+device), and the UI frame time with 10k rows (the 0.7 ms is the core side only).
+
+## Dependency changes
+
+- `egui`'s `monochrome_emoji_fonts` feature moved from sb-egui into `[workspace.dependencies]`.
+- Removed unused deps, each confirmed by `cargo check --workspace --all-targets --all-features`:
+  sb-analysis `crossbeam-channel`, sb-app `log`, sb-decode-gst `log`, sb-audio dev
+  `hound` and `tempfile`, samplebrowser dev `hound`.
+- samplebrowser dev-dependencies: `sb-audio` with `test-capture`, `sb-core` with `conformance`.
+
+## Only checkable on a desktop
+
+The sandbox has no display and no audio device. These need a person: that the window opens and
+renders, that sound comes out of `autoaudiosink`, that a loop toggle sounds gapless, touchpad
+scrubbing, key repeat while holding Down, and that closing the window saves settings (the code
+path is tested, the real winit close event is not).

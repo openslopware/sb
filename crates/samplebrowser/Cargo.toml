@@ -24,5 +24,6 @@ gstreamer.workspace = true
 directories.workspace = true
 
 [dev-dependencies]
-hound.workspace = true
+sb-audio = { workspace = true, features = ["test-capture"] }
+sb-core = { workspace = true, features = ["conformance"] }
 tempfile.workspace = true

@@ -34,7 +34,9 @@ gstreamer-app = "0.25.2"
 gstreamer-audio = "0.25.4"
 gstreamer-pbutils = "0.25.4"
 eframe = "0.38.1"
-egui = "0.38.1"
+# Bundles the symbol glyphs the UI draws (play state, tree markers, warnings), so they never
+# depend on which system fonts are installed.
+egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 clap = { version = "4.6.10", features = ["derive"] }
 lru = "0.19.2"
 natord = "1.0.9"

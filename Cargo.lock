@@ -3352,7 +3352,6 @@ dependencies = [
  "directories",
  "env_logger",
  "gstreamer",
- "hound",
  "log",
  "sb-analysis",
  "sb-analyzer-peaks",
@@ -3371,7 +3370,6 @@ dependencies = [
 name = "sb-analysis"
 version = "0.1.0"
 dependencies = [
- "crossbeam-channel",
  "log",
  "lru",
  "sb-core",
@@ -3388,7 +3386,6 @@ dependencies = [
 name = "sb-app"
 version = "0.1.0"
 dependencies = [
- "log",
  "sb-core",
 ]
 
@@ -3399,10 +3396,8 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "gstreamer-audio",
- "hound",
  "log",
  "sb-core",
- "tempfile",
 ]
 
 [[package]]
@@ -3427,7 +3422,6 @@ dependencies = [
  "gstreamer-audio",
  "gstreamer-pbutils",
  "hound",
- "log",
  "sb-core",
  "tempfile",
 ]
