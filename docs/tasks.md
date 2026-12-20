@@ -20,7 +20,7 @@ Phase 2 (1 agent)             T8 composition root, end-to-end, acceptance
 - Use your own target dir to avoid cargo lock contention when sharing one working tree:
   `CARGO_TARGET_DIR=target/<task-id>`.
 - External dependencies are pre-declared by T0 in `[workspace.dependencies]` and in your crate's
-  `Cargo.toml`. If you need another one, add it to your crate only, as `{ workspace = false }`
+  `Cargo.toml`. If you need another one, add it to your crate only, as `foo = "=1.2.3"`
   with an exact version, and note it in your handoff. T8 folds it into the workspace.
 - Done = `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo test -p <crate>` are
   green, the public API has doc comments where the contract is non-obvious, and a short
