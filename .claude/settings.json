@@ -1,0 +1,10 @@
+{
+  "sandbox": {
+    "filesystem": {
+      "denyRead": [
+        "~/.cargo/credentials.toml",
+        "~/.cargo/credentials"
+      ]
+    }
+  }
+}
