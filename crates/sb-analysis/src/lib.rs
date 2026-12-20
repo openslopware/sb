@@ -3,9 +3,10 @@
 //!
 //! Per request, the planner answers each facet from the cache (keyed by path, size, mtime,
 //! provider id and provider version), then runs cheap file analyzers, then one decode feeding
-//! every selected stream analyzer, then expensive file analyzers. A failed provider is marked
-//! and the policy is asked again; `FacetFailed` is emitted once every candidate has failed or the
-//! policy picks none of the rest.
+//! every selected stream analyzer, then expensive file analyzers. Every provider the policy picks
+//! runs once, and each one that produces the facet reports it. The policy is asked again after
+//! each round with failed providers marked; once it picks nothing new the facet is settled, and
+//! `FacetFailed` is emitted only if no provider produced it.
 //!
 //! Threads: the caller of [`Engine`]'s `Analysis` methods only updates the scheduling lanes.
 //! One worker thread owns the registry and the cache and runs one request at a time. When the
@@ -20,7 +21,7 @@ mod policy;
 mod registry;
 
 pub use engine::Engine;
-pub use policy::FirstListed;
+pub use policy::{AllListed, ByKind, FirstListed};
 pub use registry::{Registry, RegistryBuilder, RegistryError};
 
 #[cfg(test)]

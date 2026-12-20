@@ -17,7 +17,7 @@ use sb_core::{
 };
 
 use crate::cache::{FacetKey, FacetStore, FileStamp, LruFacetStore};
-use crate::{Engine, FirstListed, Registry, RegistryError};
+use crate::{AllListed, ByKind, Engine, FirstListed, Registry, RegistryError};
 
 use FacetKind::{Peaks as PEAKS, Properties as PROPS, Tempo as TEMPO};
 
@@ -244,9 +244,8 @@ fn a_policy_using_known_sees_stage_one_facets_before_the_decode() {
         [ready(a, PROPS, "probe"), ready(a, PEAKS, "peaks")],
         "stage 1 reports before the decode"
     );
-    assert_eq!(
-        policy.seen.lock().unwrap().last(),
-        Some(&(PEAKS, vec![PROPS])),
+    assert!(
+        policy.seen.lock().unwrap().contains(&(PEAKS, vec![PROPS])),
         "the decode stage was planned with the stage-1 facet known"
     );
 }
@@ -1017,4 +1016,339 @@ fn first_listed_picks_the_first_candidate_not_failed() {
             .is_empty()
     );
     assert!(!FirstListed.uses_known());
+}
+
+#[test]
+fn a_request_identical_to_a_finished_one_runs_again() {
+    let a = Path::new("/a.wav");
+    let (rig, decoder) = gated_rig(&[a]);
+    decoder.open();
+
+    rig.request(a, &[PEAKS]);
+    assert_eq!(rig.take(1), [ready(a, PEAKS, "peaks")]);
+    rig.request(a, &[PEAKS]);
+
+    assert_eq!(
+        rig.take(1),
+        [ready(a, PEAKS, "peaks")],
+        "reported again, even if the first job had not ended yet"
+    );
+    assert_eq!(rig.rest(), []);
+}
+
+fn bpm(bpm: f32, basis: Basis, confidence: Option<f32>) -> Facet {
+    Facet {
+        value: FacetValue::Tempo(Tempo { bpm, basis }),
+        confidence,
+    }
+}
+
+fn name_parser(result: Result<Vec<Facet>, String>) -> FakeFileAnalyzer {
+    FakeFileAnalyzer::new(info("name", &[TEMPO], Cost::Cheap), result)
+}
+
+fn detector(result: Result<Facet, String>) -> FakeAnalyzerFactory {
+    FakeAnalyzerFactory::new("detector", TEMPO, AudioSpec::MONO, result)
+}
+
+fn named() -> Result<Vec<Facet>, String> {
+    Ok(vec![bpm(128.0, Basis::Name, None)])
+}
+
+fn detected() -> Result<Facet, String> {
+    Ok(bpm(127.9, Basis::Signal, Some(0.8)))
+}
+
+/// A tempo request against the name parser and the detector, both listed for Tempo.
+struct TempoRig {
+    rig: Rig,
+    name: FakeFileAnalyzer,
+    detector: FakeAnalyzerFactory,
+}
+
+fn tempo_rig(
+    path: &Path,
+    name: Result<Vec<Facet>, String>,
+    detects: Result<Facet, String>,
+    policy: Arc<dyn SelectionPolicy>,
+) -> TempoRig {
+    let name = name_parser(name);
+    let detector = detector(detects);
+    let registry = Registry::builder()
+        .decoder(Arc::new(decoder_for(&[path])))
+        .file_analyzer(Arc::new(name.clone()))
+        .analyzer(Arc::new(detector.clone()))
+        .providers(TEMPO, ["name", "detector"])
+        .build()
+        .unwrap();
+    TempoRig {
+        rig: rig(registry, policy),
+        name,
+        detector,
+    }
+}
+
+/// A `FacetReady` reduced to its kind, provider and confidence.
+fn reading(event: AdapterEvent) -> (FacetKind, String, Option<f32>) {
+    match event {
+        AdapterEvent::FacetReady {
+            value, provenance, ..
+        } => (value.kind(), provenance.provider, provenance.confidence),
+        other => panic!("expected FacetReady, got {other:?}"),
+    }
+}
+
+impl Rig {
+    /// The next `n` events as readings, sorted by provider.
+    fn readings(&self, n: usize) -> Vec<(FacetKind, String, Option<f32>)> {
+        let mut got: Vec<_> = (0..n)
+            .map(|i| match self.queue.recv_timeout(WAIT) {
+                Some(event) => reading(event),
+                None => panic!("only {i} of {n} events arrived"),
+            })
+            .collect();
+        got.sort_by(|a, b| a.1.cmp(&b.1));
+        got
+    }
+}
+
+fn both_readings() -> Vec<(FacetKind, String, Option<f32>)> {
+    vec![
+        (TEMPO, "detector".into(), Some(0.8)),
+        (TEMPO, "name".into(), None),
+    ]
+}
+
+#[test]
+fn all_listed_reports_every_provider_with_its_confidence() {
+    let a = Path::new("/a.wav");
+    let tempo = tempo_rig(a, named(), detected(), Arc::new(AllListed));
+
+    tempo.rig.request(a, &[TEMPO]);
+
+    assert_eq!(tempo.rig.readings(2), both_readings());
+    assert_eq!(
+        tempo.rig.rest(),
+        [],
+        "no FacetFailed once a provider succeeded"
+    );
+}
+
+#[test]
+fn all_listed_reports_the_provider_that_succeeded_when_the_other_fails() {
+    let a = Path::new("/a.wav");
+    let cases = [
+        (Err("unreadable name".to_string()), detected(), "detector"),
+        (named(), Err("too short".to_string()), "name"),
+    ];
+    for (name, detects, survivor) in cases {
+        let tempo = tempo_rig(a, name, detects, Arc::new(AllListed));
+
+        tempo.rig.request(a, &[TEMPO]);
+
+        assert_eq!(tempo.rig.take(1), [ready(a, TEMPO, survivor)]);
+        assert_eq!(tempo.rig.rest(), [], "no FacetFailed for {survivor}");
+    }
+}
+
+#[test]
+fn all_listed_fails_the_facet_once_when_every_provider_fails() {
+    let a = Path::new("/a.wav");
+    let tempo = tempo_rig(
+        a,
+        Err("unreadable name".into()),
+        Err("too short".into()),
+        Arc::new(AllListed),
+    );
+
+    tempo.rig.request(a, &[TEMPO]);
+
+    let events = tempo.rig.take(1);
+    let [Seen::Failed(_, TEMPO, message)] = events.as_slice() else {
+        panic!("expected one FacetFailed, got {events:?}");
+    };
+    assert!(
+        message.contains("too short"),
+        "the decode stage ran last: {message}"
+    );
+    assert_eq!(tempo.rig.rest(), [], "exactly one FacetFailed");
+}
+
+#[test]
+fn a_provider_finding_nothing_does_not_fail_the_facet_another_produced() {
+    let a = Path::new("/a.wav");
+    let tempo = tempo_rig(a, Ok(vec![]), detected(), Arc::new(AllListed));
+
+    tempo.rig.request(a, &[TEMPO]);
+
+    assert_eq!(tempo.rig.take(1), [ready(a, TEMPO, "detector")]);
+    assert_eq!(tempo.rig.rest(), []);
+}
+
+#[test]
+fn all_listed_answers_every_provider_from_the_cache() {
+    let file = TempFile::new("all-listed");
+    let tempo = tempo_rig(&file.path, named(), detected(), Arc::new(AllListed));
+
+    tempo.rig.request(&file.path, &[TEMPO]);
+    assert_eq!(tempo.rig.readings(2), both_readings(), "fresh");
+    tempo.rig.request(&file.path, &[TEMPO]);
+    assert_eq!(tempo.rig.readings(2), both_readings(), "from the cache");
+
+    assert_eq!(tempo.rig.rest(), []);
+    assert_eq!(
+        (tempo.name.calls().len(), tempo.detector.frames_seen().len()),
+        (1, 1),
+        "neither provider ran for the second request"
+    );
+}
+
+#[test]
+fn all_listed_runs_only_the_provider_missing_from_the_cache() {
+    let file = TempFile::new("half-cached");
+    let store = SharedStore(Arc::new(Mutex::new(LruFacetStore::new(
+        NonZeroUsize::new(4).unwrap(),
+    ))));
+    let engine_with = |providers: &[&str], name: &FakeFileAnalyzer, det: &FakeAnalyzerFactory| {
+        let registry = Registry::builder()
+            .decoder(Arc::new(decoder_for(&[&file.path])))
+            .file_analyzer(Arc::new(name.clone()))
+            .analyzer(Arc::new(det.clone()))
+            .providers(TEMPO, providers.iter().copied())
+            .build()
+            .unwrap();
+        let (sink, queue, _wake) = event_channel();
+        let engine =
+            Engine::with_store(sink, registry, Arc::new(AllListed), Box::new(store.clone()));
+        Rig { engine, queue }
+    };
+    let name = name_parser(named());
+    let det = detector(detected());
+
+    let first = engine_with(&["name"], &name, &det);
+    first.request(&file.path, &[TEMPO]);
+    assert_eq!(first.take(1), [ready(&file.path, TEMPO, "name")]);
+    let second = engine_with(&["name", "detector"], &name, &det);
+    second.request(&file.path, &[TEMPO]);
+
+    assert_eq!(second.readings(2), both_readings());
+    assert_eq!(
+        (name.calls().len(), det.frames_seen().len()),
+        (1, 1),
+        "the name came from the cache, the detector ran"
+    );
+}
+
+/// Two Peaks providers that both succeed, and the two tempo providers.
+fn mixed_rig(
+    a: &Path,
+    policy: Arc<dyn SelectionPolicy>,
+) -> (Rig, FakeAnalyzerFactory, FakeAnalyzerFactory) {
+    let second_peaks = peaks_analyzer("peaks-b", Ok(peaks()));
+    let det = detector(detected());
+    let registry = Registry::builder()
+        .decoder(Arc::new(decoder_for(&[a])))
+        .file_analyzer(Arc::new(name_parser(named())))
+        .analyzer(Arc::new(peaks_analyzer("peaks-a", Ok(peaks()))))
+        .analyzer(Arc::new(second_peaks.clone()))
+        .analyzer(Arc::new(det.clone()))
+        .providers(PEAKS, ["peaks-a", "peaks-b"])
+        .providers(TEMPO, ["name", "detector"])
+        .build()
+        .unwrap();
+    (rig(registry, policy), second_peaks, det)
+}
+
+#[test]
+fn by_kind_applies_each_kind_its_own_policy_in_one_request() {
+    let a = Path::new("/a.wav");
+    let policy = ByKind::new(FirstListed).with(TEMPO, AllListed);
+    let (rig, second_peaks, _) = mixed_rig(a, Arc::new(policy));
+
+    rig.request(a, &[PEAKS, TEMPO]);
+
+    assert_eq!(
+        sorted(rig.take(3)),
+        sorted(vec![
+            ready(a, PEAKS, "peaks-a"),
+            ready(a, TEMPO, "name"),
+            ready(a, TEMPO, "detector"),
+        ])
+    );
+    assert_eq!(rig.rest(), []);
+    assert!(
+        second_peaks.frames_seen().is_empty(),
+        "first listed Peaks only"
+    );
+}
+
+#[test]
+fn first_listed_stops_at_the_first_provider_that_succeeds() {
+    let a = Path::new("/a.wav");
+    let (rig, second_peaks, det) = mixed_rig(a, Arc::new(FirstListed));
+
+    rig.request(a, &[PEAKS, TEMPO]);
+
+    assert_eq!(
+        sorted(rig.take(2)),
+        sorted(vec![ready(a, PEAKS, "peaks-a"), ready(a, TEMPO, "name")])
+    );
+    assert_eq!(rig.rest(), []);
+    assert!(second_peaks.frames_seen().is_empty());
+    assert!(det.frames_seen().is_empty(), "the name answered Tempo");
+}
+
+#[test]
+fn all_listed_picks_every_candidate_not_failed_in_list_order() {
+    let a = info("a", &[TEMPO], Cost::Cheap);
+    let b = info("b", &[TEMPO], Cost::Cheap);
+    let c = info("c", &[TEMPO], Cost::Cheap);
+    let candidates = [
+        Candidate {
+            info: &a,
+            failed: false,
+        },
+        Candidate {
+            info: &b,
+            failed: true,
+        },
+        Candidate {
+            info: &c,
+            failed: false,
+        },
+    ];
+
+    assert_eq!(AllListed.select(TEMPO, &candidates, &[]), ["a", "c"]);
+    assert!(!AllListed.uses_known());
+}
+
+#[test]
+fn by_kind_uses_known_when_any_member_does() {
+    assert!(!ByKind::new(FirstListed).with(TEMPO, AllListed).uses_known());
+    assert!(
+        ByKind::new(FirstListed)
+            .with(TEMPO, KnownRecorder::default())
+            .uses_known()
+    );
+    assert!(
+        ByKind::new(KnownRecorder::default())
+            .with(TEMPO, AllListed)
+            .uses_known()
+    );
+}
+
+#[test]
+fn all_listed_runs_the_decode_stage_after_an_earlier_stage_produced_the_facet() {
+    let a = Path::new("/a.wav");
+    let policy = ByKind::new(KnownRecorder::default()).with(TEMPO, AllListed);
+    let tempo = tempo_rig(a, named(), detected(), Arc::new(policy));
+
+    tempo.rig.request(a, &[TEMPO]);
+
+    assert_eq!(
+        tempo.rig.take(2),
+        [ready(a, TEMPO, "name"), ready(a, TEMPO, "detector")],
+        "a policy using known runs the stages in order"
+    );
+    assert_eq!(tempo.rig.rest(), []);
 }

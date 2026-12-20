@@ -60,11 +60,13 @@ pub trait Player {
 
 /// Facet requests (ADR-0006/0007).
 ///
-/// The adapter emits one `FacetReady` per requested kind as soon as it is known, or
-/// `FacetFailed` once every candidate provider for that kind has failed or once the selection
+/// For each requested kind the adapter emits one `FacetReady` per provider that produced it, each
+/// as soon as it is known and carrying that provider's provenance. Only when no provider produced
+/// the kind does it emit a single `FacetFailed`, once every candidate has failed or the selection
 /// policy picks none of the remaining ones. A new `Interactive` request supersedes earlier
 /// Interactive requests (latest wins: superseded requests report nothing more), except a request
-/// identical to the one in flight, which is kept.
+/// identical to the one in flight, which is kept: it gets the in-flight request's later events,
+/// and runs again if there are none.
 pub trait Analysis {
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority);
     fn cancel_background(&self);

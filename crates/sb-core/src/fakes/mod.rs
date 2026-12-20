@@ -275,9 +275,8 @@ pub struct AnalysisRequest {
 }
 
 /// `Analysis` that records requests. For each requested kind with a scripted reply it emits
-/// `FacetReady` (provider `"fake"`, version `"1"`, the scripted confidence) or `FacetFailed`
-/// immediately; unscripted
-/// kinds get no reply.
+/// immediately one `FacetReady` per scripted provider (version `"1"`, the scripted confidence),
+/// or one `FacetFailed`; unscripted kinds get no reply.
 #[derive(Clone)]
 pub struct FakeAnalysis {
     sink: EventSink,
@@ -288,7 +287,8 @@ pub struct FakeAnalysis {
 struct AnalysisState {
     requests: Vec<AnalysisRequest>,
     cancel_background_calls: usize,
-    replies: HashMap<FacetKind, Result<Facet, String>>,
+    /// `Ok` holds one `(provider, facet)` per `FacetReady`, in emit order.
+    replies: HashMap<FacetKind, Result<Vec<(String, Facet)>, String>>,
 }
 
 impl FakeAnalysis {
@@ -299,8 +299,23 @@ impl FakeAnalysis {
         }
     }
 
+    /// `Ok` replies from provider `"fake"`. Replaces an earlier script for `kind`.
     pub fn script(&self, kind: FacetKind, reply: Result<Facet, String>) {
+        let reply = reply.map(|facet| vec![("fake".to_string(), facet)]);
         lock(&self.state).replies.insert(kind, reply);
+    }
+
+    /// One `FacetReady` per `(provider, facet)`, in order. Replaces an earlier script for `kind`.
+    pub fn script_providers<'a>(
+        &self,
+        kind: FacetKind,
+        readings: impl IntoIterator<Item = (&'a str, Facet)>,
+    ) {
+        let readings = readings
+            .into_iter()
+            .map(|(provider, facet)| (provider.to_string(), facet))
+            .collect();
+        lock(&self.state).replies.insert(kind, Ok(readings));
     }
 
     pub fn requests(&self) -> Vec<AnalysisRequest> {
@@ -327,23 +342,26 @@ impl Analysis for FakeAnalysis {
                 .collect()
         };
         for (kind, reply) in replies {
-            let path = path.to_path_buf();
-            self.sink.emit(match reply {
-                Ok(facet) => AdapterEvent::FacetReady {
-                    path,
-                    value: facet.value,
-                    provenance: Provenance {
-                        provider: "fake".into(),
-                        version: "1".into(),
-                        confidence: facet.confidence,
-                    },
-                },
-                Err(message) => AdapterEvent::FacetFailed {
-                    path,
+            match reply {
+                Ok(readings) => {
+                    for (provider, facet) in readings {
+                        self.sink.emit(AdapterEvent::FacetReady {
+                            path: path.to_path_buf(),
+                            value: facet.value,
+                            provenance: Provenance {
+                                provider,
+                                version: "1".into(),
+                                confidence: facet.confidence,
+                            },
+                        });
+                    }
+                }
+                Err(message) => self.sink.emit(AdapterEvent::FacetFailed {
+                    path: path.to_path_buf(),
                     kind,
                     message,
-                },
-            });
+                }),
+            }
         }
     }
 

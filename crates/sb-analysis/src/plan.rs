@@ -2,9 +2,9 @@
 //!
 //! Each round asks the policy for every facet still owed, answers what the cache holds, then
 //! runs the earliest stage that has work: cheap file analyzers, one decode shared by every
-//! stream analyzer, expensive file analyzers. A failed provider is marked and the policy is
-//! asked again in the next round. Each round resolves a facet or fails a provider, so the loop
-//! ends.
+//! stream analyzer, expensive file analyzers. A facet is settled once the policy picks no
+//! provider that has not run for it yet. Each round settles a facet or runs a provider that had
+//! not run for its facet, so the loop ends.
 
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
@@ -21,11 +21,38 @@ use crate::cache::{FacetKey, FacetStore, FileStamp};
 use crate::engine::{Reporter, Request};
 use crate::registry::{ProviderIdx, Registry, Role};
 
-/// A facet the request still owes, and the providers that already failed for it.
+/// A facet the request still owes, and how each provider that ran for it fared, in run order.
+/// A provider appears at most once; `Err` holds its error prefixed with its id.
 struct Owed {
     kind: FacetKind,
-    failed: Vec<ProviderIdx>,
-    last_error: Option<String>,
+    ran: Vec<(ProviderIdx, Result<(), String>)>,
+}
+
+impl Owed {
+    fn has_run(&self, provider: ProviderIdx) -> bool {
+        self.ran.iter().any(|(p, _)| *p == provider)
+    }
+
+    fn failed(&self, provider: ProviderIdx) -> bool {
+        self.ran.iter().any(|(p, r)| *p == provider && r.is_err())
+    }
+
+    fn produced(&self) -> bool {
+        self.ran.iter().any(|(_, r)| r.is_ok())
+    }
+
+    fn last_error(&self) -> Option<&str> {
+        self.ran
+            .iter()
+            .rev()
+            .find_map(|(_, r)| r.as_ref().err().map(String::as_str))
+    }
+}
+
+fn record(owed: &mut [Owed], kind: FacetKind, provider: ProviderIdx, outcome: Result<(), String>) {
+    if let Some(o) = owed.iter_mut().find(|o| o.kind == kind) {
+        o.ran.push((provider, outcome));
+    }
 }
 
 /// The policy's current choice for one owed facet.
@@ -90,31 +117,32 @@ pub(crate) fn run(
         .iter()
         .map(|&kind| Owed {
             kind,
-            failed: Vec::new(),
-            last_error: None,
+            ran: Vec::new(),
         })
         .collect();
     let mut known: Vec<FacetValue> = Vec::new();
     while !owed.is_empty() && !cancel.is_cancelled() {
-        let picks = ctx.pick(&mut owed, &known);
-        let mut answered = false;
-        for pick in &picks {
+        let mut picks = ctx.pick(&mut owed, &known);
+        let picked = picks.len();
+        picks.retain(|pick| {
             let info = &registry.provider(pick.provider).info;
             let key = FacetKey::new(info, pick.kind);
-            if let Some(facet) = stamp.as_ref().and_then(|s| store.get(s, &key)) {
-                known.push(facet.value.clone());
-                ctx.ready(info, facet);
-                owed.retain(|o| o.kind != pick.kind);
-                answered = true;
-            }
-        }
-        if answered {
+            let Some(facet) = stamp.as_ref().and_then(|s| store.get(s, &key)) else {
+                return true;
+            };
+            known.push(facet.value.clone());
+            ctx.ready(info, facet);
+            record(&mut owed, pick.kind, pick.provider, Ok(()));
+            false
+        });
+        // A cache answer changes `known`, so the policy picks again before anything runs.
+        if picks.len() < picked {
             continue;
         }
-        // Settled even when cancelled: finished providers' results are valid cache entries.
+        // Recorded even when cancelled: finished providers' results are valid cache entries.
         let attempts = ctx.execute(ctx.plan(&picks));
         for attempt in attempts {
-            settle(
+            absorb(
                 registry,
                 store,
                 stamp.as_ref(),
@@ -126,28 +154,30 @@ pub(crate) fn run(
     }
 }
 
-/// Caches what a provider produced and updates what is still owed.
-fn settle(
+/// Records how a provider run fared for each facet it was picked for, and caches what it
+/// produced.
+fn absorb(
     registry: &Registry,
     store: &mut dyn FacetStore,
     stamp: Option<&FileStamp>,
-    owed: &mut Vec<Owed>,
+    owed: &mut [Owed],
     known: &mut Vec<FacetValue>,
     attempt: Attempt,
 ) {
     let info = &registry.provider(attempt.provider).info;
-    for kind in &attempt.kinds {
-        if attempt.facet(*kind).is_some() {
-            owed.retain(|o| o.kind != *kind);
-        } else if let Some(o) = owed.iter_mut().find(|o| o.kind == *kind) {
-            let error = match &attempt.result {
-                Err(message) => message.clone(),
-                Ok(_) => format!("produced no {kind:?} facet"),
-            };
-            log::warn!("{} failed for {:?}: {error}", info.id, kind);
-            o.failed.push(attempt.provider);
-            o.last_error = Some(format!("{}: {error}", info.id));
-        }
+    for &kind in &attempt.kinds {
+        let outcome = match (&attempt.result, attempt.facet(kind)) {
+            (Ok(_), Some(_)) => Ok(()),
+            (Ok(_), None) => {
+                log::debug!("{} found no {kind:?}", info.id);
+                Err(format!("{}: produced no {kind:?} facet", info.id))
+            }
+            (Err(message), _) => {
+                log::warn!("{} failed for {kind:?}: {message}", info.id);
+                Err(format!("{}: {message}", info.id))
+            }
+        };
+        record(owed, kind, attempt.provider, outcome);
     }
     let Ok(facets) = attempt.result else { return };
     for facet in facets
@@ -162,8 +192,8 @@ fn settle(
 }
 
 impl Ctx<'_> {
-    /// Asks the policy for every owed facet. Facets the policy picks no provider for are reported
-    /// as failed and leave `owed`.
+    /// Asks the policy for every owed facet and picks each chosen provider that has not run for
+    /// it yet. Facets with no such provider are settled and leave `owed`.
     fn pick(&self, owed: &mut Vec<Owed>, known: &[FacetValue]) -> Vec<Pick> {
         let mut picks = Vec::new();
         owed.retain(|o| {
@@ -172,43 +202,57 @@ impl Ctx<'_> {
                 .iter()
                 .map(|&idx| Candidate {
                     info: &self.registry.provider(idx).info,
-                    failed: o.failed.contains(&idx),
+                    failed: o.failed(idx),
                 })
                 .collect();
             let chosen = self.policy.select(o.kind, &candidates, known);
-            let provider = chosen.iter().find_map(|id| {
-                list.iter().copied().find(|&idx| {
-                    self.registry.provider(idx).info.id == *id && !o.failed.contains(&idx)
-                })
-            });
-            if let Some(provider) = provider {
-                picks.push(Pick {
-                    kind: o.kind,
-                    provider,
-                });
-                return true;
+            let mut fresh: Vec<ProviderIdx> = Vec::new();
+            for id in &chosen {
+                let found = list
+                    .iter()
+                    .copied()
+                    .find(|&idx| self.registry.provider(idx).info.id == *id);
+                if let Some(idx) = found.filter(|&idx| !o.has_run(idx) && !fresh.contains(&idx)) {
+                    fresh.push(idx);
+                }
             }
-            let message = if candidates.iter().all(|c| c.failed) {
-                o.last_error
-                    .clone()
-                    .unwrap_or_else(|| format!("no provider configured for {:?}", o.kind))
-            } else if chosen.is_empty() {
-                format!("selection policy skipped {:?}", o.kind)
-            } else {
-                log::warn!(
-                    "policy chose no usable provider for {:?}: {chosen:?}",
-                    o.kind
-                );
-                format!("selection policy chose no usable provider for {:?}", o.kind)
-            };
-            self.reporter.emit(AdapterEvent::FacetFailed {
-                path: self.path.to_path_buf(),
+            if fresh.is_empty() {
+                self.settle(o, &candidates, &chosen);
+                return false;
+            }
+            picks.extend(fresh.into_iter().map(|provider| Pick {
                 kind: o.kind,
-                message,
-            });
-            false
+                provider,
+            }));
+            true
         });
         picks
+    }
+
+    /// Reports `FacetFailed` for a settled facet that no provider produced.
+    fn settle(&self, o: &Owed, candidates: &[Candidate], chosen: &[String]) {
+        if o.produced() {
+            return;
+        }
+        let message = if candidates.iter().all(|c| c.failed) {
+            o.last_error().map_or_else(
+                || format!("no provider configured for {:?}", o.kind),
+                Into::into,
+            )
+        } else if chosen.is_empty() {
+            format!("selection policy skipped {:?}", o.kind)
+        } else {
+            log::warn!(
+                "policy chose no usable provider for {:?}: {chosen:?}",
+                o.kind
+            );
+            format!("selection policy chose no usable provider for {:?}", o.kind)
+        };
+        self.reporter.emit(AdapterEvent::FacetFailed {
+            path: self.path.to_path_buf(),
+            kind: o.kind,
+            message,
+        });
     }
 
     fn plan(&self, picks: &[Pick]) -> Plan<'_> {

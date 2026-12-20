@@ -25,9 +25,9 @@ pub(crate) struct Request {
 struct Running {
     request: Request,
     cancel: CancelToken,
-    /// Kinds not yet reported. Updated under the lanes lock together with each emit, so an
-    /// identical request is kept only while the running job still owes it something.
-    owed: Vec<FacetKind>,
+    /// An identical request arrived after the job's latest event, so it runs again when the job
+    /// ends having reported nothing more. Cleared under the lanes lock by each emit.
+    replay: bool,
 }
 
 /// Scheduling state, shared by callers of the port and the worker.
@@ -56,11 +56,11 @@ impl Lanes {
     }
 
     fn submit_interactive(&mut self, request: Request) {
-        if let Some(running) = &self.running
+        if let Some(running) = &mut self.running
             && running.request == request
             && !running.cancel.is_cancelled()
-            && !running.owed.is_empty()
         {
+            running.replay = true;
             self.interactive = None;
             return;
         }
@@ -112,9 +112,9 @@ impl Shared {
             if let Some(request) = lanes.next() {
                 let cancel = CancelToken::new();
                 lanes.running = Some(Running {
-                    owed: request.kinds.clone(),
                     request: request.clone(),
                     cancel: cancel.clone(),
+                    replay: false,
                 });
                 return Some((request, cancel));
             }
@@ -126,27 +126,21 @@ impl Shared {
     }
 }
 
-/// Reports a job's outcome per facet, unless the job was cancelled.
+/// Reports a job's facet events, unless the job was cancelled.
 pub(crate) struct Reporter {
     shared: Arc<Shared>,
     cancel: CancelToken,
 }
 
 impl Reporter {
-    /// `event` is the job's final word on its facet kind.
     pub fn emit(&self, event: AdapterEvent) {
-        let kind = match &event {
-            AdapterEvent::FacetReady { value, .. } => value.kind(),
-            AdapterEvent::FacetFailed { kind, .. } => *kind,
-            other => unreachable!("the planner reports facets only, not {other:?}"),
-        };
         let mut lanes = self.shared.lanes();
         if self.cancel.is_cancelled() {
             return;
         }
         // Not cancelled, so this job is the running one.
         if let Some(running) = &mut lanes.running {
-            running.owed.retain(|k| *k != kind);
+            running.replay = false;
         }
         self.shared.sink.emit(event);
     }
@@ -200,7 +194,13 @@ impl Engine {
                             &cancel,
                             &reporter,
                         );
-                        shared.lanes().running = None;
+                        let mut lanes = shared.lanes();
+                        if let Some(running) = lanes.running.take()
+                            && running.replay
+                            && !running.cancel.is_cancelled()
+                        {
+                            lanes.interactive.get_or_insert(running.request);
+                        }
                     }
                 })
                 .expect("spawn the analysis worker")

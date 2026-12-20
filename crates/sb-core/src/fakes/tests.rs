@@ -150,6 +150,47 @@ fn fake_analysis_reports_the_scripted_confidence() {
     );
 }
 
+#[test]
+fn fake_analysis_reports_each_scripted_provider() {
+    let (sink, queue) = channel();
+    let analysis = FakeAnalysis::new(sink);
+    let tempo = |bpm, basis| FacetValue::Tempo(Tempo { bpm, basis });
+    analysis.script_providers(
+        FacetKind::Tempo,
+        [
+            (
+                "detector",
+                Facet {
+                    value: tempo(127.9, Basis::Signal),
+                    confidence: Some(0.8),
+                },
+            ),
+            ("name", tempo(128.0, Basis::Name).into()),
+        ],
+    );
+    analysis.request(
+        Path::new("/a.wav"),
+        &[FacetKind::Tempo],
+        Priority::Interactive,
+    );
+    let readings: Vec<_> = queue
+        .drain()
+        .map(|event| match event {
+            AdapterEvent::FacetReady {
+                value, provenance, ..
+            } => (value, provenance.provider, provenance.confidence),
+            other => panic!("expected FacetReady, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        readings,
+        [
+            (tempo(127.9, Basis::Signal), "detector".into(), Some(0.8)),
+            (tempo(128.0, Basis::Name), "name".into(), None),
+        ]
+    );
+}
+
 struct Collect(Vec<Vec<f32>>, Option<AudioProps>);
 
 impl BlockSink for Collect {
