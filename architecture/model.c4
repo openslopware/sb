@@ -210,8 +210,10 @@ model {
 
     configFile = database 'Config' {
       #accepted
-      description '$XDG_CONFIG_HOME/samplebrowser/config.toml: export_root, seek steps, autoplay, last root, last shelf'
+      description '--config or $XDG_CONFIG_HOME/samplebrowser/config.toml, edited by the user and the app: settings keys (app edits only these, in place) and the [theme] table (font, Catppuccin palette)'
       technology 'TOML file'
+      link ./adr/0010-user-config-file.md 'ADR-0010'
+      metadata { adr 'ADR-0010' }
     }
   }
 
@@ -221,8 +223,8 @@ model {
   }
   user -> sb.tui 'same, in a terminal'
   sb.bin -> sb.app 'constructs with adapters'
-  sb.bin -> sb.egui 'launches with AppHandle'
-  sb.bin -> sb.configFile 'reads'
+  sb.bin -> sb.egui 'launches with AppHandle and Theme'
+  sb.bin -> sb.configFile 'reads [theme] once at startup'
 
   sb.egui -> sb.app 'Input in, ViewModel out' {
     technology 'AppHandle trait'
@@ -297,7 +299,7 @@ model {
   gst -> sink 'plays audio'
   gst -> fs 'reads audio files'
   sb.shelves -> sb.shelfDb 'load / atomic save'
-  sb.shelves -> sb.configFile 'load / atomic save'
+  sb.shelves -> sb.configFile 'load / merge own keys in place'
   sb.export -> fs 'reads sources'
   sb.export -> exportDir 'copies files'
 

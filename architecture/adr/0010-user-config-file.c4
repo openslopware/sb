@@ -1,0 +1,7 @@
+views {
+  view adr_0010 {
+    title 'ADR-0010: one user-edited config file, theme for the frontend'
+    include user, sb.bin, sb.egui, sb.app, sb.shelves, sb.configFile
+    exclude * -> * where kind is depends
+  }
+}
