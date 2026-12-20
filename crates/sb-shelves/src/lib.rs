@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use sb_core::{Settings, SettingsStore, ShelfSet, ShelfStore, StoreError};
-use toml_edit::{DocumentMut, Item, Value};
+use serde::Serialize;
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from("", "", "samplebrowser")
@@ -99,15 +100,42 @@ impl SettingsStore for TomlSettingsStore {
 
     /// Fails with [`StoreError::Invalid`], writing nothing, if the file on disk no longer parses.
     fn save(&self, settings: &Settings) -> Result<(), StoreError> {
-        let mut doc = match file::read(&self.path)? {
-            None => DocumentMut::new(),
+        let mut doc = self.document()?;
+        let fresh = settings_document(settings)?;
+        merge(doc.as_table_mut(), &fresh, &owned_keys()?);
+        file::save(&self.path, doc.to_string().as_bytes())
+    }
+}
+
+impl TomlSettingsStore {
+    fn document(&self) -> Result<DocumentMut, StoreError> {
+        match file::read(&self.path)? {
+            None => Ok(DocumentMut::new()),
             Some(bytes) => {
                 let text = utf8(&bytes).map_err(|r| self.invalid(r))?;
                 text.parse::<DocumentMut>()
-                    .map_err(|e| self.invalid(located(text, e.span(), e.message())))?
+                    .map_err(|e| self.invalid(located(text, e.span(), e.message())))
             }
+        }
+    }
+
+    /// Writes `value` as the table `name`, with the same in-place merge as `save`: other tables,
+    /// keys and comments survive, and keys `value` does not write are removed from that table.
+    /// Fails with [`StoreError::Invalid`], writing nothing, if the file does not parse or `name`
+    /// is not a table.
+    pub fn save_table(&self, name: &str, value: &impl Serialize) -> Result<(), StoreError> {
+        let mut doc = self.document()?;
+        let text = toml::to_string(value).map_err(io::Error::other)?;
+        let fresh: DocumentMut = text.parse().map_err(io::Error::other)?;
+        let root = doc.as_table_mut();
+        if !root.contains_key(name) {
+            root.insert(name, Item::Table(Table::new()));
+        }
+        let Some(table) = root.get_mut(name).and_then(Item::as_table_mut) else {
+            return Err(self.invalid(format!("{name} is not a table")));
         };
-        merge(&mut doc, settings)?;
+        let owned: Vec<String> = table.iter().map(|(key, _)| key.to_owned()).collect();
+        merge(table, &fresh, &owned);
         file::save(&self.path, doc.to_string().as_bytes())
     }
 }
@@ -128,14 +156,12 @@ fn located(text: &str, span: Option<Range<usize>>, message: &str) -> String {
     format!("line {line}, column {column}: {message}")
 }
 
-/// Writes `settings` into `doc` as top-level keys. A key whose value is unchanged keeps its
-/// formatting; a changed one keeps its surrounding comments.
-fn merge(doc: &mut DocumentMut, settings: &Settings) -> Result<(), StoreError> {
-    let fresh = settings_document(settings)?;
-    let root = doc.as_table_mut();
-    for key in owned_keys()? {
-        if !fresh.contains_key(&key) {
-            root.remove(&key);
+/// Writes the values of `fresh` into `root` and removes each `owned` key `fresh` lacks. A key whose
+/// value is unchanged keeps its formatting; a changed one keeps its surrounding comments.
+fn merge(root: &mut Table, fresh: &DocumentMut, owned: &[String]) {
+    for key in owned {
+        if !fresh.contains_key(key) {
+            root.remove(key);
         }
     }
     for (key, item) in fresh.iter() {
@@ -154,7 +180,6 @@ fn merge(doc: &mut DocumentMut, settings: &Settings) -> Result<(), StoreError> {
             }
         }
     }
-    Ok(())
 }
 
 fn settings_document(settings: &Settings) -> Result<DocumentMut, StoreError> {

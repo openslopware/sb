@@ -187,7 +187,7 @@ index, rounded to nearest and clamped to `[0, N]`.
 | What | Where | Format |
 |---|---|---|
 | Shelves, last-used shelf | `$XDG_DATA_HOME/samplebrowser/shelves.json` | JSON, `{"version":1,…}` |
-| Settings, last root, theme | `--config PATH`, else `$XDG_CONFIG_HOME/samplebrowser/config.toml` | TOML, edited by the user and the app (ADR-0010) |
+| Settings, last root, theme, pane layout | `--config PATH`, else `$XDG_CONFIG_HOME/samplebrowser/config.toml` | TOML, edited by the user and the app (ADR-0010) |
 
 - Writes are atomic: write a temp file in the same dir, fsync, rename.
 - Shelves are saved after every mutation. Settings are saved on change and on quit.
@@ -196,6 +196,8 @@ index, rounded to nearest and clamped to `[0, N]`.
 - A config file that does not parse is left in place: the app starts with default settings, warns,
   and does not save settings that session. Saves update only the settings keys, in place, so the
   `[theme]` table and comments survive (ADR-0010).
+- The `[layout]` table (pane sizes) belongs to the frontend. It is written on exit when it
+  changed, with the same in-place merge and the same invalid-file rule (ADR-0011).
 - Unknown fields in TOML are ignored; missing fields fall back to defaults.
 
 Settings keys: `export_root`, `seek_small`, `seek_large`, `scroll_sensitivity`,

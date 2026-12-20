@@ -1,6 +1,6 @@
 # samplebrowser config: $XDG_CONFIG_HOME/samplebrowser/config.toml, or pass --config FILE.
-# The app rewrites only the top-level settings keys below when it saves. Comments, [theme]
-# and unknown keys are kept. If this file does not parse, the app starts with defaults,
+# The app rewrites only the top-level settings keys and the [layout] table when it saves.
+# Comments, [theme] and unknown keys are kept. If this file does not parse, the app starts with defaults,
 # shows a warning, and does not write to it until the next start.
 
 # Settings (spec §8). Missing keys take these defaults.
@@ -25,3 +25,7 @@ font_size = 14.0             # body text in points; omit for egui's default (13)
 [theme.colors]
 # base = "#11111b"
 # blue = "#89b4fa"
+
+# Pane sizes, written by the app when it exits after you drag a pane edge.
+[layout]
+waveform_pane_height = 120.0 # logical pixels, 80 to 640

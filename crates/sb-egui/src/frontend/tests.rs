@@ -1,6 +1,6 @@
 //! Headless UI tests: real egui passes with synthetic `RawInput`, no window and no GPU.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -70,18 +70,40 @@ impl Harness {
             inner: DemoApp::new(),
             log: log.clone(),
         };
-        Self::run(Box::new(app), log, size)
+        Self::run(Box::new(app), log, size, Layout::default())
+    }
+
+    fn with_layout(layout: Layout) -> Self {
+        let app = Recorder {
+            inner: DemoApp::new(),
+            log: Rc::default(),
+        };
+        Self::run(Box::new(app), Rc::default(), vec2(1200.0, 800.0), layout)
+    }
+
+    fn layout(&self) -> Layout {
+        self.frontend.layout.get()
     }
 
     /// A frontend over an app whose view never changes; dispatched input is dropped.
     fn showing(view: ViewModel) -> Self {
-        Self::run(Box::new(Fixed(view)), Rc::default(), vec2(1200.0, 800.0))
+        Self::run(
+            Box::new(Fixed(view)),
+            Rc::default(),
+            vec2(1200.0, 800.0),
+            Layout::default(),
+        )
     }
 
-    fn run(app: Box<dyn AppHandle>, log: Rc<RefCell<Vec<Input>>>, size: egui::Vec2) -> Self {
+    fn run(
+        app: Box<dyn AppHandle>,
+        log: Rc<RefCell<Vec<Input>>>,
+        size: egui::Vec2,
+        layout: Layout,
+    ) -> Self {
         let mut h = Self {
             ctx: Context::default(),
-            frontend: Frontend::new(app),
+            frontend: Frontend::new(app, Rc::new(Cell::new(layout))),
             log,
             time: 0.0,
             size,
@@ -537,4 +559,32 @@ fn every_glyph_is_in_the_default_fonts() {
             "missing glyph {g:?}"
         );
     }
+}
+
+#[test]
+fn the_waveform_pane_opens_at_the_stored_height() {
+    let short = Harness::with_layout(Layout::default());
+    let tall = Harness::with_layout(Layout {
+        waveform_pane_height: 300.0,
+    });
+    assert_eq!(tall.layout().waveform_pane_height, 300.0);
+    let grown =
+        tall.rect(Id::unique(WAVEFORM_ID)).height() - short.rect(Id::unique(WAVEFORM_ID)).height();
+    assert!((grown - 180.0).abs() < 1.0, "waveform grew by {grown}");
+}
+
+#[test]
+fn dragging_the_pane_edge_stores_the_new_height() {
+    let mut h = Harness::new();
+    let before = h.layout().waveform_pane_height;
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let edge = pos2(wave.center().x, wave.bottom() + 8.0 - before);
+    h.move_to(edge);
+    h.press(edge);
+    h.move_to(edge - vec2(0.0, 50.0));
+    h.move_to(edge - vec2(0.0, 100.0));
+    h.release();
+    h.settle();
+    let after = h.layout().waveform_pane_height;
+    assert!((after - before - 100.0).abs() < 2.0, "{before} -> {after}");
 }

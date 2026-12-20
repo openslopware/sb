@@ -1,0 +1,7 @@
+views {
+  view adr_0011 {
+    title 'ADR-0011: frontend pane layout saved in the config file'
+    include user, sb.bin, sb.egui, sb.shelves, sb.configFile
+    exclude * -> * where kind is depends
+  }
+}

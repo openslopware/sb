@@ -9,6 +9,10 @@ use sb_core::{
     ShelfRow, TreeRow, ViewModel,
 };
 
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::Layout;
 use crate::format;
 use crate::input::{Route, fraction_at, route, wheel_seek};
 use crate::waveform;
@@ -38,8 +42,6 @@ pub(crate) mod glyph {
 }
 
 const WAVEFORM_MIN_HEIGHT: f32 = 48.0;
-const TRANSPORT_DEFAULT_HEIGHT: f32 = 120.0;
-const TRANSPORT_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 80.0..=640.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 
@@ -89,6 +91,8 @@ pub(crate) fn keep_in_view(cursor: usize, pitch: f32, offset: f32, viewport: f32
 
 pub(crate) struct Frontend {
     pub(crate) app: Box<dyn AppHandle>,
+    /// Shared with `run`, which hands the final value to the caller after the window closes.
+    pub(crate) layout: Rc<Cell<Layout>>,
     modifiers: Modifiers,
     pub(crate) tree: ListScroll,
     shelves: ListScroll,
@@ -98,9 +102,10 @@ pub(crate) struct Frontend {
 }
 
 impl Frontend {
-    pub(crate) fn new(app: Box<dyn AppHandle>) -> Self {
+    pub(crate) fn new(app: Box<dyn AppHandle>, layout: Rc<Cell<Layout>>) -> Self {
         Self {
             app,
+            layout,
             modifiers: Modifiers::NONE,
             tree: ListScroll::default(),
             shelves: ListScroll::default(),
@@ -146,12 +151,18 @@ impl Frontend {
 
         Panel::bottom("status").show(ui, |ui| status_line(ui, view));
         // Side panels default to a 2 px vertical margin; the central panel uses 8 px all round.
-        Panel::bottom("transport")
+        let transport_height = Panel::bottom("transport")
             .frame(egui::Frame::central_panel(ui.style()))
             .resizable(true)
-            .default_size(TRANSPORT_DEFAULT_HEIGHT)
-            .size_range(TRANSPORT_HEIGHT_RANGE)
-            .show(ui, |ui| transport(ui, view, &mut self.scrub, &mut out));
+            .default_size(self.layout.get().waveform_pane_height)
+            .size_range(Layout::WAVEFORM_PANE_HEIGHTS)
+            .show(ui, |ui| transport(ui, view, &mut self.scrub, &mut out))
+            .response
+            .rect
+            .height();
+        self.layout.set(Layout {
+            waveform_pane_height: transport_height.round(),
+        });
         Panel::right("shelves")
             .frame(egui::Frame::central_panel(ui.style()))
             .default_size(300.0)

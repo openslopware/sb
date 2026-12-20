@@ -7,9 +7,9 @@ use std::fs;
 
 use clap::Parser;
 use common::*;
-use samplebrowser::{Cli, load_theme};
+use samplebrowser::{Cli, load_layout, load_theme, save_layout};
 use sb_core::{Action, Level};
-use sb_egui::{ColorName, Theme};
+use sb_egui::{ColorName, Layout, Theme};
 
 const CONFIG: &str = r#"# my samplebrowser setup
 autoplay = false
@@ -148,4 +148,33 @@ fn a_bad_theme_falls_back_without_losing_the_settings() {
         None,
         "the settings are fine, so no warning"
     );
+}
+
+#[test]
+fn the_layout_round_trips_beside_the_theme_and_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("sb.toml");
+    fs::write(&config, CONFIG).unwrap();
+    assert_eq!(load_layout(&config), Layout::default());
+
+    let tall = Layout {
+        waveform_pane_height: 333.0,
+    };
+    save_layout(&config, &tall);
+
+    assert_eq!(load_layout(&config), tall);
+    let saved = fs::read_to_string(&config).unwrap();
+    assert!(saved.starts_with(CONFIG), "{saved}");
+    assert_eq!(load_theme(&config).accent, ColorName::Teal);
+}
+
+#[test]
+fn a_layout_is_not_saved_into_a_config_that_does_not_parse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("sb.toml");
+    let invalid = "autoplay = = true\n";
+    fs::write(&config, invalid).unwrap();
+    save_layout(&config, &Layout::default());
+    assert_eq!(fs::read_to_string(&config).unwrap(), invalid);
+    assert_eq!(load_layout(&config), Layout::default());
 }

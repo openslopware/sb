@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use samplebrowser::{Cli, Locations, compose, load_theme};
+use samplebrowser::{Cli, Locations, compose, load_layout, load_theme, save_layout};
 use sb_audio::GstPlayer;
 
 fn main() -> ExitCode {
@@ -27,7 +27,9 @@ fn run(mut cli: Cli) -> Result<(), String> {
         .map(|p| std::path::absolute(&p).map_err(|e| format!("{}: {e}", p.display())))
         .transpose()?;
     let locations = Locations::platform().ok_or("no home directory is known")?;
-    let theme = load_theme(&cli.config_path(&locations));
+    let config = cli.config_path(&locations);
+    let theme = load_theme(&config);
+    let layout = load_layout(&config);
 
     gstreamer::init().map_err(|e| format!("GStreamer is not available: {e}"))?;
     let (sink, queue, wake) = sb_core::event_channel();
@@ -42,8 +44,16 @@ fn run(mut cli: Cli) -> Result<(), String> {
         .with_app_id("samplebrowser")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([640.0, 400.0]);
-    let options = sb_egui::Options { native, theme };
-    sb_egui::run(Box::new(app), wake, options).map_err(|e| format!("window: {e}"))
+    let options = sb_egui::Options {
+        native,
+        theme,
+        layout,
+    };
+    let left = sb_egui::run(Box::new(app), wake, options).map_err(|e| format!("window: {e}"))?;
+    if left != layout {
+        save_layout(&config, &left);
+    }
+    Ok(())
 }
 
 fn absolute_dir(path: PathBuf) -> Result<PathBuf, String> {

@@ -5,12 +5,17 @@ mod fonts;
 mod format;
 mod frontend;
 mod input;
+mod layout;
 mod theme;
 mod waveform;
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use sb_core::{AppHandle, WakeSlot};
 
 pub use eframe::{NativeOptions, Result};
+pub use layout::Layout;
 pub use theme::{ColorName, Flavour, FontSize, Hex, Palette, Theme};
 
 /// Window options and the look of the UI.
@@ -18,15 +23,23 @@ pub use theme::{ColorName, Flavour, FontSize, Hex, Palette, Theme};
 pub struct Options {
     pub native: NativeOptions,
     pub theme: Theme,
+    pub layout: Layout,
 }
 
-/// Opens the main window and runs until it closes or the app asks to quit.
+/// Opens the main window and runs until it closes or the app asks to quit, then returns the
+/// layout as the user left it.
 ///
 /// Installs a wake function into `wake` that requests a repaint, so adapter events reach the UI
 /// without polling. Each frame calls `tick` and renders `view()`; while `view().animating` the
 /// window redraws at the display rate, otherwise only on input and wake-ups.
-pub fn run(app: Box<dyn AppHandle>, wake: WakeSlot, options: Options) -> Result {
-    let Options { native, theme } = options;
+pub fn run(app: Box<dyn AppHandle>, wake: WakeSlot, options: Options) -> Result<Layout> {
+    let Options {
+        native,
+        theme,
+        layout,
+    } = options;
+    let layout = Rc::new(Cell::new(layout.clamped()));
+    let shared = layout.clone();
     eframe::run_native(
         "samplebrowser",
         native,
@@ -34,9 +47,10 @@ pub fn run(app: Box<dyn AppHandle>, wake: WakeSlot, options: Options) -> Result 
             install(&cc.egui_ctx, &theme);
             let ctx = cc.egui_ctx.clone();
             wake.set(move || ctx.request_repaint());
-            Ok(Box::new(frontend::Frontend::new(app)))
+            Ok(Box::new(frontend::Frontend::new(app, shared)))
         }),
-    )
+    )?;
+    Ok(layout.get())
 }
 
 /// Writes the theme into both of egui's light and dark styles, so the desktop's light/dark

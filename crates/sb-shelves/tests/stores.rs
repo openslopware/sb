@@ -391,3 +391,70 @@ fn default_paths_follow_xdg_layout() {
     );
     assert!(config.ends_with("samplebrowser/config.toml"), "{config:?}");
 }
+
+#[derive(serde::Serialize)]
+struct Pane {
+    height: f32,
+}
+
+#[test]
+fn a_saved_table_replaces_its_keys_and_keeps_the_rest_of_the_file() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.toml");
+    let original = "\
+autoplay = false
+
+[theme]
+# hand-written
+accent = \"peach\"
+
+[pane]
+# dragged by the app
+height = 100.0
+stale = 1
+";
+    fs::write(&path, original).unwrap();
+    let store = TomlSettingsStore::new(&path);
+    store.save_table("pane", &Pane { height: 250.0 }).unwrap();
+    store.save(&sample_settings()).unwrap();
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("# hand-written\naccent = \"peach\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("# dragged by the app\nheight = 250.0"),
+        "{text}"
+    );
+    assert!(!text.contains("stale"), "{text}");
+    assert_eq!(store.load().unwrap(), sample_settings());
+}
+
+#[test]
+fn a_table_is_created_in_a_missing_file() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("new/config.toml");
+    let store = TomlSettingsStore::new(&path);
+    store.save_table("pane", &Pane { height: 90.0 }).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "[pane]\nheight = 90.0\n"
+    );
+}
+
+#[test]
+fn a_table_is_not_saved_into_an_invalid_file_or_over_a_plain_key() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.toml");
+    let store = TomlSettingsStore::new(&path);
+    for original in ["autoplay = = true\n", "pane = 3\n"] {
+        fs::write(&path, original).unwrap();
+        let result = store.save_table("pane", &Pane { height: 90.0 });
+        assert!(
+            matches!(result, Err(StoreError::Invalid { .. })),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}

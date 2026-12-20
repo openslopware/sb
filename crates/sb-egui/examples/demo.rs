@@ -10,7 +10,7 @@ fn main() -> sb_egui::Result {
             viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]),
             ..Default::default()
         },
-        theme: sb_egui::Theme::default(),
+        ..Default::default()
     };
-    sb_egui::run(Box::new(DemoApp::new()), wake, options)
+    sb_egui::run(Box::new(DemoApp::new()), wake, options).map(drop)
 }

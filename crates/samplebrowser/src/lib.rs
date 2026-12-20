@@ -14,11 +14,11 @@ use sb_core::{
     SystemClock,
 };
 use sb_decode_gst::{GstDecoder, GstProbe};
-use sb_egui::Theme;
+use sb_egui::{Layout, Theme};
 use sb_export::FsExporter;
 use sb_library::FsLibrary;
 use sb_shelves::{JsonShelfStore, TomlSettingsStore};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 /// Peak buckets per file: enough for one column per pixel on a 4K-wide waveform.
 const PEAK_BUCKETS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
@@ -32,7 +32,7 @@ pub struct Cli {
     /// Where shelves are exported, for this run only.
     #[arg(long, value_name = "DIR")]
     pub export_root: Option<PathBuf>,
-    /// The config file: settings and [theme]. Defaults to
+    /// The config file: settings, [theme] and [layout]. Defaults to
     /// $XDG_CONFIG_HOME/samplebrowser/config.toml.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
@@ -145,29 +145,45 @@ pub fn compose(
 /// theme. An unreadable file or an invalid table is reported and also yields the default theme,
 /// so the app always starts.
 pub fn load_theme(path: &Path) -> Theme {
-    match read_theme(path) {
-        Ok(theme) => theme,
+    load_table(path, "theme")
+}
+
+/// The `[layout]` table of the config file at `path`, with the same fallbacks as [`load_theme`].
+pub fn load_layout(path: &Path) -> Layout {
+    load_table(path, "layout")
+}
+
+/// Writes `layout` as the `[layout]` table, leaving the rest of the file as it is. A file that
+/// does not parse is left alone and the failure only logged, so a typo never costs the user
+/// their config.
+pub fn save_layout(path: &Path, layout: &Layout) {
+    match TomlSettingsStore::new(path).save_table("layout", layout) {
+        Ok(()) => log::debug!("saved layout to {}", path.display()),
+        Err(e) => log::warn!("layout not saved to {}: {e}", path.display()),
+    }
+}
+
+fn load_table<T: DeserializeOwned + Default>(path: &Path, name: &str) -> T {
+    match read_table(path, name) {
+        Ok(value) => value,
         Err(e) => {
-            log::warn!("theme in {}: {e}; using the default theme", path.display());
-            Theme::default()
+            log::warn!("[{name}] in {}: {e}; using the defaults", path.display());
+            T::default()
         }
     }
 }
 
-fn read_theme(path: &Path) -> Result<Theme, String> {
-    #[derive(Deserialize)]
-    struct ConfigFile {
-        #[serde(default)]
-        theme: Theme,
-    }
+fn read_table<T: DeserializeOwned + Default>(path: &Path, name: &str) -> Result<T, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Theme::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(e) => return Err(e.to_string()),
     };
-    toml::from_str::<ConfigFile>(&text)
-        .map(|file| file.theme)
-        .map_err(|e| e.to_string())
+    let mut file = toml::from_str::<toml::Table>(&text).map_err(|e| e.to_string())?;
+    match file.remove(name) {
+        None => Ok(T::default()),
+        Some(value) => value.try_into().map_err(|e: toml::de::Error| e.to_string()),
+    }
 }
 
 fn last_root(settings: &Result<Settings, StoreError>) -> Option<PathBuf> {

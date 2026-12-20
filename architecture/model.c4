@@ -210,7 +210,7 @@ model {
 
     configFile = database 'Config' {
       #accepted
-      description '--config or $XDG_CONFIG_HOME/samplebrowser/config.toml, edited by the user and the app: settings keys (app edits only these, in place) and the [theme] table (font, Catppuccin palette)'
+      description '--config or $XDG_CONFIG_HOME/samplebrowser/config.toml, edited by the user and the app: settings keys (app edits only these, in place) the [theme] table (font, Catppuccin palette) and the [layout] table (pane sizes, written by the app on exit)'
       technology 'TOML file'
       link ./adr/0010-user-config-file.md 'ADR-0010'
       metadata { adr 'ADR-0010' }
@@ -223,8 +223,14 @@ model {
   }
   user -> sb.tui 'same, in a terminal'
   sb.bin -> sb.app 'constructs with adapters'
-  sb.bin -> sb.egui 'launches with AppHandle and Theme'
-  sb.bin -> sb.configFile 'reads [theme] once at startup'
+  sb.bin -> sb.egui 'launches with AppHandle, Theme, Layout'
+  sb.bin -> sb.configFile 'reads [theme], [layout] at startup'
+  sb.bin -> sb.shelves 'saves [layout] on exit' {
+    #proposed
+    technology 'TomlSettingsStore::save_table'
+    link ./adr/0011-frontend-layout-in-config.md 'ADR-0011'
+    metadata { adr 'ADR-0011' }
+  }
 
   sb.egui -> sb.app 'Input in, ViewModel out' {
     technology 'AppHandle trait'
