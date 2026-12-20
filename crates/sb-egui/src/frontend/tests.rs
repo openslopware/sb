@@ -35,6 +35,21 @@ impl AppHandle for Recorder {
     }
 }
 
+struct Fixed(ViewModel);
+
+impl AppHandle for Fixed {
+    fn dispatch(&mut self, _: Input) {}
+    fn tick(&mut self) -> bool {
+        false
+    }
+    fn view(&self) -> &ViewModel {
+        &self.0
+    }
+    fn should_quit(&self) -> bool {
+        false
+    }
+}
+
 struct Harness {
     ctx: Context,
     frontend: Frontend,
@@ -55,9 +70,18 @@ impl Harness {
             inner: DemoApp::new(),
             log: log.clone(),
         };
+        Self::run(Box::new(app), log, size)
+    }
+
+    /// A frontend over an app whose view never changes; dispatched input is dropped.
+    fn showing(view: ViewModel) -> Self {
+        Self::run(Box::new(Fixed(view)), Rc::default(), vec2(1200.0, 800.0))
+    }
+
+    fn run(app: Box<dyn AppHandle>, log: Rc<RefCell<Vec<Input>>>, size: egui::Vec2) -> Self {
         let mut h = Self {
             ctx: Context::default(),
-            frontend: Frontend::new(Box::new(app)),
+            frontend: Frontend::new(app),
             log,
             time: 0.0,
             size,
@@ -459,6 +483,25 @@ fn help_overlay_lists_rows() {
     let shown = rendered_text(&h.frame(vec![]));
     assert!(shown.contains("Shift+Left / Shift+Right"), "{shown}");
     assert!(shown.contains("seek, large step"), "{shown}");
+}
+
+#[test]
+fn confirm_dialog_shows_its_answer_keys() {
+    let mut h = Harness::showing(ViewModel {
+        modal: Some(Modal::Confirm {
+            text: "Delete shelf \"kicks\" with 3 files?".into(),
+            yes: "y/Enter".into(),
+            no: "n/Esc".into(),
+        }),
+        ..ViewModel::default()
+    });
+    let shown = rendered_text(&h.frame(vec![]));
+    for expected in ["Delete shelf \"kicks\" with 3 files?", "y/Enter", "n/Esc"] {
+        assert!(
+            shown.contains(expected),
+            "missing {expected:?} in:\n{shown}"
+        );
+    }
 }
 
 #[test]

@@ -12,7 +12,7 @@ test runs against the `sb-core` fakes and `ManualClock`.
 | `src/app.rs` | `App`, `Ports`, `Startup`, the mode machine, event handling, view derivation |
 | `src/keymap.rs` | The binding table `(Context, KeyPress) → Action`, key matching, help rows |
 | `src/tree.rs` | The lazily listed tree and its flattened visible rows |
-| `src/shelves.rs` | Shelves-pane row identity, picker items and state, `sanitise_shelf_name` |
+| `src/shelves.rs` | Shelves-pane row identity, picker items and state |
 | `src/seek.rs` | Pure seek arithmetic in frames (spec §5) |
 
 ## Data shapes
@@ -102,7 +102,7 @@ sb_egui::run(Box::new(app), wake)
 
 ## Tests
 
-74 tests: 4 unit tests (keymap, sanitising) and 70 behaviour tests under `tests/`, driven through
+74 tests: 3 unit tests (keymap) and 71 behaviour tests under `tests/`, driven through
 `dispatch`, `tick` and `view` and the fakes' recorded calls:
 
 - `tree.rs`: lazy expand, the loading row, cursor stability, parent jump, paging, and failed
@@ -151,17 +151,12 @@ sb_egui::run(Box::new(app), wake)
 
 ## Contract requests
 
-1. **Move `sanitise_shelf_name` into `sb-core`, next to `ShelfName`.** sb-app builds
-   `ExportJob.target_dir` and sb-export names directories by the same rule, so the two must not
-   drift. `sb-export` filed the same request. Local workaround: a copy in
-   `src/shelves.rs`, with a test table (each `/`, each `\0` and each leading `.` becomes `_`).
+1. Resolved in sb-core: `ShelfName::dir_name` builds the export directory name.
 2. **A file-existence port for the missing marker** (spec §7). The core has no port to stat a
    path, and calling `Path::exists` directly would break the ports rule and the fakes. Possible
    shapes are `Library::exists(&Path) -> bool` or a `missing` result from a stat request. Local
    workaround: `Ports::file_exists: Box<dyn Fn(&Path) -> bool>`.
-3. **Define the `Player` play state after `PlaybackEnded`.** The contract does not say what
-   `play()` or `seek()` do once a file has ended. Local workaround: replay is `seek(0)` then
-   `play()`, and a seek after the end is preceded by `pause()`.
+3. Resolved in sb-core: `play()` after `PlaybackEnded` restarts from frame 0.
 
 ## New dependencies
 

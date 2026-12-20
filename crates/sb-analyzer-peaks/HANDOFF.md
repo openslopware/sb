@@ -38,9 +38,4 @@ None. No new dependencies.
 
 ## Contract requests
 
-- `sb-core` `Peaks` doc: "bucket `i` covers frames `[i * frames / n, (i + 1) * frames / n)`" can
-  be read as integer (floor) bounds or real-valued bounds. When `n` does not divide `frames`, the
-  two readings disagree at boundary frames. This crate uses the real-valued reading, under which
-  frame `k` is in bucket `floor(k * n / frames)`. That matches the spec's click-to-seek mapping,
-  `round(fraction * N)`. Proposal: state that formula in the doc. The doc should also say that
-  `n <= frames`, so no bucket is empty.
+- Resolved in sb-core: the `Peaks` doc states `floor(k * len / frames)` and `len <= frames`.

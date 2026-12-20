@@ -2,7 +2,7 @@
 
 The `Analysis` adapter: a pure-Rust engine over a `Registry` of decoders, stream analyzers and
 file analyzers, with the `FirstListed` policy, an LRU facet cache and an Interactive lane.
-Tested with sb-core fakes only (24 tests). No new dependencies.
+Tested with sb-core fakes only (25 tests). No new dependencies.
 
 ## Public API
 
@@ -60,7 +60,7 @@ While facets are owed and the job is not cancelled, each round does the followin
 1. **Pick.** Ask the policy for every owed facet with the candidates (failed flags set) and
    everything `known` so far. With nothing left to try, the facet leaves `owed`. If every
    candidate failed, or no list exists, the job emits `FacetFailed` with the last error.
-   Otherwise the policy skipped the facet and nothing is emitted (see contract requests).
+   Otherwise the policy skipped the facet, and the job emits `FacetFailed` saying so.
 2. **Cache.** A pick whose provider and version are cached for this file stamp is emitted
    right away and added to `known`. The round then restarts, so a known-using policy re-picks.
 3. **Execute.** Run the earliest stage with work.
@@ -145,19 +145,11 @@ Every round resolves a facet or fails a provider, so the loop terminates.
 
 ## Contract requests
 
-1. **Facet skipped by the policy.** What: `SelectionPolicy::select` may return empty ("skip the
-   facet") while candidates remain, but the `Analysis` port has no outcome for that. Why: the
-   app shows a loading placeholder until `FacetReady` or `FacetFailed`, so a skipped facet would
-   load forever. Options are a `FacetSkipped` event, or a documented rule that a skip is
-   reported as `FacetFailed`. Local workaround: none needed, because `FirstListed` only returns
-   empty when every candidate failed. The engine emits nothing for a skip and logs it at debug.
+1. Resolved in sb-core: a facet the policy skips is reported as `FacetFailed`.
 2. **Confidence has no source.** What: `Provenance.confidence` exists, but no provider role can
    report one (`Analyzer::finish` and `FileAnalyzer::analyze` return bare `FacetValue`s). Why:
    tempo and key estimates (post-MVP) need it. Local workaround: always `None`.
-3. **Two version fields.** What: `Analyzer::version() -> u32` duplicates
-   `AnalyzerFactory::info().version: String`. Why: two sources of truth for cache invalidation.
-   Local workaround: the engine keys the cache on `ProviderInfo.version` and ignores
-   `Analyzer::version`. Suggest removing `Analyzer::version`.
+3. Resolved in sb-core: `Analyzer::version` is gone; `ProviderInfo.version` is the only version.
 
 ## New dependencies
 

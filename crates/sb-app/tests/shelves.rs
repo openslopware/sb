@@ -329,6 +329,54 @@ fn deleting_a_shelf_needs_confirmation() {
 }
 
 #[test]
+fn the_confirm_dialog_names_the_keys_that_answer_it() {
+    fn confirm_labels(h: &H) -> (String, String) {
+        match &h.view().modal {
+            Some(Modal::Confirm { yes, no, .. }) => (yes.clone(), no.clone()),
+            other => panic!("expected a confirm dialog, got {other:?}"),
+        }
+    }
+    fn key(label: &str) -> Key {
+        match label {
+            "Enter" => Key::Enter,
+            "Esc" => Key::Esc,
+            _ => {
+                let mut chars = label.chars();
+                let (Some(c), None) = (chars.next(), chars.next()) else {
+                    panic!("unexpected key label {label:?}");
+                };
+                Key::Char(c)
+            }
+        }
+    }
+    let open = || {
+        let mut h = setup(FILES)
+            .shelves(shelf_set(&[("One", &["a.wav"])]))
+            .build();
+        h.press(Key::Tab);
+        h.press(Key::Delete);
+        h
+    };
+    let (yes, no) = confirm_labels(&open());
+    assert_eq!((yes.as_str(), no.as_str()), ("y/Enter", "n/Esc"));
+    for label in no.split('/') {
+        let mut h = open();
+        h.press(key(label));
+        assert_eq!(h.view().modal, None, "{label} answers");
+        assert_eq!(h.shelf_store.save_count(), 0, "{label} keeps the shelf");
+    }
+    for label in yes.split('/') {
+        let mut h = open();
+        h.press(key(label));
+        assert_eq!(h.view().modal, None, "{label} answers");
+        assert!(
+            h.shelf_store.stored().get(&name("One")).is_none(),
+            "{label} deletes the shelf"
+        );
+    }
+}
+
+#[test]
 fn adding_from_the_tree_keeps_the_shelves_cursor_on_its_row() {
     let set = shelf_set(&[("One", &["b.wav"]), ("Two", &[])]);
     let mut h = setup(FILES).shelves(set).build();

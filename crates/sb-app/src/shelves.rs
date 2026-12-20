@@ -163,38 +163,3 @@ impl Picker {
         self.selected = self.selected.saturating_add_signed(delta).min(last);
     }
 }
-
-/// The export directory name for a shelf (spec §7): each `/`, each `\0` and each leading `.`
-/// becomes `_`. Duplicates the rule `sb-export` applies (see HANDOFF.md, contract requests).
-pub(crate) fn sanitise_shelf_name(name: &str) -> String {
-    let rest = name.trim_start_matches('.');
-    let mut out = "_".repeat(name.len() - rest.len());
-    out.extend(
-        rest.chars()
-            .map(|c| if matches!(c, '/' | '\0') { '_' } else { c }),
-    );
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sanitising_replaces_slashes_nuls_and_leading_dots() {
-        let cases = [
-            ("a/b", "a_b"),
-            ("..x", "__x"),
-            ("x.y", "x.y"),
-            (".hidden", "_hidden"),
-            ("a\0b", "a_b"),
-            ("../up", "___up"),
-            ("x..", "x.."),
-            ("Drum Loops", "Drum Loops"),
-            ("...", "___"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(sanitise_shelf_name(input), expected, "{input:?}");
-        }
-    }
-}

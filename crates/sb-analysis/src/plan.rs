@@ -158,8 +158,8 @@ fn settle(
 }
 
 impl Ctx<'_> {
-    /// Asks the policy for every owed facet. Facets with nothing left to try are reported as
-    /// failed (every candidate failed) or dropped (the policy skipped them) and leave `owed`.
+    /// Asks the policy for every owed facet. Facets the policy picks no provider for are reported
+    /// as failed and leave `owed`.
     fn pick(&self, owed: &mut Vec<Owed>, known: &[FacetValue]) -> Vec<Pick> {
         let mut picks = Vec::new();
         owed.retain(|o| {
@@ -184,26 +184,24 @@ impl Ctx<'_> {
                 });
                 return true;
             }
-            if candidates.iter().all(|c| c.failed) {
-                self.reporter.emit(AdapterEvent::FacetFailed {
-                    path: self.path.to_path_buf(),
-                    kind: o.kind,
-                    message: o
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| format!("no provider configured for {:?}", o.kind)),
-                });
+            let message = if candidates.iter().all(|c| c.failed) {
+                o.last_error
+                    .clone()
+                    .unwrap_or_else(|| format!("no provider configured for {:?}", o.kind))
+            } else if chosen.is_empty() {
+                format!("selection policy skipped {:?}", o.kind)
             } else {
-                if chosen.is_empty() {
-                    log::debug!("policy skipped {:?} for {}", o.kind, self.path.display());
-                } else {
-                    log::warn!(
-                        "policy chose no usable provider for {:?}: {chosen:?}",
-                        o.kind
-                    );
-                }
-                self.reporter.skip(o.kind);
-            }
+                log::warn!(
+                    "policy chose no usable provider for {:?}: {chosen:?}",
+                    o.kind
+                );
+                format!("selection policy chose no usable provider for {:?}", o.kind)
+            };
+            self.reporter.emit(AdapterEvent::FacetFailed {
+                path: self.path.to_path_buf(),
+                kind: o.kind,
+                message,
+            });
             false
         });
         picks

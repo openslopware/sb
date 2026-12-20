@@ -13,7 +13,7 @@ use sb_core::{
 
 use crate::keymap::{Context, Keymap};
 use crate::seek;
-use crate::shelves::{Picker, ShelfPane, ShelfRowId, picker_items, sanitise_shelf_name};
+use crate::shelves::{Picker, ShelfPane, ShelfRowId, picker_items};
 use crate::tree::Tree;
 
 /// Everything the core talks to. The composition root builds one adapter per port.
@@ -647,7 +647,7 @@ impl App {
                 format!("\"{name}\" is empty, nothing to export"),
             );
         }
-        let target_dir = self.export_root.join(sanitise_shelf_name(name.as_str()));
+        let target_dir = self.export_root.join(name.dir_name());
         let text = format!("exporting \"{name}\" to {}", target_dir.display());
         self.ports.exporter.export(ExportJob {
             shelf: name,
@@ -831,6 +831,10 @@ impl App {
                 let count = self.shelves.get(name).map_or(0, |s| s.items().len());
                 Some(Modal::Confirm {
                     text: format!("Delete shelf \"{name}\" with {count} files?"),
+                    yes: self.keymap.keys(Context::Confirm, &[Action::ConfirmYes]),
+                    no: self
+                        .keymap
+                        .keys(Context::Confirm, &[Action::ConfirmNo, Action::Cancel]),
                 })
             }
             Mode::Browse | Mode::Help => None,

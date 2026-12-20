@@ -502,10 +502,17 @@ fn modals(ui: &Ui, view: &ViewModel) {
                 picker(ui, filter, items, *selected);
             });
         }
-        Some(Modal::Confirm { text }) => {
+        Some(Modal::Confirm { text, yes, no }) => {
             egui::Modal::new(Id::unique("confirm")).show(ctx, |ui| {
                 ui.set_max_width(420.0);
                 ui.label(RichText::new(text).strong());
+                ui.horizontal(|ui| {
+                    ui.monospace(yes);
+                    ui.label("yes");
+                    ui.add_space(16.0);
+                    ui.monospace(no);
+                    ui.label("no");
+                });
             });
         }
         None => {}

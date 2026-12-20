@@ -54,7 +54,8 @@ pub enum Priority {
 
 /// A whole-file waveform overview, mono.
 ///
-/// Bucket `i` of `n` covers source frames `[i * frames / n, (i + 1) * frames / n)`.
+/// With `len = buckets.len()`, source frame `k` lies in bucket `floor(k * len / frames)`, and
+/// `len <= frames`, so no bucket is empty. An empty stream has no buckets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Peaks {
     pub buckets: Vec<PeakBucket>,
@@ -227,8 +228,6 @@ pub trait Decoder: Send + Sync {
 /// Filter role: PCM → one facet. Pure DSP, no I/O. One instance analyses one file.
 pub trait Analyzer: Send {
     fn kind(&self) -> FacetKind;
-    /// Bumping it invalidates cached facets.
-    fn version(&self) -> u32;
     fn input(&self) -> AudioSpec;
     /// `props` are the source's native properties (`sample_rate` = source rate), so analyzers
     /// fed resampled audio can report positions in source frames.
@@ -262,7 +261,8 @@ pub struct Candidate<'a> {
 pub trait SelectionPolicy: Send + Sync {
     /// `false` = `select` ignores `known`, so the planner need not wait for earlier stages.
     fn uses_known(&self) -> bool;
-    /// Provider ids to run next for `kind`, in order; empty = skip the facet.
+    /// Provider ids to run next for `kind`, in order; empty = skip the facet, which the engine
+    /// reports as `FacetFailed` like a facet whose candidates all failed.
     /// `candidates` follow the configured provider order for `kind`.
     fn select(
         &self,

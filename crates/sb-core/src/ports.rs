@@ -28,16 +28,22 @@ pub trait Library {
 /// - `load` replaces the current file, clears the loop region, and never reports events for a
 ///   replaced file. It emits `Loaded { frames, sample_rate }` once the file is ready, or
 ///   `PlayerError`. With `play == false` the file is ready to play from frame 0, paused.
-/// - `seek(f)` is sample-exact, clamps to `[0, frames]` and keeps the play state. Right after
-///   a seek while paused, `position() == Some(f)`, and `play` resumes with exactly frame `f`.
-///   Of several pending seeks the newest wins. Seeks before the file is ready are applied once
-///   it is.
+/// - `Loaded.frames` may be an estimate for lossy formats: the decoded length can differ from
+///   it by a few frames. Once decoding completes the decoded length is the file's length.
+/// - `seek(f)` is sample-exact, clamps to `[0, length]` (the estimate until the decoded length
+///   is known) and keeps the play state. Right after a seek while paused,
+///   `position() == Some(f)`, and `play` resumes with exactly frame `f`. Of several pending
+///   seeks the newest wins. Seeks before the file is ready are applied once it is.
+/// - `play` after `PlaybackEnded` restarts from frame 0.
 /// - `position()` is cheap and non-blocking. While playing it is the frame currently heard,
-///   compensated for output latency (approximate, for the playhead). `None` = nothing loaded.
+///   compensated for output latency (approximate, for the playhead). Between `load` and
+///   `Loaded` it is `Some(Frame(0))`, or the newest pending seek target. `None` = nothing
+///   loaded; after `PlayerError` it is `None` until the next `load`.
 /// - `set_loop(Some(r))` loops `r` gaplessly: frame `r.end - 1` is followed directly by
-///   `r.start`, with no gap, click or dropped frame, and no `PlaybackEnded`. Setting, changing
-///   or clearing the region takes effect without interrupting playback. `None` = play to the
-///   end of the file, then emit `PlaybackEnded`.
+///   `r.start`, with no gap, click or dropped frame, and no `PlaybackEnded`. A seek past
+///   `r.end` plays on to the end of the file, then wraps to `r.start`. Setting, changing or
+///   clearing the region takes effect without interrupting playback. `None` = play to the end
+///   of the file, then emit `PlaybackEnded`.
 /// - `stop` halts playback and rewinds to frame 0; the file stays loaded.
 /// - Every call returns immediately.
 pub trait Player {
@@ -53,9 +59,10 @@ pub trait Player {
 /// Facet requests (ADR-0006/0007).
 ///
 /// The adapter emits one `FacetReady` per requested kind as soon as it is known, or
-/// `FacetFailed` once every candidate provider for that kind has failed. A new `Interactive`
-/// request supersedes earlier Interactive requests (latest wins: superseded requests report
-/// nothing more), except a request identical to the one in flight, which is kept.
+/// `FacetFailed` once every candidate provider for that kind has failed or once the selection
+/// policy picks none of the remaining ones. A new `Interactive` request supersedes earlier
+/// Interactive requests (latest wins: superseded requests report nothing more), except a request
+/// identical to the one in flight, which is kept.
 pub trait Analysis {
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority);
     fn cancel_background(&self);
@@ -71,7 +78,7 @@ pub trait Exporter {
 pub struct ExportJob {
     pub shelf: ShelfName,
     pub items: Vec<ShelfItem>,
-    /// The shelf's own directory (`<export_root>/<sanitised name>`); created if missing.
+    /// The shelf's own directory (`<export_root>/<ShelfName::dir_name>`); created if missing.
     pub target_dir: PathBuf,
 }
 

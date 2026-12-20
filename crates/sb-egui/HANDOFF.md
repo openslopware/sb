@@ -89,7 +89,7 @@ forward. `invert_scroll` in the core flips it.
 
 `CARGO_TARGET_DIR=target/t7 cargo clippy -p sb-egui --all-targets --all-features -- -D warnings`
 is clean (this compiles the demo example), `cargo fmt -p sb-egui --check` is clean, and
-`cargo test -p sb-egui --all-features` passes 39 tests.
+`cargo test -p sb-egui --all-features` passes 41 tests.
 
 Verified headlessly (real egui passes with synthetic input over `DemoApp`): key table and
 modifier handling, text vs key routing, text mode, keys removed from egui's input, Ctrl+q,
@@ -136,5 +136,4 @@ move the feature into `[workspace.dependencies]`. `log` stays declared but is un
 
 ## Contract requests
 
-- `Modal::Confirm` could carry the confirm / cancel key labels (or a hint string) so the dialog
-  can tell the user how to answer without opening help. Not blocking.
+- Resolved in sb-core: `Modal::Confirm` carries `yes` and `no` key labels; the dialog shows them.

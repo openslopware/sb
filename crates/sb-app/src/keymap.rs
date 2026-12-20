@@ -37,6 +37,16 @@ impl Keymap {
         })
     }
 
+    /// Labels of every key bound to one of `actions` in `context`, in table order, joined by `/`.
+    pub(crate) fn keys(&self, context: Context, actions: &[Action]) -> String {
+        self.bindings
+            .iter()
+            .filter(|b| b.context == context && actions.contains(&b.action))
+            .map(|b| label(b.key))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     /// `(keys, description)` rows for `contexts`, one per described action, keys joined by `/`.
     pub(crate) fn help(&self, contexts: &[Context]) -> Vec<(String, String)> {
         let mut rows: Vec<(Context, &str, Vec<String>)> = Vec::new();

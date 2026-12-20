@@ -140,15 +140,6 @@ impl Reporter {
             AdapterEvent::FacetFailed { kind, .. } => *kind,
             other => unreachable!("the planner reports facets only, not {other:?}"),
         };
-        self.settle(kind, Some(event));
-    }
-
-    /// The job gives up on `kind` without an event (the policy skipped it).
-    pub fn skip(&self, kind: FacetKind) {
-        self.settle(kind, None);
-    }
-
-    fn settle(&self, kind: FacetKind, event: Option<AdapterEvent>) {
         let mut lanes = self.shared.lanes();
         if self.cancel.is_cancelled() {
             return;
@@ -157,9 +148,7 @@ impl Reporter {
         if let Some(running) = &mut lanes.running {
             running.owed.retain(|k| *k != kind);
         }
-        if let Some(event) = event {
-            self.shared.sink.emit(event);
-        }
+        self.shared.sink.emit(event);
     }
 }
 

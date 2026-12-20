@@ -42,6 +42,23 @@ impl ShelfName {
     pub fn as_str(&self) -> &str {
         &self.display
     }
+
+    /// The shelf's export directory name (spec §7): each `/`, each `\0` and each leading `.`
+    /// becomes `_`.
+    pub fn dir_name(&self) -> String {
+        let mut leading = true;
+        self.display
+            .chars()
+            .map(|c| {
+                leading &= c == '.';
+                if leading || c == '/' || c == '\0' {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
 }
 
 impl PartialEq for ShelfName {
@@ -429,6 +446,27 @@ mod tests {
         set.add(&b, ShelfItem::whole_file("/y.wav")).unwrap();
         assert_eq!(set.shelves_of(Path::new("/x.wav")), [&a, &c]);
         assert!(set.shelves_of(Path::new("/nope.wav")).is_empty());
+    }
+
+    #[test]
+    fn dir_name_replaces_slashes_nuls_and_leading_dots() {
+        let cases = [
+            ("Kicks", "Kicks"),
+            ("Drum Loops", "Drum Loops"),
+            ("a/b", "a_b"),
+            ("a\0b", "a_b"),
+            (".hidden", "_hidden"),
+            ("..", "__"),
+            ("...", "___"),
+            ("..x", "__x"),
+            ("..a.b", "__a.b"),
+            ("../up", "___up"),
+            ("x.y", "x.y"),
+            ("x..", "x.."),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(name(input).dir_name(), expected, "{input:?}");
+        }
     }
 
     #[test]

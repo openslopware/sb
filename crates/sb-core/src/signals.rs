@@ -176,9 +176,6 @@ mod tests {
         fn kind(&self) -> crate::FacetKind {
             crate::FacetKind::Properties
         }
-        fn version(&self) -> u32 {
-            1
-        }
         fn input(&self) -> crate::AudioSpec {
             crate::AudioSpec::NATIVE
         }

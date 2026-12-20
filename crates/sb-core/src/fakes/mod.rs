@@ -569,10 +569,6 @@ impl Analyzer for FakeAnalyzer {
         self.factory.kind
     }
 
-    fn version(&self) -> u32 {
-        1
-    }
-
     fn input(&self) -> AudioSpec {
         self.factory.input
     }

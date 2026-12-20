@@ -398,6 +398,42 @@ fn facet_failed_only_once_every_candidate_failed() {
     assert_eq!(rig.rest(), [], "exactly one FacetFailed");
 }
 
+struct SkipEverything;
+
+impl SelectionPolicy for SkipEverything {
+    fn uses_known(&self) -> bool {
+        false
+    }
+
+    fn select(&self, _: FacetKind, _: &[Candidate], _: &[FacetValue]) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_facet_the_policy_skips_is_reported_failed() {
+    let a = Path::new("/a.wav");
+    let decoder = decoder_for(&[a]);
+    let registry = Registry::builder()
+        .decoder(Arc::new(decoder.clone()))
+        .analyzer(Arc::new(peaks_analyzer("peaks", Ok(peaks()))))
+        .file_analyzer(Arc::new(probe("probe", Ok(vec![properties()]))))
+        .providers(PEAKS, ["peaks"])
+        .providers(PROPS, ["probe"])
+        .build()
+        .unwrap();
+    let rig = rig(registry, Arc::new(SkipEverything));
+
+    rig.request(a, &[PEAKS, PROPS]);
+
+    let events = sorted(rig.take(2));
+    let [Seen::Failed(_, PEAKS, _), Seen::Failed(_, PROPS, _)] = events.as_slice() else {
+        panic!("expected FacetFailed for both kinds, got {events:?}");
+    };
+    assert_eq!(rig.rest(), [], "one answer per kind");
+    assert!(decoder.calls().is_empty(), "no provider ran");
+}
+
 #[test]
 fn a_failing_decode_fails_the_stream_facets() {
     let a = Path::new("/a.wav");

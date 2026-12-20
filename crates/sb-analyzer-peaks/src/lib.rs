@@ -12,7 +12,7 @@ use sb_core::{
     Peaks, ProviderInfo,
 };
 
-const VERSION: u32 = 1;
+const VERSION: &str = "1";
 
 /// Without a correct frame-count hint the pyramid keeps up to `CELLS_PER_BUCKET * buckets` cells,
 /// which bounds the bucket-boundary error to under `2 / CELLS_PER_BUCKET` of a bucket width.
@@ -28,7 +28,7 @@ impl AnalyzerFactory for PeaksAnalyzerFactory {
     fn info(&self) -> ProviderInfo {
         ProviderInfo {
             id: "peaks".into(),
-            version: VERSION.to_string(),
+            version: VERSION.into(),
             produces: vec![FacetKind::Peaks],
             cost: Cost::Cheap,
         }
@@ -63,10 +63,6 @@ impl PeaksAnalyzer {
 impl Analyzer for PeaksAnalyzer {
     fn kind(&self) -> FacetKind {
         FacetKind::Peaks
-    }
-
-    fn version(&self) -> u32 {
-        VERSION
     }
 
     fn input(&self) -> AudioSpec {

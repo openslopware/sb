@@ -122,6 +122,9 @@ pub enum Modal {
     },
     Confirm {
         text: String,
+        /// Labels of the keys that answer yes and no, such as `y/Enter` and `n/Esc`.
+        yes: String,
+        no: String,
     },
 }
 

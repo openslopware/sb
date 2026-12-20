@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use sb_core::{AdapterEvent, EventSink, ExportFailure, ExportJob, ExportReport, Exporter};
 
-pub use plan::{Planned, plan, sanitise_shelf_name};
+pub use plan::{Planned, plan};
 
 /// Copies shelf members into `job.target_dir` on one worker thread, one job after another.
 ///

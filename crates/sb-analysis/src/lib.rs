@@ -4,7 +4,8 @@
 //! Per request, the planner answers each facet from the cache (keyed by path, size, mtime,
 //! provider id and provider version), then runs cheap file analyzers, then one decode feeding
 //! every selected stream analyzer, then expensive file analyzers. A failed provider is marked
-//! and the policy is asked again; `FacetFailed` is emitted once every candidate has failed.
+//! and the policy is asked again; `FacetFailed` is emitted once every candidate has failed or the
+//! policy picks none of the rest.
 //!
 //! Threads: the caller of [`Engine`]'s `Analysis` methods only updates the scheduling lanes.
 //! One worker thread owns the registry and the cache and runs one request at a time. When the

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use sb_core::{ExportFailure, ShelfItem, ShelfName};
+use sb_core::{ExportFailure, ShelfItem};
 
 /// What the export does with one shelf member, in shelf order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,22 +83,6 @@ fn suffixed(name: &str, k: u32) -> String {
         }
         _ => format!("{name}-{k}"),
     }
-}
-
-/// The directory name for a shelf (spec §7): `/`, `\0` and each leading `.` become `_`.
-pub fn sanitise_shelf_name(name: &ShelfName) -> String {
-    let mut leading = true;
-    name.as_str()
-        .chars()
-        .map(|c| {
-            leading &= c == '.';
-            if leading || c == '/' || c == '\0' {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -202,21 +186,5 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn sanitise_shelf_name_table() {
-        let cases = [
-            ("Kicks", "Kicks"),
-            ("a/b", "a_b"),
-            ("a\0b", "a_b"),
-            (".hidden", "_hidden"),
-            ("..", "__"),
-            ("..a.b", "__a.b"),
-        ];
-        for (input, expected) in cases {
-            let name = ShelfName::new(input).unwrap();
-            assert_eq!(sanitise_shelf_name(&name), expected, "{input:?}");
-        }
     }
 }

@@ -216,27 +216,10 @@ All 8 consecutive full runs passed, as did 4 concurrent runs of `player.rs`.
 
 ## Contract requests
 
-1. **`Loaded.frames` for lossy formats.**
-   - What: allow the length to be refined after `Loaded`, or state that it may be an estimate
-     for lossy formats.
-   - Why: Vorbis decodes 44101 frames where the container says 44100. Waiting for a full decode
-     before `Loaded` would delay auditioning of long lossy files.
-   - Workaround: report the estimate. Internally the decoded count wins once known, and the
-     whole-file loop region is clamped to it.
-2. **`play()` after `PlaybackEnded`.**
-   - What: specify whether it restarts.
-   - Why: the port does not say.
-   - Workaround: restart from frame 0, as most players do.
-3. **Seeking outside the loop region.**
-   - What: specify it in the `Player` docs.
-   - Why: only spec §5 covers seeking past N.
-   - Workaround: a cursor past `region.end` plays to the end of the file, then wraps to
-     `region.start`.
-4. **`position()` between `load` and `Loaded`.**
-   - What: specify it.
-   - Why: the port only says `None` means nothing loaded.
-   - Workaround: `Some(Frame(0))` (or the pending seek target) until `Loaded`, and `None` after
-     `PlayerError`.
+1. Resolved in sb-core: `Loaded.frames` may be an estimate; seeks clamp to the decoded length.
+2. Resolved in sb-core: `play()` after `PlaybackEnded` restarts from frame 0.
+3. Resolved in sb-core: a seek past the loop region plays to the file end, then wraps.
+4. Resolved in sb-core: `position()` before `Loaded` and after `PlayerError` is specified.
 
 ## New dependencies
 

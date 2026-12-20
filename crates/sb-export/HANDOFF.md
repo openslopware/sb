@@ -4,7 +4,6 @@
 
 - `plan(&[ShelfItem]) -> Vec<Planned>` (pure, `src/plan.rs`). `Planned::Copy { source, name }` or
   `Planned::Reject(ExportFailure)`, one per member, in shelf order.
-- `sanitise_shelf_name(&ShelfName) -> String`: `/`, `\0` and each leading `.` become `_`.
 - `FsExporter::new(sink)` implements `Exporter`. One worker thread runs jobs in submission order.
   It creates `target_dir`, copies per plan, emits `ExportProgress` at least 50 ms apart and
   one `ExportDone` per job. The worker exits when the exporter is dropped and the queue is empty.
@@ -41,8 +40,4 @@ None added.
 
 ## Contract requests
 
-- **`sanitise_shelf_name` belongs in `sb-core`.** `ExportJob.target_dir` is documented as
-  `<export_root>/<sanitised name>`, so `sb-app` builds it, but `sb-app` may depend only on
-  `sb-core` and cannot reach `sb_export::sanitise_shelf_name`. Move the function (and its test
-  table from `src/plan.rs`) into `sb-core`, next to `ShelfName`, then delete it here. Until then
-  `sb-app` would have to duplicate it.
+- Resolved in sb-core: `ShelfName::dir_name` replaces `sanitise_shelf_name`.

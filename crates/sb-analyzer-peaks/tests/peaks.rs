@@ -54,7 +54,6 @@ fn factory_describes_a_mono_peaks_analyzer() {
     let analyzer = f.create();
     assert_eq!(analyzer.kind(), FacetKind::Peaks);
     assert_eq!(analyzer.input(), AudioSpec::MONO);
-    assert_eq!(f.info().version, analyzer.version().to_string());
 }
 
 #[test]
