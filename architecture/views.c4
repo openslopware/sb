@@ -1,0 +1,91 @@
+views {
+  view index {
+    title 'Landscape'
+    include user, sb, fs, gst, sink, exportDir
+    style element.tag = #proposed {
+      border dashed
+    }
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+    style element.tag = #deprecated {
+      opacity 30%
+    }
+  }
+
+  view runtime of sb {
+    title 'samplebrowser: runtime components'
+    include *
+    exclude sb.core
+    exclude element.tag = #planned
+    exclude * -> * where kind is depends
+    style element.tag = #proposed {
+      border dashed
+    }
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+  }
+
+  view crates of sb {
+    title 'samplebrowser: crate dependencies (ports & adapters)'
+    include sb.*
+    exclude sb.shelfDb, sb.configFile
+    exclude element.tag = #planned
+    exclude * -> * where kind is not depends
+    style element.tag = #proposed {
+      border dashed
+    }
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+  }
+
+  dynamic view audition {
+    title 'Audition: cursor moves to a file'
+    user -> sb.egui 'presses Down'
+    sb.egui -> sb.app 'Input::Key(Down)'
+    sb.app -> sb.app 'move cursor, arm 80 ms debounce'
+    sb.app -> sb.audio 'load(path) + play'
+    sb.app -> sb.analysis.engine 'request(path, [Properties, Peaks], Interactive)'
+    sb.audio -> gst 'playbin3 READY → PLAYING'
+    sb.analysis.engine -> sb.decodeGst 'stage 1: probe (Discoverer)'
+    sb.analysis.engine -> sb.app 'FacetReady(Properties)'
+    sb.analysis.engine -> sb.decodeGst 'stage 2: decode once, all specs'
+    sb.analysis.engine -> sb.peaks 'feed f32 blocks'
+    sb.audio -> sb.app 'Loaded(duration)'
+    sb.analysis.engine -> sb.app 'FacetReady(Peaks)'
+    sb.egui <- sb.app 'ViewModel with properties, waveform, playhead'
+  }
+
+  dynamic view shelveAndExport {
+    title 'Shelve a file, then export the shelf'
+    user -> sb.egui 'presses s, Enter'
+    sb.egui -> sb.app 'Input::Key(s) → picker; Input::Key(Enter)'
+    sb.app -> sb.shelves 'add(shelf = last used, path)'
+    sb.shelves -> sb.shelfDb 'atomic save'
+    user -> sb.egui 'presses E on a shelf'
+    sb.egui -> sb.app 'Input::Key(E)'
+    sb.app -> sb.export 'export(shelf, export_root)'
+    sb.export -> exportDir 'flat copy, -2 suffix on clash'
+    sb.export -> sb.app 'ExportDone(copied, skipped, failed)'
+  }
+
+  view roadmap of sb {
+    title 'samplebrowser: planned beyond the MVP'
+    include sb.app, sb.analysis, sb.analysis.engine, sb.analysis.cache, element.tag = #planned, tools, gst
+    exclude * -> * where kind is depends
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+  }
+
+  view pending {
+    title 'Open decisions'
+    include element.tag = #proposed
+  }
+}

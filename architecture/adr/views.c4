@@ -1,0 +1,43 @@
+views {
+  view adr_0001 {
+    title 'ADR-0001: UI-agnostic core with ports and adapters'
+    include sb.core, sb.app, sb.egui, sb.tui, sb.library, sb.audio, sb.analysis, sb.decodeGst, sb.peaks, sb.shelves, sb.export, sb.bin
+    include * -> * where kind is depends
+    style element.tag = #proposed {
+      border dashed
+    }
+  }
+
+  view adr_0002 {
+    title 'ADR-0002: egui frontend, TUI post-MVP'
+    include user, sb.egui, sb.tui, sb.app, sb.core
+    style element.tag = #proposed {
+      border dashed
+    }
+  }
+
+  view adr_0003 {
+    title 'ADR-0003: playback and analysis decode independently'
+    include sb.app, sb.audio, sb.analysis, sb.decodeGst, gst, sink, fs
+    style element.tag = #proposed {
+      border dashed
+    }
+  }
+
+  view adr_0004 {
+    title 'ADR-0004: named shelves, flat export per shelf'
+    include sb.app, sb.shelves, sb.export, sb.shelfDb, sb.configFile, exportDir, fs
+    style element.tag = #proposed {
+      border dashed
+    }
+  }
+
+  view adr_0005 {
+    title 'ADR-0005: synchronous core, asynchronous adapters'
+    include sb.egui, sb.app, sb.library, sb.audio, sb.analysis, sb.export
+    exclude * -> * where kind is depends
+    style element.tag = #proposed {
+      border dashed
+    }
+  }
+}

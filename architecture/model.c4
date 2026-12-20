@@ -1,0 +1,331 @@
+model {
+  user = actor 'Musician' {
+    description 'Auditions and curates samples, keyboard first; touchpad/mouse for seeking'
+  }
+
+  tools = external 'CLI tools' {
+    description 'keyfinder-cli, aubio, sox, ffmpeg, essentia extractors … run as separate processes, never linked'
+    technology 'executables on PATH'
+  }
+
+  fs = external 'Sample library' {
+    description 'Deeply nested directories of audio files on local disk'
+    technology 'local filesystem'
+  }
+
+  gst = external 'GStreamer' {
+    description 'Decoding, resampling and audio output (gstreamer 1.28, gstreamer-rs)'
+    technology 'GStreamer 1.x'
+  }
+
+  sink = external 'Audio server' {
+    description 'PipeWire / PulseAudio, reached through autoaudiosink'
+    technology 'PipeWire'
+  }
+
+  exportDir = external 'Export directory' {
+    description '<export_root>/<shelf name>/ — flat copies of shelf members'
+    technology 'local filesystem'
+  }
+
+  sb = system 'samplebrowser' {
+    #accepted
+    description 'Keyboard-first browser for auditioning, seeking and shelving audio samples'
+
+    bin = container 'samplebrowser (bin)' {
+      #accepted
+      description 'Composition root: parses CLI, loads config, builds adapters, injects them into the app core, launches a frontend'
+      technology 'Rust, clap'
+    }
+
+    core = container 'sb-core' {
+      #accepted
+      description 'Contracts only: Input, Action, ViewModel, KeyPress, Frame/Region timeline, EventSink, conformance kit, port traits (Library, Player, Analysis, ShelfStore, Exporter, Clock), facet model, provider roles (Decoder, Analyzer, FileAnalyzer, SelectionPolicy), AppHandle trait, fakes. No I/O, no GStreamer, no UI deps.'
+      technology 'Rust library'
+      link ./adr/0001-hexagonal-core.md 'ADR-0001'
+      metadata { adr 'ADR-0001' }
+    }
+
+    app = container 'sb-app' {
+      #accepted
+      description 'Application core: state machine owning browse tree, selection, playback state, shelves, modal state; resolves KeyPresses via keymap; debounces auditioning; builds ViewModel. Implements AppHandle.'
+      technology 'Rust library'
+      link ./adr/0001-hexagonal-core.md 'ADR-0001'
+      link ./adr/0005-sync-core-async-adapters.md 'ADR-0005'
+      metadata { adr 'ADR-0001, ADR-0005' }
+    }
+
+    egui = container 'sb-egui' {
+      #accepted
+      description 'GUI frontend: renders ViewModel (tree, waveform, shelf panel, modals), maps keys to KeyPress, scroll/click to Actions. Depends on sb-core only.'
+      technology 'Rust, egui/eframe'
+      link ./adr/0002-egui-frontend.md 'ADR-0002'
+      metadata { adr 'ADR-0002' }
+    }
+
+    tui = container 'sb-tui (post-MVP)' {
+      #planned
+      description 'Optional terminal frontend against the same AppHandle; not part of the MVP'
+      technology 'Rust, ratatui'
+      link ./adr/0002-egui-frontend.md 'ADR-0002'
+      metadata { adr 'ADR-0002' }
+    }
+
+    library = container 'sb-library' {
+      #accepted
+      description 'Lazy directory listing on a worker thread: audio-extension filter, natural sort, dirs first; emits DirListed events'
+      technology 'Rust, std::fs'
+    }
+
+    audio = container 'sb-audio' {
+      #accepted
+      description 'Player adapter: one playbin3; sample-exact seeks, gapless looping of a region (segment seeks), latency-compensated position; maps bus messages onto the Player events. GStreamer terms stay inside this crate.'
+      technology 'gstreamer-rs, playbin3'
+      link ./adr/0003-independent-decoding.md 'ADR-0003'
+      link ./adr/0008-sample-frame-timeline.md 'ADR-0008'
+      metadata { adr 'ADR-0003, ADR-0008' }
+    }
+
+    analysis = container 'sb-analysis' {
+      #accepted
+      description 'Analysis engine behind one Analysis port, pure Rust: registry of decoders, analyzers and file analyzers; staged planner; decodes each file once for all stream analyzers; returns typed facets with provenance'
+      technology 'Rust'
+      link ./adr/0006-analysis-engine.md 'ADR-0006'
+      link ./adr/0007-composable-providers.md 'ADR-0007'
+      metadata { adr 'ADR-0006, ADR-0007' }
+
+      engine = component 'Engine / scheduler' {
+        #accepted
+        description 'Interactive lane (current selection, latest wins; MVP) and background lane (library indexing, idle priority; post-MVP). Stages: file analyzers, one decode feeding all stream analyzers, expensive file analyzers; falls back on failure.'
+        technology 'Rust, worker threads'
+      }
+      policy = component 'Selection policy' {
+        #accepted
+        description 'Decides per facet and stage which providers run, given the facets known so far. MVP: FirstListed (first non-failed provider in the list). Later: rules driven by earlier results.'
+        technology 'SelectionPolicy trait'
+        link ./adr/0007-composable-providers.md 'ADR-0007'
+        metadata { adr 'ADR-0007' }
+      }
+      cache = component 'Facet cache' {
+        #accepted
+        description 'Keyed by path + size + mtime + provider id + provider version. MVP: in-memory LRU; post-MVP: backed by the metadata index.'
+        technology 'lru'
+      }
+    }
+
+    decodeGst = container 'sb-decode-gst' {
+      #accepted
+      description 'GstDecoder: uridecodebin, tee + appsink per AudioSpec, one decode for all specs. GstProbe: FileAnalyzer producing Properties via Discoverer.'
+      technology 'gstreamer-rs'
+      link ./adr/0007-composable-providers.md 'ADR-0007'
+      metadata { adr 'ADR-0007' }
+    }
+    decodeSym = container 'sb-decode-symphonia (optional)' {
+      #planned
+      description 'Pure-Rust Decoder fallback; resamples with rubato'
+      technology 'symphonia, rubato'
+      link ./adr/0007-composable-providers.md 'ADR-0007'
+      metadata { adr 'ADR-0007' }
+    }
+    proc = container 'sb-proc (post-MVP)' {
+      #planned
+      description 'Support crate: runs a CLI tool as FileAnalyzer, Analyzer (PCM on stdin) or Decoder (PCM on stdout). argv only, timeouts, kill on cancel, bounded pool, version probe.'
+      technology 'std::process'
+      link ./adr/0007-composable-providers.md 'ADR-0007'
+      metadata { adr 'ADR-0007' }
+    }
+    toolKey = container 'sb-tool-keyfinder (example)' {
+      #planned
+      description 'Thin tool crate: argv template + stdout parser → Key facet'
+      technology 'Rust on sb-proc'
+      link ./adr/0007-composable-providers.md 'ADR-0007'
+      metadata { adr 'ADR-0007' }
+    }
+    extractName = container 'sb-extract-filename (post-MVP)' {
+      #planned
+      description 'FileAnalyzer: BPM and key parsed from file names, low confidence'
+      technology 'Rust'
+      link ./adr/0007-composable-providers.md 'ADR-0007'
+      metadata { adr 'ADR-0007' }
+    }
+
+    peaks = container 'sb-analyzer-peaks' {
+      #accepted
+      description 'Analyzer: min/max buckets for the waveform. Pure Rust over f32 blocks, no GStreamer.'
+      technology 'Rust, Analyzer SPI'
+      link ./adr/0006-analysis-engine.md 'ADR-0006'
+      metadata { adr 'ADR-0006' }
+    }
+    tempo = container 'sb-analyzer-tempo (post-MVP)' {
+      #planned
+      description 'Analyzer: BPM + confidence. Candidates: aubio, own onset/autocorrelation.'
+      technology 'Rust, Analyzer SPI'
+      link ./adr/0006-analysis-engine.md 'ADR-0006'
+      metadata { adr 'ADR-0006' }
+    }
+    keyDet = container 'sb-analyzer-key (post-MVP)' {
+      #planned
+      description 'Analyzer: musical key + confidence. Candidates: libkeyfinder bindings, own chroma/profile matching.'
+      technology 'Rust, Analyzer SPI'
+      link ./adr/0006-analysis-engine.md 'ADR-0006'
+      metadata { adr 'ADR-0006' }
+    }
+    classify = container 'sb-analyzer-class (post-MVP)' {
+      #planned
+      description 'Analyzer: one-shot vs loop, instrument class; may use an ML runtime'
+      technology 'Rust, Analyzer SPI'
+      link ./adr/0006-analysis-engine.md 'ADR-0006'
+      metadata { adr 'ADR-0006' }
+    }
+    metaDb = database 'Metadata index (post-MVP)' {
+      #planned
+      description 'Persistent facets for the whole library; enables filter/sort by BPM, key, class. $XDG_CACHE_HOME/samplebrowser/index.sqlite'
+      technology 'SQLite'
+      link ./adr/0006-analysis-engine.md 'ADR-0006'
+      metadata { adr 'ADR-0006' }
+    }
+
+    shelves = container 'sb-shelves' {
+      #accepted
+      description 'Shelf store and settings store: named shelves of absolute paths, last-used shelf, last root; atomic JSON/TOML writes under XDG dirs'
+      technology 'Rust, serde'
+      link ./adr/0004-shelves-flat-export.md 'ADR-0004'
+      metadata { adr 'ADR-0004' }
+    }
+
+    export = container 'sb-export' {
+      #accepted
+      description 'Copies a shelf flat into <export_root>/<shelf>/, deterministic -2/-3 suffixes on name clashes, skips identical existing files; emits progress'
+      technology 'Rust, std::fs'
+      link ./adr/0004-shelves-flat-export.md 'ADR-0004'
+      metadata { adr 'ADR-0004' }
+    }
+
+    shelfDb = database 'Shelf store' {
+      #accepted
+      description '$XDG_DATA_HOME/samplebrowser/shelves.json'
+      technology 'JSON file'
+    }
+
+    configFile = database 'Config' {
+      #accepted
+      description '$XDG_CONFIG_HOME/samplebrowser/config.toml: export_root, seek steps, autoplay, last root, last shelf'
+      technology 'TOML file'
+    }
+  }
+
+  // Runtime interactions
+  user -> sb.egui 'navigates, auditions, seeks, shelves' {
+    technology 'keyboard, touchpad, mouse'
+  }
+  user -> sb.tui 'same, in a terminal'
+  sb.bin -> sb.app 'constructs with adapters'
+  sb.bin -> sb.egui 'launches with AppHandle'
+  sb.bin -> sb.configFile 'reads'
+
+  sb.egui -> sb.app 'Input in, ViewModel out' {
+    technology 'AppHandle trait'
+  }
+  sb.tui -> sb.app 'Input in, ViewModel out' {
+    technology 'AppHandle trait'
+  }
+
+  sb.app -> sb.library 'requests dir listings' {
+    technology 'Library port'
+  }
+  sb.app -> sb.audio 'load / play / pause / seek' {
+    technology 'Player port'
+  }
+  sb.app -> sb.analysis.engine 'requests facets (kinds, priority)' {
+    technology 'Analysis port'
+  }
+  sb.app -> sb.shelves 'reads / mutates shelves' {
+    technology 'ShelfStore port'
+  }
+  sb.app -> sb.export 'starts shelf export' {
+    technology 'Exporter port'
+  }
+
+  sb.library -[async]-> sb.app 'DirListed' {
+    technology 'EventSink'
+  }
+  sb.audio -[async]-> sb.app 'Loaded, PlaybackEnded, PlayerError' {
+    technology 'EventSink'
+  }
+  sb.analysis.engine -[async]-> sb.app 'FacetReady / FacetFailed' {
+    technology 'EventSink'
+  }
+  sb.export -[async]-> sb.app 'ExportProgress, ExportDone' {
+    technology 'EventSink'
+  }
+
+  sb.library -> fs 'read_dir, metadata'
+  sb.audio -> gst 'drives playbin3'
+  sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
+  sb.analysis.engine -> sb.analysis.policy 'select(kind, candidates, known) per stage' {
+    technology 'SelectionPolicy'
+  }
+  sb.analysis.engine -> sb.decodeGst 'decode(path, specs, sink); probe' {
+    technology 'Decoder, FileAnalyzer'
+  }
+  sb.analysis.engine -> sb.decodeSym 'fallback decode' {
+    technology 'Decoder'
+  }
+  sb.analysis.engine -> sb.extractName 'analyze(path)' {
+    technology 'FileAnalyzer'
+  }
+  sb.analysis.engine -> sb.toolKey 'analyze(path)' {
+    technology 'FileAnalyzer'
+  }
+  sb.decodeGst -> gst 'uridecodebin, Discoverer'
+  sb.toolKey -> sb.proc 'argv template, parser'
+  sb.proc -> tools 'spawns; PCM on stdin; parses stdout'
+  sb.analysis.engine -> sb.peaks 'feeds f32 blocks' {
+    technology 'Analyzer SPI'
+  }
+  sb.analysis.engine -> sb.tempo 'feeds f32 blocks' {
+    technology 'Analyzer SPI'
+  }
+  sb.analysis.engine -> sb.keyDet 'feeds f32 blocks' {
+    technology 'Analyzer SPI'
+  }
+  sb.analysis.engine -> sb.classify 'feeds f32 blocks' {
+    technology 'Analyzer SPI'
+  }
+  sb.analysis.cache -> sb.metaDb 'persists facets (post-MVP)'
+  gst -> sink 'plays audio'
+  gst -> fs 'reads audio files'
+  sb.shelves -> sb.shelfDb 'load / atomic save'
+  sb.shelves -> sb.configFile 'load / atomic save'
+  sb.export -> fs 'reads sources'
+  sb.export -> exportDir 'copies files'
+
+  // Compile-time crate dependencies
+  sb.app -[depends]-> sb.core 'implements AppHandle, uses ports'
+  sb.egui -[depends]-> sb.core 'renders ViewModel, emits Input'
+  sb.tui -[depends]-> sb.core 'renders ViewModel, emits Input'
+  sb.library -[depends]-> sb.core 'implements Library'
+  sb.audio -[depends]-> sb.core 'implements Player'
+  sb.analysis -[depends]-> sb.core 'implements Analysis'
+  sb.decodeGst -[depends]-> sb.core 'implements Decoder, FileAnalyzer'
+  sb.decodeSym -[depends]-> sb.core 'implements Decoder'
+  sb.proc -[depends]-> sb.core 'support crate'
+  sb.toolKey -[depends]-> sb.core 'implements FileAnalyzer'
+  sb.toolKey -[depends]-> sb.proc 'uses'
+  sb.extractName -[depends]-> sb.core 'implements FileAnalyzer'
+  sb.peaks -[depends]-> sb.core 'implements Analyzer'
+  sb.tempo -[depends]-> sb.core 'implements Analyzer'
+  sb.keyDet -[depends]-> sb.core 'implements Analyzer'
+  sb.classify -[depends]-> sb.core 'implements Analyzer'
+  sb.shelves -[depends]-> sb.core 'implements ShelfStore'
+  sb.export -[depends]-> sb.core 'implements Exporter'
+  sb.bin -[depends]-> sb.app 'wires'
+  sb.bin -[depends]-> sb.egui 'wires'
+  sb.bin -[depends]-> sb.library 'wires'
+  sb.bin -[depends]-> sb.audio 'wires'
+  sb.bin -[depends]-> sb.analysis 'wires'
+  sb.bin -[depends]-> sb.peaks 'registers analyzer'
+  sb.bin -[depends]-> sb.decodeGst 'registers decoder, probe'
+  sb.bin -[depends]-> sb.shelves 'wires'
+  sb.bin -[depends]-> sb.export 'wires'
+}

@@ -1,0 +1,11 @@
+views {
+  view adr_0006 {
+    title 'ADR-0006: generic analysis engine with pluggable analyzers'
+    include sb.app, sb.analysis, sb.analysis.*, sb.peaks, sb.tempo, sb.keyDet, sb.classify, sb.metaDb, sb.decodeGst, gst
+    exclude * -> * where kind is depends
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+  }
+}

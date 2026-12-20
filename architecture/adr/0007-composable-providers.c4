@@ -1,0 +1,12 @@
+views {
+  view adr_0007 {
+    title 'ADR-0007: composable decoders and analyzers'
+    include sb.app, sb.analysis.engine, sb.analysis.cache, sb.analysis.policy, sb.decodeGst, sb.decodeSym, sb.peaks, sb.tempo, sb.keyDet, sb.extractName, sb.toolKey, sb.proc, tools, gst
+    exclude * -> * where kind is depends
+    exclude sb.analysis.engine -> gst
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+  }
+}

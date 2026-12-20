@@ -1,0 +1,33 @@
+specification {
+  element actor {
+    style { shape person }
+  }
+  element system
+  element container
+  element component
+  element database {
+    style { shape storage }
+  }
+  element queue {
+    style { shape queue }
+  }
+  element external {
+    style { color muted }
+  }
+
+  relationship async {
+    line dashed
+  }
+  // Compile-time crate dependency, as opposed to a runtime interaction.
+  relationship depends {
+    line dotted
+    color muted
+  }
+
+  // Decision lifecycle; ADRs are linked via metadata { adr 'ADR-NNNN' }.
+  tag proposed
+  tag accepted
+  tag deprecated
+  // Decided, but scheduled after the current iteration.
+  tag planned
+}

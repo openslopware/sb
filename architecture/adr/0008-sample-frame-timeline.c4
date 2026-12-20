@@ -1,0 +1,32 @@
+model {
+  extend sb {
+    encodeWav = container 'sb-encode-wav (post-MVP)' {
+      #planned
+      description 'Encoder provider: writes rendered regions as WAV, embedding loop points in a smpl chunk'
+      technology 'Rust, hound'
+      link ./0008-sample-frame-timeline.md 'ADR-0008'
+      metadata { adr 'ADR-0008' }
+    }
+  }
+
+  sb.export -> sb.decodeGst 'decode(path, specs, range) for regions (post-MVP)' {
+    technology 'Decoder'
+  }
+  sb.export -> sb.encodeWav 'encode region + loop points (post-MVP)' {
+    technology 'Encoder'
+  }
+  sb.encodeWav -[depends]-> sb.core 'implements Encoder'
+}
+
+views {
+  view adr_0008 {
+    title 'ADR-0008: sample frames as the canonical timeline'
+    include sb.app, sb.audio, sb.analysis, sb.decodeGst, sb.export, sb.encodeWav
+    include sb.app -> sb.audio, sb.app -> sb.analysis.engine, sb.export -> *
+    exclude * -> * where kind is depends
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+  }
+}
