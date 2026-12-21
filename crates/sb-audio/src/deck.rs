@@ -8,12 +8,13 @@
 //! - the caller writes the playhead (`load`, `seek`, `stop`) so `position()` is right at once.
 
 use std::collections::VecDeque;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gstreamer as gst;
 use gstreamer_app as gst_app;
-use sb_core::{Frame, Region};
+use sb_core::{Frame, Pcm, Region};
 
 use crate::time::frames_to_ns;
 use crate::worker::Msg;
@@ -37,23 +38,101 @@ pub(crate) enum Playhead {
     Rolling,
 }
 
-/// The decoded file, interleaved `f32` at the source rate and channel count.
+/// Frames per frozen chunk of decoded audio: 0.37 s at 44.1 kHz, so a snapshot taken while
+/// decoding copies at most 128 KiB of stereo tail.
+const CHUNK_FRAMES: usize = 16_384;
+
+/// The decoded file, interleaved `f32` at the source rate and channel count, in append-only
+/// chunks (ADR-0015). Full chunks are frozen and shared with [`Pcm`] snapshots; only the tail
+/// chunk grows.
 #[derive(Default)]
-pub(crate) struct Pcm {
+pub(crate) struct Decoded {
     pub rate: u32,
     /// 0 until the decoder's first buffer.
     pub channels: u16,
-    pub samples: Vec<f32>,
+    full: Vec<Arc<[f32]>>,
+    tail: Vec<f32>,
     /// The decoder reached the end; `frames()` is the file length.
-    pub complete: bool,
+    complete: bool,
+    /// The last snapshot handed out, until the audio changes.
+    snapshot: Option<Pcm>,
 }
 
-impl Pcm {
+impl Decoded {
     pub fn frames(&self) -> u64 {
         match self.channels {
             0 => 0,
-            ch => (self.samples.len() / usize::from(ch)) as u64,
+            ch => ((self.full.len() * CHUNK_FRAMES) + self.tail.len() / usize::from(ch)) as u64,
         }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub fn finish(&mut self) {
+        self.complete = true;
+        self.snapshot = None;
+    }
+
+    fn extend(&mut self, samples: impl Iterator<Item = f32>) {
+        let chunk = CHUNK_FRAMES * usize::from(self.channels);
+        let mut added = false;
+        for sample in samples {
+            if self.tail.capacity() == 0 {
+                self.tail.reserve_exact(chunk);
+            }
+            self.tail.push(sample);
+            added = true;
+            if self.tail.len() == chunk {
+                self.full.push(Arc::from(std::mem::take(&mut self.tail)));
+            }
+        }
+        if added {
+            self.snapshot = None;
+        }
+    }
+
+    /// The interleaved samples of frames `[from, to)`, which must have been decoded.
+    fn slices(&self, from: u64, to: u64) -> impl Iterator<Item = &[f32]> {
+        let ch = usize::from(self.channels);
+        let (from, to) = (from as usize, to as usize);
+        let tail_index = self.full.len();
+        (from / CHUNK_FRAMES..to.div_ceil(CHUNK_FRAMES)).map(move |index| {
+            let chunk: &[f32] = if index == tail_index {
+                &self.tail
+            } else {
+                &self.full[index]
+            };
+            let base = index * CHUNK_FRAMES;
+            let start = from.saturating_sub(base) * ch;
+            let end = (to - base).min(CHUNK_FRAMES) * ch;
+            &chunk[start..end]
+        })
+    }
+
+    /// `None` until the first decoded frame, unless decoding completed with none.
+    pub fn snapshot(&mut self) -> Option<Pcm> {
+        if self.snapshot.is_none() {
+            let rate = NonZeroU32::new(self.rate)?;
+            let channels = NonZeroU16::new(self.channels)?;
+            if self.frames() == 0 && !self.complete {
+                return None;
+            }
+            let mut chunks = self.full.clone();
+            if !self.tail.is_empty() {
+                chunks.push(Arc::from(self.tail.as_slice()));
+            }
+            let chunk_frames = NonZeroUsize::new(CHUNK_FRAMES).expect("non-zero");
+            self.snapshot = Some(Pcm::new(
+                rate,
+                channels,
+                chunk_frames,
+                chunks,
+                self.complete,
+            ));
+        }
+        self.snapshot.clone()
     }
 }
 
@@ -138,7 +217,7 @@ enum Step {
 pub(crate) struct Deck {
     /// The load this deck describes; stale decoder threads compare against it.
     pub generation: u64,
-    pub pcm: Pcm,
+    pub pcm: Decoded,
     pub loop_region: Option<Region>,
     pub feed: Feed,
     /// Where the next output flush restarts the feed; taken by `appsrc`'s `seek-data`.
@@ -160,7 +239,7 @@ impl Deck {
     pub fn new(notify: Sender<Msg>) -> Self {
         Self {
             generation: 0,
-            pcm: Pcm::default(),
+            pcm: Decoded::default(),
             loop_region: None,
             feed: Feed::at(0),
             flush_target: None,
@@ -175,7 +254,7 @@ impl Deck {
 
     pub fn reset(&mut self, generation: u64) {
         self.generation = generation;
-        self.pcm = Pcm::default();
+        self.pcm = Decoded::default();
         self.loop_region = None;
         self.feed = Feed::at(0);
         self.flush_target = None;
@@ -203,7 +282,7 @@ impl Deck {
             log::warn!("format changed mid-stream ({rate} Hz, {channels} ch); dropping the buffer");
             return;
         }
-        self.pcm.samples.extend(samples);
+        self.pcm.extend(samples);
     }
 
     pub fn lead_bytes(&self) -> u64 {
@@ -284,10 +363,9 @@ impl Deck {
 
     fn push(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
         let ch = usize::from(self.pcm.channels);
-        let start = self.feed.cursor as usize * ch;
-        let end = start + frames as usize * ch;
-        let mut bytes = Vec::with_capacity((end - start) * 4);
-        for sample in &self.pcm.samples[start..end] {
+        let mut bytes = Vec::with_capacity(frames as usize * ch * 4);
+        let cursor = self.feed.cursor;
+        for sample in self.pcm.slices(cursor, cursor + frames).flatten() {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         let mut buffer = gst::Buffer::from_mut_slice(bytes);

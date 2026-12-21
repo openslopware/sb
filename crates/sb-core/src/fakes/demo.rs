@@ -404,7 +404,7 @@ fn canned_view() -> ViewModel {
             }),
             peaks: Some(Arc::new(synthetic_peaks())),
             tempo: Vec::new(),
-            range_peaks: None,
+            pcm: None,
         }),
         root,
         focus: Pane::Tree,

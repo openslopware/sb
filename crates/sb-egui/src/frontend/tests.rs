@@ -437,16 +437,6 @@ fn scrolling_over_the_waveform_seeks_and_over_the_tree_does_not() {
     assert_eq!(actions(&h.take_log()), vec![]);
 }
 
-fn range_requests(log: &[Input]) -> Vec<sb_core::Region> {
-    actions(log)
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::ShowRange { region, .. } => Some(region),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn plus_zooms_the_waveform_outside_a_modal_and_types_in_the_shelf_picker() {
     let mut h = Harness::new();
@@ -457,13 +447,7 @@ fn plus_zooms_the_waveform_outside_a_modal_and_types_in_the_shelf_picker() {
         log.iter().all(|i| !matches!(i, Input::Key(_))),
         "zoom keys stay in the frontend: {log:?}"
     );
-    let regions = range_requests(&log);
-    assert_eq!(regions.len(), 1, "zoomed past the overview: {log:?}");
-    assert_eq!(
-        regions[0].frames(),
-        52_920,
-        "three half-file widths, clamped"
-    );
+    assert_eq!(actions(&log), vec![], "zooming sends nothing: {log:?}");
 
     h.frame(vec![text("0")]);
     h.frame(vec![text("s")]);
@@ -483,17 +467,109 @@ fn ctrl_wheel_and_vertical_trackpad_scroll_zoom_the_waveform_not_the_ui() {
         vec2(0.0, 2.0),
         Modifiers::CTRL,
     );
-    assert_eq!(range_requests(&h.take_log()).len(), 1);
+    assert_eq!(actions(&h.take_log()), vec![]);
     assert_eq!(h.ctx.zoom_factor(), 1.0);
 
     h.wheel(wave.center(), MouseWheelUnit::Point, vec2(0.0, 300.0));
     let log = h.take_log();
-    assert_eq!(range_requests(&log).len(), 1, "finer buckets: {log:?}");
+    assert_eq!(actions(&log), vec![], "no seek: {log:?}");
+}
+
+/// `DemoApp` whose playing file has decoded audio: a complete mono sine.
+struct WithAudio {
+    inner: Recorder,
+    view: ViewModel,
+}
+
+impl WithAudio {
+    fn new(log: Rc<RefCell<Vec<Input>>>) -> Self {
+        let mut app = Self {
+            inner: Recorder {
+                inner: DemoApp::new(),
+                log,
+            },
+            view: ViewModel::default(),
+        };
+        app.refresh();
+        app
+    }
+
+    fn refresh(&mut self) {
+        let pcm = self.view.now_playing.as_ref().and_then(|np| np.pcm.clone());
+        self.view = self.inner.view().clone();
+        let np = self
+            .view
+            .now_playing
+            .as_mut()
+            .expect("the demo plays a file");
+        np.pcm = Some(pcm.unwrap_or_else(|| {
+            let frames = np.frames.expect("the demo knows its length");
+            let samples = (0..frames).map(|f| (f as f32 * 0.05).sin()).collect();
+            sb_core::Pcm::from_interleaved(
+                std::num::NonZeroU32::new(44_100).unwrap(),
+                std::num::NonZeroU16::MIN,
+                samples,
+                true,
+            )
+        }));
+    }
+}
+
+impl AppHandle for WithAudio {
+    fn dispatch(&mut self, input: Input) {
+        self.inner.dispatch(input);
+        self.refresh();
+    }
+    fn tick(&mut self) -> bool {
+        let changed = self.inner.tick();
+        self.refresh();
+        changed
+    }
+    fn view(&self) -> &ViewModel {
+        &self.view
+    }
+    fn should_quit(&self) -> bool {
+        self.inner.should_quit()
+    }
+}
+
+/// The longest line drawn inside `rect`, in points.
+fn longest_line_in(output: &FullOutput, rect: Rect) -> usize {
+    fn longest(shape: &Shape, rect: Rect) -> usize {
+        match shape {
+            Shape::Path(p) if p.points.iter().any(|&q| rect.contains(q)) => p.points.len(),
+            Shape::Vec(shapes) => shapes.iter().map(|s| longest(s, rect)).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .map(|c| longest(&c.shape, rect))
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut h = Harness::run(
+        Box::new(WithAudio::new(log.clone())),
+        log,
+        vec2(1200.0, 800.0),
+        Layout::default(),
+    );
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.take_log();
+    for _ in 0..6 {
+        let output = h.frame(vec![text("+")]);
+        assert!(!rendered_text(&output).contains("loading waveform"));
+    }
+    let output = h.frame(vec![]);
+    assert_eq!(actions(&h.take_log()), vec![]);
     assert!(
-        actions(&log)
-            .iter()
-            .all(|a| matches!(a, Action::ShowRange { .. })),
-        "no seek: {log:?}"
+        longest_line_in(&output, wave) > 100,
+        "at 64x zoom every visible sample is on the line"
     );
 }
 

@@ -13,7 +13,6 @@ mod demo;
 pub use demo::DemoApp;
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -24,6 +23,7 @@ use crate::analysis::{
     DecodeError, Decoder, Facet, FacetKind, FileAnalyzer, Priority, Provenance, ProviderInfo,
 };
 use crate::event::{AdapterEvent, DirEntry, EventSink};
+use crate::pcm::Pcm;
 use crate::ports::{
     Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, SettingsStore, ShelfStore,
     StoreError,
@@ -155,7 +155,8 @@ pub enum LoadReply {
 }
 
 /// `Player` that records calls. `position()` is scripted: `load` and `stop` set it to frame 0,
-/// `seek` to the target (unclamped), and [`FakePlayer::set_position`] to anything.
+/// `seek` to the target (unclamped), and [`FakePlayer::set_position`] to anything. `pcm()` is
+/// whatever [`FakePlayer::set_pcm`] last set; no call changes it.
 #[derive(Clone)]
 pub struct FakePlayer {
     sink: EventSink,
@@ -165,6 +166,7 @@ pub struct FakePlayer {
 struct PlayerState {
     calls: Vec<PlayerCall>,
     position: Option<Frame>,
+    pcm: Option<Pcm>,
     default_reply: LoadReply,
     replies: HashMap<PathBuf, LoadReply>,
 }
@@ -177,6 +179,7 @@ impl FakePlayer {
             state: Arc::new(Mutex::new(PlayerState {
                 calls: Vec::new(),
                 position: None,
+                pcm: None,
                 default_reply: LoadReply::Silent,
                 replies: HashMap::new(),
             })),
@@ -194,6 +197,10 @@ impl FakePlayer {
 
     pub fn set_position(&self, position: Option<Frame>) {
         lock(&self.state).position = position;
+    }
+
+    pub fn set_pcm(&self, pcm: Option<Pcm>) {
+        lock(&self.state).pcm = pcm;
     }
 
     pub fn calls(&self) -> Vec<PlayerCall> {
@@ -266,6 +273,10 @@ impl Player for FakePlayer {
     fn position(&self) -> Option<Frame> {
         lock(&self.state).position
     }
+
+    fn pcm(&self) -> Option<Pcm> {
+        lock(&self.state).pcm.clone()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -287,7 +298,6 @@ pub struct FakeAnalysis {
 #[derive(Default)]
 struct AnalysisState {
     requests: Vec<AnalysisRequest>,
-    range_requests: Vec<(PathBuf, Region, NonZeroUsize)>,
     cancel_background_calls: usize,
     /// `Ok` holds one `(provider, facet)` per `FacetReady`, in emit order.
     replies: HashMap<FacetKind, Result<Vec<(String, Facet)>, String>>,
@@ -327,20 +337,9 @@ impl FakeAnalysis {
     pub fn cancel_background_calls(&self) -> usize {
         lock(&self.state).cancel_background_calls
     }
-
-    /// Recorded only; tests emit `RangePeaksReady` themselves.
-    pub fn range_requests(&self) -> Vec<(PathBuf, Region, NonZeroUsize)> {
-        lock(&self.state).range_requests.clone()
-    }
 }
 
 impl Analysis for FakeAnalysis {
-    fn request_range(&self, path: &Path, region: Region, buckets: NonZeroUsize) {
-        lock(&self.state)
-            .range_requests
-            .push((path.to_path_buf(), region, buckets));
-    }
-
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority) {
         let replies: Vec<_> = {
             let mut state = lock(&self.state);

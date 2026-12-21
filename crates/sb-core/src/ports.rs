@@ -4,11 +4,11 @@
 //! immediately and report results as [`AdapterEvent`](crate::AdapterEvent)s, except
 //! [`ShelfStore`] and [`SettingsStore`], which load and save synchronously (small files).
 
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::analysis::{FacetKind, Priority};
+use crate::pcm::Pcm;
 use crate::settings::Settings;
 use crate::shelf::{ShelfItem, ShelfName, ShelfSet};
 use crate::timeline::{Frame, Region};
@@ -48,6 +48,9 @@ pub trait Library {
 ///   clearing the region takes effect without interrupting playback. `None` = play to the end
 ///   of the file, then emit `PlaybackEnded`.
 /// - `stop` halts playback and rewinds to frame 0; the file stays loaded.
+/// - `pcm()` is the current file's audio decoded so far, exactly the frames `play` renders, and
+///   cheap to call every frame (ADR-0015). `None` between `load` and the first decoded buffer
+///   and after `PlayerError`. Once `is_complete`, its length is the file's length.
 /// - Every call returns immediately.
 pub trait Player {
     fn load(&mut self, path: &Path, play: bool);
@@ -57,6 +60,7 @@ pub trait Player {
     fn seek(&mut self, to: Frame);
     fn set_loop(&mut self, region: Option<Region>);
     fn position(&self) -> Option<Frame>;
+    fn pcm(&self) -> Option<Pcm>;
 }
 
 /// Facet requests (ADR-0006/0007).
@@ -70,12 +74,6 @@ pub trait Player {
 /// and runs again if there are none.
 pub trait Analysis {
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority);
-    /// Peaks over `region` of `path` in `buckets` buckets, mono, by the [`Peaks`](crate::Peaks)
-    /// bucket rule, answered with one `RangePeaksReady` (ADR-0014). Only the latest range request
-    /// is kept: a new one supersedes an earlier one still pending or running. Range requests run
-    /// concurrently with facet requests on their own worker, so neither waits for the other. They
-    /// are not cached, and a failure only logs.
-    fn request_range(&self, path: &Path, region: Region, buckets: NonZeroUsize);
     fn cancel_background(&self);
 }
 

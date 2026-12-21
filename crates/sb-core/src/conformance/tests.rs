@@ -1,3 +1,4 @@
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -225,12 +226,14 @@ enum Fault {
     LoopDropsFrame,
     StaleEvents,
     ResumeOnSeekAfterEnd,
+    PcmLosesLastFrame,
 }
 
 struct Loaded {
     path: PathBuf,
     samples: Vec<f32>,
     channels: usize,
+    rate: u32,
 }
 
 struct RefState {
@@ -273,6 +276,7 @@ impl Player for RefPlayer {
             path: path.to_path_buf(),
             samples,
             channels: usize::from(spec.channels),
+            rate: spec.sample_rate,
         });
         s.position = 0;
         s.playing = play;
@@ -321,6 +325,23 @@ impl Player for RefPlayer {
     fn position(&self) -> Option<Frame> {
         let s = self.0.lock().unwrap();
         s.file.as_ref().map(|_| Frame(s.position))
+    }
+
+    fn pcm(&self) -> Option<Pcm> {
+        let s = self.0.lock().unwrap();
+        let file = s.file.as_ref()?;
+        let lost = if s.fault == Fault::PcmLosesLastFrame {
+            file.channels
+        } else {
+            0
+        };
+        let samples = file.samples[..file.samples.len() - lost].to_vec();
+        Some(Pcm::from_interleaved(
+            NonZeroU32::new(file.rate).unwrap(),
+            NonZeroU16::new(file.channels as u16).unwrap(),
+            samples,
+            true,
+        ))
     }
 }
 
@@ -385,6 +406,7 @@ fn check_player_catches_each_broken_guarantee() {
             Fault::ResumeOnSeekAfterEnd,
             "paused after a seek following PlaybackEnded",
         ),
+        (Fault::PcmLosesLastFrame, "pcm holds the decoded file"),
     ] {
         let err = check_player(&RefPlayer::make(fault)).expect_err(property);
         assert_eq!(err.property, property, "{err}");

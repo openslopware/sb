@@ -1,10 +1,6 @@
 //! Frontend → core input. Frontends translate native events into toolkit-neutral key presses, text,
 //! or semantic actions carrying normalised values; all position arithmetic happens in the core.
 
-use std::num::NonZeroUsize;
-
-use crate::timeline::Region;
-
 /// Everything a frontend can send to [`AppHandle::dispatch`](crate::AppHandle::dispatch).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
@@ -121,13 +117,6 @@ pub enum Action {
     SeekByWidthFraction(f32),
     /// Wheel notches (line deltas); positive is forward. One notch is one small step.
     SeekLines(f32),
-    /// The frontend shows `region` of the current file zoomed past the overview and wants
-    /// `buckets` peaks for it (ADR-0014). The core requests them and puts the answer in
-    /// `NowPlaying.range_peaks`; it does not interpret the range.
-    ShowRange {
-        region: Region,
-        buckets: NonZeroUsize,
-    },
     /// Number of tree rows the frontend can show; used for PageUp/PageDown.
     SetPageSize(usize),
     FocusNext,

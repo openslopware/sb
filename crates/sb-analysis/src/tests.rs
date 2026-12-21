@@ -9,12 +9,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use sb_core::fakes::{DecodeScript, FakeAnalyzerFactory, FakeDecoder, FakeFileAnalyzer};
-use sb_core::signals::{Signal, impulse, sine};
+use sb_core::signals::{Signal, sine};
 use sb_core::{
     AdapterEvent, Analysis, AudioProps, AudioSpec, Basis, BlockSink, CancelToken, Candidate,
     Channels, Cost, DecodeError, Decoder, EventQueue, Facet, FacetKind, FacetValue, FileAnalyzer,
-    Frame, PeakBucket, Peaks, Priority, ProviderInfo, RangePeaks, Region, SelectionPolicy, Tempo,
-    event_channel,
+    PeakBucket, Peaks, Priority, ProviderInfo, Region, SelectionPolicy, Tempo, event_channel,
 };
 
 use crate::cache::{FacetKey, FacetStore, FileStamp, LruFacetStore};
@@ -605,13 +604,11 @@ fn a_newer_request_supersedes_and_cancels_the_running_one() {
     assert_eq!(paths(&decoder.calls()), [a, b]);
 }
 
-/// Waits for `open` (or the cancel token, unless told to ignore it) before decoding. Records the
-/// paths it started on.
+/// Waits for `open` (or the cancel token) before decoding. Records the paths it started on.
 #[derive(Clone)]
 struct GatedDecoder {
     inner: FakeDecoder,
     open: Arc<AtomicBool>,
-    deaf: Arc<AtomicBool>,
     started: Arc<Mutex<Vec<PathBuf>>>,
 }
 
@@ -620,7 +617,6 @@ impl GatedDecoder {
         Self {
             inner,
             open: Arc::default(),
-            deaf: Arc::default(),
             started: Arc::default(),
         }
     }
@@ -631,10 +627,6 @@ impl GatedDecoder {
 
     fn open(&self) {
         self.open.store(true, Ordering::SeqCst);
-    }
-
-    fn ignore_cancel(&self) {
-        self.deaf.store(true, Ordering::SeqCst);
     }
 }
 
@@ -657,7 +649,7 @@ impl Decoder for GatedDecoder {
     ) -> Result<AudioProps, DecodeError> {
         self.started.lock().unwrap().push(path.into());
         while !self.open.load(Ordering::SeqCst) {
-            if cancel.is_cancelled() && !self.deaf.load(Ordering::SeqCst) {
+            if cancel.is_cancelled() {
                 return Err(DecodeError::Cancelled);
             }
             thread::sleep(Duration::from_millis(1));
@@ -1402,328 +1394,4 @@ fn all_listed_runs_the_decode_stage_after_an_earlier_stage_produced_the_facet() 
         "a policy using known runs the stages in order"
     );
     assert_eq!(tempo.rig.rest(), []);
-}
-
-// ---- range peaks (ADR-0014) ----
-
-fn region(start: u64, end: u64) -> Region {
-    Region::new(Frame(start), Frame(end)).unwrap()
-}
-
-fn range_rig(decoders: &[&FakeDecoder]) -> Rig {
-    let registry = decoders
-        .iter()
-        .fold(Registry::builder(), |b, d| {
-            b.decoder(Arc::new((*d).clone()))
-        })
-        .build()
-        .unwrap();
-    rig(registry, Arc::new(FirstListed))
-}
-
-/// One bucket per sample, as the reducer gives when there are at least as many buckets as frames.
-fn per_sample(samples: &[f32]) -> Vec<PeakBucket> {
-    samples
-        .iter()
-        .map(|&s| PeakBucket { min: s, max: s })
-        .collect()
-}
-
-/// Facet events reduced as [`Seen`], range answers to their file and region.
-#[derive(Clone, Debug, PartialEq)]
-enum Out {
-    Facet(Seen),
-    Range(PathBuf, Region),
-}
-
-fn out(event: AdapterEvent) -> Out {
-    match event {
-        AdapterEvent::RangePeaksReady { path, range } => Out::Range(path, range.region),
-        other => Out::Facet(seen(other)),
-    }
-}
-
-impl Rig {
-    fn request_range(&self, path: &Path, region: Region, buckets: usize) {
-        self.engine
-            .request_range(path, region, NonZeroUsize::new(buckets).unwrap());
-    }
-
-    fn range(&self) -> RangePeaks {
-        match self.queue.recv_timeout(WAIT) {
-            Some(AdapterEvent::RangePeaksReady { range, .. }) => range,
-            other => panic!("expected range peaks, got {other:?}"),
-        }
-    }
-
-    fn outs(&self, n: usize) -> Vec<Out> {
-        (0..n)
-            .map(|i| match self.queue.recv_timeout(WAIT) {
-                Some(event) => out(event),
-                None => panic!("only {i} of {n} events arrived"),
-            })
-            .collect()
-    }
-
-    fn rest_out(&self) -> Vec<Out> {
-        std::iter::from_fn(|| self.queue.recv_timeout(QUIET))
-            .map(out)
-            .collect()
-    }
-}
-
-#[test]
-fn range_peaks_hold_the_extremes_of_each_bucket_of_the_region() {
-    let a = Path::new("/a.wav");
-    let decoder = FakeDecoder::new("dec").with_block_frames(7);
-    decoder.insert(a, DecodeScript::Audio(impulse(1_000, 48_000, 2, 4_800)));
-    let rig = range_rig(&[&decoder]);
-
-    rig.request_range(a, region(960, 1_060), 10);
-
-    let range = rig.range();
-    let mut expected = vec![PeakBucket::default(); 10];
-    expected[4].max = 1.0;
-    assert_eq!(range.region, region(960, 1_060));
-    assert_eq!(range.peaks.frames, 100);
-    assert_eq!(
-        range.peaks.buckets, expected,
-        "the impulse at frame 1000 is in the bucket of frames 1000..1010"
-    );
-    let call = &decoder.calls()[0];
-    assert_eq!(call.specs, [AudioSpec::MONO]);
-    assert_eq!(
-        call.range,
-        Some(region(960, 1_060)),
-        "only the region decodes"
-    );
-}
-
-#[test]
-fn with_a_bucket_per_frame_range_peaks_are_the_mono_samples() {
-    let a = Path::new("/a.wav");
-    let stereo = sine(440.0, 0.5, 48_000, 2, 4_800);
-    let mono = stereo.to_mono().samples;
-    let decoder = FakeDecoder::new("dec");
-    decoder.insert(a, DecodeScript::Audio(stereo));
-    let rig = range_rig(&[&decoder]);
-
-    rig.request_range(a, region(100, 140), 40);
-    assert_eq!(rig.range().peaks.buckets, per_sample(&mono[100..140]));
-
-    rig.request_range(a, region(100, 140), 1_000);
-    assert_eq!(
-        rig.range().peaks.buckets,
-        per_sample(&mono[100..140]),
-        "never more buckets than frames"
-    );
-}
-
-#[test]
-fn a_range_reaching_past_the_end_is_clamped_to_the_file() {
-    let a = Path::new("/a.wav");
-    let stereo = sine(440.0, 0.5, 48_000, 2, 4_800);
-    let mono = stereo.to_mono().samples;
-    let decoder = FakeDecoder::new("dec");
-    decoder.insert(a, DecodeScript::Audio(stereo));
-    let rig = range_rig(&[&decoder]);
-
-    rig.request_range(a, region(4_790, 5_000), 1_000);
-
-    let range = rig.range();
-    assert_eq!(range.region, region(4_790, 4_800));
-    assert_eq!(range.peaks.frames, 10);
-    assert_eq!(range.peaks.buckets, per_sample(&mono[4_790..]));
-}
-
-#[test]
-fn a_range_past_the_end_emits_nothing() {
-    let a = Path::new("/a.wav");
-    let decoder = decoder_for(&[a]);
-    let rig = range_rig(&[&decoder]);
-
-    rig.request_range(a, region(5_000, 6_000), 10);
-    eventually("the decode to run", || !decoder.calls().is_empty());
-    assert_eq!(rig.rest_out(), []);
-
-    rig.request_range(a, region(0, 100), 10);
-    assert_eq!(rig.outs(1), [Out::Range(a.into(), region(0, 100))]);
-}
-
-#[test]
-fn a_newer_range_request_cancels_the_running_one() {
-    let a = Path::new("/a.wav");
-    let (rig, decoder) = gated_rig(&[a]);
-
-    rig.request_range(a, region(0, 100), 10);
-    eventually("the first range's decode to start", || {
-        !decoder.started().is_empty()
-    });
-    rig.request_range(a, region(100, 200), 10);
-    decoder.open();
-
-    assert_eq!(rig.outs(1), [Out::Range(a.into(), region(100, 200))]);
-    assert_eq!(rig.rest_out(), [], "the first range never reports");
-    assert_eq!(decoder.started(), [a, a]);
-}
-
-#[test]
-fn a_newer_range_request_replaces_a_pending_one() {
-    let a = Path::new("/a.wav");
-    let b = Path::new("/b.wav");
-    let c = Path::new("/c.wav");
-    let (rig, decoder) = gated_rig(&[a, b, c]);
-    decoder.ignore_cancel();
-
-    rig.request_range(a, region(0, 100), 10);
-    eventually("A's range decode to start", || {
-        !decoder.started().is_empty()
-    });
-    rig.request_range(b, region(0, 100), 10);
-    rig.request_range(c, region(0, 100), 10);
-    decoder.open();
-
-    assert_eq!(rig.outs(1), [Out::Range(c.into(), region(0, 100))]);
-    assert_eq!(rig.rest_out(), []);
-    assert_eq!(
-        decoder.started(),
-        [a, c],
-        "B was replaced before it started"
-    );
-}
-
-/// `slow` decodes until cancelled; every other file in `files` decodes at once.
-fn hanging_rig(files: &[&Path], slow: &Path) -> (Rig, FakeDecoder) {
-    let decoder = decoder_for(files);
-    decoder.insert(slow, DecodeScript::HangUntilCancelled);
-    let registry = Registry::builder()
-        .decoder(Arc::new(decoder.clone()))
-        .analyzer(Arc::new(peaks_analyzer("peaks", Ok(peaks()))))
-        .providers(PEAKS, ["peaks"])
-        .build()
-        .unwrap();
-    (rig(registry, Arc::new(FirstListed)), decoder)
-}
-
-#[test]
-fn a_range_request_answers_while_a_facet_request_is_decoding() {
-    let a = Path::new("/a.wav");
-    let slow = Path::new("/slow.wav");
-    let (rig, decoder) = hanging_rig(&[a], slow);
-
-    rig.request(slow, &[PEAKS]);
-    eventually("the facet decode to start", || !decoder.calls().is_empty());
-    rig.request_range(a, region(0, 100), 10);
-
-    assert_eq!(rig.outs(1), [Out::Range(a.into(), region(0, 100))]);
-    assert_eq!(rig.rest_out(), [], "the facet decode is still running");
-    assert_eq!(paths(&decoder.calls()), [slow, a]);
-}
-
-#[test]
-fn a_facet_request_answers_while_a_range_request_is_decoding() {
-    let a = Path::new("/a.wav");
-    let slow = Path::new("/slow.wav");
-    let (rig, decoder) = hanging_rig(&[a], slow);
-
-    rig.request_range(slow, region(0, 100), 10);
-    eventually("the range decode to start", || !decoder.calls().is_empty());
-    rig.request(a, &[PEAKS]);
-
-    assert_eq!(rig.outs(1), [Out::Facet(ready(a, PEAKS, "peaks"))]);
-    assert_eq!(rig.rest_out(), [], "the range decode is still running");
-    assert_eq!(paths(&decoder.calls()), [slow, a]);
-}
-
-#[test]
-fn range_decoding_falls_back_to_the_next_decoder() {
-    let a = Path::new("/a.wav");
-    let first = FakeDecoder::new("first");
-    first.insert(a, DecodeScript::Fail(DecodeError::Failed("corrupt".into())));
-    let second = FakeDecoder::new("second");
-    second.insert(a, DecodeScript::Audio(signal()));
-    let rig = range_rig(&[&first, &second]);
-
-    rig.request_range(a, region(0, 100), 10);
-
-    assert_eq!(rig.range().region, region(0, 100));
-    assert_eq!(first.calls().len(), 1);
-    assert_eq!(second.calls().len(), 1);
-}
-
-#[test]
-fn range_peaks_are_not_cached() {
-    let a = Path::new("/a.wav");
-    let decoder = decoder_for(&[a]);
-    let rig = range_rig(&[&decoder]);
-
-    rig.request_range(a, region(0, 100), 10);
-    let first = rig.range();
-    rig.request_range(a, region(0, 100), 10);
-
-    assert_eq!(rig.range(), first);
-    assert_eq!(decoder.calls().len(), 2);
-}
-
-/// Announces no file length in `begin`, as decoders of formats without a frame count do.
-struct UnknownLength(FakeDecoder);
-
-struct HideLength<'a>(&'a mut dyn BlockSink);
-
-impl BlockSink for HideLength<'_> {
-    fn begin(&mut self, props: &AudioProps) {
-        self.0.begin(&AudioProps {
-            frames: None,
-            ..props.clone()
-        });
-    }
-
-    fn block(&mut self, spec: usize, data: &[f32]) {
-        self.0.block(spec, data);
-    }
-}
-
-impl Decoder for UnknownLength {
-    fn info(&self) -> ProviderInfo {
-        self.0.info()
-    }
-
-    fn can_decode(&self, path: &Path) -> bool {
-        self.0.can_decode(path)
-    }
-
-    fn decode(
-        &self,
-        path: &Path,
-        specs: &[AudioSpec],
-        range: Option<Region>,
-        sink: &mut dyn BlockSink,
-        cancel: &CancelToken,
-    ) -> Result<AudioProps, DecodeError> {
-        self.0
-            .decode(path, specs, range, &mut HideLength(sink), cancel)
-    }
-}
-
-#[test]
-fn without_a_known_length_a_range_is_clamped_to_what_the_decoder_delivers() {
-    let a = Path::new("/a.wav");
-    let stereo = sine(440.0, 0.5, 48_000, 2, 4_800);
-    let mono = stereo.to_mono().samples;
-    let decoder = FakeDecoder::new("dec").with_block_frames(3);
-    decoder.insert(a, DecodeScript::Audio(stereo));
-    let registry = Registry::builder()
-        .decoder(Arc::new(UnknownLength(decoder.clone())))
-        .build()
-        .unwrap();
-    let rig = rig(registry, Arc::new(FirstListed));
-
-    rig.request_range(a, region(5_000, 6_000), 10);
-    eventually("the decode to run", || !decoder.calls().is_empty());
-    assert_eq!(rig.rest_out(), [], "the range past the end emits nothing");
-
-    rig.request_range(a, region(4_790, 5_000), 1_000);
-    let range = rig.range();
-    assert_eq!(range.region, region(4_790, 4_800));
-    assert_eq!(range.peaks.buckets, per_sample(&mono[4_790..]));
 }

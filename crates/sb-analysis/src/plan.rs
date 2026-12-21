@@ -446,7 +446,7 @@ impl BlockSink for FanOut {
 }
 
 /// Providers are plugins; a panic in one fails that provider instead of the worker.
-pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, String> {
+fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, String> {
     panic::catch_unwind(AssertUnwindSafe(call))
         .map_err(|payload| format!("panicked: {}", panic_message(payload.as_ref())))
 }

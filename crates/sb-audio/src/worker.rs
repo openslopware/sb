@@ -291,7 +291,7 @@ impl Worker {
             }
             gst::MessageView::Eos(_) => {
                 let mut deck = self.deck();
-                deck.pcm.complete = true;
+                deck.pcm.finish();
                 if deck.live {
                     deck.pump(&self.output.src);
                 }
@@ -322,11 +322,6 @@ impl Worker {
             // An empty file never delivers a buffer to fix the format.
             let channels = u16::try_from(info.channels()).unwrap_or(u16::MAX);
             deck.append(info.rate(), channels, std::iter::empty());
-            if let Some(frames) = estimate.filter(|_| deck.pcm.samples.is_empty()) {
-                // Bounded so a bogus estimate cannot reserve gigabytes up front.
-                let samples = frames.saturating_mul(u64::from(info.channels()));
-                deck.pcm.samples.reserve(samples.min(1 << 28) as usize);
-            }
             let length = deck.length(estimate);
             let start = opening.seek.map_or(0, |f| clamp(f, length).0);
             deck.feed = Feed::at(start);

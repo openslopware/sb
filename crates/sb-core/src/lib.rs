@@ -21,6 +21,7 @@
 pub mod analysis;
 pub mod event;
 pub mod input;
+pub mod pcm;
 pub mod ports;
 pub mod settings;
 pub mod shelf;
@@ -37,10 +38,11 @@ pub mod signals;
 pub use analysis::{
     Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Basis, BlockSink, CancelToken, Candidate,
     Channels, Codec, Cost, DecodeError, Decoder, Facet, FacetKind, FacetValue, FileAnalyzer,
-    PeakBucket, Peaks, Priority, Provenance, ProviderInfo, RangePeaks, SelectionPolicy, Tempo,
+    PeakBucket, Peaks, Priority, Provenance, ProviderInfo, SelectionPolicy, Tempo,
 };
 pub use event::{AdapterEvent, DirEntry, EventQueue, EventSink, WakeSlot, event_channel};
 pub use input::{Action, Input, Key, KeyPress, Mods, Pane};
+pub use pcm::Pcm;
 pub use ports::{
     Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, Player,
     SettingsStore, ShelfStore, StoreError, SystemClock,

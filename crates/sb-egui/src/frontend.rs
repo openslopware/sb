@@ -12,12 +12,17 @@ use sb_core::{
 use std::cell::Cell;
 use std::num::NonZeroU64;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::Layout;
+use crate::detail::{MidCache, Picture, Sources};
 use crate::format;
 use crate::input::{Gesture, Route, route, split_zoom_keys, wave_gesture};
-use crate::wave_view::{self, Visible, WaveView, Zoom};
+use crate::wave_view::{Visible, WaveView, Zoom};
 use crate::waveform;
+
+/// UI time per frame spent growing the mid level.
+const MID_BUDGET: Duration = Duration::from_millis(2);
 
 pub(crate) mod glyph {
     pub const EXPANDED: &str = "⏷";
@@ -117,6 +122,8 @@ struct WaveformPane {
     /// sent. The range is frozen because each seek recentres the view, which would move the
     /// frame under a still pointer and seek again every frame.
     scrub: Option<(Visible, f64)>,
+    mid: MidCache,
+    picture: Picture,
 }
 
 impl Frontend {
@@ -523,20 +530,21 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     }
     let visible = pane.scrub.map_or(following, |(held, _)| held);
 
-    let overview = np.peaks.as_deref();
-    if let Some(request) = pane.view.request(visible, width, total, overview) {
-        out.push(Input::Action(Action::ShowRange {
-            region: request.region,
-            buckets: request.buckets,
-        }));
+    if pane.mid.update(&np.path, np.pcm.as_ref(), MID_BUDGET) {
+        ui.ctx().request_repaint();
     }
-    let source = wave_view::source(overview, np.range_peaks.as_ref(), visible, width);
+    let sources = Sources {
+        overview: np.peaks.as_deref(),
+        pcm: np.pcm.as_ref(),
+        mid: pane.mid.level(),
+    };
+    pane.picture.draw(sources, visible, width.max(0.0) as usize);
     let position = (np.position.0.min(total.get())) as f64;
     let playhead = visible.x_of(position, rect.left(), width);
     waveform::paint(
         ui.painter(),
         rect,
-        source.map(|s| (s, visible)),
+        (!pane.picture.is_empty()).then_some((&pane.picture, visible)),
         Some(playhead),
         &colors,
     );

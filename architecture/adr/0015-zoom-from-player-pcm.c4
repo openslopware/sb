@@ -1,10 +1,9 @@
 views {
   view adr_0015 {
     title 'ADR-0015: zoomed detail from the player decoded audio'
-    include sb.egui, sb.app, sb.audio, sb.analysis.engine, sb.decodeGst
+    include sb.egui, sb.app, sb.audio
     exclude * -> *
-    include sb.app -> sb.audio where tag is #accepted, sb.egui -> sb.app where tag is #accepted,
-      * -> * where tag is #deprecated
+    include sb.app -> sb.audio where tag is #accepted, sb.egui -> sb.app where tag is #accepted
     autoLayout LeftRight
   }
 }

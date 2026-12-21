@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::analysis::{AudioProps, Peaks, RangePeaks, Tempo};
+use crate::analysis::{AudioProps, Peaks, Tempo};
 use crate::input::{Input, Pane};
+use crate::pcm::Pcm;
 use crate::timeline::Frame;
 
 /// The application core as seen by a frontend. Runs on the frontend's thread and never blocks
@@ -113,8 +114,8 @@ pub struct NowPlaying {
     pub peaks: Option<Arc<Peaks>>,
     /// At most one reading per [`Basis`](crate::Basis), the `Signal` reading first.
     pub tempo: Vec<TempoReading>,
-    /// The latest answer to `Action::ShowRange` for this file.
-    pub range_peaks: Option<RangePeaks>,
+    /// The player's decoded audio of this file, for zoomed detail (ADR-0015).
+    pub pcm: Option<Pcm>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

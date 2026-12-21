@@ -95,15 +95,6 @@ pub struct Peaks {
     pub frames: u64,
 }
 
-/// Peaks over one region of a file (ADR-0014): `peaks.frames` is the region's length and bucket
-/// `k` of `peaks` starts `region.start()` frames into the file. With as many buckets as frames,
-/// each bucket is one frame and `min == max` is the mono sample.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RangePeaks {
-    pub region: Region,
-    pub peaks: Arc<Peaks>,
-}
-
 /// Sample extremes of one bucket, each in `-1.0..=1.0`, `min <= max`.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct PeakBucket {

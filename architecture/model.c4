@@ -249,30 +249,6 @@ model {
   sb.app -> sb.analysis.engine 'requests facets (kinds, priority)' {
     technology 'Analysis port'
   }
-  sb.egui -> sb.app 'ShowRange(region, buckets) when zoomed past the overview' {
-    #deprecated
-    technology 'Action'
-    link ./adr/0014-waveform-zoom.md 'ADR-0014'
-    metadata { adr 'ADR-0014' }
-  }
-  sb.app -> sb.analysis.engine 'requests range peaks (path, region, buckets)' {
-    #deprecated
-    technology 'Analysis port'
-    link ./adr/0014-waveform-zoom.md 'ADR-0014'
-    metadata { adr 'ADR-0014' }
-  }
-  sb.analysis.engine -[async]-> sb.app 'RangePeaksReady' {
-    #deprecated
-    technology 'EventSink'
-    link ./adr/0014-waveform-zoom.md 'ADR-0014'
-    metadata { adr 'ADR-0014' }
-  }
-  sb.analysis.engine -> sb.decodeGst 'decode(path, specs, range)' {
-    #deprecated
-    technology 'Decoder'
-    link ./adr/0014-waveform-zoom.md 'ADR-0014'
-    metadata { adr 'ADR-0014' }
-  }
   user -> sb.egui 'zooms: ctrl+wheel, two-finger scroll, pinch, + - 0' {
     #accepted
     technology 'touchpad, mouse, keyboard'

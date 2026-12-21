@@ -1,6 +1,8 @@
 # ADR-0015: Zoomed waveform detail comes from the player's decoded audio
 
-- Status: accepted
+- Status: accepted; amended: the mid-resolution level grows from the decoded audio, at most about
+  2 ms of UI time per frame, instead of in one pass once decoding completes (one pass measured
+  42 ms in release and 617 ms in debug for 6 minutes of stereo)
 - Date: 2026-12-21
 - View: adr_0015 (`architecture/images/adr/adr_0015.png`)
 - Supersedes: ADR-0014, section "Detail comes from range peaks" (the frontend-owned view stays)

@@ -6,8 +6,8 @@ use std::time::Instant;
 use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
-    Library, ListView, Modal, NowPlaying, Pane, Peaks, PlayState, Player, Priority, RangePeaks,
-    Region, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, Status,
+    Library, ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
+    Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, Status,
     StoreError, Tempo, TempoReading, TreeRow, ViewModel,
 };
 
@@ -88,7 +88,7 @@ struct Current {
     properties: Option<AudioProps>,
     peaks: Option<Arc<Peaks>>,
     tempo: Vec<TempoReading>,
-    range_peaks: Option<RangePeaks>,
+    pcm: Option<Pcm>,
 }
 
 impl Current {
@@ -181,13 +181,6 @@ impl App {
     fn apply(&mut self, action: Action) {
         match action {
             Action::SetPageSize(rows) => self.page_size = rows.max(1),
-            Action::ShowRange { region, buckets } => {
-                if let Some(cur) = &self.current {
-                    self.ports
-                        .analysis
-                        .request_range(&cur.path, region, buckets);
-                }
-            }
             Action::Quit => {
                 self.save_settings();
                 self.quit = true;
@@ -255,7 +248,6 @@ impl App {
             | Action::ConfirmYes
             | Action::ConfirmNo
             | Action::SetPageSize(_)
-            | Action::ShowRange { .. }
             | Action::Quit
             | Action::SeekStep { .. }
             | Action::SeekToFraction(_)
@@ -380,7 +372,7 @@ impl App {
             properties: None,
             peaks: None,
             tempo: Vec::new(),
-            range_peaks: None,
+            pcm: None,
         });
     }
 
@@ -503,6 +495,15 @@ impl App {
         if let Some(Frame(at)) = player.position() {
             let end = cur.timeline().map_or(u64::MAX, |(n, _)| n);
             cur.position = Frame(at.min(end));
+        }
+    }
+
+    fn read_pcm(&mut self) {
+        if let Some(cur) = self.current.as_mut() {
+            cur.pcm = match cur.media {
+                Media::Ready { .. } => self.ports.player.pcm(),
+                Media::Loading | Media::Failed => None,
+            };
         }
     }
 
@@ -756,11 +757,6 @@ impl App {
                     }
                 }
             }
-            AdapterEvent::RangePeaksReady { path, range } => {
-                if let Some(cur) = current_for(&mut self.current, &path) {
-                    cur.range_peaks = Some(range);
-                }
-            }
             AdapterEvent::FacetFailed {
                 path,
                 kind,
@@ -931,6 +927,7 @@ impl AppHandle for App {
         if !self.flush_seek() {
             self.read_playhead();
         }
+        self.read_pcm();
         self.refresh()
     }
 
@@ -997,7 +994,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
         properties: cur.properties.clone(),
         peaks: cur.peaks.clone(),
         tempo: cur.tempo.clone(),
-        range_peaks: cur.range_peaks.clone(),
+        pcm: cur.pcm.clone(),
     }
 }
 

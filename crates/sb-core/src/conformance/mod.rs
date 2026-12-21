@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use crate::analysis::{AudioProps, AudioSpec, BlockSink, CancelToken, DecodeError, Decoder};
 use crate::event::{AdapterEvent, EventQueue, EventSink, event_channel};
+use crate::pcm::Pcm;
 use crate::ports::Player;
 use crate::timeline::{Frame, Region};
 
@@ -649,7 +650,8 @@ fn player_fixtures(dir: &FixtureDir) -> Result<(Fixture, Fixture), ConformanceEr
 ///   `position() == Some(S)`; `play` then renders exactly the source from `S` to the end;
 /// - with `set_loop(Some(r))`, for the whole file and for an inner region, at least three
 ///   periods render as `source[r.start + i % r.frames()]` bit-exactly, with no `PlaybackEnded`;
-/// - after a `load` replaces a playing file, no event names the replaced file.
+/// - after a `load` replaces a playing file, no event names the replaced file;
+/// - `pcm()` becomes complete and then holds exactly the source, at its rate and channel count.
 ///
 /// `make` is called once per scenario, with a fresh event channel each time.
 pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
@@ -663,7 +665,58 @@ pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
     ] {
         check_loop(make, &noise, region)?;
     }
-    check_replacement(make, &noise, &impulse)
+    check_replacement(make, &noise, &impulse)?;
+    check_pcm(make, &noise)
+}
+
+fn check_pcm(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
+    let mut s = Session::new(make, "pcm of a loaded file");
+    s.load_paused(fixture)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let pcm = loop {
+        if let Some(pcm) = s.player.pcm().filter(Pcm::is_complete) {
+            break pcm;
+        }
+        if Instant::now() > deadline {
+            return fail(
+                &s.check,
+                "pcm completes",
+                format!("timed out; pcm() = {:?}", s.player.pcm()),
+            );
+        }
+        s.pump();
+    };
+    let spec = &fixture.spec;
+    let samples: Vec<f32> = pcm
+        .slices(Frame(0), Frame(u64::MAX))
+        .flatten()
+        .copied()
+        .collect();
+    let source = &fixture.signal.samples;
+    let ch = usize::from(spec.channels);
+    let mismatch = samples
+        .iter()
+        .zip(source)
+        .position(|(a, b)| a.to_bits() != b.to_bits());
+    ensure(
+        pcm.rate() == spec.sample_rate
+            && pcm.channels() == spec.channels
+            && pcm.frames() == spec.frames
+            && samples.len() == source.len()
+            && mismatch.is_none(),
+        &s.check,
+        "pcm holds the decoded file",
+        || {
+            format!(
+                "{pcm:?} with {} samples, first difference at frame {:?}; source has {} frames at {} Hz, {} channels",
+                samples.len(),
+                mismatch.map(|i| i / ch),
+                spec.frames,
+                spec.sample_rate,
+                spec.channels
+            )
+        },
+    )
 }
 
 fn check_seek_and_end(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
@@ -878,7 +931,6 @@ fn event_path(event: &AdapterEvent) -> Option<&Path> {
         | AdapterEvent::PlaybackEnded { path }
         | AdapterEvent::PlayerError { path, .. }
         | AdapterEvent::FacetReady { path, .. }
-        | AdapterEvent::RangePeaksReady { path, .. }
         | AdapterEvent::FacetFailed { path, .. } => Some(path),
         AdapterEvent::DirListed { dir, .. } => Some(dir),
         AdapterEvent::ExportProgress { .. } | AdapterEvent::ExportDone { .. } => None,

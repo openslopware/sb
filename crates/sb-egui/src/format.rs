@@ -119,7 +119,7 @@ mod tests {
             properties: None,
             peaks: None,
             tempo: Vec::new(),
-            range_peaks: None,
+            pcm: None,
         }
     }
 

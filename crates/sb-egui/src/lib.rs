@@ -1,6 +1,7 @@
 //! egui/eframe frontend (ADR-0002): renders the sb-core `ViewModel` and translates keyboard,
 //! pointer and scroll input into sb-core `Input`s. It holds no application logic.
 
+mod detail;
 mod fonts;
 mod format;
 mod frontend;

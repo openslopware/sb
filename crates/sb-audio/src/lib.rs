@@ -25,7 +25,7 @@ use std::thread::JoinHandle;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use sb_core::{EventSink, Frame, Player, Region};
+use sb_core::{EventSink, Frame, Pcm, Player, Region};
 
 #[cfg(feature = "test-capture")]
 pub use capture::Capture;
@@ -145,7 +145,7 @@ impl Player for GstPlayer {
     fn seek(&mut self, to: Frame) {
         let to = {
             let deck = deck::lock(&self.deck);
-            let known = (deck.generation == self.generation && deck.pcm.complete)
+            let known = (deck.generation == self.generation && deck.pcm.is_complete())
                 .then(|| deck.pcm.frames());
             Frame(known.map_or(to.0, |n| to.0.min(n)))
         };
@@ -172,6 +172,14 @@ impl Player for GstPlayer {
                 Some(Frame(deck::lock(&self.deck).source_frame(out)))
             }
         }
+    }
+
+    fn pcm(&self) -> Option<Pcm> {
+        let mut deck = deck::lock(&self.deck);
+        if deck.generation != self.generation || deck.playhead == Playhead::Unloaded {
+            return None;
+        }
+        deck.pcm.snapshot()
     }
 }
 
