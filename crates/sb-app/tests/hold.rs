@@ -190,6 +190,7 @@ fn grabbing_scrubs_to_the_newest_target_once_per_tick() {
         h.player.take_calls(),
         [PlayerCall::Scrub {
             target: Frame(110_250),
+            velocity: 0.0,
             feel: feel()
         }]
     );
@@ -215,6 +216,7 @@ fn a_scroll_grab_moves_from_the_playhead_then_from_the_hand() {
         h.player.take_calls(),
         [PlayerCall::Scrub {
             target: Frame(155_125),
+            velocity: 0.0,
             feel: feel()
         }]
     );
@@ -233,6 +235,7 @@ fn letting_go_spins_up_even_without_a_tick_in_between() {
         [
             PlayerCall::Scrub {
                 target: Frame(220_500),
+                velocity: 0.0,
                 feel: feel()
             },
             PlayerCall::ScrubEnd(std::time::Duration::from_millis(300))
@@ -284,4 +287,45 @@ fn the_position_counts_as_scrubbing_until_the_spin_up_ends() {
     h.advance_ms(1);
     h.tick();
     assert!(!h.view().now_playing.as_ref().unwrap().scrubbing, "spun up");
+}
+
+#[test]
+fn a_steady_drag_sends_the_hands_velocity_and_a_stop_sends_zero() {
+    let mut h = playing();
+    for tick in 0..12u64 {
+        // 44 100 frames per second, in 16 ms ticks.
+        h.act(Action::RubberTo(
+            (100_000.0 + 705.6 * tick as f64) / FRAMES as f64,
+        ));
+        h.tick();
+        h.advance_ms(16);
+    }
+    let velocities: Vec<f32> = h
+        .player
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::Scrub { velocity, .. } => Some(velocity),
+            _ => None,
+        })
+        .collect();
+    let last = *velocities.last().unwrap();
+    assert!((last - 44_100.0).abs() < 500.0, "{velocities:?}");
+
+    for _ in 0..8 {
+        h.tick();
+        h.advance_ms(16);
+    }
+    let stopped: Vec<f32> = h
+        .player
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::Scrub { velocity, .. } => Some(velocity),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped.last(), Some(&0.0), "{stopped:?}");
+    h.tick();
+    assert_eq!(h.player.take_calls(), [], "then nothing while still");
 }

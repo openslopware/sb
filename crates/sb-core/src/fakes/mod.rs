@@ -135,15 +135,25 @@ impl Library for FakeLibrary {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerCall {
-    Load { path: PathBuf, play: bool },
+    Load {
+        path: PathBuf,
+        play: bool,
+    },
     Play,
     Pause,
     Stop,
     Seek(Frame),
     SetLoop(Option<Region>),
-    Hold { region: Region, crossfade: u64 },
+    Hold {
+        region: Region,
+        crossfade: u64,
+    },
     Release(Frame),
-    Scrub { target: Frame, feel: ScrubFeel },
+    Scrub {
+        target: Frame,
+        velocity: f32,
+        feel: ScrubFeel,
+    },
     ScrubEnd(Duration),
 }
 
@@ -283,8 +293,12 @@ impl Player for FakePlayer {
         self.record(PlayerCall::Release(at)).position = Some(at);
     }
 
-    fn scrub(&mut self, target: Frame, feel: ScrubFeel) {
-        drop(self.record(PlayerCall::Scrub { target, feel }));
+    fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel) {
+        drop(self.record(PlayerCall::Scrub {
+            target,
+            velocity,
+            feel,
+        }));
     }
 
     fn scrub_end(&mut self, spin_up: Duration) {

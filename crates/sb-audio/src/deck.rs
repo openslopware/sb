@@ -383,18 +383,15 @@ impl Deck {
     }
 
     /// Starts or retargets a vinyl scrub, from the current speed: `rolling` is 1×, else 0.
-    pub fn scrub(&mut self, target: Frame, feel: ScrubFeel, rolling: bool) {
+    pub fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel, rolling: bool) {
         self.end_hold();
         self.fade = None;
         let rate = self.pcm.rate;
-        match self.vinyl.as_mut() {
-            Some(v) => v.retarget(target.0, feel, rate),
-            None => {
-                let speed = if rolling { 1.0 } else { 0.0 };
-                let pos = self.feed.cursor as f64;
-                self.vinyl = Some(Vinyl::new(pos, speed, target.0, feel, rate));
-            }
-        }
+        let speed = if rolling { 1.0 } else { 0.0 };
+        let pos = self.feed.cursor as f64;
+        self.vinyl
+            .get_or_insert_with(|| Vinyl::new(pos, speed, target.0, feel, rate))
+            .retarget(target.0, velocity, feel, rate);
         self.feed.state = FeedState::Running;
     }
 

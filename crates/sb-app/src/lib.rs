@@ -6,6 +6,7 @@
 mod app;
 mod hold;
 mod keymap;
+mod rubber;
 mod search;
 mod seek;
 mod shelves;

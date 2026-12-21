@@ -165,8 +165,15 @@ impl Player for GstPlayer {
         self.send(Command::Release(at), None);
     }
 
-    fn scrub(&mut self, target: Frame, feel: ScrubFeel) {
-        self.send(Command::Scrub { target, feel }, None);
+    fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel) {
+        self.send(
+            Command::Scrub {
+                target,
+                velocity,
+                feel,
+            },
+            None,
+        );
     }
 
     fn scrub_end(&mut self, spin_up: Duration) {

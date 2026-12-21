@@ -13,6 +13,7 @@ use sb_core::{
 
 use crate::hold;
 use crate::keymap::{Context, Keymap};
+use crate::rubber::Hand;
 use crate::search::find;
 use crate::seek;
 use crate::shelves::{Picker, ShelfPane, ShelfRowId, next_member_after, picker_items};
@@ -108,8 +109,8 @@ struct Current {
     hold_at: Option<Frame>,
     /// While the waveform is grabbed (ADR-0023): the frame the hand puts under the playhead.
     rubber_at: Option<Frame>,
-    /// `rubber_at` changed since the last `Player::scrub`.
-    rubber_moved: bool,
+    /// The hand's recent positions, fitted into what `Player::scrub` follows.
+    hand: Hand,
     /// When the spin-up after letting go of the waveform ends.
     spun_up_at: Option<Instant>,
     properties: Option<AudioProps>,
@@ -494,7 +495,7 @@ impl App {
             holding: None,
             hold_at: None,
             rubber_at: None,
-            rubber_moved: false,
+            hand: Hand::default(),
             spun_up_at: None,
             properties: None,
             peaks: None,
@@ -605,7 +606,7 @@ impl App {
         cur.holding = None;
         cur.hold_at = None;
         cur.rubber_at = None;
-        cur.rubber_moved = false;
+        cur.hand.clear();
         cur.spun_up_at = None;
         cur.position = Frame(0);
         cur.transport = Transport::Stopped;
@@ -696,7 +697,6 @@ impl App {
         cur.pending_hold = None;
         cur.holding = None;
         cur.hold_at = None;
-        cur.rubber_moved |= cur.rubber_at != Some(at);
         cur.rubber_at = Some(at);
     }
 
@@ -705,13 +705,17 @@ impl App {
             smoothing: Duration::from_millis(u64::from(self.settings.rubber_smoothing_ms)),
             max_speed: self.settings.rubber_max_speed,
         };
+        let now = self.ports.clock.now();
         let player = &mut self.ports.player;
         let Some(cur) = self.current.as_mut() else {
             return;
         };
-        if let (true, Some(at)) = (cur.rubber_moved, cur.rubber_at) {
-            player.scrub(at, feel);
-            cur.rubber_moved = false;
+        let Some(at) = cur.rubber_at else {
+            return;
+        };
+        let frames = cur.timeline().map_or(u64::MAX, |(n, _)| n);
+        if let Some((target, velocity)) = cur.hand.next(now, at, frames) {
+            player.scrub(target, velocity, feel);
             cur.transport = Transport::Playing;
             cur.started = true;
         }
@@ -726,6 +730,7 @@ impl App {
             return;
         };
         if let Some(at) = cur.rubber_at.take() {
+            cur.hand.clear();
             cur.position = at;
             cur.spun_up_at = Some(now + spin_up);
             self.ports.player.scrub_end(spin_up);
@@ -1245,7 +1250,7 @@ impl App {
             || self.current.as_ref().is_some_and(|c| {
                 c.pending_seek.is_some()
                     || c.pending_hold.is_some()
-                    || c.rubber_moved
+                    || c.rubber_at.is_some()
                     || (c.transport == Transport::Playing && c.media != Media::Failed)
             });
         ViewModel {

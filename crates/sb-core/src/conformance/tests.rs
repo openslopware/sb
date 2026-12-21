@@ -373,7 +373,7 @@ impl Player for RefPlayer {
         s.cross_to(at.0, c);
     }
 
-    fn scrub(&mut self, target: Frame, mut feel: ScrubFeel) {
+    fn scrub(&mut self, target: Frame, velocity: f32, mut feel: ScrubFeel) {
         let mut s = self.0.lock().unwrap();
         if s.fault == Fault::ScrubIgnoresSpeedLimit {
             feel.max_speed *= 1.3;
@@ -381,13 +381,11 @@ impl Player for RefPlayer {
         let rate = s.file.as_ref().map_or(44_100, |f| f.rate);
         s.hold = None;
         s.fade = None;
-        match s.vinyl.as_mut() {
-            Some(v) => v.retarget(target.0, feel, rate),
-            None => {
-                let speed = if s.playing { 1.0 } else { 0.0 };
-                s.vinyl = Some(Vinyl::new(s.position as f64, speed, target.0, feel, rate));
-            }
-        }
+        let speed = if s.playing { 1.0 } else { 0.0 };
+        let position = s.position as f64;
+        s.vinyl
+            .get_or_insert_with(|| Vinyl::new(position, speed, target.0, feel, rate))
+            .retarget(target.0, velocity, feel, rate);
         s.playing = true;
     }
 

@@ -49,9 +49,16 @@ pub(crate) enum Command {
     Stop,
     Seek(Frame),
     SetLoop(Option<Region>),
-    Hold { region: Region, crossfade: u64 },
+    Hold {
+        region: Region,
+        crossfade: u64,
+    },
     Release(Frame),
-    Scrub { target: Frame, feel: ScrubFeel },
+    Scrub {
+        target: Frame,
+        velocity: f32,
+        feel: ScrubFeel,
+    },
     ScrubEnd(Duration),
 }
 
@@ -244,9 +251,13 @@ impl Worker {
                     opening.seek = Some(at);
                     deck::lock(&self.deck).end_hold();
                 }
-                Command::Scrub { target, feel } => {
+                Command::Scrub {
+                    target,
+                    velocity,
+                    feel,
+                } => {
                     opening.play = true;
-                    deck::lock(&self.deck).scrub(target, feel, false);
+                    deck::lock(&self.deck).scrub(target, velocity, feel, false);
                 }
                 Command::ScrubEnd(spin_up) => {
                     let mut deck = deck::lock(&self.deck);
@@ -511,11 +522,15 @@ impl Open {
             Command::SetLoop(region) => self.set_loop(region, output, deck),
             Command::Hold { region, crossfade } => self.hold(region, crossfade, output, deck),
             Command::Release(at) => self.release(at, output, deck),
-            Command::Scrub { target, feel } => {
+            Command::Scrub {
+                target,
+                velocity,
+                feel,
+            } => {
                 let rolling = self.playing && self.end == End::Feeding;
                 let cursor = {
                     let mut d = deck::lock(deck);
-                    d.scrub(target, feel, rolling);
+                    d.scrub(target, velocity, feel, rolling);
                     Frame(d.feed.cursor())
                 };
                 self.resume_feed(cursor, output, deck);

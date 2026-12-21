@@ -99,3 +99,16 @@ Targets are now absolute source frames, the first being the frame heard at the g
 is closed over about 100 ms (`vinyl::LEAD_SECONDS`) instead of at once, so a grab while playing
 draws playback back gently rather than in a jerk; a still record then rests exactly on the
 target, and releasing resumes from the frame under the drawn playhead.
+
+## Amendment (2026-12-21): the hand's velocity
+
+A slow drag moves the pointer in whole-pixel steps at uneven times, and a touchpad adds jitter.
+Following each step at the 20 ms smoothing turned that into speed changes heard as a wobble;
+80 ms smoothing hid it but loosened the record from the hand.
+
+The app now measures the hand's velocity between the pixel steps of the last 150 ms and sends
+it with each target, the target extrapolated from the last step by at most one step's time; a
+gap twice the usual between steps counts as a stop and sends the last step at zero velocity.
+`Player::scrub` takes that velocity, and the player feeds it into the record's speed and keeps
+extrapolating the target for up to 100 ms (`vinyl::EXTRAPOLATE_SECONDS`) between updates, so
+the smoothing only corrects the remaining error and can stay at 20 ms.

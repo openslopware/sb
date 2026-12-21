@@ -801,8 +801,8 @@ fn check_scrub(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceErr
     s.player.seek(Frame(start));
     s.pump();
     s.captured.clear();
-    s.player.scrub(Frame(start), feel);
-    s.player.scrub(Frame(35_000), feel);
+    s.player.scrub(Frame(start), 0.0, feel);
+    s.player.scrub(Frame(35_000), 0.0, feel);
     s.wait_frames(second, "scrub plays while paused")?;
     let forward = scrubbed_impulse(&s.captured, ch);
     let earliest = (at - start) as usize;
@@ -827,7 +827,7 @@ fn check_scrub(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceErr
     })?;
 
     let back_from = s.captured.len() / ch;
-    s.player.scrub(Frame(25_000), feel);
+    s.player.scrub(Frame(25_000), 0.0, feel);
     s.wait_frames(back_from + second, "reverse scrub plays")?;
     let reverse = scrubbed_impulse(&s.captured[back_from * ch..], ch);
     ensure(

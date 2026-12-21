@@ -5,6 +5,11 @@
 //! follows that pull with `τ / 4`, which damps the pair critically, so speed never steps when a
 //! new target arrives.
 //!
+//! The target moves on between updates at the hand's velocity, for up to
+//! [`EXTRAPOLATE_SECONDS`], and that velocity feeds the speed directly: a slow, steady drag
+//! whose position arrives in uneven whole-pixel steps then plays at a steady speed, and the
+//! pull toward the target only corrects small errors.
+//!
 //! Targets are absolute. A scrub starts with the read position ahead of the first target by the
 //! output still queued; that lead is closed over [`LEAD_SECONDS`] rather than at once, so a
 //! grab does not jerk backwards.
@@ -13,6 +18,8 @@ use crate::ports::ScrubFeel;
 
 /// Time constant over which the read position's lead on the first target is closed.
 pub const LEAD_SECONDS: f64 = 0.1;
+/// How long the target keeps moving at the hand's velocity without a new update.
+pub const EXTRAPOLATE_SECONDS: f64 = 0.1;
 
 /// Source frames played per output frame and where, for one scrub.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +31,12 @@ pub struct Vinyl {
     /// Per-frame factor by which `offset` shrinks.
     offset_decay: f64,
     target: f64,
+    /// The hand's velocity, in source frames per output frame.
+    velocity: f64,
+    /// Output frames since the last target.
+    since: f64,
+    /// `EXTRAPOLATE_SECONDS` in output frames.
+    horizon: f64,
     /// Time constant of the position, in output frames.
     tau: f64,
     max_speed: f64,
@@ -46,14 +59,20 @@ impl Vinyl {
             offset: pos - target as f64,
             offset_decay: (-1.0 / (LEAD_SECONDS * f64::from(rate.max(1)))).exp(),
             target: target as f64,
+            velocity: 0.0,
+            since: 0.0,
+            horizon: EXTRAPOLATE_SECONDS * f64::from(rate),
             tau: (feel.smoothing.as_secs_f64() * f64::from(rate)).max(1.0),
             max_speed: f64::from(feel.max_speed.max(0.0)),
             spin_up: None,
         }
     }
 
-    pub fn retarget(&mut self, target: u64, feel: ScrubFeel, rate: u32) {
+    /// A new target, with the hand's `velocity` in source frames per second.
+    pub fn retarget(&mut self, target: u64, velocity: f32, feel: ScrubFeel, rate: u32) {
         self.target = target as f64;
+        self.velocity = f64::from(velocity) / f64::from(rate.max(1));
+        self.since = 0.0;
         self.tau = (feel.smoothing.as_secs_f64() * f64::from(rate)).max(1.0);
         self.max_speed = f64::from(feel.max_speed.max(0.0));
     }
@@ -79,7 +98,11 @@ impl Vinyl {
             }
             Some(_) => self.speed = 1.0,
             None => {
-                let pull = ((self.target + self.offset - self.pos) / self.tau)
+                let moving = self.since < self.horizon;
+                let ahead = self.velocity * self.since.min(self.horizon);
+                let feed = if moving { self.velocity } else { 0.0 };
+                self.since += 1.0;
+                let pull = ((self.target + ahead + self.offset - self.pos) / self.tau + feed)
                     .clamp(-self.max_speed, self.max_speed);
                 let alpha = 1.0 - (-4.0 / self.tau).exp();
                 self.speed += (pull - self.speed) * alpha;
@@ -147,7 +170,7 @@ mod tests {
     #[test]
     fn a_still_target_is_reached_without_overshoot() {
         let mut v = Vinyl::new(100.0, 0.0, 100, feel(100.0), RATE);
-        v.retarget(150, feel(100.0), RATE);
+        v.retarget(150, 0.0, feel(100.0), RATE);
         let path = run(&mut v, 400);
         assert!((v.position() - 150.0).abs() < 0.01, "{}", v.position());
         assert!(path.iter().all(|&p| p <= 150.0 + 1e-6), "no overshoot");
@@ -172,7 +195,7 @@ mod tests {
     fn speed_is_limited_and_changes_without_steps() {
         let rate = 44_100;
         let mut v = Vinyl::new(0.0, 0.0, 0, feel(2.0), rate);
-        v.retarget(1_000_000, feel(2.0), rate);
+        v.retarget(1_000_000, 0.0, feel(2.0), rate);
         let path = run(&mut v, 20_000);
         let speeds: Vec<f64> = path.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(speeds.iter().all(|&s| s <= 2.0 + 1e-9), "limited");
@@ -186,11 +209,11 @@ mod tests {
     #[test]
     fn it_plays_backwards_and_stops_at_the_start() {
         let mut v = Vinyl::new(50.0, 1.0, 50, feel(4.0), RATE);
-        v.retarget(0, feel(4.0), RATE);
+        v.retarget(0, 0.0, feel(4.0), RATE);
         run(&mut v, 50);
         assert!(v.position() < 40.0, "moving back: {}", v.position());
         let mut far = Vinyl::new(5.0, -4.0, 1_000, feel(4.0), RATE);
-        far.retarget(0, feel(4.0), RATE);
+        far.retarget(0, 0.0, feel(4.0), RATE);
         run(&mut far, 10);
         assert_eq!(far.position(), 0.0);
         assert_eq!(far.speed(), 0.0);
@@ -204,6 +227,60 @@ mod tests {
         run(&mut v, 4);
         assert_eq!(v.speed(), 1.0);
         assert_eq!(v.spun_up(), Some(v.position().round() as u64));
+    }
+
+    /// A drag at 300 frames/s in 60 Hz updates: either raw positions in whole-pixel steps of 20
+    /// frames, as a slow mouse drag at close zoom gives, or the fitted position and velocity the
+    /// app sends.
+    fn stepped_drag(fitted: bool) -> Vec<f64> {
+        let rate = 44_100;
+        let f = ScrubFeel {
+            smoothing: Duration::from_millis(20),
+            max_speed: 4.0,
+        };
+        let mut v = Vinyl::new(0.0, 0.0, 0, f, rate);
+        let mut path = Vec::new();
+        for update in 0..120 {
+            let hand = 300.0 * f64::from(update) / 60.0;
+            let (target, velocity) = if fitted {
+                (hand, 300.0)
+            } else {
+                ((hand / 20.0).floor() * 20.0, 0.0)
+            };
+            v.retarget(target as u64, velocity, f, rate);
+            path.extend(run(&mut v, 735));
+        }
+        let speeds: Vec<f64> = path.windows(2).map(|w| (w[1] - w[0]) * 44_100.0).collect();
+        speeds[speeds.len() / 2..].to_vec()
+    }
+
+    fn spread(speeds: &[f64]) -> f64 {
+        let max = speeds.iter().copied().fold(f64::MIN, f64::max);
+        let min = speeds.iter().copied().fold(f64::MAX, f64::min);
+        max - min
+    }
+
+    #[test]
+    fn the_hands_velocity_keeps_a_stepped_slow_drag_steady() {
+        let stepped = spread(&stepped_drag(false));
+        let carried = spread(&stepped_drag(true));
+        assert!(
+            carried < stepped / 4.0,
+            "speed spread {carried:.0} frames/s fitted, {stepped:.0} stepped"
+        );
+        let mean = stepped_drag(true).iter().sum::<f64>() / stepped_drag(true).len() as f64;
+        assert!((mean - 300.0).abs() < 15.0, "mean speed {mean}");
+    }
+
+    #[test]
+    fn the_target_stops_moving_when_updates_stop() {
+        let mut v = Vinyl::new(0.0, 0.0, 0, feel(100.0), RATE);
+        v.retarget(0, 1_000.0, feel(100.0), RATE);
+        run(&mut v, 2_000);
+        let p = v.position();
+        run(&mut v, 1_000);
+        assert!((v.position() - p).abs() < 0.5, "came to rest near {p}");
+        assert!(p < 150.0, "moved for about 0.1 s at 1 frame/ms: {p}");
     }
 
     #[test]

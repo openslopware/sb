@@ -61,8 +61,11 @@ pub trait Library {
 /// - `release(at)` ends a hold: plays from `at` (clamped like `seek`) after the crossfade, and
 ///   the `set_loop` region applies again. Without a hold it is `seek(at)` then `play`. `load`
 ///   also ends a hold.
-/// - `scrub(target, feel)` plays like a record under the hand (ADR-0023), also when paused,
-///   ending any hold. Targets are source frames; the first is the frame being heard. The read
+/// - `scrub(target, velocity, feel)` plays like a record under the hand (ADR-0023), also when
+///   paused,
+///   ending any hold. `velocity` is the hand's, in source frames per second: the target moves on
+///   at it until the next call, for up to 100 ms (`vinyl::EXTRAPOLATE_SECONDS`), and it feeds
+///   the speed directly. Targets are source frames; the first is the frame being heard. The read
 ///   position, ahead of it by the output still queued, closes that lead over about 100 ms
 ///   (`vinyl::LEAD_SECONDS`), then rests exactly on a still target. The read position moves
 ///   toward the target with a time constant of `feel.smoothing`, at most `feel.max_speed` times
@@ -88,7 +91,7 @@ pub trait Player {
     fn set_loop(&mut self, region: Option<Region>);
     fn hold(&mut self, region: Region, crossfade: u64);
     fn release(&mut self, at: Frame);
-    fn scrub(&mut self, target: Frame, feel: ScrubFeel);
+    fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel);
     fn scrub_end(&mut self, spin_up: Duration);
     fn position(&self) -> Option<Frame>;
     fn pcm(&self) -> Option<Pcm>;
