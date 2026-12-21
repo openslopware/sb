@@ -68,10 +68,13 @@ device), and the UI frame time with 10k rows (the 0.7 ms is the core side only).
   sb-analysis `crossbeam-channel`, sb-app `log`, sb-decode-gst `log`, sb-audio dev
   `hound` and `tempfile`, samplebrowser dev `hound`.
 - samplebrowser dev-dependencies: `sb-audio` with `test-capture`, `sb-core` with `conformance`.
+- samplebrowser `signal-hook = "=0.3.18"` (SIGINT/SIGTERM/SIGHUP quit cleanly), not yet in
+  `[workspace.dependencies]`.
 
 ## Only checkable on a desktop
 
 The sandbox has no display and no audio device. These need a person: that the window opens and
 renders, that sound comes out of `autoaudiosink`, that a loop toggle sounds gapless, touchpad
 scrubbing, key repeat while holding Down, and that closing the window saves settings (the code
-path is tested, the real winit close event is not).
+path is tested, the real winit close event is not). Likewise Ctrl+C or `kill -TERM` saving the
+session, layout and zoom, including with the window minimised.

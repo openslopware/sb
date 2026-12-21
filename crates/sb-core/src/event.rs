@@ -57,6 +57,9 @@ pub enum AdapterEvent {
         shelf: ShelfName,
         report: ExportReport,
     },
+    /// The host asked the app to quit, for example by a termination signal. The core quits as
+    /// it does for `Action::Quit`.
+    QuitRequested,
 }
 
 /// A directory or audio file in a listing.

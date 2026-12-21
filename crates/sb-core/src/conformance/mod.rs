@@ -1161,7 +1161,9 @@ fn event_path(event: &AdapterEvent) -> Option<&Path> {
         | AdapterEvent::FacetReady { path, .. }
         | AdapterEvent::FacetFailed { path, .. } => Some(path),
         AdapterEvent::DirListed { dir, .. } => Some(dir),
-        AdapterEvent::ExportProgress { .. } | AdapterEvent::ExportDone { .. } => None,
+        AdapterEvent::ExportProgress { .. }
+        | AdapterEvent::ExportDone { .. }
+        | AdapterEvent::QuitRequested => None,
     }
 }
 

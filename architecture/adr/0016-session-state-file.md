@@ -43,7 +43,9 @@ large, changes constantly and is never hand-edited, so it does not belong in `co
 ## Consequences
 
 - Restarting in a root restores the view; other roots keep their own entries.
-- Like `[layout]`, state is saved only on a clean close. A crash loses the session.
+- Like `[layout]`, state is saved only on a clean close. SIGINT, SIGTERM and SIGHUP count as
+  one: the composition root turns them into `AdapterEvent::QuitRequested`, which quits like `q`.
+  A crash or SIGKILL loses the session.
 - Restoring a deep tree lists several directories at start. The listings are concurrent, so the
   cursor may land a moment after the window opens.
 - `Session` lives in the core contracts and uses domain terms only, so a TUI frontend restores

@@ -1158,6 +1158,7 @@ impl App {
                 };
                 self.say(level, export_summary(&shelf, &report));
             }
+            AdapterEvent::QuitRequested => self.apply(Action::Quit),
         }
     }
 

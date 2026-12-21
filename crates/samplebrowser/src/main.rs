@@ -6,6 +6,9 @@ use samplebrowser::{
     Cli, Locations, compose, load_layout, load_theme, load_waveform, save_layout, save_waveform,
 };
 use sb_audio::GstPlayer;
+use sb_core::{AdapterEvent, EventSink};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(
@@ -38,6 +41,7 @@ fn run(mut cli: Cli) -> Result<(), String> {
     let (sink, queue, wake) = sb_core::event_channel();
     let player =
         GstPlayer::new(sink.clone()).map_err(|e| format!("cannot open the audio output: {e}"))?;
+    quit_on_signals(sink.clone())?;
     let app = compose(cli, &locations, Box::new(player), sink, queue);
 
     let mut native = sb_egui::NativeOptions::default();
@@ -61,6 +65,27 @@ fn run(mut cli: Cli) -> Result<(), String> {
     if zoom != waveform {
         save_waveform(&locations.state, &zoom);
     }
+    Ok(())
+}
+
+/// SIGINT, SIGTERM and SIGHUP quit the way `q` does, so the session, layout and zoom are saved.
+/// A second signal exits at once, in case the clean quit never gets a frame to run in.
+fn quit_on_signals(sink: EventSink) -> Result<(), String> {
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])
+        .map_err(|e| format!("cannot install signal handlers: {e}"))?;
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let mut pending = signals.forever();
+            if let Some(signal) = pending.next() {
+                log::info!("signal {signal} received, quitting");
+                sink.emit(AdapterEvent::QuitRequested);
+            }
+            if let Some(signal) = pending.next() {
+                std::process::exit(128 + signal);
+            }
+        })
+        .map_err(|e| format!("cannot start the signal thread: {e}"))?;
     Ok(())
 }
 

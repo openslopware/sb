@@ -26,6 +26,7 @@ gstreamer.workspace = true
 directories.workspace = true
 serde.workspace = true
 toml.workspace = true
+signal-hook = "=0.3.18"
 
 [dev-dependencies]
 sb-audio = { workspace = true, features = ["test-capture"] }

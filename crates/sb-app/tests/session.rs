@@ -209,6 +209,18 @@ fn ctrl_q_quits() {
 }
 
 #[test]
+fn a_quit_request_from_the_host_quits_like_q() {
+    let mut h = setup(FILES).build();
+    let base = h.settings_store.save_count();
+    h.sink.emit(AdapterEvent::QuitRequested);
+    h.tick();
+    assert!(h.app.should_quit());
+    assert_eq!(h.settings_store.save_count(), base + 1);
+    h.close();
+    assert_eq!(h.session_store.saves().len(), 1);
+}
+
+#[test]
 fn help_lists_the_bindings_of_the_focused_pane_and_the_global_ones() {
     let mut h = setup(FILES).build();
     h.ch('?');
