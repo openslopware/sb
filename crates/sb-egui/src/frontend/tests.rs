@@ -990,6 +990,7 @@ fn the_waveform_pane_opens_at_the_stored_height() {
     let short = Harness::with_layout(Layout::default());
     let tall = Harness::with_layout(Layout {
         waveform_pane_height: 300.0,
+        ..Layout::default()
     });
     assert_eq!(tall.layout().waveform_pane_height, 300.0);
     let grown =
@@ -1161,10 +1162,10 @@ fn the_minimap_shows_under_the_waveform_only_while_zoomed() {
     h.frame(vec![]);
     let strip = minimap(&h).expect("zoomed");
     let wave = h.rect(Id::unique(WAVEFORM_ID));
-    assert_eq!(strip.height(), MINIMAP_HEIGHT);
+    assert_eq!(strip.height(), MINIMAP_MIN_HEIGHT);
     assert!(strip.top() >= wave.bottom(), "{strip:?} under {wave:?}");
     assert_eq!(strip.bottom(), whole.bottom());
-    assert!(wave.height() >= MINIMAP_HEIGHT, "{wave:?}");
+    assert!(wave.height() >= MINIMAP_MIN_HEIGHT, "{wave:?}");
     assert_eq!(h.layout(), Layout::default(), "the pane keeps its height");
 
     h.frame(vec![text("0")]);
@@ -1181,12 +1182,71 @@ fn the_minimap_shows_under_the_waveform_only_while_zoomed() {
 fn a_pane_too_short_for_both_shows_no_minimap_and_keeps_its_height() {
     let mut h = Harness::with_layout(Layout {
         waveform_pane_height: *Layout::WAVEFORM_PANE_HEIGHTS.start(),
+        ..Layout::default()
     });
     let before = h.layout();
     h.frame(vec![text("+")]);
     h.frame(vec![]);
     assert_eq!(minimap(&h), None);
     assert_eq!(h.layout(), before);
+}
+
+fn zoomed_in_a_tall_pane(minimap_height: f32) -> Harness {
+    let mut h = Harness::with_layout(Layout {
+        waveform_pane_height: 300.0,
+        minimap_height,
+    });
+    h.frame(vec![text("+")]);
+    h.frame(vec![]);
+    h
+}
+
+#[test]
+fn the_minimap_opens_at_the_stored_height() {
+    let h = zoomed_in_a_tall_pane(60.0);
+    assert_eq!(minimap(&h).expect("zoomed").height(), 60.0);
+}
+
+#[test]
+fn dragging_the_gap_above_the_minimap_resizes_it_and_stores_the_height() {
+    let mut h = zoomed_in_a_tall_pane(MINIMAP_MIN_HEIGHT);
+    let pane = h.layout().waveform_pane_height;
+    let strip = minimap(&h).expect("zoomed");
+    let gap = pos2(strip.center().x, strip.top() - MINIMAP_GAP / 2.0);
+    h.take_log();
+    h.press(gap);
+    h.move_to(gap - vec2(0.0, 40.0));
+    h.release();
+    h.frame(vec![]);
+    let grown = minimap(&h).expect("zoomed");
+    assert_eq!(grown.height(), MINIMAP_MIN_HEIGHT + 40.0, "{grown:?}");
+    assert_eq!(grown.bottom(), strip.bottom());
+    assert_eq!(h.layout().minimap_height, MINIMAP_MIN_HEIGHT + 40.0);
+    assert_eq!(
+        h.layout().waveform_pane_height,
+        pane,
+        "the pane keeps its height"
+    );
+    assert!(seeks(&h.take_log()).is_empty(), "resizing does not seek");
+
+    let gap = pos2(grown.center().x, grown.top() - MINIMAP_GAP / 2.0);
+    h.press(gap);
+    h.move_to(gap - vec2(0.0, 1000.0));
+    h.release();
+    h.frame(vec![]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    assert_eq!(
+        wave.height(),
+        MINIMAP_MIN_HEIGHT,
+        "the waveform keeps its minimum"
+    );
+
+    let gap = pos2(grown.center().x, wave.bottom() + MINIMAP_GAP / 2.0);
+    h.press(gap);
+    h.move_to(gap + vec2(0.0, 1000.0));
+    h.release();
+    h.frame(vec![]);
+    assert_eq!(minimap(&h).expect("zoomed").height(), MINIMAP_MIN_HEIGHT);
 }
 
 #[test]

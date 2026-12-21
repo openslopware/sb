@@ -1,9 +1,13 @@
-//! Waveform peaks [`Analyzer`]: streams mono PCM into min/max buckets.
+//! Waveform peaks [`Analyzer`]: streams mono PCM into buckets of min/max and the RMS of three
+//! frequency bands (ADR-0020).
 //!
 //! Frame `k` of a `frames`-long file belongs to bucket `floor(k * len / frames)`, where
 //! `len = min(buckets, frames)`; files shorter than `buckets` get one bucket per frame, so no
 //! bucket is ever empty.
 
+mod bands;
+
+use bands::Bands;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -12,7 +16,7 @@ use sb_core::{
     PeakBucket, Peaks, ProviderInfo,
 };
 
-const VERSION: &str = "1";
+const VERSION: &str = "3";
 
 /// Without a correct frame-count hint the pyramid keeps up to `CELLS_PER_BUCKET * buckets` cells,
 /// which bounds the bucket-boundary error to under `2 / CELLS_PER_BUCKET` of a bucket width.
@@ -47,6 +51,7 @@ pub struct PeaksAnalyzer {
     frames: u64,
     hinted: Option<Hinted>,
     cells: Cells,
+    bands: Bands,
 }
 
 impl PeaksAnalyzer {
@@ -56,6 +61,7 @@ impl PeaksAnalyzer {
             frames: 0,
             hinted: None,
             cells: Cells::new(buckets.get()),
+            bands: Bands::new(44_100),
         }
     }
 }
@@ -76,14 +82,16 @@ impl Analyzer for PeaksAnalyzer {
             .filter(|&hint| hint > 0)
             .map(|hint| Hinted::new(self.buckets, hint));
         self.cells = Cells::new(self.buckets);
+        self.bands = Bands::new(props.sample_rate);
     }
 
     fn process(&mut self, block: &[f32]) {
         for &sample in block {
+            let bands = self.bands.split(sample);
             if let Some(hinted) = &mut self.hinted {
-                hinted.push(self.frames, sample);
+                hinted.push(self.frames, sample, bands);
             }
-            self.cells.push(self.frames, sample);
+            self.cells.push(self.frames, sample, bands);
             self.frames += 1;
         }
     }
@@ -107,29 +115,49 @@ impl Analyzer for PeaksAnalyzer {
 struct Extremes {
     min: f32,
     max: f32,
+    /// Sums of squares of the `[low, mid, high]` band signals.
+    squares: [f64; 3],
+    count: u64,
 }
 
 impl Extremes {
     const EMPTY: Extremes = Extremes {
         min: f32::INFINITY,
         max: f32::NEG_INFINITY,
+        squares: [0.0; 3],
+        count: 0,
     };
 
-    fn include(&mut self, sample: f32) {
+    fn include(&mut self, sample: f32, bands: [f64; 3]) {
         self.min = self.min.min(sample);
         self.max = self.max.max(sample);
+        for (sum, band) in self.squares.iter_mut().zip(bands) {
+            *sum += band * band;
+        }
+        self.count += 1;
     }
 
     fn merge(&mut self, other: Extremes) {
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
+        for (sum, other) in self.squares.iter_mut().zip(other.squares) {
+            *sum += other;
+        }
+        self.count += other.count;
     }
 
     fn into_bucket(self) -> PeakBucket {
         PeakBucket {
             min: self.min,
             max: self.max,
+            low: self.rms(0),
+            mid: self.rms(1),
+            high: self.rms(2),
         }
+    }
+
+    fn rms(&self, band: usize) -> f32 {
+        (self.squares[band] / self.count.max(1) as f64).sqrt() as f32
     }
 }
 
@@ -165,7 +193,7 @@ impl Hinted {
         }
     }
 
-    fn push(&mut self, frame: u64, sample: f32) {
+    fn push(&mut self, frame: u64, sample: f32, bands: [f64; 3]) {
         if frame >= self.total {
             return;
         }
@@ -173,7 +201,7 @@ impl Hinted {
             self.index += 1;
             self.next_start = bucket_start(self.index + 1, self.buckets.len(), self.total);
         }
-        self.buckets[self.index].include(sample);
+        self.buckets[self.index].include(sample, bands);
     }
 }
 
@@ -193,7 +221,7 @@ impl Cells {
         }
     }
 
-    fn push(&mut self, frame: u64, sample: f32) {
+    fn push(&mut self, frame: u64, sample: f32, bands: [f64; 3]) {
         let mut j = (frame >> self.shift) as usize;
         if j == self.cells.len() {
             if j == self.capacity {
@@ -202,7 +230,7 @@ impl Cells {
             }
             self.cells.push(Extremes::EMPTY);
         }
-        self.cells[j].include(sample);
+        self.cells[j].include(sample, bands);
     }
 
     fn halve(&mut self) {

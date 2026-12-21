@@ -153,7 +153,7 @@ model {
 
     peaks = container 'sb-analyzer-peaks' {
       #accepted
-      description 'Analyzer: min/max buckets for the waveform. Pure Rust over f32 blocks, no GStreamer.'
+      description 'Analyzer: min/max and low/mid/high band RMS buckets for the waveform. Pure Rust over f32 blocks, no GStreamer.'
       technology 'Rust, Analyzer SPI'
       link ./adr/0006-analysis-engine.md 'ADR-0006'
       metadata { adr 'ADR-0006' }
@@ -306,6 +306,12 @@ model {
     link ./adr/0017-live-tempo-map.md 'ADR-0017'
     metadata { adr 'ADR-0017' }
   }
+  sb.egui -> sb.app 'draws the minimap from NowPlaying.peaks band loudness' {
+    #accepted
+    technology 'ViewModel, stacked bands, own colours'
+    link ./adr/0020-minimap-frequency-bands.md 'ADR-0020'
+    metadata { adr 'ADR-0020' }
+  }
   sb.app -> sb.shelves 'reads / mutates shelves' {
     technology 'ShelfStore port'
   }
@@ -349,6 +355,12 @@ model {
   sb.proc -> tools 'spawns; PCM on stdin; parses stdout'
   sb.analysis.engine -> sb.peaks 'feeds f32 blocks' {
     technology 'Analyzer SPI'
+  }
+  sb.peaks -> sb.analysis.engine 'returns min/max and low/mid/high RMS buckets' {
+    #accepted
+    technology 'Peaks, Linkwitz-Riley bands'
+    link ./adr/0020-minimap-frequency-bands.md 'ADR-0020'
+    metadata { adr 'ADR-0020' }
   }
   sb.analysis.engine -> sb.tempo 'feeds f32 blocks' {
     technology 'Analyzer SPI'

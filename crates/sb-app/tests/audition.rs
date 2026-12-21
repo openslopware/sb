@@ -30,7 +30,8 @@ fn peaks() -> Arc<Peaks> {
         buckets: vec![
             PeakBucket {
                 min: -0.5,
-                max: 0.5
+                max: 0.5,
+                ..PeakBucket::default()
             };
             4
         ],

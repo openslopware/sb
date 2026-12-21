@@ -159,6 +159,7 @@ fn the_layout_round_trips_beside_the_theme_and_settings() {
 
     let tall = Layout {
         waveform_pane_height: 333.0,
+        minimap_height: 96.0,
     };
     save_layout(&config, &tall);
 

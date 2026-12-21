@@ -11,9 +11,13 @@ use crate::wave_view::Visible;
 /// Frames per bucket of the mid level, and the zoom below which columns read samples directly.
 pub(crate) const MID_FRAMES: u64 = 256;
 
+/// Columns built from PCM carry no band data (ADR-0020): only the overview has it.
 const EMPTY: PeakBucket = PeakBucket {
     min: f32::INFINITY,
     max: f32::NEG_INFINITY,
+    low: 0.0,
+    mid: 0.0,
+    high: 0.0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,11 +227,21 @@ fn include(bucket: &mut PeakBucket, sample: f32) {
     bucket.max = bucket.max.max(sample);
 }
 
-fn merge(a: PeakBucket, b: PeakBucket) -> PeakBucket {
-    PeakBucket {
-        min: a.min.min(b.min),
-        max: a.max.max(b.max),
+/// Buckets of one level combined: the extremes of all, and per band the root of the mean of
+/// squares. `None` for no buckets.
+fn combine(buckets: &[PeakBucket]) -> Option<PeakBucket> {
+    let mut out = *buckets.first()?;
+    let mut squares = [0.0f32; 3];
+    for b in buckets {
+        out.min = out.min.min(b.min);
+        out.max = out.max.max(b.max);
+        for (sum, band) in squares.iter_mut().zip([b.low, b.mid, b.high]) {
+            *sum += band * band;
+        }
     }
+    let rms = |sum: f32| (sum / buckets.len() as f32).sqrt();
+    (out.low, out.mid, out.high) = (rms(squares[0]), rms(squares[1]), rms(squares[2]));
+    Some(out)
 }
 
 /// Whole frames `[a, b)` that a column `[from, to)` touches, at least one.
@@ -253,7 +267,7 @@ fn frames_column(pcm: &Pcm, a: u64, b: u64) -> PeakBucket {
 fn mid_column(mid: &[PeakBucket], a: u64, b: u64) -> Option<PeakBucket> {
     let first = (a / MID_FRAMES) as usize;
     let end = (b.div_ceil(MID_FRAMES) as usize).min(mid.len());
-    mid.get(first..end)?.iter().copied().reduce(merge)
+    combine(mid.get(first..end)?)
 }
 
 /// Folds every overview bucket the column touches, so narrow transients survive downsampling.
@@ -266,7 +280,7 @@ fn overview_column(peaks: &Peaks, from: f64, to: f64) -> Option<PeakBucket> {
     let bucket = |frame: f64| frame * n as f64 / frames;
     let first = (bucket(from.max(0.0)).floor() as usize).min(n - 1);
     let end = (bucket(to.min(frames)).ceil() as usize).clamp(first + 1, n);
-    peaks.buckets[first..end].iter().copied().reduce(merge)
+    combine(&peaks.buckets[first..end])
 }
 
 /// From one frame before `visible` to one after it, within the decoded frames, so the line runs
@@ -293,7 +307,11 @@ mod tests {
     use std::sync::Arc;
 
     fn b(min: f32, max: f32) -> PeakBucket {
-        PeakBucket { min, max }
+        PeakBucket {
+            min,
+            max,
+            ..PeakBucket::default()
+        }
     }
 
     fn all(frames: f64) -> Visible {
@@ -455,7 +473,7 @@ mod tests {
         let folded: Vec<_> = fine
             .columns
             .chunks(2)
-            .map(|p| merge(p[0].unwrap(), p[1].unwrap()))
+            .map(|p| combine(&[p[0].unwrap(), p[1].unwrap()]).unwrap())
             .collect();
         assert_eq!(coarse.columns, some(mid));
         assert_eq!(coarse.columns, some(folded));
@@ -473,6 +491,31 @@ mod tests {
         let p = drawn(sources, all(4000.0), 40);
         assert_eq!(p.columns[..10], some(vec![b(0.25, 0.25); 10])[..]);
         assert_eq!(p.columns[10..], some(vec![b(-0.9, 0.9); 30])[..]);
+    }
+
+    #[test]
+    fn overview_downsampling_takes_the_root_mean_square_of_each_band() {
+        let loud = PeakBucket {
+            min: -0.9,
+            max: 0.9,
+            low: 0.4,
+            mid: 0.1,
+            high: 0.0,
+        };
+        let quiet = PeakBucket {
+            min: -0.5,
+            max: 0.2,
+            low: 0.3,
+            mid: 0.1,
+            high: 0.2,
+        };
+        let peaks = overview(vec![loud, quiet], 2);
+        let c = drawn(only(&peaks), all(2.0), 1).columns[0].unwrap();
+        assert_eq!((c.min, c.max), (-0.9, 0.9));
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(c.low, 0.125f32.sqrt()), "{c:?}");
+        assert!(close(c.mid, 0.1), "{c:?}");
+        assert!(close(c.high, 0.02f32.sqrt()), "{c:?}");
     }
 
     #[test]

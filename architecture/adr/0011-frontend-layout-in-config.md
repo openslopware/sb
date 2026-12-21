@@ -1,6 +1,9 @@
 # ADR-0011: The frontend's pane layout is saved in the config file
 
-- Status: accepted
+- Status: accepted; amended 2026-12-21: `[layout]` also holds `minimap_height`, the height of the
+  whole-file strip under a zoomed waveform, in logical pixels, clamped to 28 to 320 (default 28).
+  The user sets it by dragging the gap between the waveform and the strip; the strip takes its
+  room from the waveform, which keeps at least 28 px, so the pane height does not change.
 - Date: 2026-12-20
 - View: adr_0011 (`architecture/images/adr/adr_0011.png`)
 - Extends: ADR-0010

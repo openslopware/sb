@@ -1,7 +1,9 @@
-//! The waveform painter: min/max columns or a sample line, a playhead and a loading placeholder;
-//! for a zoomed view also the minimap window and the visible range's times.
+//! The waveform painter: min/max columns, band envelopes or a sample line, a playhead and a
+//! loading placeholder; for a zoomed view also the minimap window and the visible range's times.
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rangef, Rect, Stroke, StrokeKind, pos2};
+
+use sb_core::PeakBucket;
 
 use crate::detail::Picture;
 use crate::format;
@@ -11,6 +13,19 @@ use crate::wave_view::Visible;
 const MIN_DOT_SPACING: f32 = 4.0;
 /// The minimap window's narrowest width, so a deep zoom stays visible.
 const MIN_WINDOW_WIDTH: f32 = 2.0;
+/// Low, mid and high band colours, from the Kurzgesagt palette rather than the theme, the same on
+/// every flavour (ADR-0020).
+const BAND_COLORS: [Color32; 3] = [
+    Color32::from_rgb(0xed, 0x61, 0x09),
+    Color32::from_rgb(0xb3, 0x24, 0xcc),
+    Color32::from_rgb(0x13, 0xab, 0xf7),
+];
+/// Columns averaged on each side of a column, so the stacks follow sections rather than beats.
+const SMOOTH_RADIUS: usize = 2;
+/// Columns this far below a band's loudest count as silence and do not set its floor.
+const SILENT_DB: f32 = -40.0;
+/// The share of a band's sounding columns at or below its floor, drawn at zero height.
+const FLOOR_QUANTILE: f32 = 0.05;
 
 pub(crate) struct Colors {
     pub wave: Color32,
@@ -22,12 +37,26 @@ pub(crate) struct Colors {
     pub window: Color32,
 }
 
+/// Low, mid and high heights of one column, each in `0..=1`.
+pub(crate) type Stack = [f32; 3];
+
+/// What a column shows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Columns<'a> {
+    /// Sample extremes against full scale.
+    Extremes,
+    /// One [`Stack`] per picture column, stacked outwards from the centre line, low innermost
+    /// and mirrored; each band takes up to a third of the half-height (ADR-0020).
+    Bands(&'a [Option<Stack>]),
+}
+
 /// `picture` is `None` while nothing is known to draw; `playhead` is the x of the playback
 /// position.
 pub(crate) fn paint(
     painter: &Painter,
     rect: Rect,
     picture: Option<(&Picture, Visible)>,
+    columns: Columns,
     playhead: Option<f32>,
     colors: &Colors,
 ) {
@@ -47,12 +76,33 @@ pub(crate) fn paint(
         );
         return paint_playhead(&painter, rect, playhead, colors);
     };
-    for (i, col) in picture.columns.iter().enumerate() {
-        let Some(col) = col else { continue };
-        let x = rect.left() + picture.shift + i as f32 + 0.5;
-        let top = y(col.max);
-        let bottom = y(col.min).max(top + 1.0);
-        painter.line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+    match columns {
+        Columns::Extremes => {
+            for (x, col) in placed(picture, rect) {
+                let top = y(col.max);
+                let bottom = y(col.min).max(top + 1.0);
+                painter.line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+            }
+        }
+        Columns::Bands(stacks) => {
+            let third = half / 3.0;
+            for (i, stack) in stacks.iter().enumerate() {
+                let Some(stack) = stack else { continue };
+                let x = rect.left() + picture.shift + i as f32 + 0.5;
+                let mut inner = 0.0;
+                for (height, color) in stack.iter().zip(BAND_COLORS) {
+                    let outer = inner + height * third;
+                    if outer > inner {
+                        let stroke = Stroke::new(1.0, color);
+                        for side in [-1.0, 1.0] {
+                            let span = [pos2(x, mid + side * inner), pos2(x, mid + side * outer)];
+                            painter.line_segment(span, stroke);
+                        }
+                    }
+                    inner = outer;
+                }
+            }
+        }
     }
     if !picture.samples.is_empty() {
         let points: Vec<Pos2> = picture
@@ -73,6 +123,71 @@ pub(crate) fn paint(
         painter.line(points, stroke);
     }
     paint_playhead(&painter, rect, playhead, colors);
+}
+
+/// The x of each known column's centre.
+fn placed(picture: &Picture, rect: Rect) -> impl Iterator<Item = (f32, &PeakBucket)> {
+    picture
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, col)| {
+            Some((rect.left() + picture.shift + i as f32 + 0.5, col.as_ref()?))
+        })
+}
+
+/// The band stack of each column (ADR-0020). Each band is smoothed over [`SMOOTH_RADIUS`]
+/// columns per side, then its level in decibels is mapped from its floor (the
+/// [`FLOOR_QUANTILE`] of its sounding columns) to its loudest column onto `0..=1`, so a band
+/// shows how it moves within the file, not its level against the other bands.
+pub(crate) fn stacks(columns: &[Option<PeakBucket>]) -> Vec<Option<Stack>> {
+    let bands: [fn(&PeakBucket) -> f32; 3] = [|c| c.low, |c| c.mid, |c| c.high];
+    let heights = bands.map(|band| band_heights(&smoothed(columns, band)));
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| c.map(|_| [heights[0][i], heights[1][i], heights[2][i]]))
+        .collect()
+}
+
+/// RMS over the known columns within [`SMOOTH_RADIUS`]; `None` where the column is unknown.
+fn smoothed(columns: &[Option<PeakBucket>], band: fn(&PeakBucket) -> f32) -> Vec<Option<f32>> {
+    (0..columns.len())
+        .map(|i| {
+            columns[i]?;
+            let near = &columns
+                [i.saturating_sub(SMOOTH_RADIUS)..(i + SMOOTH_RADIUS + 1).min(columns.len())];
+            let (sum, n) = near
+                .iter()
+                .flatten()
+                .fold((0.0, 0), |(sum, n), c| (sum + band(c).powi(2), n + 1));
+            Some((sum / n as f32).sqrt())
+        })
+        .collect()
+}
+
+fn band_heights(levels: &[Option<f32>]) -> Vec<f32> {
+    let loudest = levels.iter().flatten().copied().fold(0.0, f32::max);
+    if loudest <= 0.0 {
+        return vec![0.0; levels.len()];
+    }
+    let db = |level: f32| 20.0 * (level / loudest).log10();
+    let mut sounding: Vec<f32> = levels
+        .iter()
+        .flatten()
+        .map(|&l| db(l))
+        .filter(|&d| d > SILENT_DB)
+        .collect();
+    sounding.sort_by(f32::total_cmp);
+    let floor = sounding[((sounding.len() - 1) as f32 * FLOOR_QUANTILE) as usize];
+    let height = |l: f32| {
+        // A band that never moves has its floor at its loudest; it then fills its third.
+        if floor >= 0.0 {
+            return if db(l) > SILENT_DB { 1.0 } else { 0.0 };
+        }
+        ((db(l) - floor) / -floor).clamp(0.0, 1.0)
+    };
+    levels.iter().map(|l| l.map_or(0.0, height)).collect()
 }
 
 fn paint_playhead(painter: &Painter, rect: Rect, playhead: Option<f32>, colors: &Colors) {
@@ -151,6 +266,48 @@ mod tests {
 
     fn of(start: f64, frames: f64) -> Rangef {
         window(Visible { start, frames }, TOTAL, LEFT, WIDTH)
+    }
+
+    fn db(d: f32) -> f32 {
+        10f32.powf(d / 20.0)
+    }
+
+    #[test]
+    fn a_band_spans_from_its_floor_to_its_loudest_and_silence_is_not_its_floor() {
+        let mut levels = vec![Some(db(-12.0)); 20];
+        levels.extend([Some(1.0), Some(db(-6.0)), Some(db(-60.0)), None]);
+        let h = band_heights(&levels);
+        assert_eq!(h[0], 0.0, "the floor");
+        assert_eq!(h[20], 1.0, "the loudest");
+        assert!((h[21] - 0.5).abs() < 1e-4, "halfway in dB: {}", h[21]);
+        assert_eq!(h[22], 0.0, "silence");
+        assert_eq!(h[23], 0.0, "unknown");
+    }
+
+    #[test]
+    fn a_steady_band_fills_its_third_and_a_silent_one_stays_empty() {
+        assert_eq!(band_heights(&[Some(0.3); 4]), [1.0; 4]);
+        assert_eq!(band_heights(&[Some(0.0); 4]), [0.0; 4]);
+    }
+
+    #[test]
+    fn smoothing_reaches_two_columns_to_each_side() {
+        let bucket = |low| PeakBucket {
+            low,
+            ..PeakBucket::default()
+        };
+        let mut columns = vec![Some(bucket(0.1)); 7];
+        columns[3] = Some(bucket(0.9));
+        columns[6] = None;
+        let s = smoothed(&columns, |c| c.low);
+        assert!((s[0].unwrap() - 0.1).abs() < 1e-6, "out of reach: {s:?}");
+        assert!(s[1].unwrap() > 0.2 && s[5].unwrap() > 0.2, "{s:?}");
+        assert_eq!(s[6], None);
+        let stacks = stacks(&columns);
+        assert_eq!(stacks.len(), 7);
+        assert!(stacks[6].is_none());
+        assert!(stacks.iter().flatten().any(|s| s[0] == 1.0), "{stacks:?}");
+        assert_eq!(stacks[0].unwrap()[0], 0.0, "the floor");
     }
 
     #[test]

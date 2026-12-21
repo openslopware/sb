@@ -46,6 +46,7 @@ fn peaks_value() -> FacetValue {
         buckets: vec![PeakBucket {
             min: -0.5,
             max: 0.5,
+            ..PeakBucket::default()
         }],
         frames: 4_800,
     }))

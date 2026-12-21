@@ -1,0 +1,9 @@
+views {
+  view adr_0019 {
+    title 'ADR-0019: the minimap draws RMS loudness'
+    include sb.peaks, sb.analysis.engine, sb.app, sb.egui
+    exclude * -> *
+    include sb.peaks -> sb.analysis.engine where metadata.adr is 'ADR-0019', sb.egui -> sb.app where metadata.adr is 'ADR-0019'
+    autoLayout LeftRight
+  }
+}

@@ -121,11 +121,19 @@ pub struct Peaks {
     pub frames: u64,
 }
 
-/// Sample extremes of one bucket, each in `-1.0..=1.0`, `min <= max`.
+/// Sample extremes of one bucket, each in `-1.0..=1.0`, `min <= max`, and the root mean square of
+/// its samples in three bands (ADR-0020): `low` below 150 Hz, `mid` from 150 Hz to 2 kHz, `high`
+/// above 2 kHz. Producers without band data leave the bands at zero.
+///
+/// Buckets of one level are equally wide within a frame, so adjacent buckets combine per band to
+/// the root of the unweighted mean of squares.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct PeakBucket {
     pub min: f32,
     pub max: f32,
+    pub low: f32,
+    pub mid: f32,
+    pub high: f32,
 }
 
 /// Stream properties of a file at its native format.

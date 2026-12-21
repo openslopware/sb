@@ -346,6 +346,9 @@ fn synthetic_peaks() -> Peaks {
                 PeakBucket {
                     min: -envelope * 0.9,
                     max: envelope,
+                    low: envelope * 0.6,
+                    mid: envelope * 0.3 * (1.0 - t),
+                    high: envelope * 0.1 * t,
                 }
             })
             .collect(),

@@ -1,0 +1,9 @@
+views {
+  view adr_0020 {
+    title 'ADR-0020: the minimap draws low, mid and high band loudness'
+    include sb.peaks, sb.analysis.engine, sb.app, sb.egui
+    exclude * -> *
+    include sb.peaks -> sb.analysis.engine where metadata.adr is 'ADR-0020', sb.egui -> sb.app where metadata.adr is 'ADR-0020'
+    autoLayout LeftRight
+  }
+}

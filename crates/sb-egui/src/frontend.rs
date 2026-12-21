@@ -2,8 +2,8 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, CentralPanel, Color32, Event, FontId, Id, Modifiers, Panel, Rect, RichText, ScrollArea,
-    Sense, Stroke, TextStyle, Ui, ViewportCommand, vec2,
+    Align2, CentralPanel, Color32, CursorIcon, Event, FontId, Id, Modifiers, Panel, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextStyle, Ui, ViewportCommand, vec2,
 };
 use sb_core::{
     Action, AppHandle, EntryKind, Input, Level, ListView, Modal, Pane, Peaks, PickerItem,
@@ -22,7 +22,7 @@ use crate::format;
 use crate::input::{Gesture, Route, route, split_zoom_keys, wave_gesture};
 use crate::playhead::{Playhead, Reading};
 use crate::wave_view::{Extent, Visible, WaveView, Zoom};
-use crate::waveform;
+use crate::waveform::{self, Columns, Stack};
 use crate::{Layout, Waveform};
 
 /// How long the view takes to return to following the playhead after a scrub.
@@ -56,7 +56,8 @@ pub(crate) mod glyph {
 }
 
 const WAVEFORM_MIN_HEIGHT: f32 = 48.0;
-const MINIMAP_HEIGHT: f32 = 28.0;
+const MINIMAP_MIN_HEIGHT: f32 = *Layout::MINIMAP_HEIGHTS.start();
+/// Between the waveform and the minimap; dragging it resizes the minimap.
 const MINIMAP_GAP: f32 = 4.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
@@ -69,6 +70,7 @@ const ZOOM_HELP: [(&str, &str); 3] = [
 
 pub(crate) const WAVEFORM_ID: &str = "waveform";
 pub(crate) const MINIMAP_ID: &str = "minimap";
+pub(crate) const MINIMAP_RESIZE_ID: &str = "minimap-resize";
 
 pub(crate) fn row_id(pane: Pane, index: usize) -> Id {
     Id::unique((pane, index))
@@ -157,12 +159,16 @@ struct WaveformPane {
     picture: Picture,
     playhead: Playhead,
     minimap: Minimap,
+    /// The minimap height the user set, kept while a short pane draws it shorter.
+    minimap_height: f32,
 }
 
 /// The whole-file strip under a zoomed waveform.
 #[derive(Default)]
 struct Minimap {
     picture: Picture,
+    /// `picture`'s columns as band stacks.
+    stacks: Vec<Option<Stack>>,
     /// What `picture` was drawn for: the overview is drawn once per file, peaks and width.
     drawn: Option<(PathBuf, usize, Option<Arc<Peaks>>)>,
     /// While the pointer is held on the minimap: the last fraction sent.
@@ -189,6 +195,7 @@ impl Minimap {
             mid: None,
         };
         self.picture.draw(sources, whole(total), width);
+        self.stacks = waveform::stacks(&self.picture.columns);
         self.drawn = Some((path.to_owned(), width, peaks.cloned()));
     }
 }
@@ -206,11 +213,13 @@ impl Frontend {
         layout: Rc<Cell<Layout>>,
         zoom: Rc<Cell<Waveform>>,
     ) -> Self {
+        let minimap_height = layout.get().minimap_height;
         Self {
             app,
             layout,
             waveform: WaveformPane {
                 view: WaveView::new(zoom.get()),
+                minimap_height,
                 ..WaveformPane::default()
             },
             zoom,
@@ -282,6 +291,7 @@ impl Frontend {
             .height();
         self.layout.set(Layout {
             waveform_pane_height: transport_height.round(),
+            minimap_height: self.waveform.minimap_height.round(),
         });
         self.zoom.set(self.waveform.view.saved());
         Panel::right("shelves")
@@ -603,22 +613,40 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     let height = ui.available_height().max(WAVEFORM_MIN_HEIGHT);
     let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     // The minimap takes its room from the waveform: growing the pane would store the new height.
-    // A pane too short to leave the waveform the minimap's height shows none.
-    let minimap_space = MINIMAP_GAP + MINIMAP_HEIGHT;
-    let with_minimap = zoomed && height - minimap_space >= MINIMAP_HEIGHT;
+    // It leaves the waveform at least the minimap's minimum height; a pane too short for both at
+    // their minimum shows no minimap.
+    let room = height - MINIMAP_GAP - MINIMAP_MIN_HEIGHT;
+    let with_minimap = zoomed && room >= MINIMAP_MIN_HEIGHT;
+    let strip_height = pane
+        .minimap_height
+        .clamp(MINIMAP_MIN_HEIGHT, room.max(MINIMAP_MIN_HEIGHT));
     let rect = if with_minimap {
-        area.with_max_y(area.bottom() - minimap_space)
+        area.with_max_y(area.bottom() - MINIMAP_GAP - strip_height)
     } else {
         area
     };
     let minimap = with_minimap.then(|| {
-        let rect = area.with_min_y(area.bottom() - MINIMAP_HEIGHT);
+        let rect = area.with_min_y(area.bottom() - strip_height);
         (
             rect,
             ui.interact(rect, Id::unique(MINIMAP_ID), Sense::click_and_drag()),
         )
     });
     let response = ui.interact(rect, Id::unique(WAVEFORM_ID), Sense::click_and_drag());
+    if with_minimap {
+        let gap = area
+            .with_min_y(rect.bottom())
+            .with_max_y(rect.bottom() + MINIMAP_GAP);
+        let handle = ui.interact(gap, Id::unique(MINIMAP_RESIZE_ID), Sense::drag());
+        if handle.hovered() || handle.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        if handle.dragged() {
+            let max = room.min(*Layout::MINIMAP_HEIGHTS.end());
+            pane.minimap_height =
+                (strip_height - handle.drag_delta().y).clamp(MINIMAP_MIN_HEIGHT, max);
+        }
+    }
     let visuals = ui.visuals();
     let colors = waveform::Colors {
         wave: visuals.selection.bg_fill,
@@ -630,7 +658,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     };
     let (Some(np), Some(file)) = (view.now_playing.as_ref(), file) else {
         match view.now_playing {
-            Some(_) => waveform::paint(ui.painter(), rect, None, None, &colors),
+            Some(_) => waveform::paint(ui.painter(), rect, None, Columns::Extremes, None, &colors),
             None => {
                 ui.painter().rect_filled(rect, 2.0, colors.background);
             }
@@ -733,6 +761,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         ui.painter(),
         rect,
         (!pane.picture.is_empty()).then_some((&pane.picture, visible)),
+        Columns::Extremes,
         Some(playhead),
         &colors,
     );
@@ -757,6 +786,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         ui.painter(),
         strip,
         (!mm.picture.is_empty()).then_some((&mm.picture, all)),
+        Columns::Bands(&mm.stacks),
         Some(all.x_of(position, strip.left(), strip.width())),
         &colors,
     );
