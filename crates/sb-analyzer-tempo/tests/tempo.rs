@@ -79,7 +79,7 @@ fn factory_describes_a_mono_44k_tempo_analyzer() {
     assert!(factory.snap_loops);
     let info = factory.info();
     assert_eq!(info.id, "tempo");
-    assert_eq!(info.version, "2");
+    assert_eq!(info.version, "3");
     assert_eq!(info.cost, Cost::Moderate);
     assert_eq!(info.produces, [FacetKind::Tempo]);
     let analyzer = factory.create();
@@ -262,4 +262,32 @@ fn a_mixed_tempo_file_in_noise_keeps_its_map_below_the_confidence_floor() {
 #[test]
 fn noise_without_a_steady_section_still_fails() {
     assert!(analyse(&noise(9, 0.6, RATE, 1, frames(60.0)), false, 4096).is_err());
+}
+
+/// Clicks on the beat and, `offbeat` times as loud, halfway between.
+fn eighths(beat: f64, offbeat: f32) -> Signal {
+    let mut signal = click_track(beat, RATE, 1, frames(30.0));
+    let shift = (30.0 * f64::from(RATE) / beat).round() as usize;
+    let off = signal.samples.clone();
+    for (i, s) in off.iter().enumerate().take(off.len() - shift) {
+        signal.samples[i + shift] += offbeat * s;
+    }
+    signal
+}
+
+/// Beats of 32 and 30 detection samples: their eighths group into whole-sample periods in twos
+/// and in threes, so the comb's preference for whole-sample lags favours neither grouping.
+#[test]
+fn eighths_that_group_in_twos_and_threes_read_at_the_duple_tempo() {
+    for beat in [60.0 * 44_100.0 / 16_384.0, 60.0 * 44_100.0 / 15_360.0] {
+        for offbeat in [1.0, 0.8] {
+            let signal = eighths(beat, offbeat);
+            let (found, _) = analyse(&signal, false, 4096).unwrap();
+            assert!((found - beat).abs() / beat < 0.01, "{beat}: found {found}");
+            for span in &tempo_map(&signal, RATE).spans {
+                let off = (f64::from(span.bpm) - beat).abs() / beat;
+                assert!(off < 0.02, "{beat}, offbeat {offbeat}: span {span:?}");
+            }
+        }
+    }
 }

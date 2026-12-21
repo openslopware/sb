@@ -4,7 +4,8 @@
 //! 2. [`period`]: the thresholded detection function, cut into overlapping windows, each scored
 //!    by a comb filterbank over the candidate beat periods and weighted by a tempo prior.
 //! 3. [`viterbi`]: one beat period per window, decoded jointly across windows.
-//! 4. The most frequent decoded period, refined to a fraction of a sample, gives the BPM. A loop
+//! 4. The most frequent decoded period, refined to a fraction of a sample and moved to two thirds
+//!    of itself when the comb scores that as high (ADR-0018), gives the BPM. A loop
 //!    whose length is close to a whole number of 4-beat bars snaps to fill them exactly.
 //!
 //! 5. The tempo map (ADR-0017): the same windows decoded again with a transition that caps the
@@ -25,9 +26,9 @@ use sb_core::{
 use std::sync::Arc;
 
 use onset::{HOP, OnsetDetector};
-use period::{MAX_PERIOD, PERIODS, period_of};
+use period::{MAX_PERIOD, MIN_PERIOD, PERIODS, period_of};
 
-const VERSION: &str = "2";
+const VERSION: &str = "3";
 const RATE: u32 = 44_100;
 /// Detection-function samples per second.
 const ONSET_RATE: f64 = RATE as f64 / HOP as f64;
@@ -201,10 +202,21 @@ fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
         .map(|comb| log_likelihood(comb, &prior))
         .collect();
     let path = viterbi::decode(&likelihoods, &log_transition());
-    let period = period::refine(&onsets, period_of(most_frequent(&path)));
+    let decoded = period::refine(&onsets, period_of(most_frequent(&path)));
+    // Eighths that group as well in twos as in threes read as the duple tempo (ADR-0018); the
+    // prior alone would pick whichever grouping lies nearer 120 BPM.
+    let duple = decoded * 2.0 / 3.0;
+    let prefers_duple =
+        duple >= MIN_PERIOD as f64 && salience(&combs, duple) >= salience(&combs, decoded);
+    let period = if prefers_duple {
+        period::refine(&onsets, duple.round() as usize)
+    } else {
+        decoded
+    };
     let confidence = salience(&combs, period) * stability(&likelihoods, period);
     let map_path = viterbi::decode(&likelihoods, &map_transition());
-    let map = tempo_map(&onsets, &windows, &combs, &map_path);
+    let triple = prefers_duple.then_some(period * 1.5);
+    let map = tempo_map(&onsets, &windows, &combs, &map_path, triple);
     if confidence < MIN_CONFIDENCE && longest_steady_run(&map) < MIN_STEADY_WINDOWS {
         return Err(format!(
             "no steady beat: tempo confidence {confidence:.2} is below {MIN_CONFIDENCE:.2}"
@@ -242,12 +254,14 @@ fn same_tempo(a: f64, b: f64) -> bool {
 }
 
 /// One reading per window, its span starting halfway between the previous window's centre and
-/// its own; the first starts at 0.
+/// its own; the first starts at 0. When the file reads its beats in twos (ADR-0018), `triple` is
+/// the period of the same eighths in threes, and a window reading it reads two thirds of it.
 fn tempo_map(
     onsets: &[f32],
     windows: &[std::ops::Range<usize>],
     combs: &[Vec<f64>],
     path: &[usize],
+    triple: Option<f64>,
 ) -> Vec<Reading> {
     let centres: Vec<usize> = windows.iter().map(|w| (w.start + w.end) / 2).collect();
     windows
@@ -256,7 +270,14 @@ fn tempo_map(
         .zip(path)
         .enumerate()
         .map(|(w, ((window, comb), &state))| {
-            let period = period::refine(&onsets[window.clone()], period_of(state));
+            let window = &onsets[window.clone()];
+            let decoded = period::refine(window, period_of(state));
+            let period = match triple {
+                Some(triple) if same_tempo(decoded, triple) => {
+                    period::refine(window, (decoded * 2.0 / 3.0).round() as usize)
+                }
+                _ => decoded,
+            };
             Reading {
                 start: if w == 0 {
                     0

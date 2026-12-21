@@ -3,7 +3,7 @@
 ## Done
 
 - `TempoAnalyzerFactory { pub snap_loops: bool }` implements `AnalyzerFactory`. `Default` has
-  `snap_loops: true`. Provider id `tempo`, version `2`, `Cost::Moderate`, produces
+  `snap_loops: true`. Provider id `tempo`, version `3`, `Cost::Moderate`, produces
   `[FacetKind::Tempo]`.
 - `TempoAnalyzer` takes `AudioSpec { rate: Some(44_100), channels: Channels::Mono }`. `process`
   streams the PCM into the onset detection function and keeps nothing else: one `f32` per
@@ -57,6 +57,13 @@ Implemented from these descriptions only. No implementation's source was read.
    period (±1 sample), averaged over windows: how strongly the onsets repeat at its multiples.
    Stability is the fraction of windows whose own best period, without the decoder, lies within
    one sample of the result.
+6a. Duple preference (ADR-0018). When the comb output near two thirds of the refined period is at
+   least as high as at the period, two thirds of it becomes the period, refined again: eighths
+   that group equally in twos and threes read as the faster, duple tempo instead of whichever
+   grouping the prior prefers. Map windows reading the file's triple grouping (3/2 of the chosen
+   period, within 2 %) follow; windows never decide this on their own, since a single window's
+   comb tips either way by a few percent. The comb favours whole-sample lags, so tests use beats
+   of whole detection samples (161.5 and 172.3 BPM).
 7. Readings below confidence 0.10 fail unless 8 consecutive map windows read the same tempo
    within 2 % at confidence 0.10 or more (ADR-0017 amendment); then the loop snap applies.
 8. Tempo map (ADR-0017). The window likelihoods are decoded a second time with the transition

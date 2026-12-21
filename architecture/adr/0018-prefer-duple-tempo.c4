@@ -1,0 +1,9 @@
+views {
+  view adr_0018 {
+    title 'ADR-0018: tempo prefers the duple reading of a 3:2 ambiguity'
+    include sb.analysis.engine, sb.tempo
+    exclude * -> *
+    include sb.tempo -> sb.analysis.engine
+    autoLayout LeftRight
+  }
+}
