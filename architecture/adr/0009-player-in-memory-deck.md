@@ -1,6 +1,7 @@
 # ADR-0009: The player renders from its own in-memory decode
 
-- Status: accepted
+- Status: accepted; "the in-memory buffer belongs to the player alone" amended by ADR-0015 (the
+  player shares a read-only snapshot of it)
 - Date: 2026-12-20
 - View: adr_0009 (`architecture/images/adr/adr_0009.png`)
 - Amends: ADR-0003 (its MVP implementation note), ADR-0007 ("Playback is out of scope")

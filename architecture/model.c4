@@ -250,25 +250,25 @@ model {
     technology 'Analysis port'
   }
   sb.egui -> sb.app 'ShowRange(region, buckets) when zoomed past the overview' {
-    #accepted
+    #deprecated
     technology 'Action'
     link ./adr/0014-waveform-zoom.md 'ADR-0014'
     metadata { adr 'ADR-0014' }
   }
   sb.app -> sb.analysis.engine 'requests range peaks (path, region, buckets)' {
-    #accepted
+    #deprecated
     technology 'Analysis port'
     link ./adr/0014-waveform-zoom.md 'ADR-0014'
     metadata { adr 'ADR-0014' }
   }
   sb.analysis.engine -[async]-> sb.app 'RangePeaksReady' {
-    #accepted
+    #deprecated
     technology 'EventSink'
     link ./adr/0014-waveform-zoom.md 'ADR-0014'
     metadata { adr 'ADR-0014' }
   }
   sb.analysis.engine -> sb.decodeGst 'decode(path, specs, range)' {
-    #accepted
+    #deprecated
     technology 'Decoder'
     link ./adr/0014-waveform-zoom.md 'ADR-0014'
     metadata { adr 'ADR-0014' }
@@ -278,6 +278,18 @@ model {
     technology 'touchpad, mouse, keyboard'
     link ./adr/0014-waveform-zoom.md 'ADR-0014'
     metadata { adr 'ADR-0014' }
+  }
+  sb.app -> sb.audio 'reads the decoded audio snapshot each tick' {
+    #accepted
+    technology 'Player::pcm'
+    link ./adr/0015-zoom-from-player-pcm.md 'ADR-0015'
+    metadata { adr 'ADR-0015' }
+  }
+  sb.egui -> sb.app 'draws zoomed detail from NowPlaying.pcm' {
+    #accepted
+    technology 'ViewModel'
+    link ./adr/0015-zoom-from-player-pcm.md 'ADR-0015'
+    metadata { adr 'ADR-0015' }
   }
   sb.app -> sb.shelves 'reads / mutates shelves' {
     technology 'ShelfStore port'
