@@ -570,7 +570,12 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
                 PlayState::Paused => glyph::PAUSED,
                 PlayState::Stopped => glyph::STOPPED,
             });
-            if let Some(details) = format::details(np) {
+            // Last frame's playhead: this frame's is drawn below, after this line is laid out.
+            let at = pane
+                .playhead
+                .drawn(&np.path)
+                .map_or(np.position.0, |f| f as u64);
+            if let Some(details) = format::details(np, at) {
                 ui.label(details);
             }
         }

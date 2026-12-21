@@ -44,6 +44,14 @@ pub(crate) struct Reading {
 }
 
 impl Playhead {
+    /// The frame last drawn for `path`, if the last drawing was of `path`.
+    pub(crate) fn drawn(&self, path: &Path) -> Option<f64> {
+        self.last
+            .as_ref()
+            .filter(|d| d.path == path)
+            .map(|d| d.frame)
+    }
+
     /// The frame to draw at `time` (seconds, monotonic).
     pub(crate) fn at(&mut self, path: &Path, reading: Reading, time: f64) -> f64 {
         let read = reading.frame.clamp(0.0, reading.total);

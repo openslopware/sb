@@ -1,6 +1,6 @@
 //! Display strings derived from the view model.
 
-use sb_core::{AudioProps, Basis, NowPlaying, TempoReading};
+use sb_core::{AudioProps, Basis, NowPlaying, Tempo, TempoReading};
 
 /// `m:ss.mmm` for a frame count at `rate`.
 pub(crate) fn time(frames: u64, rate: u32) -> String {
@@ -43,32 +43,46 @@ pub(crate) fn properties(p: &AudioProps) -> String {
     parts.join(" · ")
 }
 
-/// The properties line with the tempo appended, or whichever of the two is known.
-pub(crate) fn details(np: &NowPlaying) -> Option<String> {
+/// A live tempo below this confidence is not shown.
+const LIVE_MIN_CONFIDENCE: f32 = 0.1;
+/// A live tempo within this share of the file's BPM is not shown.
+const LIVE_MIN_DIFFERENCE: f32 = 0.02;
+
+/// The properties line with the tempo at source frame `at` appended, or whichever of the two is
+/// known.
+pub(crate) fn details(np: &NowPlaying, at: u64) -> Option<String> {
     let parts: Vec<String> = np
         .properties
         .as_ref()
         .map(properties)
         .into_iter()
-        .chain(tempo(&np.tempo))
+        .chain(tempo(&np.tempo, at))
         .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// `127.9 BPM · name 128`, `127.9 BPM`, or `128 BPM (name)`.
-pub(crate) fn tempo(readings: &[TempoReading]) -> Option<String> {
-    let bpm_of = |basis| {
-        readings
-            .iter()
-            .find(|r| r.tempo.basis == basis)
-            .map(|r| bpm(r.tempo.bpm))
-    };
-    match (bpm_of(Basis::Signal), bpm_of(Basis::Name)) {
-        (Some(signal), Some(name)) => Some(format!("{signal} BPM · name {name}")),
-        (Some(signal), None) => Some(format!("{signal} BPM")),
+/// `127.9 BPM · name 128`, `127.9 BPM`, or `128 BPM (name)`; the detected value gains
+/// `· now 140.2` where the tempo at source frame `at` differs from it (ADR-0017).
+pub(crate) fn tempo(readings: &[TempoReading], at: u64) -> Option<String> {
+    let reading = |basis| readings.iter().find(|r| r.tempo.basis == basis);
+    let signal = reading(Basis::Signal).map(|r| match live(&r.tempo, at) {
+        Some(now) => format!("{} BPM · now {}", bpm(r.tempo.bpm), bpm(now)),
+        None => format!("{} BPM", bpm(r.tempo.bpm)),
+    });
+    let name = reading(Basis::Name).map(|r| bpm(r.tempo.bpm));
+    match (signal, name) {
+        (Some(signal), Some(name)) => Some(format!("{signal} · name {name}")),
+        (Some(signal), None) => Some(signal),
         (None, Some(name)) => Some(format!("{name} BPM (name)")),
         (None, None) => None,
     }
+}
+
+/// The map's tempo at `at` when it is confident and differs from the file's tempo.
+fn live(tempo: &Tempo, at: u64) -> Option<f32> {
+    let span = tempo.map.as_ref()?.at(at)?;
+    let differs = (span.bpm - tempo.bpm).abs() > LIVE_MIN_DIFFERENCE * tempo.bpm;
+    (span.confidence >= LIVE_MIN_CONFIDENCE && differs).then_some(span.bpm)
 }
 
 /// Rounded to 0.1 with a trailing `.0` dropped.
@@ -105,8 +119,9 @@ pub(crate) fn abbreviate(name: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sb_core::{Codec, Frame, PlayState, Tempo};
+    use sb_core::{Codec, Frame, PlayState, TempoMap, TempoSpan};
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn now_playing(position: u64, frames: Option<u64>, rate: Option<u32>) -> NowPlaying {
         NowPlaying {
@@ -147,20 +162,51 @@ mod tests {
         let signal = reading(127.91, Basis::Signal);
         let name = reading(128.0, Basis::Name);
         assert_eq!(
-            tempo(&[signal.clone(), name.clone()]).unwrap(),
+            tempo(&[signal.clone(), name.clone()], 0).unwrap(),
             "127.9 BPM · name 128"
         );
-        assert_eq!(tempo(&[signal]).unwrap(), "127.9 BPM");
-        assert_eq!(tempo(&[name]).unwrap(), "128 BPM (name)");
-        assert_eq!(tempo(&[]), None);
+        assert_eq!(tempo(&[signal], 0).unwrap(), "127.9 BPM");
+        assert_eq!(tempo(&[name], 0).unwrap(), "128 BPM (name)");
+        assert_eq!(tempo(&[], 0), None);
+    }
+
+    fn mapped(bpm: f32, spans: &[(u64, f32, f32)]) -> TempoReading {
+        let mut r = reading(bpm, Basis::Signal);
+        r.tempo.map = Some(Arc::new(TempoMap {
+            spans: spans
+                .iter()
+                .map(|&(start, bpm, confidence)| TempoSpan {
+                    start,
+                    bpm,
+                    confidence,
+                })
+                .collect(),
+        }));
+        r
+    }
+
+    #[test]
+    fn tempo_shows_the_live_value_only_where_it_differs() {
+        let signal = mapped(
+            120.0,
+            &[(0, 120.4, 0.5), (1_000, 140.2, 0.5), (2_000, 90.0, 0.05)],
+        );
+        let name = reading(120.0, Basis::Name);
+        let at = |frame| tempo(&[signal.clone(), name.clone()], frame).unwrap();
+        // Within 2 %.
+        assert_eq!(at(500), "120 BPM · name 120");
+        assert_eq!(at(1_500), "120 BPM · now 140.2 · name 120");
+        // Below the confidence floor.
+        assert_eq!(at(2_500), "120 BPM · name 120");
+        assert_eq!(tempo(&[signal], 1_000).unwrap(), "120 BPM · now 140.2");
     }
 
     #[test]
     fn details_appends_tempo_to_the_properties() {
         let mut np = now_playing(0, None, None);
-        assert_eq!(details(&np), None);
+        assert_eq!(details(&np, 0), None);
         np.tempo = vec![reading(120.0, Basis::Signal)];
-        assert_eq!(details(&np).unwrap(), "120 BPM");
+        assert_eq!(details(&np, 0).unwrap(), "120 BPM");
         np.properties = Some(AudioProps {
             sample_rate: 48_000,
             channels: 1,
@@ -168,7 +214,7 @@ mod tests {
             frames: None,
             codec: Codec::Opus,
         });
-        assert_eq!(details(&np).unwrap(), "48 kHz · mono · Opus · 120 BPM");
+        assert_eq!(details(&np, 0).unwrap(), "48 kHz · mono · Opus · 120 BPM");
     }
 
     #[test]
