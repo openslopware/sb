@@ -12,6 +12,7 @@ use sb_core::{
 };
 
 use crate::keymap::{Context, Keymap};
+use crate::search::find;
 use crate::seek;
 use crate::shelves::{Picker, ShelfPane, ShelfRowId, picker_items};
 use crate::tree::Tree;
@@ -51,6 +52,8 @@ const DEFAULT_PAGE_SIZE: usize = 10;
 enum Mode {
     Browse,
     Picker(Picker),
+    /// The tree search prompt with its draft term.
+    Search(String),
     /// Deleting this shelf awaits confirmation.
     Confirm(ShelfName),
     Help,
@@ -121,6 +124,8 @@ pub struct App {
     missing: HashSet<PathBuf>,
     focus: Pane,
     mode: Mode,
+    /// The confirmed tree search term, for `n`/`N` and highlighting outside the prompt.
+    search: Option<String>,
     page_size: usize,
     audition: Option<Audition>,
     current: Option<Current>,
@@ -149,6 +154,7 @@ impl App {
             missing: HashSet::new(),
             focus: Pane::Tree,
             mode: Mode::Browse,
+            search: None,
             page_size: DEFAULT_PAGE_SIZE,
             audition: None,
             current: None,
@@ -171,6 +177,7 @@ impl App {
     fn contexts(&self) -> &'static [Context] {
         match (&self.mode, self.focus) {
             (Mode::Picker(_), _) => &[Context::Picker],
+            (Mode::Search(_), _) => &[Context::Search],
             (Mode::Confirm(_), _) => &[Context::Confirm],
             (Mode::Help, _) => &[Context::Help],
             (Mode::Browse, Pane::Tree) => &[Context::Tree, Context::Global],
@@ -192,6 +199,7 @@ impl App {
             _ => match self.mode {
                 Mode::Browse => self.browse(action),
                 Mode::Picker(_) => self.picker(action),
+                Mode::Search(_) => self.search_prompt(action),
                 Mode::Confirm(_) => self.confirm(action),
                 Mode::Help => {
                     if matches!(action, Action::ToggleHelp | Action::Cancel) {
@@ -243,6 +251,9 @@ impl App {
             Action::Delete => self.delete_in_shelves(),
             Action::ExportShelf => self.export_selected_shelf(),
             Action::ToggleHelp => self.mode = Mode::Help,
+            Action::OpenSearch => self.mode = Mode::Search(String::new()),
+            Action::SearchNext => self.jump(1, true),
+            Action::SearchPrev => self.jump(1, false),
             Action::PickerConfirm
             | Action::PickerQuickPick(_)
             | Action::ConfirmYes
@@ -254,10 +265,7 @@ impl App {
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_)
             | Action::TogglePlayNext
-            | Action::OpenSearch
-            | Action::SearchConfirm
-            | Action::SearchNext
-            | Action::SearchPrev => {}
+            | Action::SearchConfirm => {}
         }
     }
 
@@ -568,6 +576,54 @@ impl App {
         }
     }
 
+    fn search_prompt(&mut self, action: Action) {
+        let Mode::Search(draft) = &mut self.mode else {
+            return;
+        };
+        match action {
+            Action::Delete => {
+                draft.pop();
+            }
+            Action::SearchConfirm => {
+                let term = std::mem::take(draft);
+                self.mode = Mode::Browse;
+                self.search = (!term.is_empty()).then_some(term);
+                if self.search.is_some() {
+                    self.jump(0, true);
+                }
+            }
+            Action::Cancel => self.mode = Mode::Browse,
+            _ => {}
+        }
+    }
+
+    /// Moves the tree cursor to the nearest row matching the active term, at least `skip` rows
+    /// away in the given direction, wrapping. `skip` 0 accepts the cursor's own row.
+    fn jump(&mut self, skip: usize, forward: bool) {
+        let Some(term) = &self.search else {
+            return self.say(Level::Info, "no search term; press / to search");
+        };
+        let rows = self.tree.rows();
+        let count = rows.len();
+        let cursor = self.tree.cursor().unwrap_or(0);
+        let hit = (skip..skip + count)
+            .map(|k| {
+                if forward {
+                    (cursor + k) % count
+                } else {
+                    (cursor + count * 2 - k) % count
+                }
+            })
+            .find(|&i| find(&rows[i].entry.name, term).is_some());
+        match hit {
+            Some(index) => {
+                self.focus = Pane::Tree;
+                self.select(index);
+            }
+            None => self.say(Level::Info, format!("no match for \"{term}\"")),
+        }
+    }
+
     fn confirm(&mut self, action: Action) {
         match action {
             Action::ConfirmYes => {
@@ -808,6 +864,10 @@ impl App {
                 }
             }
         }
+        let term = match &self.mode {
+            Mode::Search(draft) => Some(draft.as_str()),
+            _ => self.search.as_deref(),
+        };
         let tree = ListView {
             rows: self
                 .tree
@@ -823,7 +883,7 @@ impl App {
                         expanded: dir && self.tree.is_expanded(path),
                         loading: dir && self.tree.is_loading(path),
                         shelves: badges.get(path).cloned().unwrap_or_default(),
-                        matched: None,
+                        matched: term.and_then(|t| find(&row.entry.name, t)),
                     }
                 })
                 .collect(),
@@ -856,6 +916,7 @@ impl App {
                 items: picker_items(&self.shelves, &p.filter),
                 selected: p.selected,
             }),
+            Mode::Search(text) => Some(Modal::Search { text: text.clone() }),
             Mode::Confirm(name) => {
                 let count = self.shelves.get(name).map_or(0, |s| s.items().len());
                 Some(Modal::Confirm {
@@ -913,12 +974,14 @@ impl AppHandle for App {
                     self.apply(action);
                 }
             }
-            Input::Text(text) => {
-                if let Mode::Picker(picker) = &mut self.mode {
+            Input::Text(text) => match &mut self.mode {
+                Mode::Picker(picker) => {
                     picker.filter.push_str(&text);
                     picker.reselect(&self.shelves);
                 }
-            }
+                Mode::Search(draft) => draft.push_str(&text),
+                _ => {}
+            },
             Input::Action(action) => self.apply(action),
         }
         self.refresh();

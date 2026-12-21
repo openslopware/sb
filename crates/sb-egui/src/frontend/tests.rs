@@ -776,3 +776,91 @@ fn holding_still_on_a_zoomed_waveform_seeks_once() {
         .collect();
     assert_eq!(seeks.len(), 1, "{seeks:?}");
 }
+
+/// `DemoApp` with a search prompt: `/` opens it and text appends to it.
+struct WithSearch {
+    inner: Recorder,
+    view: ViewModel,
+}
+
+impl AppHandle for WithSearch {
+    fn dispatch(&mut self, input: Input) {
+        match (&mut self.view.modal, &input) {
+            (Some(Modal::Search { text }), Input::Text(typed)) => text.push_str(typed),
+            (None, Input::Key(k)) if k.key == Key::Char('/') => {
+                self.view.modal = Some(Modal::Search {
+                    text: String::new(),
+                })
+            }
+            _ => {}
+        }
+        self.inner.dispatch(input);
+    }
+    fn tick(&mut self) -> bool {
+        self.inner.tick()
+    }
+    fn view(&self) -> &ViewModel {
+        &self.view
+    }
+    fn should_quit(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn slash_opens_the_search_prompt_and_zoom_keys_type_into_it() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let inner = Recorder {
+        inner: DemoApp::new(),
+        log: log.clone(),
+    };
+    let view = inner.view().clone();
+    let mut h = Harness::run(
+        Box::new(WithSearch { inner, view }),
+        log,
+        vec2(1200.0, 800.0),
+        Layout::default(),
+    );
+    h.take_log();
+    h.frame(vec![text("/"), text("0n-")]);
+    assert_eq!(
+        h.take_log(),
+        vec![
+            Input::Key(KeyPress::plain(Key::Char('/'))),
+            Input::Text("0n-".into()),
+        ]
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("/0n-_"), "prompt shown: {shown}");
+}
+
+#[test]
+fn a_matched_row_draws_its_whole_name_with_the_match_in_the_accent() {
+    let mut view = DemoApp::new().view().clone();
+    let row = view
+        .tree
+        .rows
+        .iter_mut()
+        .find(|r| r.name == "kick_02.wav")
+        .expect("demo row");
+    row.matched = Some(0..4);
+    let mut h = Harness::showing(view);
+    let accent = h.ctx.global_style().visuals.selection.bg_fill;
+    let output = h.frame(vec![]);
+    let hit: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text() == "kick_02.wav" => Some(t.galley.job.clone()),
+            _ => None,
+        })
+        .flat_map(|job| {
+            job.sections
+                .iter()
+                .filter(|s| s.format.background == accent)
+                .map(|s| job.text[s.byte_range.start.0..s.byte_range.end.0].to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(hit, ["kick"]);
+}

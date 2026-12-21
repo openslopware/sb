@@ -11,6 +11,7 @@ pub(crate) enum Context {
     Tree,
     Shelves,
     Picker,
+    Search,
     Confirm,
     Help,
 }
@@ -205,6 +206,9 @@ impl Default for Keymap {
             AddToLastShelf,
             "add to the last-used shelf",
         );
+        bind(Tree, &[ch('/')], OpenSearch, "search visible rows");
+        bind(Tree, &[ch('n')], SearchNext, "next match");
+        bind(Tree, &[ch('N')], SearchPrev, "previous match");
 
         bind(
             Shelves,
@@ -240,6 +244,15 @@ impl Default for Keymap {
                 "add to shelf N",
             );
         }
+
+        bind(Search, &[plain(Key::Enter)], SearchConfirm, "search");
+        bind(
+            Search,
+            &[plain(Key::Backspace)],
+            Delete,
+            "delete the last character",
+        );
+        bind(Search, &[plain(Key::Esc)], Cancel, "cancel");
 
         bind(Confirm, &[ch('y'), plain(Key::Enter)], ConfirmYes, "yes");
         bind(Confirm, &[ch('n')], ConfirmNo, "no");

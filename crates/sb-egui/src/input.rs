@@ -34,8 +34,8 @@ pub(crate) enum Route {
     Core(Vec<Input>),
 }
 
-/// Translates one event. `text_mode` is true while a text-accepting modal (the shelf picker)
-/// is open; `mods` is the modifier state when the event carries none (text).
+/// Translates one event. `text_mode` is true while a text-accepting modal (the shelf picker or
+/// the search prompt) is open; `mods` is the modifier state when the event carries none (text).
 pub(crate) fn route(event: &Event, mods: Modifiers, text_mode: bool) -> Route {
     match event {
         Event::Key {

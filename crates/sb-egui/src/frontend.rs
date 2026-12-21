@@ -1,5 +1,6 @@
 //! The eframe app: renders the `ViewModel` and feeds input to the `AppHandle`.
 
+use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align2, CentralPanel, Color32, Event, FontId, Id, Modifiers, Panel, Rect, RichText, ScrollArea,
     Sense, Stroke, TextStyle, Ui, ViewportCommand, vec2,
@@ -158,7 +159,10 @@ impl Frontend {
                 _ => {}
             }
             let view = self.app.view();
-            let text_mode = matches!(view.modal, Some(Modal::ShelfPicker { .. }));
+            let text_mode = matches!(
+                view.modal,
+                Some(Modal::ShelfPicker { .. } | Modal::Search { .. })
+            );
             if view.modal.is_none()
                 && view.help.is_none()
                 && let Event::Text(text) = event
@@ -341,13 +345,10 @@ fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
         font.clone(),
         color,
     );
-    let name = painter.text(
-        egui::pos2(left + INDENT, rect.center().y),
-        Align2::LEFT_CENTER,
-        &row.name,
-        font.clone(),
-        color,
-    );
+    let galley = painter.layout_job(name_job(ui, row, font.clone(), color));
+    let name =
+        Align2::LEFT_CENTER.anchor_size(egui::pos2(left + INDENT, rect.center().y), galley.size());
+    painter.galley(name.min, galley, color);
     if row.loading {
         painter.text(
             egui::pos2(name.right() + 8.0, rect.center().y),
@@ -378,6 +379,28 @@ fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
             ui.visuals().hyperlink_color,
         );
     }
+}
+
+/// The row name, with the search match inverted in the accent and underlined so it still shows
+/// on the cursor row, whose fill is the accent too.
+fn name_job(ui: &Ui, row: &TreeRow, font: FontId, color: Color32) -> LayoutJob {
+    let plain = TextFormat::simple(font, color);
+    let mut job = LayoutJob::default();
+    let Some(matched) = row.matched.clone() else {
+        job.append(&row.name, 0.0, plain);
+        return job;
+    };
+    let selection = ui.visuals().selection;
+    let hit = TextFormat {
+        color: selection.stroke.color,
+        background: selection.bg_fill,
+        underline: Stroke::new(1.0, color),
+        ..plain.clone()
+    };
+    job.append(&row.name[..matched.start], 0.0, plain.clone());
+    job.append(&row.name[matched.clone()], 0.0, hit);
+    job.append(&row.name[matched.end..], 0.0, plain);
+    job
 }
 
 fn shelves_pane(ui: &mut Ui, view: &ViewModel, scroll: &mut ListScroll, out: &mut Vec<Input>) {
@@ -594,6 +617,10 @@ fn flag(ui: &mut Ui, name: &str, on: bool) {
 }
 
 fn status_line(ui: &mut Ui, view: &ViewModel) {
+    if let Some(Modal::Search { text }) = &view.modal {
+        ui.monospace(format!("/{text}_"));
+        return;
+    }
     let Some(status) = &view.status else {
         ui.label("");
         return;
@@ -632,6 +659,7 @@ fn modals(ui: &Ui, view: &ViewModel) {
                 });
             });
         }
+        // Drawn in the status line, so the highlighted tree stays in view undimmed.
         Some(Modal::Search { .. }) | None => {}
     }
     if let Some(rows) = &view.help {

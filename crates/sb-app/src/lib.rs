@@ -5,6 +5,7 @@
 
 mod app;
 mod keymap;
+mod search;
 mod seek;
 mod shelves;
 mod tree;
