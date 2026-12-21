@@ -1,7 +1,8 @@
-//! The drawn playhead. Some audio outputs report the playback position in steps: on PipeWire it
-//! stalls for about 9 ms and then catches up, every 1.5 s or so, up to 20 ms off. Drawn as read,
-//! that jumps the zoomed waveform by hundreds of pixels. Instead the drawn playhead advances at
-//! the playback speed from frame to frame and is pulled gently toward each reading.
+//! The drawn playhead. Audio plays at a steady rate, but some outputs report its position with
+//! noise: on PipeWire readings wander up to about 16 ms around the true position, in sudden
+//! steps, more so once another stream has played. At close zoom 16 ms can be wider than the view,
+//! so the drawn playhead advances at the playback speed and corrects toward the readings slowly,
+//! never changing its speed by more than [`MAX_CORRECTION`].
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,9 @@ use std::path::{Path, PathBuf};
 /// the playhead jumps to it.
 const SNAP_SECONDS: f64 = 0.06;
 /// How fast the playhead converges on the readings.
-const SETTLE_SECONDS: f64 = 0.25;
+const SETTLE_SECONDS: f64 = 2.0;
+/// The largest share of the playback speed a correction adds or takes away.
+const MAX_CORRECTION: f64 = 0.01;
 
 #[derive(Debug, Default)]
 pub(crate) struct Playhead {
@@ -39,7 +42,9 @@ impl Playhead {
                 if error.abs() > SNAP_SECONDS * reading.rate {
                     reading.frame
                 } else {
-                    predicted + error * (1.0 - (-dt / SETTLE_SECONDS).exp())
+                    let limit = MAX_CORRECTION * dt * reading.rate * reading.speed;
+                    let correction = error * (1.0 - (-dt / SETTLE_SECONDS).exp());
+                    predicted + correction.clamp(-limit, limit)
                 }
             }
             _ => reading.frame,
@@ -69,30 +74,44 @@ mod tests {
         }
     }
 
-    /// Readings as a stepping output clock reports them: on time, except every 90th frame
-    /// (1.5 s) stalls 9 ms and the next one catches up.
-    fn stepping(n: usize) -> f64 {
+    /// Readings as PipeWire reported them after a notification sound: off the true position by
+    /// an offset (ms) that steps every 80 frames.
+    fn noisy(n: usize) -> f64 {
+        const OFFSETS: [f64; 10] = [0.0, 9.0, -8.0, 7.0, -9.0, 15.0, 3.0, -5.0, 16.0, -10.0];
         let t = n as f64 * FRAME;
-        let lag = if n.is_multiple_of(90) { 0.009 } else { 0.0 };
-        (t - lag) * RATE
+        (t + OFFSETS[(n / 80) % OFFSETS.len()] / 1000.0) * RATE
     }
 
     #[test]
-    fn a_stepping_clock_is_drawn_smoothly_and_close_to_the_true_position() {
+    fn noisy_readings_are_drawn_at_a_steady_speed_near_the_true_position() {
         let path = Path::new("/a.flac");
         let mut head = Playhead::default();
         let mut prev = head.at(path, playing(0.0), 0.0);
-        for n in 1..600 {
+        for n in 1..1200 {
             let t = n as f64 * FRAME;
-            let drawn = head.at(path, playing(stepping(n)), t);
-            let step = drawn - prev;
+            let drawn = head.at(path, playing(noisy(n)), t);
+            let speed = (drawn - prev) / (FRAME * RATE);
             assert!(
-                (step - FRAME * RATE).abs() < 0.1 * FRAME * RATE,
-                "frame {n}: moved {step:.0} frames"
+                (speed - 1.0).abs() <= MAX_CORRECTION + 1e-9,
+                "frame {n}: speed {speed}"
             );
-            assert!((drawn - t * RATE).abs() < 0.002 * RATE, "frame {n}");
+            assert!((drawn - t * RATE).abs() < 0.016 * RATE, "frame {n}");
             prev = drawn;
         }
+    }
+
+    #[test]
+    fn a_lasting_offset_is_caught_up_within_seconds() {
+        let path = Path::new("/a.flac");
+        let mut head = Playhead::default();
+        head.at(path, playing(0.0), 0.0);
+        let late = 0.03 * RATE;
+        let mut drawn = 0.0;
+        for n in 1..=600 {
+            let t = n as f64 * FRAME;
+            drawn = head.at(path, playing(t * RATE + late), t);
+        }
+        assert!((drawn - (10.0 * RATE + late)).abs() < 0.002 * RATE);
     }
 
     #[test]
