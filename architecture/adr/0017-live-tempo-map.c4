@@ -1,0 +1,10 @@
+views {
+  view adr_0017 {
+    title 'ADR-0017: live tempo from a tempo map, looked up at the playhead'
+    include sb.egui, sb.app, sb.analysis.engine, sb.tempo
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0017'
+    include sb.analysis.engine -> sb.tempo, sb.analysis.engine -> sb.app
+    autoLayout LeftRight
+  }
+}

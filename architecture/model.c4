@@ -300,6 +300,12 @@ model {
     link ./adr/0015-zoom-from-player-pcm.md 'ADR-0015'
     metadata { adr 'ADR-0015' }
   }
+  sb.egui -> sb.app 'reads the tempo under the playhead from NowPlaying.tempo' {
+    #accepted
+    technology 'ViewModel, TempoMap lookup'
+    link ./adr/0017-live-tempo-map.md 'ADR-0017'
+    metadata { adr 'ADR-0017' }
+  }
   sb.app -> sb.shelves 'reads / mutates shelves' {
     technology 'ShelfStore port'
   }
@@ -346,6 +352,12 @@ model {
   }
   sb.analysis.engine -> sb.tempo 'feeds f32 blocks' {
     technology 'Analyzer SPI'
+  }
+  sb.tempo -> sb.analysis.engine 'returns BPM with a tempo map' {
+    #accepted
+    technology 'Tempo.map, source frames'
+    link ./adr/0017-live-tempo-map.md 'ADR-0017'
+    metadata { adr 'ADR-0017' }
   }
   sb.analysis.engine -> sb.keyDet 'feeds f32 blocks' {
     technology 'Analyzer SPI'
