@@ -10,4 +10,4 @@ fix:
 	cargo clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-staged
 
 run:
-	cargo run -p samplebrowser --
+	cargo run --release -p samplebrowser --
