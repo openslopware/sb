@@ -8,6 +8,7 @@ mod frontend;
 mod input;
 mod layout;
 mod playhead;
+mod spectrogram;
 mod theme;
 mod wave_view;
 mod waveform;
@@ -18,7 +19,7 @@ use std::rc::Rc;
 use sb_core::{AppHandle, WakeSlot};
 
 pub use eframe::{NativeOptions, Result};
-pub use layout::{Layout, Waveform};
+pub use layout::{Layout, WaveMode, Waveform};
 pub use theme::{ColorName, Flavour, FontSize, Hex, Palette, Theme};
 
 /// Window options and the look of the UI.

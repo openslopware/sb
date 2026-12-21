@@ -3,7 +3,7 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
-use crate::Waveform;
+use crate::{WaveMode, Waveform};
 
 /// Deepest zoom.
 const MAX_PX_PER_FRAME: f64 = 8.0;
@@ -31,18 +31,21 @@ pub(crate) struct Extent {
 pub(crate) struct WaveView {
     /// Seconds across the waveform width; `None` shows the whole file whatever its length.
     seconds: Option<f64>,
+    pub mode: WaveMode,
 }
 
 impl WaveView {
     pub(crate) fn new(saved: Waveform) -> Self {
         Self {
             seconds: saved.zoom_seconds,
+            mode: saved.mode,
         }
     }
 
     pub(crate) fn saved(&self) -> Waveform {
         Waveform {
             zoom_seconds: self.seconds,
+            mode: self.mode,
         }
     }
 
@@ -154,6 +157,7 @@ mod tests {
     fn zoomed(seconds: f64) -> WaveView {
         WaveView {
             seconds: Some(seconds),
+            ..WaveView::default()
         }
     }
 

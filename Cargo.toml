@@ -47,3 +47,11 @@ natord = "1.0.9"
 hound = "3.5.1"
 tempfile = "3.27.0"
 rustfft = "6.4.1"
+
+# The spectrogram (ADR-0021) is computed and drawn in sb-egui; unoptimised, `make run` would spend
+# seconds per file on the transform and 25 ms per frame on the picture.
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.dev.package.sb-egui]
+opt-level = 3

@@ -7,6 +7,7 @@ use sb_core::PeakBucket;
 
 use crate::detail::Picture;
 use crate::format;
+use crate::spectrogram::SpectroPicture;
 use crate::wave_view::Visible;
 
 /// Sample dots are drawn from this spacing up; closer, they merge into a thick line.
@@ -121,6 +122,31 @@ pub(crate) fn paint(
             }
         }
         painter.line(points, stroke);
+    }
+    paint_playhead(&painter, rect, playhead, colors);
+}
+
+/// The spectrogram mode (ADR-0021): `picture` is `None` while the transform runs.
+pub(crate) fn paint_spectrogram(
+    painter: &Painter,
+    rect: Rect,
+    picture: Option<&SpectroPicture>,
+    playhead: Option<f32>,
+    colors: &Colors,
+) {
+    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    painter.rect_filled(rect, 2.0, colors.background);
+    match picture {
+        Some(picture) => picture.paint(&painter, rect),
+        None => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "analysing…",
+                colors.font.clone(),
+                colors.text,
+            );
+        }
     }
     paint_playhead(&painter, rect, playhead, colors);
 }

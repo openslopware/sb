@@ -154,24 +154,33 @@ pub(crate) fn wave_gesture(event: &Event, width: f32, share: f32) -> Option<Gest
     }
 }
 
-/// Splits typed text into waveform zoom keys (`+` and `=` in, `-` out, `0` whole file) and the
-/// rest, which goes on to the core.
-pub(crate) fn split_zoom_keys(text: &str) -> (Vec<Zoom>, String) {
-    let mut zooms = Vec::new();
+/// A key the waveform keeps from the core.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum WaveKey {
+    Zoom(Zoom),
+    /// Switches between waveform and spectrogram (ADR-0021).
+    ToggleMode,
+}
+
+/// Splits typed text into waveform keys (`+` and `=` zoom in, `-` out, `0` whole file, `f`
+/// toggles the spectrogram) and the rest, which goes on to the core.
+pub(crate) fn split_wave_keys(text: &str) -> (Vec<WaveKey>, String) {
+    let mut keys = Vec::new();
     let rest = text
         .chars()
         .filter(|c| {
-            let zoom = match c {
-                '+' | '=' => Zoom::By(KEY_STEP),
-                '-' => Zoom::By(1.0 / KEY_STEP),
-                '0' => Zoom::Whole,
+            let key = match c {
+                '+' | '=' => WaveKey::Zoom(Zoom::By(KEY_STEP)),
+                '-' => WaveKey::Zoom(Zoom::By(1.0 / KEY_STEP)),
+                '0' => WaveKey::Zoom(Zoom::Whole),
+                'f' => WaveKey::ToggleMode,
                 _ => return true,
             };
-            zooms.push(zoom);
+            keys.push(key);
             false
         })
         .collect();
-    (zooms, rest)
+    (keys, rest)
 }
 
 #[cfg(test)]
@@ -444,19 +453,20 @@ mod tests {
     }
 
     #[test]
-    fn zoom_keys_are_split_from_typed_text() {
+    fn waveform_keys_are_split_from_typed_text() {
         assert_eq!(
-            split_zoom_keys("a+=-0b"),
+            split_wave_keys("a+=-0fb"),
             (
                 vec![
-                    Zoom::By(KEY_STEP),
-                    Zoom::By(KEY_STEP),
-                    Zoom::By(1.0 / KEY_STEP),
-                    Zoom::Whole
+                    WaveKey::Zoom(Zoom::By(KEY_STEP)),
+                    WaveKey::Zoom(Zoom::By(KEY_STEP)),
+                    WaveKey::Zoom(Zoom::By(1.0 / KEY_STEP)),
+                    WaveKey::Zoom(Zoom::Whole),
+                    WaveKey::ToggleMode,
                 ],
                 "ab".to_string()
             )
         );
-        assert_eq!(split_zoom_keys("j"), (vec![], "j".to_string()));
+        assert_eq!(split_wave_keys("j"), (vec![], "j".to_string()));
     }
 }

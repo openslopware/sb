@@ -51,13 +51,37 @@ impl Default for Layout {
     }
 }
 
-/// The waveform zoom, one value for every file; the state file's `[waveform]` table.
+/// The waveform zoom and mode, one value for every file; the state file's `[waveform]` table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Waveform {
     /// Seconds across the waveform width; `None` shows each whole file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoom_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "WaveMode::is_waveform")]
+    pub mode: WaveMode,
+}
+
+/// What the zoomable view draws (ADR-0021); the minimap is the same in both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaveMode {
+    #[default]
+    Waveform,
+    Spectrogram,
+}
+
+impl WaveMode {
+    fn is_waveform(&self) -> bool {
+        *self == Self::Waveform
+    }
+
+    pub(crate) fn toggled(self) -> Self {
+        match self {
+            Self::Waveform => Self::Spectrogram,
+            Self::Spectrogram => Self::Waveform,
+        }
+    }
 }
 
 impl Waveform {
@@ -65,6 +89,7 @@ impl Waveform {
     pub fn clamped(self) -> Self {
         Self {
             zoom_seconds: self.zoom_seconds.filter(|s| s.is_finite() && *s > 0.0),
+            mode: self.mode,
         }
     }
 }
@@ -91,6 +116,20 @@ mod tests {
     }
 
     #[test]
+    fn the_mode_reads_and_writes_in_lowercase_and_defaults_to_waveform() {
+        assert_eq!(parsed("").mode, WaveMode::Waveform);
+        assert_eq!(parsed("mode = \"spectrogram\"").mode, WaveMode::Spectrogram);
+        let saved = Waveform {
+            zoom_seconds: None,
+            mode: WaveMode::Spectrogram,
+        };
+        assert_eq!(
+            toml::to_string(&saved).unwrap().trim(),
+            "mode = \"spectrogram\""
+        );
+    }
+
+    #[test]
     fn a_hand_edited_minimap_height_is_pulled_into_range() {
         let minimap = |toml: &str| {
             toml::from_str::<Layout>(toml)
@@ -106,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_file_zoom_writes_nothing() {
+    fn a_whole_file_zoom_in_waveform_mode_writes_nothing() {
         assert_eq!(toml::to_string(&Waveform::default()).unwrap(), "");
     }
 }

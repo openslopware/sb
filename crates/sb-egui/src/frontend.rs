@@ -19,11 +19,12 @@ use std::time::Duration;
 
 use crate::detail::{MidCache, Picture, Sources};
 use crate::format;
-use crate::input::{Gesture, Route, route, split_zoom_keys, wave_gesture};
+use crate::input::{Gesture, Route, WaveKey, route, split_wave_keys, wave_gesture};
 use crate::playhead::{Playhead, Reading};
+use crate::spectrogram::{SpectroCache, SpectroPicture};
 use crate::wave_view::{Extent, Visible, WaveView, Zoom};
 use crate::waveform::{self, Columns, Stack};
-use crate::{Layout, Waveform};
+use crate::{Layout, WaveMode, Waveform};
 
 /// How long the view takes to return to following the playhead after a scrub.
 const RELEASE_GLIDE_SECONDS: f64 = 0.25;
@@ -62,10 +63,11 @@ const MINIMAP_GAP: f32 = 4.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 /// Zoom keys the frontend handles itself (ADR-0014), appended to the core's help rows.
-const ZOOM_HELP: [(&str, &str); 3] = [
+const ZOOM_HELP: [(&str, &str); 4] = [
     ("+ / =", "zoom waveform in"),
     ("-", "zoom waveform out"),
     ("0", "show whole waveform"),
+    ("f", "toggle spectrogram"),
 ];
 
 pub(crate) const WAVEFORM_ID: &str = "waveform";
@@ -147,8 +149,8 @@ pub(crate) struct Frontend {
 #[derive(Default)]
 struct WaveformPane {
     view: WaveView,
-    /// Zoom keys typed since the last frame, applied once the waveform's width is known.
-    keys: Vec<Zoom>,
+    /// Waveform keys typed since the last frame, applied once the waveform's width is known.
+    keys: Vec<WaveKey>,
     /// While the pointer is held on the waveform: the range it maps onto and the last fraction
     /// sent. The range is frozen because each seek recentres the view, which would move the
     /// frame under a still pointer and seek again every frame.
@@ -157,6 +159,8 @@ struct WaveformPane {
     release: Option<(Visible, f64)>,
     mid: MidCache,
     picture: Picture,
+    spectro: SpectroCache,
+    spectro_picture: SpectroPicture,
     playhead: Playhead,
     minimap: Minimap,
     /// The minimap height the user set, kept while a short pane draws it shorter.
@@ -250,8 +254,8 @@ impl Frontend {
                 && view.help.is_none()
                 && let Event::Text(text) = event
             {
-                let (zooms, rest) = split_zoom_keys(text);
-                self.waveform.keys.extend(zooms);
+                let (keys, rest) = split_wave_keys(text);
+                self.waveform.keys.extend(keys);
                 *text = rest;
             }
             match route(event, self.modifiers, text_mode) {
@@ -601,7 +605,13 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         })
     });
     let width = ui.available_width();
-    let mut zooms = std::mem::take(&mut pane.keys);
+    let mut zooms = Vec::new();
+    for key in std::mem::take(&mut pane.keys) {
+        match key {
+            WaveKey::Zoom(zoom) => zooms.push(zoom),
+            WaveKey::ToggleMode => pane.view.mode = pane.view.mode.toggled(),
+        }
+    }
     // Keys apply before the layout so the minimap appears in the frame that zooms in; wheel
     // gestures need the waveform's response and show it a frame later.
     if let Some(file) = file {
@@ -747,24 +757,37 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         (None, None) => following,
     };
 
-    if pane.mid.update(&np.path, np.pcm.as_ref(), MID_BUDGET) {
-        ui.ctx().request_repaint();
-    }
-    let sources = Sources {
-        overview: np.peaks.as_deref(),
-        pcm: np.pcm.as_ref(),
-        mid: pane.mid.level(),
-    };
-    pane.picture.draw(sources, visible, width.max(0.0) as usize);
     let playhead = visible.x_of(position, rect.left(), width);
-    waveform::paint(
-        ui.painter(),
-        rect,
-        (!pane.picture.is_empty()).then_some((&pane.picture, visible)),
-        Columns::Extremes,
-        Some(playhead),
-        &colors,
-    );
+    match pane.view.mode {
+        WaveMode::Waveform => {
+            if pane.mid.update(&np.path, np.pcm.as_ref(), MID_BUDGET) {
+                ui.ctx().request_repaint();
+            }
+            let sources = Sources {
+                overview: np.peaks.as_deref(),
+                pcm: np.pcm.as_ref(),
+                mid: pane.mid.level(),
+            };
+            pane.picture.draw(sources, visible, width.max(0.0) as usize);
+            waveform::paint(
+                ui.painter(),
+                rect,
+                (!pane.picture.is_empty()).then_some((&pane.picture, visible)),
+                Columns::Extremes,
+                Some(playhead),
+                &colors,
+            );
+        }
+        WaveMode::Spectrogram => {
+            let spectro = pane.spectro.update(&np.path, np.pcm.as_ref(), ui.ctx());
+            if let Some(spectro) = &spectro {
+                let w = width.max(0.0) as usize;
+                pane.spectro_picture.draw(ui.ctx(), spectro, visible, w);
+            }
+            let picture = spectro.is_some().then_some(&pane.spectro_picture);
+            waveform::paint_spectrogram(ui.painter(), rect, picture, Some(playhead), &colors);
+        }
+    }
     if visible.frames < total.get() as f64
         && let Some(rate) = file.rate
     {

@@ -300,6 +300,24 @@ model {
     link ./adr/0015-zoom-from-player-pcm.md 'ADR-0015'
     metadata { adr 'ADR-0015' }
   }
+  user -> sb.egui 'toggles waveform / spectrogram: f' {
+    #accepted
+    technology 'keyboard'
+    link ./adr/0021-spectrogram-mode.md 'ADR-0021'
+    metadata { adr 'ADR-0021' }
+  }
+  sb.egui -> sb.app 'computes the spectrogram from NowPlaying.pcm' {
+    #accepted
+    technology 'ViewModel, rustfft thread'
+    link ./adr/0021-spectrogram-mode.md 'ADR-0021'
+    metadata { adr 'ADR-0021' }
+  }
+  sb.bin -> sb.shelves 'saves [waveform] mode next to zoom' {
+    #accepted
+    technology 'SessionStore'
+    link ./adr/0021-spectrogram-mode.md 'ADR-0021'
+    metadata { adr 'ADR-0021' }
+  }
   sb.egui -> sb.app 'reads the tempo under the playhead from NowPlaying.tempo' {
     #accepted
     technology 'ViewModel, TempoMap lookup'

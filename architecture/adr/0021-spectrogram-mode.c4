@@ -1,0 +1,9 @@
+views {
+  view adr_0021 {
+    title 'ADR-0021: spectrogram mode for the zoomable waveform'
+    include user, sb.egui, sb.app, sb.audio, sb.bin, sb.shelves, sb.stateFile
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0021', sb.app -> sb.audio where metadata.adr is 'ADR-0015', sb.shelves -> sb.stateFile where metadata.adr is 'ADR-0016'
+    autoLayout LeftRight
+  }
+}

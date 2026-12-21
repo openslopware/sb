@@ -602,6 +602,60 @@ fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
     );
 }
 
+/// Whether a textured mesh is drawn inside `rect`.
+fn textured_mesh_in(output: &FullOutput, rect: Rect) -> bool {
+    fn any(shape: &Shape, rect: Rect) -> bool {
+        match shape {
+            Shape::Mesh(m) => {
+                m.texture_id != egui::TextureId::default()
+                    && m.vertices.iter().any(|v| rect.contains(v.pos))
+            }
+            Shape::Vec(shapes) => shapes.iter().any(|s| any(s, rect)),
+            _ => false,
+        }
+    }
+    output.shapes.iter().any(|c| any(&c.shape, rect))
+}
+
+#[test]
+fn f_toggles_the_saved_mode() {
+    let mut h = Harness::new();
+    h.take_log();
+    assert_eq!(h.frontend.zoom.get().mode, WaveMode::Waveform);
+    h.frame(vec![text("f")]);
+    assert_eq!(h.frontend.zoom.get().mode, WaveMode::Spectrogram);
+    h.frame(vec![text("f")]);
+    assert_eq!(h.frontend.zoom.get().mode, WaveMode::Waveform);
+    assert_eq!(actions(&h.take_log()), vec![], "f never reaches the core");
+}
+
+#[test]
+fn the_spectrogram_mode_draws_a_texture_once_the_transform_is_done() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut h = Harness::run(
+        Box::new(WithAudio::new(log.clone())),
+        log,
+        vec2(1200.0, 800.0),
+        Layout::default(),
+        Waveform {
+            mode: WaveMode::Spectrogram,
+            ..Waveform::default()
+        },
+    );
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = h.frame(vec![]);
+        assert!(!rendered_text(&output).contains("loading waveform"));
+        if textured_mesh_in(&output, wave) {
+            assert!(!rendered_text(&output).contains("analysing"));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no spectrogram drawn");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn clicking_a_zoomed_waveform_seeks_within_the_visible_range() {
     let mut h = Harness::new();
@@ -656,6 +710,7 @@ fn a_saved_zoom_opens_zoomed() {
         Layout::default(),
         Waveform {
             zoom_seconds: Some(seconds / 4.0),
+            ..Waveform::default()
         },
     );
     let wave = h.rect(Id::unique(WAVEFORM_ID));
