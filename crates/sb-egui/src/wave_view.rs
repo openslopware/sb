@@ -78,6 +78,15 @@ impl Visible {
         self.start + self.frames
     }
 
+    /// The view `along` (0 to 1) of the way to `target`, easing out: fast first, settling last.
+    pub(crate) fn toward(self, target: Visible, along: f64) -> Visible {
+        let eased = 1.0 - (1.0 - along.clamp(0.0, 1.0)).powi(3);
+        Visible {
+            start: self.start + (target.start - self.start) * eased,
+            frames: self.frames + (target.frames - self.frames) * eased,
+        }
+    }
+
     pub(crate) fn x_of(self, frame: f64, left: f32, width: f32) -> f32 {
         left + ((frame - self.start) / self.frames * f64::from(width)) as f32
     }
@@ -121,6 +130,26 @@ mod tests {
 
     fn zoomed(span: f64) -> WaveView {
         WaveView { path: None, span }
+    }
+
+    #[test]
+    fn toward_moves_from_one_view_to_the_other_without_overshooting() {
+        let from = Visible {
+            start: 1_000.0,
+            frames: 500.0,
+        };
+        let to = Visible {
+            start: 3_000.0,
+            frames: 500.0,
+        };
+        assert_eq!(from.toward(to, 0.0), from);
+        assert_eq!(from.toward(to, 1.0), to);
+        assert_eq!(from.toward(to, 7.0), to);
+        let starts: Vec<f64> = (0..=10)
+            .map(|i| from.toward(to, f64::from(i) / 10.0).start)
+            .collect();
+        assert!(starts.windows(2).all(|w| w[0] <= w[1]), "{starts:?}");
+        assert!(starts[5] > 2_000.0, "eases out: {}", starts[5]);
     }
 
     #[test]

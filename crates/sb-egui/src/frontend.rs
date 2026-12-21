@@ -22,6 +22,9 @@ use crate::playhead::{Playhead, Reading};
 use crate::wave_view::{Visible, WaveView, Zoom};
 use crate::waveform;
 
+/// How long the view takes to return to following the playhead after a scrub.
+const RELEASE_GLIDE_SECONDS: f64 = 0.25;
+
 /// UI time per frame spent growing the mid level.
 const MID_BUDGET: Duration = Duration::from_millis(2);
 
@@ -123,6 +126,8 @@ struct WaveformPane {
     /// sent. The range is frozen because each seek recentres the view, which would move the
     /// frame under a still pointer and seek again every frame.
     scrub: Option<(Visible, f64)>,
+    /// After a scrub: the view at release and when, from which it glides back to following.
+    release: Option<(Visible, f64)>,
     mid: MidCache,
     picture: Picture,
     playhead: Playhead,
@@ -507,7 +512,12 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         },
         total: total.get() as f64,
     };
-    let position = pane.playhead.at(&np.path, reading, ui.input(|i| i.time));
+    let now = ui.input(|i| i.time);
+    if response.is_pointer_button_down_on() {
+        // Every scrub step is a seek; smoothing would treat small ones as clock noise.
+        pane.playhead = Playhead::default();
+    }
+    let position = pane.playhead.at(&np.path, reading, now);
 
     if response.contains_pointer() {
         let share = pane.view.visible(position, total, width).frames / total.get() as f64;
@@ -538,10 +548,22 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             out.push(Input::Action(Action::SeekToFraction(f)));
         }
         pane.scrub = Some((held, f));
-    } else {
-        pane.scrub = None;
+    } else if let Some((held, _)) = pane.scrub.take() {
+        pane.release = Some((held, now));
     }
-    let visible = pane.scrub.map_or(following, |(held, _)| held);
+    let visible = match (pane.scrub, pane.release) {
+        (Some((held, _)), _) => held,
+        (None, Some((from, at))) => {
+            let along = (now - at) / RELEASE_GLIDE_SECONDS;
+            if along >= 1.0 {
+                pane.release = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+            from.toward(following, along)
+        }
+        (None, None) => following,
+    };
 
     if pane.mid.update(&np.path, np.pcm.as_ref(), MID_BUDGET) {
         ui.ctx().request_repaint();
