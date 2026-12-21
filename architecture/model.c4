@@ -189,7 +189,7 @@ model {
 
     shelves = container 'sb-shelves' {
       #accepted
-      description 'Shelf store and settings store: named shelves of absolute paths, last-used shelf, last root; atomic JSON/TOML writes under XDG dirs'
+      description 'Shelf, settings and session stores: named shelves of absolute paths, last-used shelf, last root, per-root session state; atomic JSON/TOML writes under XDG dirs'
       technology 'Rust, serde'
       link ./adr/0004-shelves-flat-export.md 'ADR-0004'
       metadata { adr 'ADR-0004' }
@@ -216,6 +216,14 @@ model {
       link ./adr/0010-user-config-file.md 'ADR-0010'
       metadata { adr 'ADR-0010' }
     }
+
+    stateFile = database 'Session state' {
+      #accepted
+      description '$XDG_STATE_HOME/samplebrowser/state.toml, written only by the app: one [[roots]] entry per root (expanded dirs, cursors, focus), 50 most recent; [waveform] zoom_seconds'
+      technology 'TOML file'
+      link ./adr/0016-session-state-file.md 'ADR-0016'
+      metadata { adr 'ADR-0016' }
+    }
   }
 
   // Runtime interactions
@@ -231,6 +239,31 @@ model {
     technology 'TomlSettingsStore::save_table'
     link ./adr/0011-frontend-layout-in-config.md 'ADR-0011'
     metadata { adr 'ADR-0011' }
+  }
+
+  sb.bin -> sb.shelves 'loads the root session, saves [waveform] zoom on exit' {
+    #accepted
+    technology 'SessionStore'
+    link ./adr/0016-session-state-file.md 'ADR-0016'
+    metadata { adr 'ADR-0016' }
+  }
+  sb.egui -> sb.app 'close() when the window closes' {
+    #accepted
+    technology 'AppHandle'
+    link ./adr/0016-session-state-file.md 'ADR-0016'
+    metadata { adr 'ADR-0016' }
+  }
+  sb.app -> sb.shelves 'saves the root session on close' {
+    #accepted
+    technology 'SessionStore port'
+    link ./adr/0016-session-state-file.md 'ADR-0016'
+    metadata { adr 'ADR-0016' }
+  }
+  sb.shelves -> sb.stateFile 'per-root entries, in-place merge' {
+    #accepted
+    technology 'toml_edit, atomic write'
+    link ./adr/0016-session-state-file.md 'ADR-0016'
+    metadata { adr 'ADR-0016' }
   }
 
   sb.egui -> sb.app 'Input in, ViewModel out' {

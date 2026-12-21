@@ -1,0 +1,8 @@
+views {
+  view adr_0016 {
+    title 'ADR-0016: session state restored per root from the state file'
+    include sb.bin, sb.egui, sb.app, sb.shelves, sb.stateFile
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0016'
+  }
+}

@@ -304,3 +304,11 @@ lines · rebindable keymap from config · shelf rename · multiple roots ·
 favourites/ratings · ADR-0008 follow-ups: loop-point and region editing (zoomed waveform with
 range peaks, frame-nudge keys), region/loop export via `Decoder(range)` → `Encoder`
 (`sb-encode-wav` with `smpl` loop chunk), shelf items with regions.
+
+### Architectural debt
+
+- **`sb-shelves` owns more than shelves.** It implements `ShelfStore`, but also `SettingsStore`
+  (`config.toml`, including `[layout]`) and, from ADR-0016, `SessionStore` (`state.toml`). Move
+  settings and session persistence into their own adapter crate(s) so `sb-shelves` manages only
+  shelves; the shared atomic-write and `toml_edit` merge helpers move with them. Needs an ADR;
+  touches the composition root, the model and the ADR references.
