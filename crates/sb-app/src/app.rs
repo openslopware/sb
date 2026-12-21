@@ -64,7 +64,15 @@ enum Mode {
 
 struct Audition {
     path: PathBuf,
+    origin: Origin,
     due: Instant,
+}
+
+/// Where a file was started from; play next continues there.
+#[derive(Clone)]
+enum Origin {
+    Tree,
+    Shelf(ShelfName),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -95,6 +103,9 @@ struct Current {
     peaks: Option<Arc<Peaks>>,
     tempo: Vec<TempoReading>,
     pcm: Option<Pcm>,
+    /// Has played since it was loaded; until then it is a preview a cursor move may replace.
+    started: bool,
+    origin: Origin,
 }
 
 impl Current {
@@ -322,7 +333,9 @@ impl App {
     /// The cursor arrived on a new row: arm the audition debounce for a file, cancel it otherwise.
     fn landed(&mut self) {
         let due = self.ports.clock.now() + self.settings.audition_debounce();
-        self.audition = self.selected_file().map(|path| Audition { path, due });
+        self.audition = self
+            .selected_source()
+            .map(|(path, origin)| Audition { path, origin, due });
     }
 
     /// A restored cursor settled in `pane`: audition it like a cursor move when the setting asks
@@ -333,24 +346,28 @@ impl App {
         }
     }
 
-    /// The audio file under the cursor of the focused pane.
     fn selected_file(&self) -> Option<PathBuf> {
+        self.selected_source().map(|(path, _)| path)
+    }
+
+    /// The audio file under the cursor of the focused pane, and where it sits.
+    fn selected_source(&self) -> Option<(PathBuf, Origin)> {
         match self.focus {
             Pane::Tree => self
                 .tree
                 .selected()
                 .filter(|r| r.entry.kind == EntryKind::File)
-                .map(|r| r.entry.path.clone()),
+                .map(|r| (r.entry.path.clone(), Origin::Tree)),
             Pane::Shelves => match self.shelf_pane.selected(&self.shelves)? {
-                ShelfRowId::Member(_, item) => Some(item.path),
+                ShelfRowId::Member(shelf, item) => Some((item.path, Origin::Shelf(shelf))),
                 ShelfRowId::Shelf(_) => None,
             },
         }
     }
 
     fn activate(&mut self) {
-        if let Some(file) = self.selected_file() {
-            return self.play_from_start(file);
+        if let Some((file, origin)) = self.selected_source() {
+            return self.play_from_start(file, origin);
         }
         match self.focus {
             Pane::Tree => {
@@ -401,7 +418,7 @@ impl App {
     // ---- transport ----
 
     /// Loads `path`, requests its facets and makes it the current file.
-    fn start(&mut self, path: PathBuf, play: bool) {
+    fn start(&mut self, path: PathBuf, origin: Origin, play: bool) {
         self.ports.player.load(&path, play);
         self.ports.analysis.request(
             &path,
@@ -422,45 +439,49 @@ impl App {
             peaks: None,
             tempo: Vec::new(),
             pcm: None,
+            started: play,
+            origin,
         });
     }
 
-    fn play_from_start(&mut self, path: PathBuf) {
+    fn play_from_start(&mut self, path: PathBuf, origin: Origin) {
         self.audition = None;
-        let loaded = self
+        match self
             .current
-            .as_ref()
-            .is_some_and(|c| c.path == path && matches!(c.media, Media::Ready { .. }));
-        if loaded {
-            self.restart();
-        } else {
-            self.start(path, true);
+            .as_mut()
+            .filter(|c| c.path == path && matches!(c.media, Media::Ready { .. }))
+        {
+            Some(cur) => {
+                cur.origin = origin;
+                self.restart();
+            }
+            None => self.start(path, origin, true),
         }
     }
 
-    /// Plays the file after `ended` in the focused pane: its folder in the tree, the shelf under
-    /// the cursor in the shelves. The cursor follows only if it sat on `ended`.
+    /// Plays the file after `ended` where the current file was started from: its folder in the
+    /// tree, or its shelf. That pane's cursor follows only if it sat on `ended`.
     fn play_next_after(&mut self, ended: &Path) {
-        let on_ended = self.selected_file().as_deref() == Some(ended);
-        let next = match self.focus {
-            Pane::Tree => {
+        let Some(origin) = self.current.as_ref().map(|c| c.origin.clone()) else {
+            return;
+        };
+        let next = match &origin {
+            Origin::Tree => {
                 let next = self.tree.next_file_after(ended);
+                let on_ended = self.tree.selected().is_some_and(|r| r.entry.path == ended);
                 if on_ended && let Some(row) = next.as_deref().and_then(|p| self.tree.row_of(p)) {
                     self.tree.set_cursor(row);
                 }
                 next
             }
-            Pane::Shelves => {
-                let Some(shelf) = self
-                    .shelf_pane
-                    .selected(&self.shelves)
-                    .map(|r| r.shelf().clone())
-                else {
-                    return;
-                };
-                let next = next_member_after(&self.shelves, &shelf, ended);
+            Origin::Shelf(shelf) => {
+                let next = next_member_after(&self.shelves, shelf, ended);
+                let on_ended = matches!(
+                    self.shelf_pane.selected(&self.shelves),
+                    Some(ShelfRowId::Member(s, item)) if s == *shelf && item.path == ended
+                );
                 if on_ended && let Some(item) = &next {
-                    let target = ShelfRowId::Member(shelf, item.clone());
+                    let target = ShelfRowId::Member(shelf.clone(), item.clone());
                     let rows = self.shelf_pane.rows(&self.shelves);
                     if let Some(row) = rows.iter().position(|r| *r == target) {
                         self.shelf_pane.set_cursor(&self.shelves, row);
@@ -470,7 +491,7 @@ impl App {
             }
         };
         if let Some(next) = next {
-            self.play_from_start(next);
+            self.play_from_start(next, origin);
         }
     }
 
@@ -508,6 +529,7 @@ impl App {
         if cur.transport != Transport::Playing {
             player.play();
             cur.transport = Transport::Playing;
+            cur.started = true;
         }
     }
 
@@ -525,6 +547,7 @@ impl App {
     fn set_transport(&mut self, transport: Transport) {
         if let Some(cur) = self.current.as_mut() {
             cur.transport = transport;
+            cur.started |= transport == Transport::Playing;
         }
     }
 
@@ -826,7 +849,15 @@ impl App {
         if self.audition.as_ref().is_some_and(|a| a.due <= now)
             && let Some(audition) = self.audition.take()
         {
-            self.start(audition.path, self.settings.autoplay);
+            // With play on select off, a file the user has played stays loaded; Enter switches.
+            let held = self.current.as_ref().is_some_and(|c| {
+                c.started
+                    && c.media != Media::Failed
+                    && matches!(c.transport, Transport::Playing | Transport::Paused)
+            });
+            if self.settings.autoplay || !held {
+                self.start(audition.path, audition.origin, self.settings.autoplay);
+            }
         }
     }
 

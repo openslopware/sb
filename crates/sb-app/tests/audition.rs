@@ -6,7 +6,7 @@ use common::*;
 use sb_core::fakes::{AnalysisRequest, LoadReply, PlayerCall};
 use sb_core::{
     AdapterEvent, AudioProps, Codec, FacetKind, FacetValue, Frame, Key, Level, PeakBucket, Peaks,
-    PlayState, Priority, Provenance,
+    PlayState, Priority, Provenance, Settings,
 };
 
 fn numbered(n: usize) -> Vec<&'static str> {
@@ -44,6 +44,18 @@ fn provenance() -> Provenance {
         version: "1".into(),
         confidence: None,
     }
+}
+
+fn select_only() -> Settings {
+    Settings {
+        autoplay: false,
+        ..Settings::default()
+    }
+}
+
+fn now_playing(h: &H) -> (std::path::PathBuf, PlayState) {
+    let np = h.view().now_playing.as_ref().expect("a current file");
+    (np.path.clone(), np.state)
 }
 
 #[test]
@@ -288,4 +300,93 @@ fn a_pending_audition_keeps_the_view_animating_until_it_fires() {
     );
     h.settle();
     assert_eq!(h.loads(), [path("f01.wav")]);
+}
+
+#[test]
+fn with_play_on_select_off_a_playing_file_survives_a_cursor_move() {
+    let mut h = setup(&numbered(3)).settings(select_only()).build();
+    h.play("f00.wav");
+    let requests = h.analysis.requests().len();
+    h.press(Key::Down);
+    h.settle();
+    assert!(h.loads().is_empty());
+    assert_eq!(
+        h.analysis.requests().len(),
+        requests,
+        "no analysis for the row"
+    );
+    assert_eq!(now_playing(&h), (path("f00.wav"), PlayState::Playing));
+    assert_eq!(h.cursor_name(), "f01.wav");
+}
+
+#[test]
+fn with_play_on_select_off_a_paused_file_survives_a_cursor_move() {
+    let mut h = setup(&numbered(3)).settings(select_only()).build();
+    h.play("f00.wav");
+    h.press(Key::Space);
+    h.press(Key::Down);
+    h.settle();
+    assert!(h.loads().is_empty());
+    assert_eq!(now_playing(&h), (path("f00.wav"), PlayState::Paused));
+}
+
+#[test]
+fn a_preview_never_blocks_the_next_preview() {
+    let mut h = setup(&numbered(3)).settings(select_only()).build();
+    h.press(Key::Down);
+    h.settle();
+    h.press(Key::Down);
+    h.settle();
+    assert_eq!(
+        h.player.calls(),
+        [
+            PlayerCall::Load {
+                path: path("f01.wav"),
+                play: false
+            },
+            PlayerCall::Load {
+                path: path("f02.wav"),
+                play: false
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_stopped_or_ended_file_gives_way_to_the_next_preview() {
+    let mut h = setup(&numbered(3)).settings(select_only()).build();
+    h.play("f00.wav");
+    h.press(Key::Esc);
+    h.press(Key::Down);
+    h.settle();
+    assert_eq!(h.loads(), [path("f01.wav")], "after a stop");
+
+    h.play("f01.wav");
+    h.sink.emit(AdapterEvent::PlaybackEnded {
+        path: path("f01.wav"),
+    });
+    h.tick();
+    h.press(Key::Down);
+    h.settle();
+    assert_eq!(
+        h.player.calls(),
+        [PlayerCall::Load {
+            path: path("f02.wav"),
+            play: false
+        }],
+        "after the end"
+    );
+}
+
+#[test]
+fn a_preview_once_played_is_held() {
+    let mut h = setup(&numbered(3)).settings(select_only()).build();
+    h.press(Key::Down);
+    h.settle();
+    h.player.take_calls();
+    h.press(Key::Space);
+    h.press(Key::Down);
+    h.settle();
+    assert!(h.loads().is_empty());
+    assert_eq!(now_playing(&h), (path("f01.wav"), PlayState::Playing));
 }

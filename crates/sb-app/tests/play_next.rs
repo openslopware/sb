@@ -119,7 +119,7 @@ fn the_cursor_follows_only_when_it_sat_on_the_ending_file() {
 }
 
 #[test]
-fn with_shelves_focused_the_next_member_of_the_shelf_under_the_cursor_plays() {
+fn with_shelves_focused_the_next_member_of_the_shelf_it_was_started_from_plays() {
     let set = shelf_set(&[("Set", &["c.wav", "a.wav", "b.wav"])]);
     let mut h = setup(FILES).shelves(set).settings(play_next()).build();
     h.press(Key::Tab);
@@ -143,20 +143,92 @@ fn with_shelves_focused_the_next_member_of_the_shelf_under_the_cursor_plays() {
     assert!(h.loads().is_empty(), "the last member stops");
 }
 
-#[test]
-fn a_file_outside_the_focused_pane_stops() {
-    let set = shelf_set(&[("Set", &["kit/x.wav", "kit/y.wav"])]);
-    let mut h = setup(FILES).shelves(set).settings(play_next()).build();
+/// Focuses the shelves, expands the first shelf and plays its first member; clears player calls.
+fn play_first_member(h: &mut H) {
     h.press(Key::Tab);
     h.press(Key::Enter);
     h.press(Key::Down);
     h.press(Key::Enter);
     h.tick();
     h.player.take_calls();
+}
+
+#[test]
+fn a_shelf_file_continues_in_its_shelf_after_focus_moves_to_the_tree() {
+    let set = shelf_set(&[("Set", &["kit/x.wav", "kit/y.wav"])]);
+    let mut h = setup(FILES).shelves(set).settings(play_next()).build();
+    play_first_member(&mut h);
     h.act(Action::FocusNext);
     assert_eq!(h.view().focus, Pane::Tree);
     end(&mut h, "kit/x.wav");
-    assert!(h.loads().is_empty(), "kit is not listed in the tree");
+    assert_eq!(h.loads(), [path("kit/y.wav")]);
+}
+
+#[test]
+fn moving_the_cursor_away_does_not_break_the_chain() {
+    let mut h = setup(FILES).settings(play_next()).build();
+    h.play("a.wav");
+    h.press(Key::Down);
+    h.press(Key::Down);
+    let moved_to = h.cursor_name();
+    h.settle();
+    assert!(h.loads().is_empty(), "the playing file is held");
+    end(&mut h, "a.wav");
+    assert_eq!(
+        h.player.calls(),
+        [PlayerCall::Load {
+            path: path("b.wav"),
+            play: true
+        }]
+    );
+    assert_eq!(h.cursor_name(), moved_to);
+}
+
+#[test]
+fn a_tree_file_continues_in_its_folder_with_shelves_focused() {
+    let set = shelf_set(&[("Set", &["a.wav", "c.wav"])]);
+    let mut h = setup(FILES).shelves(set).settings(play_next()).build();
+    h.play("a.wav");
+    h.press(Key::Tab);
+    end(&mut h, "a.wav");
+    assert_eq!(h.loads(), [path("b.wav")]);
+}
+
+#[test]
+fn a_shelf_file_continues_in_its_shelf_with_the_cursor_on_another_shelf() {
+    let set = shelf_set(&[
+        ("X", &["kit/x.wav", "kit/y.wav"]),
+        ("Y", &["kit/x.wav", "c.wav"]),
+    ]);
+    let mut h = setup(FILES).shelves(set).settings(play_next()).build();
+    play_first_member(&mut h);
+    h.press(Key::Down);
+    h.press(Key::Down);
+    assert_eq!(h.view().shelves.cursor, Some(3), "on shelf Y");
+    end(&mut h, "kit/x.wav");
+    assert_eq!(h.loads(), [path("kit/y.wav")]);
+}
+
+#[test]
+fn a_file_removed_from_its_shelf_stops_at_its_end() {
+    let set = shelf_set(&[("X", &["kit/x.wav", "kit/y.wav"])]);
+    let mut h = setup(FILES).shelves(set).settings(play_next()).build();
+    play_first_member(&mut h);
+    h.press(Key::Delete);
+    end(&mut h, "kit/x.wav");
+    assert!(h.loads().is_empty());
+}
+
+#[test]
+fn enter_on_the_playing_file_in_a_shelf_moves_the_chain_to_that_shelf() {
+    let set = shelf_set(&[("X", &["a.wav", "c.wav"])]);
+    let mut h = setup(FILES).shelves(set).settings(play_next()).build();
+    h.play("a.wav");
+    play_first_member(&mut h);
+    assert!(h.loads().is_empty(), "restarted, not reloaded");
+    h.act(Action::FocusNext);
+    end(&mut h, "a.wav");
+    assert_eq!(h.loads(), [path("c.wav")]);
 }
 
 #[test]
