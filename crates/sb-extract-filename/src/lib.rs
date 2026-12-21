@@ -38,6 +38,7 @@ impl FileAnalyzer for FileNameTempo {
                 Facet::from(FacetValue::Tempo(Tempo {
                     bpm,
                     basis: Basis::Name,
+                    map: None,
                 }))
             })
             .into_iter()

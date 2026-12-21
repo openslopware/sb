@@ -122,6 +122,7 @@ fn fake_analysis_reports_the_scripted_confidence() {
     let value = FacetValue::Tempo(Tempo {
         bpm: 128.0,
         basis: Basis::Signal,
+        map: None,
     });
     analysis.script(
         FacetKind::Tempo,
@@ -154,7 +155,13 @@ fn fake_analysis_reports_the_scripted_confidence() {
 fn fake_analysis_reports_each_scripted_provider() {
     let (sink, queue) = channel();
     let analysis = FakeAnalysis::new(sink);
-    let tempo = |bpm, basis| FacetValue::Tempo(Tempo { bpm, basis });
+    let tempo = |bpm, basis| {
+        FacetValue::Tempo(Tempo {
+            bpm,
+            basis,
+            map: None,
+        })
+    };
     analysis.script_providers(
         FacetKind::Tempo,
         [

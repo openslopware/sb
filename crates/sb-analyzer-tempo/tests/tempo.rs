@@ -31,6 +31,7 @@ fn analyse(signal: &Signal, snap_loops: bool, block: usize) -> Result<(f64, f32)
                 FacetValue::Tempo(Tempo {
                     bpm,
                     basis: Basis::Signal,
+                    ..
                 }),
             confidence: Some(confidence),
         } => {

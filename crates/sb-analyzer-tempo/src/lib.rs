@@ -125,6 +125,7 @@ impl Analyzer for TempoAnalyzer {
             value: FacetValue::Tempo(Tempo {
                 bpm: bpm as f32,
                 basis: Basis::Signal,
+                map: None,
             }),
             confidence: Some(estimate.confidence as f32),
         })

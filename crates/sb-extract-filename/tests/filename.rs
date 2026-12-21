@@ -15,6 +15,7 @@ fn claimed(path: &str) -> Option<f32> {
                     FacetValue::Tempo(Tempo {
                         bpm,
                         basis: Basis::Name,
+                        map: None,
                     }),
                 confidence: None,
             },

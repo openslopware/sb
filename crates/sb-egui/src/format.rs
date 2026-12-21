@@ -125,7 +125,11 @@ mod tests {
 
     fn reading(bpm: f32, basis: Basis) -> TempoReading {
         TempoReading {
-            tempo: Tempo { bpm, basis },
+            tempo: Tempo {
+                bpm,
+                basis,
+                map: None,
+            },
             confidence: None,
         }
     }
@@ -142,7 +146,10 @@ mod tests {
     fn tempo_labels_the_name_reading() {
         let signal = reading(127.91, Basis::Signal);
         let name = reading(128.0, Basis::Name);
-        assert_eq!(tempo(&[signal, name]).unwrap(), "127.9 BPM · name 128");
+        assert_eq!(
+            tempo(&[signal.clone(), name.clone()]).unwrap(),
+            "127.9 BPM · name 128"
+        );
         assert_eq!(tempo(&[signal]).unwrap(), "127.9 BPM");
         assert_eq!(tempo(&[name]).unwrap(), "128 BPM (name)");
         assert_eq!(tempo(&[]), None);

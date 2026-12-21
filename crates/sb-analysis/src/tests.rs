@@ -208,6 +208,7 @@ fn a_cheap_stream_analyzer_reports_from_its_own_decode_before_a_slower_one() {
     let tempo = FacetValue::Tempo(Tempo {
         bpm: 120.0,
         basis: Basis::Signal,
+        map: None,
     });
     let registry = Registry::builder()
         .decoder(Arc::new(decoder.clone()))
@@ -889,6 +890,7 @@ fn provenance_carries_the_provider_confidence_fresh_and_cached() {
     let tempo = FacetValue::Tempo(Tempo {
         bpm: 128.0,
         basis: Basis::Name,
+        map: None,
     });
     let name_parser = FakeFileAnalyzer::new(
         info("name", &[TEMPO], Cost::Cheap),
@@ -1081,7 +1083,11 @@ fn a_request_identical_to_a_finished_one_runs_again() {
 
 fn bpm(bpm: f32, basis: Basis, confidence: Option<f32>) -> Facet {
     Facet {
-        value: FacetValue::Tempo(Tempo { bpm, basis }),
+        value: FacetValue::Tempo(Tempo {
+            bpm,
+            basis,
+            map: None,
+        }),
         confidence,
     }
 }

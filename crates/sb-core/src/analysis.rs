@@ -54,10 +54,36 @@ impl From<FacetValue> for Facet {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Tempo {
     pub bpm: f32,
     pub basis: Basis,
+    /// The tempo over time; `None` for claims and for providers that measure one value.
+    pub map: Option<Arc<TempoMap>>,
+}
+
+/// Tempo over time (ADR-0017). Spans are sorted by `start`, contiguous, and the first starts at
+/// frame 0, so together they cover the whole file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TempoMap {
+    pub spans: Vec<TempoSpan>,
+}
+
+/// A span runs from `start` (a source frame) to the next span's start, or to the end of the file.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TempoSpan {
+    pub start: u64,
+    pub bpm: f32,
+    /// In `0.0..=1.0`.
+    pub confidence: f32,
+}
+
+impl TempoMap {
+    /// The span holding source frame `frame`; `None` only for an empty map.
+    pub fn at(&self, frame: u64) -> Option<&TempoSpan> {
+        let after = self.spans.partition_point(|s| s.start <= frame);
+        self.spans.get(after.saturating_sub(1))
+    }
 }
 
 /// Where a value comes from: measured from the audio or claimed by metadata.
@@ -303,4 +329,31 @@ pub trait SelectionPolicy: Send + Sync {
         candidates: &[Candidate],
         known: &[FacetValue],
     ) -> Vec<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(start: u64, bpm: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+        }
+    }
+
+    #[test]
+    fn tempo_map_finds_the_span_holding_a_frame() {
+        let map = TempoMap {
+            spans: vec![span(0, 120.0), span(1_000, 90.0), span(2_000, 140.0)],
+        };
+        let bpm_at = |frame| map.at(frame).unwrap().bpm;
+        assert_eq!(bpm_at(0), 120.0);
+        assert_eq!(bpm_at(999), 120.0);
+        assert_eq!(bpm_at(1_000), 90.0);
+        assert_eq!(bpm_at(1_999), 90.0);
+        assert_eq!(bpm_at(u64::MAX), 140.0);
+        assert_eq!(TempoMap::default().at(0), None);
+    }
 }

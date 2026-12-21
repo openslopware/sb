@@ -7,14 +7,22 @@ use sb_core::{
 
 fn facet(bpm: f32, basis: Basis, confidence: Option<f32>) -> Facet {
     Facet {
-        value: FacetValue::Tempo(Tempo { bpm, basis }),
+        value: FacetValue::Tempo(Tempo {
+            bpm,
+            basis,
+            map: None,
+        }),
         confidence,
     }
 }
 
 fn reading(bpm: f32, basis: Basis, confidence: Option<f32>) -> TempoReading {
     TempoReading {
-        tempo: Tempo { bpm, basis },
+        tempo: Tempo {
+            bpm,
+            basis,
+            map: None,
+        },
         confidence,
     }
 }
@@ -22,7 +30,11 @@ fn reading(bpm: f32, basis: Basis, confidence: Option<f32>) -> TempoReading {
 fn emit_tempo(h: &mut H, file: &str, bpm: f32, basis: Basis) {
     h.sink.emit(AdapterEvent::FacetReady {
         path: path(file),
-        value: FacetValue::Tempo(Tempo { bpm, basis }),
+        value: FacetValue::Tempo(Tempo {
+            bpm,
+            basis,
+            map: None,
+        }),
         provenance: Provenance {
             provider: "test".into(),
             version: "1".into(),

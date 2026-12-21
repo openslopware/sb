@@ -124,7 +124,7 @@ pub struct NowPlaying {
     pub pcm: Option<Pcm>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TempoReading {
     pub tempo: Tempo,
     /// The provider's confidence in `0.0..=1.0`; `None` when it does not estimate one.
