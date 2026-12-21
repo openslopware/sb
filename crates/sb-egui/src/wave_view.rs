@@ -65,6 +65,11 @@ impl WaveView {
         follow(self.span(file, width), position, file.frames)
     }
 
+    /// Whether the view shows less than the whole `file`; independent of the position.
+    pub(crate) fn is_zoomed(&self, file: Extent, width: f32) -> bool {
+        self.span(file, width) < file.frames.get() as f64
+    }
+
     /// Frames across the width for `file`, which leaves the stored seconds as they are.
     fn span(&self, file: Extent, width: f32) -> f64 {
         let frames = match (self.seconds, file.rate) {
@@ -226,6 +231,15 @@ mod tests {
         view.zoom(Zoom::Whole, n, WIDTH);
         assert_eq!(view.visible(0.0, n, WIDTH).frames, 1_000_000.0);
         assert_eq!(view.saved().zoom_seconds, None);
+    }
+
+    #[test]
+    fn zoomed_means_showing_less_than_the_whole_file() {
+        let mut view = WaveView::default();
+        assert!(!view.is_zoomed(file(100_000), WIDTH));
+        view.zoom(Zoom::By(2.0), file(100_000), WIDTH);
+        assert!(view.is_zoomed(file(100_000), WIDTH));
+        assert!(!view.is_zoomed(file(10), WIDTH), "too short to zoom");
     }
 
     #[test]

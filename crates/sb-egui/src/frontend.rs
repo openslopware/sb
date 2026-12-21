@@ -6,13 +6,15 @@ use egui::{
     Sense, Stroke, TextStyle, Ui, ViewportCommand, vec2,
 };
 use sb_core::{
-    Action, AppHandle, EntryKind, Input, Level, ListView, Modal, Pane, PickerItem, PlayState,
-    ShelfRow, TreeRow, ViewModel,
+    Action, AppHandle, EntryKind, Input, Level, ListView, Modal, Pane, Peaks, PickerItem,
+    PlayState, ShelfRow, TreeRow, ViewModel,
 };
 
 use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::detail::{MidCache, Picture, Sources};
@@ -54,6 +56,8 @@ pub(crate) mod glyph {
 }
 
 const WAVEFORM_MIN_HEIGHT: f32 = 48.0;
+const MINIMAP_HEIGHT: f32 = 28.0;
+const MINIMAP_GAP: f32 = 4.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 /// Zoom keys the frontend handles itself (ADR-0014), appended to the core's help rows.
@@ -64,6 +68,7 @@ const ZOOM_HELP: [(&str, &str); 3] = [
 ];
 
 pub(crate) const WAVEFORM_ID: &str = "waveform";
+pub(crate) const MINIMAP_ID: &str = "minimap";
 
 pub(crate) fn row_id(pane: Pane, index: usize) -> Id {
     Id::unique((pane, index))
@@ -134,6 +139,48 @@ struct WaveformPane {
     mid: MidCache,
     picture: Picture,
     playhead: Playhead,
+    minimap: Minimap,
+}
+
+/// The whole-file strip under a zoomed waveform.
+#[derive(Default)]
+struct Minimap {
+    picture: Picture,
+    /// What `picture` was drawn for: the overview is drawn once per file, peaks and width.
+    drawn: Option<(PathBuf, usize, Option<Arc<Peaks>>)>,
+    /// While the pointer is held on the minimap: the last fraction sent.
+    held: Option<f64>,
+}
+
+impl Minimap {
+    fn update(&mut self, path: &Path, peaks: Option<&Arc<Peaks>>, total: NonZeroU64, width: usize) {
+        let current = self.drawn.as_ref().is_some_and(|(p, w, drawn)| {
+            p == path
+                && *w == width
+                && match (drawn, peaks) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        if current {
+            return;
+        }
+        let sources = Sources {
+            overview: peaks.map(Arc::as_ref),
+            pcm: None,
+            mid: None,
+        };
+        self.picture.draw(sources, whole(total), width);
+        self.drawn = Some((path.to_owned(), width, peaks.cloned()));
+    }
+}
+
+fn whole(total: NonZeroU64) -> Visible {
+    Visible {
+        start: 0.0,
+        frames: total.get() as f64,
+    }
 }
 
 impl Frontend {
@@ -512,8 +559,40 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         }
     });
 
+    let file = view.now_playing.as_ref().and_then(|np| {
+        Some(Extent {
+            frames: NonZeroU64::new(format::total_frames(np)?)?,
+            rate: format::sample_rate(np).and_then(NonZeroU32::new),
+        })
+    });
+    let width = ui.available_width();
+    let mut zooms = std::mem::take(&mut pane.keys);
+    // Keys apply before the layout so the minimap appears in the frame that zooms in; wheel
+    // gestures need the waveform's response and show it a frame later.
+    if let Some(file) = file {
+        for zoom in zooms.drain(..) {
+            pane.view.zoom(zoom, file, width);
+        }
+    }
+    let zoomed = file.is_some_and(|file| pane.view.is_zoomed(file, width));
     let height = ui.available_height().max(WAVEFORM_MIN_HEIGHT);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    // The minimap takes its room from the waveform: growing the pane would store the new height.
+    // A pane too short to leave the waveform the minimap's height shows none.
+    let minimap_space = MINIMAP_GAP + MINIMAP_HEIGHT;
+    let with_minimap = zoomed && height - minimap_space >= MINIMAP_HEIGHT;
+    let rect = if with_minimap {
+        area.with_max_y(area.bottom() - minimap_space)
+    } else {
+        area
+    };
+    let minimap = with_minimap.then(|| {
+        let rect = area.with_min_y(area.bottom() - MINIMAP_HEIGHT);
+        (
+            rect,
+            ui.interact(rect, Id::unique(MINIMAP_ID), Sense::click_and_drag()),
+        )
+    });
     let response = ui.interact(rect, Id::unique(WAVEFORM_ID), Sense::click_and_drag());
     let visuals = ui.visuals();
     let colors = waveform::Colors {
@@ -522,21 +601,18 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         background: visuals.extreme_bg_color,
         text: visuals.weak_text_color(),
         font: TextStyle::Body.resolve(ui.style()),
+        window: visuals.text_color(),
     };
-    let mut zooms = std::mem::take(&mut pane.keys);
-    let Some(np) = view.now_playing.as_ref() else {
-        ui.painter().rect_filled(rect, 2.0, colors.background);
+    let (Some(np), Some(file)) = (view.now_playing.as_ref(), file) else {
+        match view.now_playing {
+            Some(_) => waveform::paint(ui.painter(), rect, None, None, &colors),
+            None => {
+                ui.painter().rect_filled(rect, 2.0, colors.background);
+            }
+        }
         return;
     };
-    let Some(total) = format::total_frames(np).and_then(NonZeroU64::new) else {
-        waveform::paint(ui.painter(), rect, None, None, &colors);
-        return;
-    };
-    let file = Extent {
-        frames: total,
-        rate: format::sample_rate(np).and_then(NonZeroU32::new),
-    };
-    let width = rect.width();
+    let total = file.frames;
     let reading = Reading {
         frame: np.position.0 as f64,
         rate: f64::from(np.sample_rate.unwrap_or(1)),
@@ -548,7 +624,10 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         total: total.get() as f64,
     };
     let now = ui.input(|i| i.time);
-    if response.is_pointer_button_down_on() {
+    let minimap_held = minimap
+        .as_ref()
+        .is_some_and(|(_, r)| r.is_pointer_button_down_on());
+    if response.is_pointer_button_down_on() || minimap_held {
         // Every scrub step is a seek; smoothing would treat small ones as clock noise.
         pane.playhead = Playhead::default();
     }
@@ -573,6 +652,9 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         pane.view.zoom(zoom, file, width);
     }
     let following = pane.view.visible(position, file, width);
+    if pane.view.is_zoomed(file, width) != zoomed {
+        ui.ctx().request_repaint();
+    }
 
     if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()
@@ -585,6 +667,18 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         pane.scrub = Some((held, f));
     } else if let Some((held, _)) = pane.scrub.take() {
         pane.release = Some((held, now));
+    }
+    if let Some((strip, r)) = &minimap
+        && minimap_held
+        && let Some(pos) = r.interact_pointer_pos()
+    {
+        let f = whole(total).frame_at(pos.x, strip.left(), strip.width()) / total.get() as f64;
+        if pane.minimap.held != Some(f) {
+            out.push(Input::Action(Action::SeekToFraction(f)));
+        }
+        pane.minimap.held = Some(f);
+    } else {
+        pane.minimap.held = None;
     }
     let visible = match (pane.scrub, pane.release) {
         (Some((held, _)), _) => held,
@@ -617,6 +711,32 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         Some(playhead),
         &colors,
     );
+    if visible.frames < total.get() as f64
+        && let Some(rate) = file.rate
+    {
+        waveform::paint_range(ui.painter(), rect, visible, rate.get(), &colors);
+    }
+
+    let Some((strip, _)) = minimap else {
+        return;
+    };
+    let mm = &mut pane.minimap;
+    mm.update(
+        &np.path,
+        np.peaks.as_ref(),
+        total,
+        strip.width().max(0.0) as usize,
+    );
+    let all = whole(total);
+    waveform::paint(
+        ui.painter(),
+        strip,
+        (!mm.picture.is_empty()).then_some((&mm.picture, all)),
+        Some(all.x_of(position, strip.left(), strip.width())),
+        &colors,
+    );
+    let x = waveform::window(visible, total.get() as f64, strip.left(), strip.width());
+    waveform::paint_window(ui.painter(), strip, x, &colors);
 }
 
 fn flag(ui: &mut Ui, name: &str, on: bool) {

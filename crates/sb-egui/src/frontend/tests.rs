@@ -1033,3 +1033,157 @@ fn a_matched_row_draws_its_whole_name_with_the_match_in_the_accent() {
         .collect();
     assert_eq!(hit, ["kick"]);
 }
+
+fn seeks(log: &[Input]) -> Vec<f64> {
+    actions(log)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SeekToFraction(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The demo plays on wall-clock time, so a zoomed view that should start at frame 0 needs it
+/// paused there, past the release glide of the seeking click.
+fn paused_at_start() -> Harness {
+    let mut h = Harness::new();
+    h.frame(vec![key(egui::Key::Space)]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.click(pos2(wave.left(), wave.center().y));
+    h.settle();
+    h.settle();
+    h.take_log();
+    h
+}
+
+fn minimap(h: &Harness) -> Option<Rect> {
+    h.ctx.read_response(Id::unique(MINIMAP_ID)).map(|r| r.rect)
+}
+
+#[test]
+fn the_minimap_shows_under_the_waveform_only_while_zoomed() {
+    let mut h = Harness::new();
+    let whole = h.rect(Id::unique(WAVEFORM_ID));
+    assert_eq!(minimap(&h), None, "hidden at whole zoom");
+
+    h.frame(vec![text("+")]);
+    // `Harness::rect` reads the previous frame's rects while a widget was in both frames.
+    h.frame(vec![]);
+    let strip = minimap(&h).expect("zoomed");
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    assert_eq!(strip.height(), MINIMAP_HEIGHT);
+    assert!(strip.top() >= wave.bottom(), "{strip:?} under {wave:?}");
+    assert_eq!(strip.bottom(), whole.bottom());
+    assert!(wave.height() >= MINIMAP_HEIGHT, "{wave:?}");
+    assert_eq!(h.layout(), Layout::default(), "the pane keeps its height");
+
+    h.frame(vec![text("0")]);
+    h.frame(vec![]);
+    assert_eq!(minimap(&h), None);
+    assert_eq!(
+        h.rect(Id::unique(WAVEFORM_ID)),
+        whole,
+        "the waveform takes its height back"
+    );
+}
+
+#[test]
+fn a_pane_too_short_for_both_shows_no_minimap_and_keeps_its_height() {
+    let mut h = Harness::with_layout(Layout {
+        waveform_pane_height: *Layout::WAVEFORM_PANE_HEIGHTS.start(),
+    });
+    let before = h.layout();
+    h.frame(vec![text("+")]);
+    h.frame(vec![]);
+    assert_eq!(minimap(&h), None);
+    assert_eq!(h.layout(), before);
+}
+
+#[test]
+fn clicking_the_minimap_seeks_to_that_share_of_the_whole_file() {
+    let mut h = paused_at_start();
+    h.frame(vec![text("++")]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let strip = minimap(&h).expect("zoomed");
+    h.take_log();
+    h.click(pos2(wave.right() - 1.0, wave.center().y));
+    let main = seeks(&h.take_log());
+    assert!(
+        main.len() == 1 && (main[0] - 0.25).abs() < 0.01,
+        "the waveform maps through the zoomed view: {main:?}"
+    );
+    h.click(pos2(strip.left() + 0.75 * strip.width(), strip.center().y));
+    let mini = seeks(&h.take_log());
+    assert!(
+        mini.len() == 1 && (mini[0] - 0.75).abs() < 1e-3,
+        "the minimap maps onto the whole file: {mini:?}"
+    );
+}
+
+#[test]
+fn dragging_the_minimap_seeks_once_per_distinct_position() {
+    let mut h = Harness::new();
+    h.frame(vec![text("++")]);
+    let strip = minimap(&h).expect("zoomed");
+    let at = |f: f32| pos2(strip.left() + f * strip.width(), strip.center().y);
+    h.take_log();
+    h.press(at(0.25));
+    h.move_to(at(0.5));
+    h.move_to(at(0.5));
+    h.move_to(at(2.0));
+    h.release();
+    let seeks = seeks(&h.take_log());
+    assert_eq!(seeks.len(), 3, "{seeks:?}");
+    assert!((seeks[0] - 0.25).abs() < 1e-3, "{seeks:?}");
+    assert!((seeks[1] - 0.5).abs() < 1e-3, "{seeks:?}");
+    assert_eq!(seeks[2], 1.0, "clamped past the right edge");
+}
+
+#[test]
+fn releasing_a_minimap_drag_does_not_start_the_waveform_glide() {
+    let repaint = |output: &FullOutput| output.viewport_output[&ViewportId::ROOT].repaint_delay;
+    let mut h = Harness::new();
+    h.frame(vec![key(egui::Key::Space)]);
+    h.frame(vec![text("++")]);
+    h.settle();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let strip = minimap(&h).expect("zoomed");
+
+    h.press(pos2(wave.center().x, wave.center().y));
+    h.release();
+    h.frame(vec![]);
+    let output = h.frame(vec![]);
+    assert_eq!(repaint(&output), Duration::ZERO, "the waveform glides back");
+    h.settle();
+    h.settle();
+
+    h.press(pos2(strip.center().x, strip.center().y));
+    h.release();
+    h.frame(vec![]);
+    let output = h.frame(vec![]);
+    assert!(
+        repaint(&output) > Duration::from_secs(1),
+        "nothing glides: {:?}",
+        repaint(&output)
+    );
+}
+
+#[test]
+fn a_zoomed_waveform_shows_the_times_of_its_visible_range() {
+    let np = DemoApp::new()
+        .view()
+        .now_playing
+        .clone()
+        .expect("demo file");
+    let rate = np.sample_rate.unwrap();
+    let quarter = format::time((np.frames.unwrap() as f64 / 4.0).round() as u64, rate);
+    let mut h = paused_at_start();
+    assert!(!rendered_text(&h.frame(vec![])).contains(&quarter));
+    h.frame(vec![text("++")]);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown.contains("0:00.000") && shown.contains(&quarter),
+        "a quarter of the file from the start: {shown}"
+    );
+}
