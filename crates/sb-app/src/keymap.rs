@@ -171,7 +171,7 @@ impl Default for Keymap {
             seek(false, true),
             "seek back, large step",
         );
-        bind(Global, &[ch('0')], Restart, "restart from the beginning");
+        bind(Global, &[ch('r')], Restart, "restart from the beginning");
         bind(Global, &[plain(Key::Esc)], Cancel, "stop playback");
         bind(Global, &[ch('L')], ToggleLoop, "toggle loop");
         bind(Global, &[ch('a')], ToggleAutoplay, "toggle play on select");
@@ -302,6 +302,21 @@ mod tests {
             None,
             "ctrl must match"
         );
+    }
+
+    #[test]
+    fn browse_contexts_leave_the_waveform_zoom_keys_free() {
+        // The egui frontend consumes these as zoom before the keymap sees them.
+        let map = Keymap::default();
+        for c in ['+', '=', '-', '0'] {
+            for context in [Context::Global, Context::Tree, Context::Shelves] {
+                assert_eq!(
+                    map.resolve(&[context], KeyPress::plain(Key::Char(c))),
+                    None,
+                    "{c}"
+                );
+            }
+        }
     }
 
     #[test]

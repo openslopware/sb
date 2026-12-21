@@ -81,10 +81,12 @@ Letters are case-sensitive; `S` means Shift+s.
 | `Space` | play / pause |
 | `Right` / `Left` | seek forward / back, small step |
 | `Shift+Right` / `Shift+Left` | seek forward / back, large step |
-| `0` | restart from the beginning |
+| `r` | restart from the beginning |
 | `Esc` | close the modal; otherwise stop playback |
 | `L` | toggle loop |
-| `a` | toggle autoplay |
+| `a` | toggle play on select (TOML key `autoplay`) |
+| `A` | toggle play next: when a file ends, play the next file of its folder (tree focused) or of the shelf under the cursor (shelves focused); stops at the end; loop wins |
+| `+`/`=`, `-`, `0` | zoom the waveform in, out, whole (handled by the frontend) |
 | `Tab` | switch focus Tree ↔ Shelves |
 | `?` | help overlay |
 | `q`, `Ctrl+q` | quit |
@@ -100,6 +102,8 @@ Letters are case-sensitive; `S` means Shift+s.
 | `h`/`Backspace` | collapse the directory, or jump to the parent directory row |
 | `s` | add the file to a shelf (opens the picker) |
 | `S` | add the file to the last-used shelf, with no picker |
+| `/` | search the visible rows (opens the search prompt) |
+| `n`, `N` | next / previous match, wrapping |
 
 ### Shelves pane
 
@@ -119,6 +123,15 @@ Letters are case-sensitive; `S` means Shift+s.
 | `Enter` | add to the selected shelf, or create the new shelf and add |
 | `Ctrl+1`…`Ctrl+9` | add to shelf N of the unfiltered list immediately |
 | `Esc` | cancel |
+
+### Search prompt
+
+| Key | Action |
+|---|---|
+| typing | edits the term; case-insensitive substring of visible row names, highlighted live |
+| `Enter` | confirm and jump to the first match at or after the cursor; empty clears the term |
+| `Backspace` | delete the last character |
+| `Esc` | close, keeping the previous term |
 
 ## 5. Seeking
 
@@ -201,7 +214,7 @@ index, rounded to nearest and clamped to `[0, N]`.
 - Unknown fields in TOML are ignored; missing fields fall back to defaults.
 
 Settings keys: `export_root`, `seek_small`, `seek_large`, `scroll_sensitivity`,
-`invert_scroll`, `autoplay`, `loop`, `audition_debounce_ms`, `last_root`.
+`invert_scroll`, `autoplay`, `loop`, `play_next`, `audition_debounce_ms`, `last_root`.
 
 ## 9. Startup and CLI
 

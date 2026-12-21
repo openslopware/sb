@@ -353,14 +353,14 @@ fn esc_stops_and_rewinds() {
 }
 
 #[test]
-fn zero_restarts_from_the_beginning() {
+fn r_restarts_from_the_beginning() {
     let mut h = playing(Settings::default());
     at(&mut h, 50_000);
-    h.ch('0');
+    h.ch('r');
     assert_eq!(h.player.take_calls(), [PlayerCall::Seek(Frame(0))]);
     h.press(Key::Space);
     h.player.take_calls();
-    h.ch('0');
+    h.ch('r');
     assert_eq!(
         h.player.take_calls(),
         [PlayerCall::Seek(Frame(0)), PlayerCall::Play],

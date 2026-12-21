@@ -170,7 +170,7 @@ impl DemoApp {
                 forward: key.key == Key::Right,
                 large: key.mods.shift,
             },
-            Key::Char('0') => Action::Restart,
+            Key::Char('r') => Action::Restart,
             Key::Char('s') => Action::OpenShelfPicker,
             Key::Char('?') => Action::ToggleHelp,
             Key::Char('L') => Action::ToggleLoop,
