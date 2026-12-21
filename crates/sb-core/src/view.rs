@@ -21,6 +21,8 @@ pub trait AppHandle {
     fn tick(&mut self) -> bool;
     fn view(&self) -> &ViewModel;
     fn should_quit(&self) -> bool;
+    /// Called once by the frontend when the window closes, before the handle is dropped.
+    fn close(&mut self);
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -33,6 +33,10 @@ impl AppHandle for Recorder {
     fn should_quit(&self) -> bool {
         self.inner.should_quit()
     }
+
+    fn close(&mut self) {
+        self.inner.close()
+    }
 }
 
 struct Fixed(ViewModel);
@@ -48,6 +52,8 @@ impl AppHandle for Fixed {
     fn should_quit(&self) -> bool {
         false
     }
+
+    fn close(&mut self) {}
 }
 
 struct Harness {
@@ -531,6 +537,10 @@ impl AppHandle for WithAudio {
     fn should_quit(&self) -> bool {
         self.inner.should_quit()
     }
+
+    fn close(&mut self) {
+        self.inner.close()
+    }
 }
 
 /// The longest line drawn inside `rect`, in points.
@@ -852,6 +862,8 @@ impl AppHandle for WithSearch {
     fn should_quit(&self) -> bool {
         false
     }
+
+    fn close(&mut self) {}
 }
 
 #[test]

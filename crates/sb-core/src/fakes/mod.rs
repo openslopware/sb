@@ -25,9 +25,10 @@ use crate::analysis::{
 use crate::event::{AdapterEvent, DirEntry, EventSink};
 use crate::pcm::Pcm;
 use crate::ports::{
-    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, SettingsStore, ShelfStore,
-    StoreError,
+    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, SessionStore,
+    SettingsStore, ShelfStore, StoreError,
 };
+use crate::session::Session;
 use crate::settings::Settings;
 use crate::shelf::ShelfSet;
 use crate::signals::Signal;
@@ -793,6 +794,77 @@ impl SettingsStore for MemStore<Settings> {
 
     fn save(&self, settings: &Settings) -> Result<(), StoreError> {
         self.save_value(settings)
+    }
+}
+
+/// In-memory session store: one session per root, with every save recorded in order. Keeps
+/// every root (no cap) and no recency order.
+#[derive(Clone, Default)]
+pub struct MemSessionStore {
+    state: Arc<Mutex<MemSessionState>>,
+}
+
+#[derive(Default)]
+struct MemSessionState {
+    sessions: HashMap<PathBuf, Session>,
+    corrupt_backup: Option<PathBuf>,
+    fail_saves: bool,
+    saves: Vec<(PathBuf, Session)>,
+}
+
+impl MemSessionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stores `session` for `root` without recording a save.
+    pub fn with(self, root: impl Into<PathBuf>, session: Session) -> Self {
+        lock(&self.state).sessions.insert(root.into(), session);
+        self
+    }
+
+    /// Makes every `load` fail with `StoreError::Corrupt { backup, .. }`.
+    pub fn set_corrupt(&self, backup: impl Into<PathBuf>) {
+        lock(&self.state).corrupt_backup = Some(backup.into());
+    }
+
+    /// Makes every `save` fail with an I/O error and keep the stored sessions.
+    pub fn set_fail_saves(&self, fail: bool) {
+        lock(&self.state).fail_saves = fail;
+    }
+
+    pub fn stored(&self, root: &Path) -> Option<Session> {
+        lock(&self.state).sessions.get(root).cloned()
+    }
+
+    /// Every successful save, oldest first.
+    pub fn saves(&self) -> Vec<(PathBuf, Session)> {
+        lock(&self.state).saves.clone()
+    }
+}
+
+impl SessionStore for MemSessionStore {
+    fn load(&self, root: &Path) -> Result<Option<Session>, StoreError> {
+        let state = lock(&self.state);
+        match &state.corrupt_backup {
+            Some(backup) => Err(StoreError::Corrupt {
+                backup: backup.clone(),
+                reason: "scripted corruption".into(),
+            }),
+            None => Ok(state.sessions.get(root).cloned()),
+        }
+    }
+
+    fn save(&self, root: &Path, session: &Session) -> Result<(), StoreError> {
+        let mut state = lock(&self.state);
+        if state.fail_saves {
+            return Err(StoreError::Io(std::io::Error::other(
+                "scripted save failure",
+            )));
+        }
+        state.sessions.insert(root.to_owned(), session.clone());
+        state.saves.push((root.to_owned(), session.clone()));
+        Ok(())
     }
 }
 

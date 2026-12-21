@@ -1,6 +1,8 @@
 //! Frontend → core input. Frontends translate native events into toolkit-neutral key presses, text,
 //! or semantic actions carrying normalised values; all position arithmetic happens in the core.
 
+use serde::{Deserialize, Serialize};
+
 /// Everything a frontend can send to [`AppHandle::dispatch`](crate::AppHandle::dispatch).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
@@ -77,7 +79,8 @@ pub enum Key {
     Space,
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Pane {
     #[default]
     Tree,

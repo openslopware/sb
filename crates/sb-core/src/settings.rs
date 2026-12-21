@@ -26,6 +26,8 @@ pub struct Settings {
     pub looping: bool,
     pub play_next: bool,
     pub audition_debounce_ms: u64,
+    /// Audition the file under the restored cursor on start.
+    pub audition_restored: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_root: Option<PathBuf>,
 }
@@ -48,6 +50,7 @@ impl Default for Settings {
             looping: false,
             play_next: false,
             audition_debounce_ms: 80,
+            audition_restored: false,
             last_root: None,
         }
     }
@@ -246,6 +249,7 @@ mod tests {
         assert!(!s.looping);
         assert!(!s.play_next);
         assert_eq!(s.audition_debounce(), Duration::from_millis(80));
+        assert!(!s.audition_restored);
         assert_eq!(s.export_root, None);
         assert_eq!(s.last_root, None);
     }
@@ -262,6 +266,7 @@ mod tests {
             looping: true,
             play_next: true,
             audition_debounce_ms: 120,
+            audition_restored: true,
             last_root: Some("/samples".into()),
         };
         let text = toml::to_string(&s).unwrap();
@@ -270,6 +275,10 @@ mod tests {
             "string form:\n{text}"
         );
         assert!(text.contains("loop = true"), "loop key:\n{text}");
+        assert!(
+            text.contains("audition_restored = true"),
+            "audition_restored key:\n{text}"
+        );
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
     }
 

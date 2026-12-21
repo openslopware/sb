@@ -9,7 +9,7 @@
 //! - [`event`]: the adapter → core event path (ADR-0005).
 //! - [`ports`]: what the core asks of the outside world, with each port's guarantees.
 //! - [`analysis`]: facets and the decoder / analyzer / file-analyzer roles (ADR-0006, ADR-0007).
-//! - [`shelf`] and [`settings`]: pure domain logic and persisted shapes.
+//! - [`shelf`], [`settings`] and [`session`]: pure domain logic and persisted shapes.
 //!
 //! Feature-gated test support:
 //! - `test-signals`: [`signals`], generated signals and an analyzer driver.
@@ -23,6 +23,7 @@ pub mod event;
 pub mod input;
 pub mod pcm;
 pub mod ports;
+pub mod session;
 pub mod settings;
 pub mod shelf;
 pub mod timeline;
@@ -45,8 +46,9 @@ pub use input::{Action, Input, Key, KeyPress, Mods, Pane};
 pub use pcm::Pcm;
 pub use ports::{
     Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, Player,
-    SettingsStore, ShelfStore, StoreError, SystemClock,
+    SessionStore, SettingsStore, ShelfStore, StoreError, SystemClock,
 };
+pub use session::{Session, ShelfCursor, ShelvesSession, TreeSession};
 pub use settings::{SeekStep, SeekStepError, Settings};
 pub use shelf::{AddOutcome, Shelf, ShelfError, ShelfItem, ShelfName, ShelfSet};
 pub use timeline::{Frame, InvalidRegion, Region};

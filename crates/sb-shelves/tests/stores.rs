@@ -221,6 +221,7 @@ fn saving_rewrites_only_the_settings_keys_and_keeps_everything_else() {
         "seek_large",
         "loop",
         "audition_debounce_ms",
+        "audition_restored",
         "last_root = \"/samples\"",
     ] {
         let at = saved

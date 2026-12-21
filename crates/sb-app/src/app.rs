@@ -1051,6 +1051,8 @@ impl AppHandle for App {
     fn should_quit(&self) -> bool {
         self.quit
     }
+
+    fn close(&mut self) {}
 }
 
 /// The loaded value (or the default) and whether the store may be written.

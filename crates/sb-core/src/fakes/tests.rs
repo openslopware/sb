@@ -313,6 +313,41 @@ fn mem_stores_roundtrip_and_script_failures() {
 }
 
 #[test]
+fn mem_session_store_keeps_one_session_per_root_and_records_saves() {
+    let kept = Session {
+        focus: Pane::Shelves,
+        ..Session::default()
+    };
+    let store = MemSessionStore::new().with("/a", kept.clone());
+    assert_eq!(store.load(Path::new("/a")).unwrap(), Some(kept.clone()));
+    assert_eq!(store.load(Path::new("/b")).unwrap(), None);
+
+    let mut fresh = Session::default();
+    fresh.tree.cursor = Some("/b/kick.wav".into());
+    store.save(Path::new("/b"), &fresh).unwrap();
+    assert_eq!(
+        store.stored(Path::new("/a")),
+        Some(kept),
+        "other root untouched"
+    );
+    assert_eq!(store.saves(), [(PathBuf::from("/b"), fresh.clone())]);
+
+    store.set_fail_saves(true);
+    assert!(store.save(Path::new("/b"), &Session::default()).is_err());
+    assert_eq!(
+        store.stored(Path::new("/b")),
+        Some(fresh),
+        "failed save keeps the old value"
+    );
+    assert_eq!(store.saves().len(), 1);
+    store.set_corrupt("/backup");
+    assert!(matches!(
+        store.load(Path::new("/a")),
+        Err(StoreError::Corrupt { .. })
+    ));
+}
+
+#[test]
 fn manual_clock_moves_only_when_advanced() {
     let clock = ManualClock::new();
     let t0 = clock.now();

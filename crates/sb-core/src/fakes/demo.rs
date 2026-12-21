@@ -285,6 +285,8 @@ impl AppHandle for DemoApp {
     fn should_quit(&self) -> bool {
         self.quit
     }
+
+    fn close(&mut self) {}
 }
 
 fn picker_items(filter: &str) -> Vec<PickerItem> {
