@@ -7,6 +7,9 @@
 //! 4. The most frequent decoded period, refined to a fraction of a sample, gives the BPM. A loop
 //!    whose length is close to a whole number of 4-beat bars snaps to fill them exactly.
 //!
+//! 5. The tempo map (ADR-0017): the same windows decoded again with a transition that caps the
+//!    cost of a tempo switch, each window's period refined within the window, one span per window.
+//!
 //! The confidence is the product of two fractions in `0..=1`: how strongly the onsets repeat at
 //! the period's multiples (the comb output, an autocorrelation coefficient, averaged over
 //! windows), and how many windows pick that period on their own, without the decoder's context.
@@ -17,13 +20,14 @@ mod viterbi;
 
 use sb_core::{
     Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Basis, Channels, Cost, Facet, FacetKind,
-    FacetValue, ProviderInfo, Tempo,
+    FacetValue, ProviderInfo, Tempo, TempoMap, TempoSpan,
 };
+use std::sync::Arc;
 
 use onset::{HOP, OnsetDetector};
 use period::{MAX_PERIOD, PERIODS, period_of};
 
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 const RATE: u32 = 44_100;
 /// Detection-function samples per second.
 const ONSET_RATE: f64 = RATE as f64 / HOP as f64;
@@ -32,6 +36,9 @@ const TEMPO_DRIFT: f64 = 1.0 / 16.0;
 /// Floor of a normalised window likelihood, so one window without evidence for a period cannot
 /// veto it on its own.
 const LIKELIHOOD_FLOOR: f64 = 1e-6;
+/// Most a tempo switch of any size costs the map's decoder, in log-probability: a few windows of
+/// evidence for a new tempo outweigh it, a single stray window does not.
+const SWITCH_COST: f64 = -7.0;
 /// Two beats of the longest candidate period, in detection-function samples.
 const MIN_ONSETS: usize = 2 * MAX_PERIOD;
 const BEATS_PER_BAR: f64 = 4.0;
@@ -78,6 +85,7 @@ impl AnalyzerFactory for TempoAnalyzerFactory {
 pub struct TempoAnalyzer {
     snap_loops: bool,
     frames: u64,
+    source_rate: u32,
     onsets: OnsetDetector,
 }
 
@@ -86,6 +94,7 @@ impl TempoAnalyzer {
         Self {
             snap_loops,
             frames: 0,
+            source_rate: RATE,
             onsets: OnsetDetector::new(),
         }
     }
@@ -103,8 +112,9 @@ impl Analyzer for TempoAnalyzer {
         }
     }
 
-    fn begin(&mut self, _props: &AudioProps) {
+    fn begin(&mut self, props: &AudioProps) {
         self.frames = 0;
+        self.source_rate = props.sample_rate;
         self.onsets.reset();
     }
 
@@ -121,11 +131,21 @@ impl Analyzer for TempoAnalyzer {
         } else {
             estimate.bpm
         };
+        let source_frames_per_onset = HOP as f64 * f64::from(self.source_rate) / f64::from(RATE);
+        let spans = estimate
+            .map
+            .iter()
+            .map(|r| TempoSpan {
+                start: (r.start as f64 * source_frames_per_onset).round() as u64,
+                bpm: bpm_of(r.period) as f32,
+                confidence: r.salience as f32,
+            })
+            .collect();
         Ok(Facet {
             value: FacetValue::Tempo(Tempo {
                 bpm: bpm as f32,
                 basis: Basis::Signal,
-                map: None,
+                map: Some(Arc::new(TempoMap { spans })),
             }),
             confidence: Some(estimate.confidence as f32),
         })
@@ -135,6 +155,14 @@ impl Analyzer for TempoAnalyzer {
 struct Estimate {
     bpm: f64,
     confidence: f64,
+    map: Vec<Reading>,
+}
+
+/// One window's tempo, from detection-function sample `start` to the next reading's start.
+struct Reading {
+    start: usize,
+    period: f64,
+    salience: f64,
 }
 
 fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
@@ -149,9 +177,10 @@ fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
     if onsets.iter().all(|&v| v == 0.0) {
         return Err("no onsets to detect a tempo from: the audio is silent or steady".into());
     }
-    let combs: Vec<Vec<f64>> = period::windows(onsets.len())
-        .into_iter()
-        .map(|window| period::comb_filterbank(&onsets[window]))
+    let windows = period::windows(onsets.len());
+    let combs: Vec<Vec<f64>> = windows
+        .iter()
+        .map(|window| period::comb_filterbank(&onsets[window.clone()]))
         .collect();
     if combs.iter().flatten().all(|&c| c <= 0.0) {
         return Err("no tempo: onsets never repeat at a beat period".into());
@@ -171,10 +200,41 @@ fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
             "no steady beat: tempo confidence {confidence:.2} is below {MIN_CONFIDENCE:.2}"
         ));
     }
+    let map_path = viterbi::decode(&likelihoods, &map_transition());
     Ok(Estimate {
         bpm: bpm_of(period),
         confidence,
+        map: tempo_map(&onsets, &windows, &combs, &map_path),
     })
+}
+
+/// One reading per window, its span starting halfway between the previous window's centre and
+/// its own; the first starts at 0.
+fn tempo_map(
+    onsets: &[f32],
+    windows: &[std::ops::Range<usize>],
+    combs: &[Vec<f64>],
+    path: &[usize],
+) -> Vec<Reading> {
+    let centres: Vec<usize> = windows.iter().map(|w| (w.start + w.end) / 2).collect();
+    windows
+        .iter()
+        .zip(combs)
+        .zip(path)
+        .enumerate()
+        .map(|(w, ((window, comb), &state))| {
+            let period = period::refine(&onsets[window.clone()], period_of(state));
+            Reading {
+                start: if w == 0 {
+                    0
+                } else {
+                    (centres[w - 1] + centres[w]) / 2
+                },
+                period,
+                salience: window_salience(comb, period),
+            }
+        })
+        .collect()
 }
 
 fn bpm_of(period: f64) -> f64 {
@@ -215,6 +275,14 @@ fn log_transition() -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// [`log_transition`] with no switch costing more than [`SWITCH_COST`].
+fn map_transition() -> Vec<Vec<f64>> {
+    log_transition()
+        .into_iter()
+        .map(|row| row.into_iter().map(|t| t.max(SWITCH_COST)).collect())
+        .collect()
+}
+
 /// Ties go to the lower state.
 fn most_frequent(path: &[usize]) -> usize {
     let mut counts = [0usize; PERIODS];
@@ -232,16 +300,16 @@ fn states_near(period: f64) -> impl Iterator<Item = usize> {
 /// Mean over windows of the comb output near `period`: how strongly the onsets repeat at its
 /// multiples, as an autocorrelation coefficient clamped to `0..=1`.
 fn salience(combs: &[Vec<f64>], period: f64) -> f64 {
-    let total: f64 = combs
-        .iter()
-        .map(|comb| {
-            states_near(period)
-                .map(|s| comb[s])
-                .fold(0.0, f64::max)
-                .min(1.0)
-        })
-        .sum();
+    let total: f64 = combs.iter().map(|comb| window_salience(comb, period)).sum();
     total / combs.len() as f64
+}
+
+/// One window's comb output near `period`, clamped to `0..=1`.
+fn window_salience(comb: &[f64], period: f64) -> f64 {
+    states_near(period)
+        .map(|s| comb[s])
+        .fold(0.0, f64::max)
+        .min(1.0)
 }
 
 /// Fraction of windows whose own best period, without the decoder's context, is within one

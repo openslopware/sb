@@ -3,7 +3,7 @@
 ## Done
 
 - `TempoAnalyzerFactory { pub snap_loops: bool }` implements `AnalyzerFactory`. `Default` has
-  `snap_loops: true`. Provider id `tempo`, version `1`, `Cost::Moderate`, produces
+  `snap_loops: true`. Provider id `tempo`, version `2`, `Cost::Moderate`, produces
   `[FacetKind::Tempo]`.
 - `TempoAnalyzer` takes `AudioSpec { rate: Some(44_100), channels: Channels::Mono }`. `process`
   streams the PCM into the onset detection function and keeps nothing else: one `f32` per
@@ -58,6 +58,14 @@ Implemented from these descriptions only. No implementation's source was read.
    Stability is the fraction of windows whose own best period, without the decoder, lies within
    one sample of the result.
 7. Readings below confidence 0.10 fail, then the loop snap applies.
+8. Tempo map (ADR-0017). The window likelihoods are decoded a second time with the transition
+   floored at `SWITCH_COST` (-7), so a jump between tempos costs a constant instead of growing
+   with its size; uncapped, a 90 → 140 BPM change reads as a glide through tempos never played.
+   Each window's period is refined within the window (lags up to 256), one span per window,
+   starting halfway between window centres, converted to source frames with the rate from
+   `begin`. Span confidence is the window's comb output at its period. The loop snap does not
+   apply to spans. On the corpus, 3 of 627 spans differ from their file's BPM by more than 2 %
+   at confidence 0.1 or more.
 
 ## Constants
 

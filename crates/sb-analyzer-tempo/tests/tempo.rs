@@ -2,6 +2,7 @@ use sb_analyzer_tempo::TempoAnalyzerFactory;
 use sb_core::signals::{Signal, click_track, drive, noise, silence, sine};
 use sb_core::{
     AnalyzerFactory, AudioSpec, Basis, Channels, Cost, Facet, FacetKind, FacetValue, Tempo,
+    TempoMap,
 };
 
 const RATE: u32 = 44_100;
@@ -78,7 +79,7 @@ fn factory_describes_a_mono_44k_tempo_analyzer() {
     assert!(factory.snap_loops);
     let info = factory.info();
     assert_eq!(info.id, "tempo");
-    assert_eq!(info.version, "1");
+    assert_eq!(info.version, "2");
     assert_eq!(info.cost, Cost::Moderate);
     assert_eq!(info.produces, [FacetKind::Tempo]);
     let analyzer = factory.create();
@@ -154,5 +155,91 @@ fn clicks_are_more_confident_than_noise() {
     let (_, clicks) = analyse(&click_track(120.0, RATE, 1, frames(30.0)), false, 4096).unwrap();
     if let Ok((_, hiss)) = analyse(&noise(3, 0.5, RATE, 1, frames(30.0)), false, 4096) {
         assert!(clicks > hiss, "clicks {clicks}, noise {hiss}");
+    }
+}
+
+/// The tempo map of `signal` analysed as if its source ran at `source_rate`.
+fn tempo_map(signal: &Signal, source_rate: u32) -> TempoMap {
+    let mut props = signal.props();
+    props.sample_rate = source_rate;
+    let mut analyzer = TempoAnalyzerFactory { snap_loops: false }.create();
+    match drive(analyzer.as_mut(), &props, signal, 4096) {
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo { map: Some(map), .. }),
+            ..
+        }) => (*map).clone(),
+        other => panic!("expected a tempo map, got {other:?}"),
+    }
+}
+
+/// 30 s of clicks at `first` BPM, then 30 s at `second`.
+fn tempo_change(first: f64, second: f64) -> Signal {
+    let mut signal = click_track(first, RATE, 1, frames(30.0));
+    signal
+        .samples
+        .extend(click_track(second, RATE, 1, frames(30.0)).samples);
+    signal
+}
+
+fn bpm_at(map: &TempoMap, seconds: f64, source_rate: u32) -> f32 {
+    let frame = (seconds * f64::from(source_rate)).round() as u64;
+    map.at(frame).unwrap().bpm
+}
+
+#[test]
+fn a_steady_tempo_maps_within_two_percent_everywhere() {
+    for bpm in [90.0, 128.0, 140.0] {
+        let map = tempo_map(&click_track(bpm, RATE, 1, frames(30.0)), RATE);
+        assert_eq!(map.spans[0].start, 0);
+        assert!(map.spans.windows(2).all(|w| w[0].start < w[1].start));
+        for span in &map.spans {
+            let off = (f64::from(span.bpm) - bpm).abs() / bpm;
+            assert!(off < 0.02, "{bpm} BPM: span {span:?} is {off:.3} off");
+            assert!((0.0..=1.0).contains(&span.confidence), "{span:?}");
+        }
+    }
+}
+
+#[test]
+fn a_tempo_change_shows_in_the_map_within_four_seconds() {
+    for (first, second) in [(90.0, 140.0), (140.0, 90.0), (120.0, 128.0)] {
+        let map = tempo_map(&tempo_change(first, second), RATE);
+        for (seconds, want) in [(10.0, first), (26.0, first), (34.0, second), (50.0, second)] {
+            let found = f64::from(bpm_at(&map, seconds, RATE));
+            assert!(
+                (found - want).abs() / want < 0.01,
+                "{first}->{second} at {seconds} s: found {found}, want {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn map_spans_are_in_source_frames() {
+    let signal = tempo_change(90.0, 140.0);
+    let at_44k = tempo_map(&signal, RATE);
+    let at_48k = tempo_map(&signal, 48_000);
+    assert_eq!(at_44k.spans.len(), at_48k.spans.len());
+    for seconds in [10.0, 26.0, 34.0, 50.0] {
+        assert_eq!(
+            bpm_at(&at_44k, seconds, RATE),
+            bpm_at(&at_48k, seconds, 48_000)
+        );
+    }
+}
+
+#[test]
+fn a_tempo_change_jumps_without_passing_through_tempos_never_played() {
+    for (first, second) in [(90.0, 140.0), (140.0, 90.0), (120.0, 96.0)] {
+        let map = tempo_map(&tempo_change(first, second), RATE);
+        let near = |bpm: f32, want: f64| (f64::from(bpm) - want).abs() / want < 0.02;
+        let between: Vec<f32> = map
+            .spans
+            .iter()
+            .map(|s| s.bpm)
+            .filter(|&bpm| !near(bpm, first) && !near(bpm, second))
+            .collect();
+        // The one window straddling the change may read in between.
+        assert!(between.len() <= 1, "{first}->{second}: {between:?}");
     }
 }
