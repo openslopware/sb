@@ -6,9 +6,9 @@ use std::time::Instant;
 use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
-    Library, ListView, LoopUnit, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority,
-    Region, Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow,
-    ShelfSet, ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
+    Library, ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
+    Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
+    ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
 };
 
 use crate::hold;
@@ -292,11 +292,8 @@ impl App {
                 self.settings.play_next = !self.settings.play_next;
                 self.save_settings();
             }
-            Action::ToggleHoldUnit => {
-                self.settings.scrub_loop_unit = match self.settings.scrub_loop_unit {
-                    LoopUnit::Ms => LoopUnit::Beats,
-                    LoopUnit::Beats => LoopUnit::Ms,
-                };
+            Action::CycleHoldWidth => {
+                hold::cycle(&mut self.settings);
                 self.save_settings();
             }
             Action::FocusNext => {

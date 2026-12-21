@@ -177,8 +177,8 @@ impl Default for Keymap {
         bind(
             Global,
             &[ch('b')],
-            ToggleHoldUnit,
-            "hold loop width: ms / beats",
+            CycleHoldWidth,
+            "hold loop width: ms, 1/4 to 1 beat, 1 to 4 bars",
         );
         bind(Global, &[ch('a')], ToggleAutoplay, "toggle play on select");
         bind(Global, &[ch('A')], TogglePlayNext, "toggle play next");

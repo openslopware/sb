@@ -1,6 +1,6 @@
 # ADR-0022: Holding the pointer on the waveform loops around it with a crossfade
 
-- Status: accepted; amended 2026-12-21 (touchpad scroll holds, see Amendment)
+- Status: accepted; amended 2026-12-21 (touchpad scroll holds; `b` cycles widths up to 4 bars, see Amendments)
 - Date: 2026-12-21
 - View: adr_0022 (`architecture/images/adr/adr_0022.png`)
 - Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0012 and
@@ -110,3 +110,13 @@ nudge, rest". A lost `End` leaves the loop running until the next gesture ends.
 
 Rejected: a modifier for scroll holds (the user wants plain scrolling to hold), and a setting
 choosing between hold and seek (no second use for it yet).
+
+## Amendment (2026-12-21): `b` cycles through beat widths
+
+A quarter beat is 83–125 ms at 120–180 BPM, so toggling between `scrub_loop_ms = 80` and 1/4 beat
+was barely audible. `b` now steps through `scrub_loop_ms`, 1/4, 1/2 and 1 beat, then back to
+milliseconds, saving `scrub_loop_unit` and `scrub_loop_beats`. A configured beat width between
+steps moves to the next larger one; one above the last step moves to milliseconds.
+
+The cycle continues past 1 beat to 1, 2 and 4 bars (4, 8 and 16 beats), shown as bars. A bar is
+4 beats: the app detects no time signature.

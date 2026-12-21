@@ -31,6 +31,28 @@ fn bpm_at(readings: &[TempoReading], at: u64) -> Option<f32> {
     })
 }
 
+/// The beat widths `b` steps through after milliseconds: 1/4, 1/2 and 1 beat, then 1, 2 and 4
+/// bars of 4/4.
+const BEAT_STEPS: [f32; 6] = [0.25, 0.5, 1.0, 4.0, 8.0, 16.0];
+
+/// Milliseconds, then each of [`BEAT_STEPS`], then milliseconds again. A configured beat width
+/// between steps moves to the next larger one.
+pub(crate) fn cycle(settings: &mut Settings) {
+    let next = match settings.scrub_loop_unit {
+        LoopUnit::Ms => BEAT_STEPS.first(),
+        LoopUnit::Beats => BEAT_STEPS
+            .iter()
+            .find(|&&b| b > settings.scrub_loop_beats + 1e-4),
+    };
+    match next {
+        Some(&beats) => {
+            settings.scrub_loop_unit = LoopUnit::Beats;
+            settings.scrub_loop_beats = beats;
+        }
+        None => settings.scrub_loop_unit = LoopUnit::Ms,
+    }
+}
+
 /// The configured width as the view shows it, for the tempo at `at`.
 pub(crate) fn width(settings: &Settings, readings: &[TempoReading], at: u64) -> HoldWidth {
     match settings.scrub_loop_unit {
@@ -112,6 +134,46 @@ mod tests {
     fn span_of(settings: &Settings, readings: &[TempoReading], centre: u64) -> (u64, u64) {
         let (r, _) = region(settings, readings, Frame(centre), 10 * RATE as u64, RATE).unwrap();
         (r.start().0, r.end().0)
+    }
+
+    #[test]
+    fn cycling_steps_from_milliseconds_through_the_beat_widths_and_back() {
+        let mut s = Settings::default();
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            cycle(&mut s);
+            seen.push(width(&s, &[], 0));
+        }
+        let beats = |beats| HoldWidth::Beats {
+            beats,
+            fallback: Some(80),
+        };
+        assert_eq!(
+            seen,
+            [
+                beats(0.25),
+                beats(0.5),
+                beats(1.0),
+                beats(4.0),
+                beats(8.0),
+                beats(16.0),
+                HoldWidth::Millis(80),
+                beats(0.25)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_configured_beat_width_between_steps_cycles_to_the_next_larger_one() {
+        let mut s = beats(0.75);
+        cycle(&mut s);
+        assert_eq!(s.scrub_loop_beats, 1.0);
+        let mut s = beats(2.0);
+        cycle(&mut s);
+        assert_eq!(s.scrub_loop_beats, 4.0);
+        let mut s = beats(32.0);
+        cycle(&mut s);
+        assert_eq!(s.scrub_loop_unit, LoopUnit::Ms);
     }
 
     #[test]

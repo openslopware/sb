@@ -57,10 +57,14 @@ pub(crate) fn hold_width(width: HoldWidth) -> String {
     }
 }
 
-/// `1/4 beat`, `1 beat`, `2 beats`, `0.75 beats`.
+/// `1/4 beat`, `1 beat`, `2 beats`, `0.75 beats`; whole multiples of 4 beats as bars of 4/4
+/// (`1 bar`, `4 bars`).
 fn beats(n: f32) -> String {
     let whole = |x: f32| (x - x.round()).abs() < 1e-4 && x.round() >= 1.0;
-    if n > 0.0 && n < 1.0 && whole(1.0 / n) {
+    if whole(n / 4.0) {
+        let bars = (n / 4.0).round();
+        format!("{bars} bar{}", if bars == 1.0 { "" } else { "s" })
+    } else if n > 0.0 && n < 1.0 && whole(1.0 / n) {
         format!("1/{} beat", (1.0 / n).round())
     } else if (n - 1.0).abs() < 1e-4 {
         "1 beat".into()
@@ -168,6 +172,9 @@ mod tests {
         assert_eq!(b(1.0, None), "hold 1 beat");
         assert_eq!(b(2.0, None), "hold 2 beats");
         assert_eq!(b(0.75, None), "hold 0.75 beats");
+        assert_eq!(b(4.0, None), "hold 1 bar");
+        assert_eq!(b(16.0, None), "hold 4 bars");
+        assert_eq!(b(6.0, None), "hold 6 beats");
         assert_eq!(b(0.5, Some(80)), "hold 1/2 beat · no tempo, 80 ms");
     }
     use sb_core::{Codec, Frame, PlayState, TempoMap, TempoSpan};

@@ -107,7 +107,7 @@ fn stop_forgets_the_hold() {
 }
 
 #[test]
-fn b_switches_the_width_unit_and_saves_it() {
+fn b_cycles_the_width_and_saves_it() {
     let mut h = playing();
     assert_eq!(h.view().hold, HoldWidth::Millis(80));
     let base = h.settings_store.save_count();
@@ -122,9 +122,15 @@ fn b_switches_the_width_unit_and_saves_it() {
         },
         "no tempo yet, so the loop stays 80 ms wide"
     );
-    h.ch('b');
+    for _ in 0..6 {
+        h.ch('b');
+    }
     h.tick();
-    assert_eq!(h.view().hold, HoldWidth::Millis(80));
+    assert_eq!(
+        h.view().hold,
+        HoldWidth::Millis(80),
+        "1/2, 1 beat, 1, 2, 4 bars, then ms again"
+    );
 }
 
 #[test]

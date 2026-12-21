@@ -38,7 +38,7 @@ Press `?` in the app for the full list.
 | `a` / `A` / `L` | Toggle play on select / play next / loop |
 | `+` `-` `0` | Zoom waveform in / out / whole |
 | hold on waveform | Loop around the pointer; drag to move it, release to play on from there |
-| `b` | Hold loop width in ms / beats |
+| `b` | Hold loop width: ms, 1/4, 1/2, 1 beat, 1, 2, 4 bars |
 | `q` | Quit |
 
 ## Config

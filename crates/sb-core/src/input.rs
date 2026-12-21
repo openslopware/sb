@@ -127,8 +127,8 @@ pub enum Action {
     ScrubScroll(f32),
     /// The touchpad scroll gesture ended (fingers lifted): play on from the held frame.
     ScrubScrollEnd,
-    /// Switch the hold loop's width between milliseconds and beats.
-    ToggleHoldUnit,
+    /// Step the hold loop's width through milliseconds, 1/4, 1/2 and 1 beat.
+    CycleHoldWidth,
     /// Pixel scroll delta divided by the waveform width (horizontal and vertical summed,
     /// right/down positive). The core applies sensitivity and inversion.
     SeekByWidthFraction(f32),
