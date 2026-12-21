@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::analysis::{AudioProps, Peaks, Tempo};
 use crate::input::{Input, Pane};
 use crate::pcm::Pcm;
-use crate::timeline::Frame;
+use crate::timeline::{Frame, Region};
 
 /// The application core as seen by a frontend. Runs on the frontend's thread and never blocks
 /// on slow work.
@@ -39,6 +39,8 @@ pub struct ViewModel {
     pub autoplay: bool,
     pub looping: bool,
     pub play_next: bool,
+    /// The width a held pointer loops (ADR-0022).
+    pub hold: HoldWidth,
     /// The view changes continuously (the playhead while playing), so the frontend should keep
     /// calling `tick` and redrawing at a rate of its choice.
     pub animating: bool,
@@ -122,6 +124,26 @@ pub struct NowPlaying {
     pub tempo: Vec<TempoReading>,
     /// The player's decoded audio of this file, for zoomed detail (ADR-0015).
     pub pcm: Option<Pcm>,
+    /// The region looped while the pointer is held on the waveform (ADR-0022).
+    pub hold: Option<Region>,
+}
+
+/// The configured hold-loop width.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum HoldWidth {
+    Millis(u32),
+    /// `fallback` is `Some(ms)` when the current file has no usable tempo, so the loop is that
+    /// many milliseconds wide instead.
+    Beats {
+        beats: f32,
+        fallback: Option<u32>,
+    },
+}
+
+impl Default for HoldWidth {
+    fn default() -> Self {
+        Self::Millis(crate::settings::DEFAULT_SCRUB_LOOP_MS)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

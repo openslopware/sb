@@ -28,6 +28,13 @@ pub struct Settings {
     pub audition_debounce_ms: u64,
     /// Audition the file under the restored cursor on start.
     pub audition_restored: bool,
+    /// Hold-to-loop scrubbing (ADR-0022): the unit of the loop width.
+    pub scrub_loop_unit: LoopUnit,
+    pub scrub_loop_ms: u32,
+    /// In beats of the tempo under the pointer; 0.25 is a sixteenth note.
+    pub scrub_loop_beats: f32,
+    /// Capped at half the loop width.
+    pub scrub_crossfade_ms: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_root: Option<PathBuf>,
 }
@@ -51,9 +58,22 @@ impl Default for Settings {
             play_next: false,
             audition_debounce_ms: 80,
             audition_restored: false,
+            scrub_loop_unit: LoopUnit::Ms,
+            scrub_loop_ms: DEFAULT_SCRUB_LOOP_MS,
+            scrub_loop_beats: 0.25,
+            scrub_crossfade_ms: 20,
             last_root: None,
         }
     }
+}
+
+pub const DEFAULT_SCRUB_LOOP_MS: u32 = 80;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopUnit {
+    Ms,
+    Beats,
 }
 
 /// A keyboard seek step: a percentage of the file or a number of seconds.
@@ -267,6 +287,10 @@ mod tests {
             play_next: true,
             audition_debounce_ms: 120,
             audition_restored: true,
+            scrub_loop_unit: LoopUnit::Beats,
+            scrub_loop_ms: 120,
+            scrub_loop_beats: 0.5,
+            scrub_crossfade_ms: 10,
             last_root: Some("/samples".into()),
         };
         let text = toml::to_string(&s).unwrap();

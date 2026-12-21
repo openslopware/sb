@@ -6,11 +6,12 @@ use std::time::Instant;
 use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
-    Library, ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
-    Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
-    ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
+    Library, ListView, LoopUnit, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority,
+    Region, Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow,
+    ShelfSet, ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
 };
 
+use crate::hold;
 use crate::keymap::{Context, Keymap};
 use crate::search::find;
 use crate::seek;
@@ -99,6 +100,10 @@ struct Current {
     position: Frame,
     /// Target of seeks issued since the last tick; flushed as one `Player::seek`.
     pending_seek: Option<Frame>,
+    /// Where the pointer is held since the last tick; flushed as one `Player::hold`.
+    pending_hold: Option<Frame>,
+    /// The region the player loops while the pointer is held.
+    holding: Option<Region>,
     properties: Option<AudioProps>,
     peaks: Option<Arc<Peaks>>,
     tempo: Vec<TempoReading>,
@@ -232,6 +237,8 @@ impl App {
             | Action::SeekToFraction(_)
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_) => self.seek(&action),
+            Action::ScrubHold(f) => self.scrub_hold(f),
+            Action::ScrubRelease(f) => self.scrub_release(f),
             _ => match self.mode {
                 Mode::Browse => self.browse(action),
                 Mode::Picker(_) => self.picker(action),
@@ -273,6 +280,13 @@ impl App {
                 self.settings.play_next = !self.settings.play_next;
                 self.save_settings();
             }
+            Action::ToggleHoldUnit => {
+                self.settings.scrub_loop_unit = match self.settings.scrub_loop_unit {
+                    LoopUnit::Ms => LoopUnit::Beats,
+                    LoopUnit::Beats => LoopUnit::Ms,
+                };
+                self.save_settings();
+            }
             Action::FocusNext => {
                 self.focus = match self.focus {
                     Pane::Tree => Pane::Shelves,
@@ -304,6 +318,8 @@ impl App {
             | Action::SeekToFraction(_)
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_)
+            | Action::ScrubHold(_)
+            | Action::ScrubRelease(_)
             | Action::SearchConfirm => {}
         }
     }
@@ -435,6 +451,8 @@ impl App {
             },
             position: Frame(0),
             pending_seek: None,
+            pending_hold: None,
+            holding: None,
             properties: None,
             peaks: None,
             tempo: Vec::new(),
@@ -540,6 +558,8 @@ impl App {
         };
         player.stop();
         cur.pending_seek = None;
+        cur.pending_hold = None;
+        cur.holding = None;
         cur.position = Frame(0);
         cur.transport = Transport::Stopped;
     }
@@ -574,6 +594,68 @@ impl App {
         if let Some(to) = seek::target(action, from, frames, rate, settings) {
             cur.pending_seek = Some(to);
         }
+    }
+
+    /// The frame at fraction `f` of the current file, once its length is known.
+    fn frame_at(&self, f: f64) -> Option<Frame> {
+        let (frames, rate) = self.current.as_ref()?.timeline()?;
+        seek::target(
+            &Action::SeekToFraction(f),
+            Frame(0),
+            frames,
+            rate,
+            &self.settings,
+        )
+    }
+
+    fn scrub_hold(&mut self, f: f64) {
+        let Some(at) = self.frame_at(f) else {
+            return;
+        };
+        if let Some(cur) = self.current.as_mut() {
+            cur.pending_seek = None;
+            cur.pending_hold = Some(at);
+        }
+    }
+
+    /// Plays on from the release point, held or not (ADR-0022).
+    fn scrub_release(&mut self, f: f64) {
+        let Some(at) = self.frame_at(f) else {
+            return;
+        };
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        cur.pending_seek = None;
+        cur.pending_hold = None;
+        cur.holding = None;
+        cur.position = at;
+        self.ports.player.release(at);
+        self.set_transport(Transport::Playing);
+    }
+
+    fn flush_hold(&mut self) -> bool {
+        let settings = &self.settings;
+        let player = &mut self.ports.player;
+        let Some(cur) = self.current.as_mut() else {
+            return false;
+        };
+        let Some(at) = cur.pending_hold.take() else {
+            return false;
+        };
+        let Some((frames, rate)) = cur.timeline() else {
+            return false;
+        };
+        let Some((region, crossfade)) = hold::region(settings, &cur.tempo, at, frames, rate) else {
+            return false;
+        };
+        if cur.holding != Some(region) {
+            player.hold(region, crossfade);
+            cur.holding = Some(region);
+        }
+        cur.transport = Transport::Playing;
+        cur.started = true;
+        true
     }
 
     fn flush_seek(&mut self) -> bool {
@@ -1050,6 +1132,7 @@ impl App {
         let animating = self.audition.is_some()
             || self.current.as_ref().is_some_and(|c| {
                 c.pending_seek.is_some()
+                    || c.pending_hold.is_some()
                     || (c.transport == Transport::Playing && c.media != Media::Failed)
             });
         ViewModel {
@@ -1064,6 +1147,11 @@ impl App {
             autoplay: self.settings.autoplay,
             looping: self.settings.looping,
             play_next: self.settings.play_next,
+            hold: hold::width(
+                &self.settings,
+                self.current.as_ref().map_or(&[], |c| &c.tempo),
+                self.current.as_ref().map_or(0, |c| c.position.0),
+            ),
             animating,
         }
     }
@@ -1103,6 +1191,7 @@ impl AppHandle for App {
         for event in events {
             self.handle(event);
         }
+        self.flush_hold();
         // A real player may still report the old position right after a seek.
         if !self.flush_seek() {
             self.read_playhead();
@@ -1190,6 +1279,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
         peaks: cur.peaks.clone(),
         tempo: cur.tempo.clone(),
         pcm: cur.pcm.clone(),
+        hold: cur.holding,
     }
 }
 

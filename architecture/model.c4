@@ -392,6 +392,30 @@ model {
   sb.analysis.engine -> sb.keyDet 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }
+  user -> sb.egui 'holds / drags on the waveform; b toggles ms / beats' {
+    #accepted
+    technology 'mouse, touchpad press'
+    link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
+    metadata { adr 'ADR-0022' }
+  }
+  sb.egui -> sb.app 'ScrubHold / ScrubRelease at the pointer' {
+    #accepted
+    technology 'Input::Action'
+    link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
+    metadata { adr 'ADR-0022' }
+  }
+  sb.app -> sb.audio 'hold(region, crossfade) / release(at)' {
+    #accepted
+    technology 'Player port'
+    link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
+    metadata { adr 'ADR-0022' }
+  }
+  sb.shelves -> sb.configFile 'saves scrub_loop_unit with the settings' {
+    #accepted
+    technology 'TOML, top-level settings'
+    link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
+    metadata { adr 'ADR-0022' }
+  }
   sb.analysis.engine -> sb.classify 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }

@@ -7,8 +7,8 @@ use crate::input::{Action, Input, Key, KeyPress, Pane};
 use crate::ports::{Clock, SystemClock};
 use crate::timeline::Frame;
 use crate::view::{
-    AppHandle, EntryKind, Level, ListView, Modal, NowPlaying, PickerItem, PlayState, ShelfRow,
-    Status, TreeRow, ViewModel,
+    AppHandle, EntryKind, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem, PlayState,
+    ShelfRow, Status, TreeRow, ViewModel,
 };
 
 const RATE: u32 = 44_100;
@@ -20,7 +20,7 @@ const SHELVES: [&str; 2] = ["drum loops", "one shots"];
 /// It reacts to a small set of inputs so a frontend can be built and exercised without the real
 /// core: `Up`/`Down`/`j`/`k` and `SelectRow` move the cursor of the focused pane, `Tab` switches
 /// panes, `Space` toggles play (the playhead advances on `tick` and wraps), `Left`/`Right`,
-/// `SeekToFraction` and the scroll actions move the playhead, `s` opens the shelf picker
+/// `SeekToFraction`, the scrub actions and the scroll actions move the playhead, `s` opens the shelf picker
 /// (`Input::Text` filters it, `Up`/`Down` select, `Enter` "adds" and closes, `Esc` cancels; other
 /// keys are ignored while it is open), `?` toggles help, `L` and `a` toggle loop
 /// and autoplay, `Esc` closes a modal or stops, `q` quits. Nothing is persisted.
@@ -215,7 +215,9 @@ impl DemoApp {
                 let n = if large { step * 5 } else { step };
                 self.seek_by(if forward { n } else { -n });
             }
-            Action::SeekToFraction(f) => self.seek_to((f * FRAMES as f64).round() as i64),
+            Action::SeekToFraction(f) | Action::ScrubHold(f) | Action::ScrubRelease(f) => {
+                self.seek_to((f * FRAMES as f64).round() as i64)
+            }
             Action::SeekByWidthFraction(f) => {
                 self.seek_by((f64::from(f) * FRAMES as f64).round() as i64)
             }
@@ -411,6 +413,7 @@ fn canned_view() -> ViewModel {
             peaks: Some(Arc::new(synthetic_peaks())),
             tempo: Vec::new(),
             pcm: None,
+            hold: None,
         }),
         root,
         focus: Pane::Tree,
@@ -431,6 +434,7 @@ fn canned_view() -> ViewModel {
         autoplay: true,
         looping: false,
         play_next: false,
+        hold: HoldWidth::default(),
         animating: false,
     }
 }

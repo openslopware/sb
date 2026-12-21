@@ -49,6 +49,8 @@ pub(crate) enum Command {
     Stop,
     Seek(Frame),
     SetLoop(Option<Region>),
+    Hold { region: Region, crossfade: u64 },
+    Release(Frame),
 }
 
 /// Emits events only for the newest load. `GstPlayer::load` advances the generation under the
@@ -225,9 +227,19 @@ impl Worker {
                 Command::Stop => {
                     opening.play = false;
                     opening.seek = Some(Frame(0));
+                    deck::lock(&self.deck).end_hold();
                 }
                 Command::Seek(to) => opening.seek = Some(to),
                 Command::SetLoop(region) => deck::lock(&self.deck).loop_region = region,
+                Command::Hold { region, crossfade } => {
+                    opening.play = true;
+                    deck::lock(&self.deck).start_hold(region, crossfade);
+                }
+                Command::Release(at) => {
+                    opening.play = true;
+                    opening.seek = Some(at);
+                    deck::lock(&self.deck).end_hold();
+                }
             },
             Phase::Open(open) => open.command(command, &self.output, &self.deck),
         }
@@ -471,10 +483,57 @@ impl Open {
             Command::Stop => {
                 self.playing = false;
                 output.set_playing(false);
+                deck::lock(deck).end_hold();
                 self.seek(Frame(0), output, deck);
             }
             Command::Seek(to) => self.seek(to, output, deck),
             Command::SetLoop(region) => self.set_loop(region, output, deck),
+            Command::Hold { region, crossfade } => self.hold(region, crossfade, output, deck),
+            Command::Release(at) => self.release(at, output, deck),
+        }
+    }
+
+    fn hold(&mut self, region: Region, crossfade: u64, output: &Output, deck: &Mutex<Deck>) {
+        deck::lock(deck).start_hold(region, crossfade);
+        self.resume_feed(region.start(), output, deck);
+        self.playing = true;
+        output.set_playing(true);
+    }
+
+    fn release(&mut self, at: Frame, output: &Output, deck: &Mutex<Deck>) {
+        let at = clamp(at, deck::lock(deck).length(self.estimate));
+        let held = deck::lock(deck).hold.is_some();
+        if held && matches!(self.flush, Flush::Idle) && self.end == End::Feeding {
+            let mut d = deck::lock(deck);
+            d.release(at.0);
+            d.pump(&output.src);
+        } else {
+            deck::lock(deck).end_hold();
+            self.seek(at, output, deck);
+        }
+        self.playing = true;
+        output.set_playing(true);
+    }
+
+    /// Restarts a feed that reached the end of the file because a loop now continues it.
+    fn resume_feed(&mut self, restart: Frame, output: &Output, deck: &Mutex<Deck>) {
+        let tail = deck::lock(deck).feed.tail_end();
+        match (self.end, tail) {
+            (End::Feeding, Some(out_end)) => {
+                // Resuming continues the output timeline; that is seamless only while the sink
+                // still has unplayed audio (or is paused). A sink that already ran dry would
+                // treat the continuation as late, so restart instead.
+                let heard = output.heard_frames(self.rate).unwrap_or(0);
+                if !self.playing || heard < out_end {
+                    let mut d = deck::lock(deck);
+                    d.feed.state = deck::FeedState::Running;
+                    d.pump(&output.src);
+                } else {
+                    self.seek(restart, output, deck);
+                }
+            }
+            (End::Draining | End::Ended, _) => self.seek(restart, output, deck),
+            (End::Feeding, None) => deck::lock(deck).pump(&output.src),
         }
     }
 
@@ -499,31 +558,12 @@ impl Open {
     fn set_loop(&mut self, region: Option<Region>, output: &Output, deck: &Mutex<Deck>) {
         let mut d = deck::lock(deck);
         d.loop_region = region;
-        let Some(region) = region else {
+        if d.hold.is_some() || self.end == End::Ended {
             return;
-        };
-        match (self.end, d.feed.tail_end()) {
-            (End::Feeding, Some(out_end)) => {
-                // Resuming continues the output timeline; that is seamless only while the sink
-                // still has unplayed audio (or is paused). A sink that already ran dry would
-                // treat the continuation as late, so restart instead.
-                drop(d);
-                let heard = output.heard_frames(self.rate).unwrap_or(0);
-                let mut d = deck::lock(deck);
-                if !self.playing || heard < out_end {
-                    d.feed.state = deck::FeedState::Running;
-                    d.pump(&output.src);
-                } else {
-                    drop(d);
-                    self.seek(region.start(), output, deck);
-                }
-            }
-            (End::Draining, _) => {
-                drop(d);
-                self.seek(region.start(), output, deck);
-            }
-            (End::Feeding, None) => d.pump(&output.src),
-            (End::Ended, _) => {}
+        }
+        drop(d);
+        if let Some(region) = region {
+            self.resume_feed(region.start(), output, deck);
         }
     }
 }

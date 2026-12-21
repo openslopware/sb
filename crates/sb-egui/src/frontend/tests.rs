@@ -414,7 +414,7 @@ fn clicking_a_row_selects_it_and_double_click_activates() {
 }
 
 #[test]
-fn pressing_and_dragging_in_the_waveform_seeks_to_fractions() {
+fn pressing_and_dragging_in_the_waveform_holds_and_releases_at_fractions() {
     let mut h = Harness::new();
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let at = |f: f32| pos2(wave.left() + f * wave.width(), wave.center().y);
@@ -424,17 +424,17 @@ fn pressing_and_dragging_in_the_waveform_seeks_to_fractions() {
     h.move_to(at(0.5));
     h.move_to(at(2.0));
     h.release();
-    let seeks: Vec<f64> = actions(&h.take_log())
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::SeekToFraction(f) => Some(f),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(seeks.len(), 3, "one seek per distinct position: {seeks:?}");
+    let log = h.take_log();
+    let seeks = holds(&log);
+    assert_eq!(seeks.len(), 3, "one hold per distinct position: {seeks:?}");
     assert!((seeks[0] - 0.25).abs() < 1e-3, "{seeks:?}");
     assert!((seeks[1] - 0.5).abs() < 1e-3, "{seeks:?}");
     assert_eq!(seeks[2], 1.0, "clamped past the right edge");
+    assert_eq!(
+        releases(&log),
+        [1.0],
+        "released where the pointer was last held"
+    );
 }
 
 #[test]
@@ -658,18 +658,12 @@ fn the_spectrogram_mode_draws_a_texture_once_the_transform_is_done() {
 
 #[test]
 fn clicking_a_zoomed_waveform_seeks_within_the_visible_range() {
-    let mut h = Harness::new();
+    let mut h = paused_at_start();
     h.frame(vec![text("++")]);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     h.take_log();
     h.click(pos2(wave.right() - 1.0, wave.center().y));
-    let seeks: Vec<f64> = actions(&h.take_log())
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::SeekToFraction(f) => Some(f),
-            _ => None,
-        })
-        .collect();
+    let seeks = holds(&h.take_log());
     assert_eq!(seeks.len(), 1, "{seeks:?}");
     assert!(
         (seeks[0] - 0.25).abs() < 0.01,
@@ -713,16 +707,10 @@ fn a_saved_zoom_opens_zoomed() {
             ..Waveform::default()
         },
     );
+    pause_at_start(&mut h);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
-    h.take_log();
     h.click(pos2(wave.right() - 1.0, wave.center().y));
-    let seeks: Vec<f64> = actions(&h.take_log())
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::SeekToFraction(f) => Some(f),
-            _ => None,
-        })
-        .collect();
+    let seeks = holds(&h.take_log());
     assert_eq!(seeks.len(), 1, "{seeks:?}");
     assert!((seeks[0] - 0.25).abs() < 0.01, "{seeks:?}");
     assert_eq!(h.zoom(), Some(seconds / 4.0), "clicking keeps the zoom");
@@ -1070,7 +1058,7 @@ fn dragging_the_pane_edge_stores_the_new_height() {
 }
 
 #[test]
-fn holding_still_on_a_zoomed_waveform_seeks_once() {
+fn holding_still_on_a_zoomed_waveform_holds_once() {
     let mut h = Harness::new();
     h.frame(vec![text("++")]);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
@@ -1081,11 +1069,9 @@ fn holding_still_on_a_zoomed_waveform_seeks_once() {
         h.move_to(at);
     }
     h.release();
-    let seeks: Vec<_> = actions(&h.take_log())
-        .into_iter()
-        .filter(|a| matches!(a, Action::SeekToFraction(_)))
-        .collect();
-    assert_eq!(seeks.len(), 1, "{seeks:?}");
+    let log = h.take_log();
+    assert_eq!(holds(&log).len(), 1, "{log:?}");
+    assert_eq!(releases(&log).len(), 1, "{log:?}");
 }
 
 /// `DemoApp` with a search prompt: `/` opens it and text appends to it.
@@ -1179,6 +1165,26 @@ fn a_matched_row_draws_its_whole_name_with_the_match_in_the_accent() {
     assert_eq!(hit, ["kick"]);
 }
 
+fn holds(log: &[Input]) -> Vec<f64> {
+    actions(log)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::ScrubHold(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+fn releases(log: &[Input]) -> Vec<f64> {
+    actions(log)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::ScrubRelease(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
 fn seeks(log: &[Input]) -> Vec<f64> {
     actions(log)
         .into_iter()
@@ -1193,13 +1199,17 @@ fn seeks(log: &[Input]) -> Vec<f64> {
 /// paused there, past the release glide of the seeking click.
 fn paused_at_start() -> Harness {
     let mut h = Harness::new();
+    pause_at_start(&mut h);
+    h
+}
+
+fn pause_at_start(h: &mut Harness) {
     h.frame(vec![key(egui::Key::Space)]);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     h.click(pos2(wave.left(), wave.center().y));
     h.settle();
     h.settle();
     h.take_log();
-    h
 }
 
 fn minimap(h: &Harness) -> Option<Rect> {
@@ -1312,7 +1322,7 @@ fn clicking_the_minimap_seeks_to_that_share_of_the_whole_file() {
     let strip = minimap(&h).expect("zoomed");
     h.take_log();
     h.click(pos2(wave.right() - 1.0, wave.center().y));
-    let main = seeks(&h.take_log());
+    let main = holds(&h.take_log());
     assert!(
         main.len() == 1 && (main[0] - 0.25).abs() < 0.01,
         "the waveform maps through the zoomed view: {main:?}"

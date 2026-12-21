@@ -1,5 +1,5 @@
 //! The state shared by every thread that touches the current file: decoded samples, the feed
-//! cursor into them, the loop region and the playhead read model.
+//! cursor into them, the loop region, the hold loop and the playhead read model.
 //!
 //! Writers, all under the one `Mutex<Deck>`:
 //! - the decoder's streaming thread appends samples and pumps;
@@ -91,6 +91,20 @@ impl Decoded {
         if added {
             self.snapshot = None;
         }
+    }
+
+    /// Sample `channel` of `frame`; silence where nothing is decoded.
+    fn sample(&self, frame: i64, channel: usize) -> f32 {
+        let Ok(frame) = usize::try_from(frame) else {
+            return 0.0;
+        };
+        if frame as u64 >= self.frames() {
+            return 0.0;
+        }
+        let ch = usize::from(self.channels);
+        let (index, offset) = (frame / CHUNK_FRAMES, frame % CHUNK_FRAMES);
+        let chunk: &[f32] = self.full.get(index).map_or(&self.tail, |c| c);
+        chunk[offset * ch + channel]
     }
 
     /// The interleaved samples of frames `[from, to)`, which must have been decoded.
@@ -210,8 +224,55 @@ impl Feed {
 enum Step {
     Push(u64),
     Wrap(u64),
+    /// The cursor is outside the hold region: crossfade into it at this frame.
+    Enter(u64),
     End,
     Wait,
+}
+
+/// A loop around the held pointer (ADR-0022), with the crossfade already capped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hold {
+    start: u64,
+    end: u64,
+    crossfade: u64,
+}
+
+impl Hold {
+    fn new(region: Region, crossfade: u64) -> Self {
+        Self {
+            start: region.start().0,
+            end: region.end().0,
+            crossfade: crossfade.min(region.frames() / 2),
+        }
+    }
+
+    fn frames(&self) -> u64 {
+        self.end - self.start
+    }
+}
+
+/// Where a moved hold resumes: the same offset into the new region as into the old one.
+fn moved_cursor(old: Option<Hold>, new: Hold, cursor: u64) -> u64 {
+    match old {
+        Some(old) if cursor >= old.start => new.start + (cursor - old.start) % new.frames(),
+        _ => new.start,
+    }
+}
+
+/// Equal-power gains `(outgoing, incoming)` for frame `k` of a `len`-frame crossfade.
+fn gains(k: u64, len: u64) -> (f32, f32) {
+    let theta = std::f32::consts::FRAC_PI_2 * (k as f32 + 0.5) / len as f32;
+    (theta.cos(), theta.sin())
+}
+
+/// The stream the cursor left, faded out while the cursor's stream fades in.
+#[derive(Clone, Copy, Debug)]
+struct Fade {
+    /// Source frame of the outgoing stream at fade frame 0; it continues linearly.
+    from: u64,
+    done: u64,
+    len: u64,
 }
 
 pub(crate) struct Deck {
@@ -219,6 +280,11 @@ pub(crate) struct Deck {
     pub generation: u64,
     pub pcm: Decoded,
     pub loop_region: Option<Region>,
+    /// Overrides `loop_region` while set.
+    pub hold: Option<Hold>,
+    /// A hold move that waits for the running fade to finish, so fades never cut each other off.
+    pending_hold: Option<Hold>,
+    fade: Option<Fade>,
     pub feed: Feed,
     /// Where the next output flush restarts the feed; taken by `appsrc`'s `seek-data`.
     pub flush_target: Option<u64>,
@@ -241,6 +307,9 @@ impl Deck {
             generation: 0,
             pcm: Decoded::default(),
             loop_region: None,
+            hold: None,
+            pending_hold: None,
+            fade: None,
             feed: Feed::at(0),
             flush_target: None,
             live: false,
@@ -256,9 +325,44 @@ impl Deck {
         self.generation = generation;
         self.pcm = Decoded::default();
         self.loop_region = None;
+        self.end_hold();
         self.feed = Feed::at(0);
         self.flush_target = None;
         self.live = false;
+    }
+
+    pub fn end_hold(&mut self) {
+        self.hold = None;
+        self.pending_hold = None;
+    }
+
+    /// Starts or moves the hold loop. A start crossfades from the cursor into `region.start`; a
+    /// move keeps the offset into the loop and waits for a running fade.
+    pub fn start_hold(&mut self, region: Region, crossfade: u64) {
+        let hold = Hold::new(region, crossfade);
+        if self.hold.is_some() && self.fade.is_some() {
+            self.pending_hold = Some(hold);
+            return;
+        }
+        self.pending_hold = None;
+        self.start_hold_now(hold);
+    }
+
+    /// Ends the hold, crossfading into `at`.
+    pub fn release(&mut self, at: u64) {
+        let crossfade = self.hold.map_or(0, |h| h.crossfade);
+        self.end_hold();
+        self.cross_to(at, crossfade);
+    }
+
+    fn cross_to(&mut self, to: u64, len: u64) {
+        self.fade = (len > 0).then_some(Fade {
+            from: self.feed.cursor,
+            done: 0,
+            len,
+        });
+        self.feed.jump(to);
+        self.feed.state = FeedState::Running;
     }
 
     /// The worker writes the playhead only when the caller has written nothing newer than the
@@ -306,6 +410,10 @@ impl Deck {
     pub fn apply_flush(&mut self) {
         if let Some(target) = self.flush_target.take() {
             self.feed = Feed::at(target);
+            self.fade = None;
+            if let Some(hold) = self.pending_hold.take() {
+                self.hold = Some(hold);
+            }
         }
     }
 
@@ -318,11 +426,20 @@ impl Deck {
         while self.feed.state == FeedState::Running && src.current_level_bytes() < self.lead_bytes {
             match self.next_step() {
                 Step::Push(frames) => {
-                    if !self.push(src, frames) {
+                    let pushed = if self.hold.is_some() || self.fade.is_some() {
+                        self.push_mixed(src, frames)
+                    } else {
+                        self.push(src, frames)
+                    };
+                    if !pushed {
                         return;
                     }
                 }
                 Step::Wrap(to) => self.feed.jump(to),
+                Step::Enter(to) => {
+                    let len = self.hold.map_or(0, |h| h.crossfade);
+                    self.cross_to(to, len);
+                }
                 Step::End => {
                     self.feed.state = FeedState::Tail {
                         out_end: self.feed.out,
@@ -338,6 +455,21 @@ impl Deck {
         let available = self.pcm.frames();
         let end_of_file = self.pcm.complete.then_some(available);
         let cursor = self.feed.cursor;
+        if let Some(hold) = self.hold {
+            let end = self.hold_end(hold);
+            if cursor == end && hold.start < end {
+                return Step::Wrap(hold.start);
+            }
+            if cursor < hold.start || cursor > end {
+                return Step::Enter(hold.start);
+            }
+            let upto = end.min(available);
+            return if upto <= cursor {
+                Step::Wait
+            } else {
+                Step::Push((upto - cursor).min(self.block_frames))
+            };
+        }
         let limit = match self.loop_region {
             // A cursor past the region (a seek beyond it) plays to the end of the file first.
             Some(r) if cursor <= r.end().0 => {
@@ -361,11 +493,83 @@ impl Deck {
         }
     }
 
-    fn push(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
+    /// The hold's end, cut to the file once its length is known.
+    fn hold_end(&self, hold: Hold) -> u64 {
+        if self.pcm.complete {
+            hold.end.min(self.pcm.frames())
+        } else {
+            hold.end
+        }
+    }
+
+    /// Like `push`, with the hold's wrap crossfade and the running fade mixed in.
+    fn push_mixed(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
         let ch = usize::from(self.pcm.channels);
-        let mut bytes = Vec::with_capacity(frames as usize * ch * 4);
         let cursor = self.feed.cursor;
-        for sample in self.pcm.slices(cursor, cursor + frames).flatten() {
+        let wrap = self.hold.map(|h| {
+            let end = self.hold_end(h);
+            let len = h.crossfade.min((end - h.start) / 2);
+            (h.start, end, len)
+        });
+        let mut samples = Vec::with_capacity(frames as usize * ch);
+        for i in 0..frames {
+            let frame = cursor + i;
+            for j in 0..ch {
+                let mut v = self.pcm.sample(frame as i64, j);
+                if let Some((start, end, len)) = wrap
+                    && len > 0
+                    && frame >= end - len
+                {
+                    let k = frame - (end - len);
+                    let (out, inc) = gains(k, len);
+                    v = out * v + inc * self.pcm.sample(start as i64 - len as i64 + k as i64, j);
+                }
+                if let Some(fade) = self.fade
+                    && fade.done + i < fade.len
+                {
+                    let k = fade.done + i;
+                    let (out, inc) = gains(k, fade.len);
+                    v = out * self.pcm.sample((fade.from + k) as i64, j) + inc * v;
+                }
+                samples.push(v);
+            }
+        }
+        if !self.push_samples(src, frames, &samples) {
+            return false;
+        }
+        if let Some(fade) = self.fade.as_mut() {
+            fade.done += frames;
+            if fade.done >= fade.len {
+                self.fade = None;
+                if let Some(hold) = self.pending_hold.take() {
+                    self.start_hold_now(hold);
+                }
+            }
+        }
+        true
+    }
+
+    fn start_hold_now(&mut self, hold: Hold) {
+        let to = moved_cursor(self.hold, hold, self.feed.cursor);
+        self.hold = Some(hold);
+        self.cross_to(to, hold.crossfade);
+    }
+
+    fn push(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
+        let cursor = self.feed.cursor;
+        let samples: Vec<f32> = self
+            .pcm
+            .slices(cursor, cursor + frames)
+            .flatten()
+            .copied()
+            .collect();
+        self.push_samples(src, frames, &samples)
+    }
+
+    /// Pushes `frames` frames of interleaved `samples` and advances the cursor past them.
+    fn push_samples(&mut self, src: &gst_app::AppSrc, frames: u64, samples: &[f32]) -> bool {
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for sample in samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         let mut buffer = gst::Buffer::from_mut_slice(bytes);
@@ -386,5 +590,39 @@ impl Deck {
         self.feed.cursor += frames;
         self.feed.out += frames;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hold(start: u64, end: u64) -> Hold {
+        Hold::new(Region::new(Frame(start), Frame(end)).expect("valid"), 10)
+    }
+
+    #[test]
+    fn a_moved_hold_keeps_the_offset_into_the_loop() {
+        assert_eq!(moved_cursor(Some(hold(100, 200)), hold(500, 600), 130), 530);
+        assert_eq!(moved_cursor(Some(hold(100, 200)), hold(500, 550), 180), 530);
+    }
+
+    #[test]
+    fn a_first_hold_starts_at_the_region_start() {
+        assert_eq!(moved_cursor(None, hold(500, 600), 130), 500);
+    }
+
+    #[test]
+    fn the_crossfade_is_capped_at_half_the_loop() {
+        assert_eq!(hold(0, 12).crossfade, 6);
+    }
+
+    #[test]
+    fn crossfade_gains_keep_the_power() {
+        for k in 0..8 {
+            let (out, inc) = gains(k, 8);
+            assert!((out * out + inc * inc - 1.0).abs() < 1e-6);
+        }
+        assert!(gains(0, 8).0 > 0.99 && gains(7, 8).1 > 0.99);
     }
 }

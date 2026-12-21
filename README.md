@@ -37,6 +37,8 @@ Press `?` in the app for the full list.
 | `E` | Export the shelf under the cursor |
 | `a` / `A` / `L` | Toggle play on select / play next / loop |
 | `+` `-` `0` | Zoom waveform in / out / whole |
+| hold on waveform | Loop around the pointer; drag to move it, release to play on from there |
+| `b` | Hold loop width in ms / beats |
 | `q` | Quit |
 
 ## Config

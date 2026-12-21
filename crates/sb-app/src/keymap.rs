@@ -174,6 +174,12 @@ impl Default for Keymap {
         bind(Global, &[ch('r')], Restart, "restart from the beginning");
         bind(Global, &[plain(Key::Esc)], Cancel, "stop playback");
         bind(Global, &[ch('L')], ToggleLoop, "toggle loop");
+        bind(
+            Global,
+            &[ch('b')],
+            ToggleHoldUnit,
+            "hold loop width: ms / beats",
+        );
         bind(Global, &[ch('a')], ToggleAutoplay, "toggle play on select");
         bind(Global, &[ch('A')], TogglePlayNext, "toggle play next");
         bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");

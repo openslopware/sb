@@ -1,0 +1,91 @@
+# ADR-0022: Holding the pointer on the waveform loops around it with a crossfade
+
+- Status: accepted
+- Date: 2026-12-21
+- View: adr_0022 (`architecture/images/adr/adr_0022.png`)
+- Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0012 and
+  ADR-0017 (tempo and tempo map), ADR-0014 (waveform gestures)
+
+## Context
+
+Pressing on the zoomable waveform seeks; dragging sends one seek per pointer step, which sounds
+choppy, and holding still plays on from the press point. The user wants a held pointer to keep
+the sound around it audible: a short loop centred on the pointer, crossfaded so the wrap does not
+click, with a width tuned over time in the config file, in milliseconds or in beats.
+
+The player already decides frame by frame what it pushes to the output (ADR-0009), and keeps only
+two 10 ms blocks queued in `appsrc` ahead of the sink. A change to what it pushes is heard after at
+most 20 ms plus the device buffer, without a flush.
+
+On Linux, winit reports touchpad scrolling as deltas only, with no sign of fingers resting on the
+pad. A touchpad hold is therefore a physical press or tap-and-drag, which arrives as a held button
+like the mouse.
+
+## Decision
+
+**Gesture (`sb-egui`).** While the primary button is held on the zoomable waveform, playback is a
+loop centred on the pointer. It starts on press; dragging moves it. On release, playback continues
+from the release point and plays, also when it was paused before the press. The minimap keeps
+seeking only. Rubberband (vinyl-like) scrubbing, when built, goes behind a modifier key.
+
+The frontend emits `Action::ScrubHold(fraction)` on press and on every pointer step, and
+`Action::ScrubRelease(fraction)` on release. While held, the waveform shades the looped span and
+the playhead bypasses smoothing, as during today's drag.
+
+**Width (`sb-app`).** The app turns the pointer into a region: centred on the pointer, clamped to
+the file. The width comes from settings:
+
+- `scrub_loop_unit = "ms" | "beats"`, toggled with `b` and saved like `loop` and `autoplay`;
+- `scrub_loop_ms = 80`;
+- `scrub_loop_beats = 0.25` (a sixteenth note), converted with the tempo under the pointer: the
+  tempo map's span there, else the file's BPM. With no usable tempo (no facet, or below the
+  confidence floor with no map) the width falls back to `scrub_loop_ms`, and the status bar says
+  so;
+- `scrub_crossfade_ms = 20`, capped at half the width.
+
+The status bar shows the active width (`hold 80 ms`, `hold 1/4 beat`).
+
+**Player contract (`sb-core`).** Two calls join the `Player` port:
+
+```rust
+/// Loops `region` with an equal-power crossfade of `crossfade` frames at every wrap, starting
+/// at once, also when paused. A further call moves the loop, keeping the phase within it, and
+/// crossfades from what is playing. Overrides the `set_loop` region until `release`.
+fn hold(&mut self, region: Region, crossfade: u64);
+/// Ends a hold: crossfades into playback from `at`, playing, and restores the `set_loop` region.
+fn release(&mut self, at: Frame);
+```
+
+Keeping the phase on a move makes a drag sound like a scan through the file instead of a train of
+restarts every frame.
+
+**Player adapter (`sb-audio`).** The deck mixes the crossfades from its in-memory PCM while
+pushing; no flush, so a fade starts from the audio actually queued. `position()` reports the
+source frame within the loop, as for an ordinary loop wrap.
+
+## Consequences
+
+- Holding is heard 20 ms plus the device buffer after the press; the device buffer is to be
+  measured on PipeWire before tuning the defaults.
+- Dragging no longer seeks per step; the click-seek on release replaces it.
+- The `Player` port grows two methods; the fake player and the conformance suite gain cases for
+  wrap, move, release and hold while paused.
+- Beat widths follow the live tempo map, so a held loop in a tempo-changing file matches the
+  local tempo.
+- Settings grow four keys; `b` becomes a global key.
+- A tui frontend has no pointer; the port is there if it wants a key-driven hold.
+
+## Alternatives considered
+
+- **Start the loop only after the pointer stays still (about 150 ms):** keeps per-step seeking on
+  drag; rejected, the user wants the loop to follow the pointer from the press.
+- **Loop starting at the pointer (stutter):** rejected, the user wants the sound around the
+  pointer.
+- **Return to the pre-press play state on release:** rejected for continuing playback from the
+  release point.
+- **Width in milliseconds only:** rejected; beat-sized loops stay musical across tempos.
+- **Rubberband scrubbing on plain drag:** deferred behind a modifier.
+- **Reusing `set_loop` plus `seek`:** a seek flushes and cuts the audio, and `set_loop` has no
+  crossfade or phase-keeping move; the user's `L` loop would also have to be saved and restored by
+  the app.
+- **Touchpad hold by resting two fingers:** not reported by winit on Linux.

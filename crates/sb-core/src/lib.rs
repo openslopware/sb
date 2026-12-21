@@ -50,10 +50,10 @@ pub use ports::{
     SessionStore, SettingsStore, ShelfStore, StoreError, SystemClock,
 };
 pub use session::{Session, ShelfCursor, ShelvesSession, TreeSession};
-pub use settings::{SeekStep, SeekStepError, Settings};
+pub use settings::{LoopUnit, SeekStep, SeekStepError, Settings};
 pub use shelf::{AddOutcome, Shelf, ShelfError, ShelfItem, ShelfName, ShelfSet};
 pub use timeline::{Frame, InvalidRegion, Region};
 pub use view::{
-    AppHandle, EntryKind, Level, ListView, Modal, NowPlaying, PickerItem, PlayState, ShelfRow,
-    Status, TempoReading, TreeRow, ViewModel,
+    AppHandle, EntryKind, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem, PlayState,
+    ShelfRow, Status, TempoReading, TreeRow, ViewModel,
 };

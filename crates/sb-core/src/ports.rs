@@ -48,7 +48,20 @@ pub trait Library {
 ///   `r.end` plays on to the end of the file, then wraps to `r.start`. Setting, changing or
 ///   clearing the region takes effect without interrupting playback. `None` = play to the end
 ///   of the file, then emit `PlaybackEnded`.
-/// - `stop` halts playback and rewinds to frame 0; the file stays loaded.
+/// - `hold(r, c)` loops `r` (ADR-0022) and plays, also when paused. The crossfade length is
+///   `c' = min(c, r.frames / 2)`. Once settled, every period renders frame `i` of `r` as
+///   `source[r.start + i]` for `i < r.frames - c'`, and for the last `c'` frames
+///   (`k = i - (r.frames - c')`) as `cos(θ) * source[r.start + i] + sin(θ) * source[r.start - c' + k]`
+///   with `θ = π/2 * (k + 0.5) / c'` and frames before the file reading as silence. The first
+///   hold starts at `r.start`; a further hold keeps the phase, `(cursor - old.start) mod
+///   new.frames`. Every start, move and `release` crossfades from what is already queued over
+///   `c'` frames with the same gains, so it is heard about 20 ms later without a gap. While
+///   holding, `set_loop` only records the region; `position()` reports the source frame
+///   within `r`; no `PlaybackEnded` is emitted.
+/// - `release(at)` ends a hold: plays from `at` (clamped like `seek`) after the crossfade, and
+///   the `set_loop` region applies again. Without a hold it is `seek(at)` then `play`. `load`
+///   also ends a hold.
+/// - `stop` halts playback and rewinds to frame 0; the file stays loaded and any hold ends.
 /// - `pcm()` is the current file's audio decoded so far, exactly the frames `play` renders, and
 ///   cheap to call every frame (ADR-0015). `None` between `load` and the first decoded buffer
 ///   and after `PlayerError`. Once `is_complete`, its length is the file's length.
@@ -60,6 +73,8 @@ pub trait Player {
     fn stop(&mut self);
     fn seek(&mut self, to: Frame);
     fn set_loop(&mut self, region: Option<Region>);
+    fn hold(&mut self, region: Region, crossfade: u64);
+    fn release(&mut self, at: Frame);
     fn position(&self) -> Option<Frame>;
     fn pcm(&self) -> Option<Pcm>;
 }

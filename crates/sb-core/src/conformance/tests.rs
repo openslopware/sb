@@ -227,6 +227,7 @@ enum Fault {
     StaleEvents,
     ResumeOnSeekAfterEnd,
     PcmLosesLastFrame,
+    HoldWithoutCrossfade,
 }
 
 struct Loaded {
@@ -242,7 +243,23 @@ struct RefState {
     position: u64,
     playing: bool,
     loop_region: Option<Region>,
+    /// The held region and its capped crossfade.
+    hold: Option<(Region, u64)>,
+    /// Outgoing source frame at fade start, frames faded, fade length.
+    fade: Option<(u64, u64, u64)>,
     fault: Fault,
+}
+
+impl RefState {
+    fn cross_to(&mut self, to: u64, len: u64) {
+        self.fade = (len > 0).then_some((self.position, 0, len));
+        self.position = to;
+    }
+}
+
+fn gains(k: u64, len: u64) -> (f32, f32) {
+    let theta = std::f32::consts::FRAC_PI_2 * (k as f32 + 0.5) / len as f32;
+    (theta.cos(), theta.sin())
 }
 
 /// An in-memory player for float WAVs that renders lazily, 4096 frames per `take`.
@@ -258,6 +275,8 @@ impl RefPlayer {
                 position: 0,
                 playing: false,
                 loop_region: None,
+                hold: None,
+                fade: None,
                 fault,
             })));
             (Box::new(p.clone()), Box::new(p))
@@ -281,6 +300,8 @@ impl Player for RefPlayer {
         s.position = 0;
         s.playing = play;
         s.loop_region = None;
+        s.hold = None;
+        s.fade = None;
         s.sink.emit(AdapterEvent::Loaded {
             path: path.to_path_buf(),
             frames: Some(frames),
@@ -322,6 +343,31 @@ impl Player for RefPlayer {
         self.0.lock().unwrap().loop_region = region;
     }
 
+    fn hold(&mut self, region: Region, crossfade: u64) {
+        let mut s = self.0.lock().unwrap();
+        let c = if s.fault == Fault::HoldWithoutCrossfade {
+            0
+        } else {
+            crossfade.min(region.frames() / 2)
+        };
+        let to = match s.hold {
+            Some((old, _)) if s.position >= old.start().0 => {
+                region.start().0 + (s.position - old.start().0) % region.frames()
+            }
+            _ => region.start().0,
+        };
+        s.hold = Some((region, c));
+        s.playing = true;
+        s.cross_to(to, c);
+    }
+
+    fn release(&mut self, at: Frame) {
+        let mut s = self.0.lock().unwrap();
+        let c = s.hold.take().map_or(0, |(_, c)| c);
+        s.playing = true;
+        s.cross_to(at.0, c);
+    }
+
     fn position(&self) -> Option<Frame> {
         let s = self.0.lock().unwrap();
         s.file.as_ref().map(|_| Frame(s.position))
@@ -358,22 +404,48 @@ impl CaptureOutput for RefPlayer {
             return out;
         };
         let (ch, total) = (file.channels, (file.samples.len() / file.channels) as u64);
-        let mut position = s.position;
+        let samples = file.samples.clone();
+        let path = file.path.clone();
+        let sample = |frame: i64, j: usize| -> f32 {
+            usize::try_from(frame).map_or(0.0, |f| samples.get(f * ch + j).copied().unwrap_or(0.0))
+        };
         let mut ended = false;
         for _ in 0..4096 {
-            if let Some(r) = s.loop_region.filter(|r| position == r.end().0) {
-                position = r.start().0 + u64::from(s.fault == Fault::LoopDropsFrame);
+            if let Some((r, c)) = s.hold {
+                if s.position == r.end().0 {
+                    s.position = r.start().0;
+                } else if s.position < r.start().0 || s.position > r.end().0 {
+                    s.cross_to(r.start().0, c);
+                }
+            } else if let Some(r) = s.loop_region.filter(|r| s.position == r.end().0) {
+                s.position = r.start().0 + u64::from(s.fault == Fault::LoopDropsFrame);
             }
-            if position >= total {
+            if s.position >= total {
                 ended = true;
                 break;
             }
-            let at = position as usize * ch;
-            out.extend_from_slice(&file.samples[at..at + ch]);
-            position += 1;
+            let position = s.position;
+            for j in 0..ch {
+                let mut v = sample(position as i64, j);
+                if let Some((r, c)) = s.hold
+                    && c > 0
+                    && position >= r.end().0 - c
+                {
+                    let k = position - (r.end().0 - c);
+                    let (out, inc) = gains(k, c);
+                    v = out * v + inc * sample(r.start().0 as i64 - c as i64 + k as i64, j);
+                }
+                if let Some((from, done, len)) = s.fade {
+                    let (out, inc) = gains(done, len);
+                    v = out * sample((from + done) as i64, j) + inc * v;
+                }
+                out.push(v);
+            }
+            if let Some((from, done, len)) = s.fade {
+                s.fade = (done + 1 < len).then_some((from, done + 1, len));
+            }
+            s.position += 1;
         }
-        let path = file.path.clone();
-        s.position = position;
         if ended {
             s.playing = false;
             s.sink.emit(AdapterEvent::PlaybackEnded { path });
@@ -407,6 +479,7 @@ fn check_player_catches_each_broken_guarantee() {
             "paused after a seek following PlaybackEnded",
         ),
         (Fault::PcmLosesLastFrame, "pcm holds the decoded file"),
+        (Fault::HoldWithoutCrossfade, "settled hold loop"),
     ] {
         let err = check_player(&RefPlayer::make(fault)).expect_err(property);
         assert_eq!(err.property, property, "{err}");

@@ -4,6 +4,7 @@
 //! `ViewModel`. Frontends and adapters only meet it through `sb-core` types.
 
 mod app;
+mod hold;
 mod keymap;
 mod search;
 mod seek;

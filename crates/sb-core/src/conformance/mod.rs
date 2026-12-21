@@ -650,6 +650,10 @@ fn player_fixtures(dir: &FixtureDir) -> Result<(Fixture, Fixture), ConformanceEr
 ///   `position() == Some(S)`; `play` then renders exactly the source from `S` to the end;
 /// - with `set_loop(Some(r))`, for the whole file and for an inner region, at least three
 ///   periods render as `source[r.start + i % r.frames()]` bit-exactly, with no `PlaybackEnded`;
+/// - `hold(r, c)` while paused plays, and settles into periods that match the crossfaded loop
+///   of `Player::hold`; a second `hold` moves it to the new region;
+/// - `release(at)` after a hold plays from `at` to the end, bit-exactly once the crossfade is
+///   over, and `PlaybackEnded` follows;
 /// - after a `load` replaces a playing file, no event names the replaced file;
 /// - `pcm()` becomes complete and then holds exactly the source, at its rate and channel count.
 ///
@@ -665,8 +669,143 @@ pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
     ] {
         check_loop(make, &noise, region)?;
     }
+    check_hold(make, &noise)?;
+    check_release(make, &noise)?;
     check_replacement(make, &noise, &impulse)?;
     check_pcm(make, &noise)
+}
+
+const HOLD_CROSSFADE: u64 = 441;
+
+/// One settled period of `Player::hold(region, crossfade)`, interleaved.
+fn hold_period(fixture: &Fixture, region: Region, crossfade: u64) -> Vec<f32> {
+    let ch = usize::from(fixture.spec.channels);
+    let src = &fixture.signal.samples;
+    let len = region.frames();
+    let c = crossfade.min(len / 2);
+    let start = region.start().0;
+    let sample = |frame: i64, j: usize| -> f32 {
+        usize::try_from(frame).map_or(0.0, |f| src.get(f * ch + j).copied().unwrap_or(0.0))
+    };
+    let mut out = Vec::with_capacity(len as usize * ch);
+    for i in 0..len {
+        for j in 0..ch {
+            let here = sample((start + i) as i64, j);
+            out.push(if i < len - c {
+                here
+            } else {
+                let k = i - (len - c);
+                let theta = std::f32::consts::FRAC_PI_2 * (k as f32 + 0.5) / c as f32;
+                theta.cos() * here + theta.sin() * sample(start as i64 - c as i64 + k as i64, j)
+            });
+        }
+    }
+    out
+}
+
+impl Session {
+    /// Checks that, from `search_from` frames on, the capture settles into two consecutive
+    /// periods of `period` (within float rounding of the gains).
+    fn ensure_settled(
+        &self,
+        channels: u16,
+        period: &[f32],
+        search_from: usize,
+        property: &'static str,
+    ) -> Result<(), ConformanceError> {
+        let ch = usize::from(channels);
+        let len = period.len() / ch;
+        let frames = self.captured.len() / ch;
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-5;
+        let head = 32.min(len);
+        let found = (search_from..frames.saturating_sub(2 * len)).find(|&o| {
+            self.captured[o * ch..(o + head) * ch]
+                .iter()
+                .zip(&period[..head * ch])
+                .all(|(a, b)| close(*a, *b))
+        });
+        let Some(o) = found else {
+            return fail(
+                &self.check,
+                property,
+                format!("no period start found after frame {search_from} of {frames}"),
+            );
+        };
+        let mismatch =
+            (0..2 * len * ch).find(|&n| !close(self.captured[o * ch + n], period[n % (len * ch)]));
+        ensure(mismatch.is_none(), &self.check, property, || {
+            let n = mismatch.unwrap_or(0) / ch;
+            format!(
+                "settled at frame {o}, but frame {n} of the next two periods differs (offset {})",
+                n % len
+            )
+        })
+    }
+}
+
+fn check_hold(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
+    let first = Region::new(Frame(5_001), Frame(9_000)).expect("valid region");
+    let second = Region::new(Frame(12_001), Frame(14_500)).expect("valid region");
+    let mut s = Session::new(make, "hold while paused, then move the hold");
+    s.load_paused(fixture)?;
+    s.pump();
+    s.captured.clear();
+    s.player.hold(first, HOLD_CROSSFADE);
+    let len = first.frames() as usize;
+    s.wait_frames(6 * len, "hold plays while paused")?;
+    s.ensure_settled(
+        fixture.spec.channels,
+        &hold_period(fixture, first, HOLD_CROSSFADE),
+        0,
+        "settled hold loop",
+    )?;
+    let moved_at = s.captured.len() / usize::from(fixture.spec.channels);
+    s.player.hold(second, HOLD_CROSSFADE);
+    s.wait_frames(moved_at + 6 * second.frames() as usize, "moved hold plays")?;
+    s.player.stop();
+    s.ensure_settled(
+        fixture.spec.channels,
+        &hold_period(fixture, second, HOLD_CROSSFADE),
+        moved_at,
+        "settled hold loop after a move",
+    )
+}
+
+fn check_release(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
+    let region = Region::new(Frame(5_001), Frame(9_000)).expect("valid region");
+    let at = 15_000;
+    let mut s = Session::new(make, "release a hold");
+    s.load_paused(fixture)?;
+    s.player.hold(region, HOLD_CROSSFADE);
+    s.wait_frames(2 * region.frames() as usize, "hold plays while paused")?;
+    let from = s.events.len();
+    s.player.release(Frame(at));
+    s.wait_event(
+        from,
+        "PlaybackEnded after a release",
+        |e| matches!(e, AdapterEvent::PlaybackEnded { path } if path == &fixture.path),
+    )?;
+    s.pump();
+    let ch = usize::from(fixture.spec.channels);
+    let expected = &fixture.signal.samples[(at + HOLD_CROSSFADE) as usize * ch..];
+    let rendered = &s.captured[s.captured.len().saturating_sub(expected.len())..];
+    let mismatch = rendered
+        .iter()
+        .zip(expected)
+        .position(|(a, b)| a.to_bits() != b.to_bits());
+    ensure(
+        rendered.len() == expected.len() && mismatch.is_none(),
+        &s.check,
+        "release plays on from its frame",
+        || {
+            format!(
+                "the last {} frames differ from the source from frame {} at frame {:?}",
+                expected.len() / ch,
+                at + HOLD_CROSSFADE,
+                mismatch.map(|n| n / ch)
+            )
+        },
+    )
 }
 
 fn check_pcm(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {

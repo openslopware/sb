@@ -1,6 +1,6 @@
 //! Display strings derived from the view model.
 
-use sb_core::{AudioProps, Basis, NowPlaying, Tempo, TempoReading};
+use sb_core::{AudioProps, Basis, HoldWidth, NowPlaying, Tempo, TempoReading};
 
 /// `m:ss.mmm` for a frame count at `rate`.
 pub(crate) fn time(frames: u64, rate: u32) -> String {
@@ -41,6 +41,34 @@ pub(crate) fn properties(p: &AudioProps) -> String {
     parts.push(channels);
     parts.push(p.codec.to_string());
     parts.join(" · ")
+}
+
+/// `hold 80 ms`, `hold 1/4 beat`, or `hold 1/4 beat · no tempo, 80 ms` (ADR-0022).
+pub(crate) fn hold_width(width: HoldWidth) -> String {
+    match width {
+        HoldWidth::Millis(ms) => format!("hold {ms} ms"),
+        HoldWidth::Beats { beats: n, fallback } => {
+            let text = format!("hold {}", beats(n));
+            match fallback {
+                Some(ms) => format!("{text} · no tempo, {ms} ms"),
+                None => text,
+            }
+        }
+    }
+}
+
+/// `1/4 beat`, `1 beat`, `2 beats`, `0.75 beats`.
+fn beats(n: f32) -> String {
+    let whole = |x: f32| (x - x.round()).abs() < 1e-4 && x.round() >= 1.0;
+    if n > 0.0 && n < 1.0 && whole(1.0 / n) {
+        format!("1/{} beat", (1.0 / n).round())
+    } else if (n - 1.0).abs() < 1e-4 {
+        "1 beat".into()
+    } else if whole(n) {
+        format!("{} beats", n.round())
+    } else {
+        format!("{} beats", (n * 100.0).round() / 100.0)
+    }
 }
 
 /// A detected tempo, of the file or of a span, below this confidence is not shown.
@@ -131,6 +159,17 @@ pub(crate) fn abbreviate(name: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_widths_read_as_milliseconds_or_note_fractions() {
+        assert_eq!(hold_width(HoldWidth::Millis(80)), "hold 80 ms");
+        let b = |beats, fallback| hold_width(HoldWidth::Beats { beats, fallback });
+        assert_eq!(b(0.25, None), "hold 1/4 beat");
+        assert_eq!(b(1.0, None), "hold 1 beat");
+        assert_eq!(b(2.0, None), "hold 2 beats");
+        assert_eq!(b(0.75, None), "hold 0.75 beats");
+        assert_eq!(b(0.5, Some(80)), "hold 1/2 beat · no tempo, 80 ms");
+    }
     use sb_core::{Codec, Frame, PlayState, TempoMap, TempoSpan};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -147,6 +186,7 @@ mod tests {
             peaks: None,
             tempo: Vec::new(),
             pcm: None,
+            hold: None,
         }
     }
 

@@ -1,0 +1,128 @@
+//! Hold-to-loop scrubbing (ADR-0022).
+
+mod common;
+
+use common::*;
+use sb_core::fakes::PlayerCall;
+use sb_core::{Action, Frame, HoldWidth, PlayState, Region};
+
+/// 80 ms at 44.1 kHz is 3 528 frames, so the loop runs 1 764 frames either side.
+fn around(centre: u64) -> Region {
+    Region::new(Frame(centre - 1_764), Frame(centre + 1_764)).unwrap()
+}
+
+const CROSSFADE: u64 = 882;
+
+fn playing() -> H {
+    let mut h = setup(&["a.wav"]).build();
+    h.play("a.wav");
+    h
+}
+
+#[test]
+fn holding_loops_around_the_newest_pointer_position_once_per_tick() {
+    let mut h = playing();
+    h.act(Action::ScrubHold(0.5));
+    h.act(Action::ScrubHold(0.6));
+    h.tick();
+    let region = around(264_600);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Hold {
+            region,
+            crossfade: CROSSFADE
+        }]
+    );
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.hold, Some(region));
+    assert_eq!(np.state, PlayState::Playing);
+
+    h.act(Action::ScrubHold(0.6));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [],
+        "an unmoved pointer sends nothing"
+    );
+}
+
+#[test]
+fn holding_near_the_start_keeps_the_loop_inside_the_file() {
+    let mut h = playing();
+    h.act(Action::ScrubHold(0.0));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Hold {
+            region: Region::new(Frame(0), Frame(3_528)).unwrap(),
+            crossfade: CROSSFADE
+        }]
+    );
+}
+
+#[test]
+fn releasing_plays_on_from_the_release_point() {
+    let mut h = playing();
+    h.act(Action::TogglePlay);
+    h.act(Action::ScrubHold(0.5));
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::ScrubRelease(0.25));
+    h.tick();
+    assert_eq!(h.player.take_calls(), [PlayerCall::Release(Frame(110_250))]);
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.hold, None);
+    assert_eq!(np.state, PlayState::Playing);
+    assert_eq!(np.position, Frame(110_250));
+}
+
+#[test]
+fn a_click_without_a_hold_plays_from_the_click() {
+    let mut h = playing();
+    h.act(Action::TogglePlay);
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::ScrubHold(0.5));
+    assert!(
+        h.view().animating,
+        "a pending hold keeps a paused frontend ticking"
+    );
+    h.act(Action::ScrubRelease(0.5));
+    h.tick();
+    assert_eq!(h.player.take_calls(), [PlayerCall::Release(Frame(220_500))]);
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().state,
+        PlayState::Playing
+    );
+}
+
+#[test]
+fn stop_forgets_the_hold() {
+    let mut h = playing();
+    h.act(Action::ScrubHold(0.5));
+    h.tick();
+    h.act(Action::Stop);
+    h.tick();
+    assert_eq!(h.view().now_playing.as_ref().unwrap().hold, None);
+}
+
+#[test]
+fn b_switches_the_width_unit_and_saves_it() {
+    let mut h = playing();
+    assert_eq!(h.view().hold, HoldWidth::Millis(80));
+    let base = h.settings_store.save_count();
+    h.ch('b');
+    h.tick();
+    assert_eq!(h.settings_store.save_count(), base + 1);
+    assert_eq!(
+        h.view().hold,
+        HoldWidth::Beats {
+            beats: 0.25,
+            fallback: Some(80)
+        },
+        "no tempo yet, so the loop stays 80 ms wide"
+    );
+    h.ch('b');
+    h.tick();
+    assert_eq!(h.view().hold, HoldWidth::Millis(80));
+}

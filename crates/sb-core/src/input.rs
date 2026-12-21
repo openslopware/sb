@@ -117,6 +117,13 @@ pub enum Action {
     },
     /// Click or drag in the waveform; `0.0..=1.0` of the file, clamped by the core.
     SeekToFraction(f64),
+    /// The pointer is held on the waveform at this fraction of the file: loop around it
+    /// (ADR-0022). Sent on press and on every pointer move while held.
+    ScrubHold(f64),
+    /// The held pointer was let go at this fraction of the file: play on from there.
+    ScrubRelease(f64),
+    /// Switch the hold loop's width between milliseconds and beats.
+    ToggleHoldUnit,
     /// Pixel scroll delta divided by the waveform width (horizontal and vertical summed,
     /// right/down positive). The core applies sensitivity and inversion.
     SeekByWidthFraction(f32),

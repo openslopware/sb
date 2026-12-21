@@ -1,0 +1,9 @@
+views {
+  view adr_0022 {
+    title 'ADR-0022: hold-to-loop scrubbing'
+    include user, sb.egui, sb.app, sb.audio, sb.shelves, sb.configFile
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0022'
+    autoLayout LeftRight
+  }
+}

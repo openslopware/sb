@@ -141,6 +141,8 @@ pub enum PlayerCall {
     Stop,
     Seek(Frame),
     SetLoop(Option<Region>),
+    Hold { region: Region, crossfade: u64 },
+    Release(Frame),
 }
 
 /// What [`FakePlayer`] emits when a file is loaded.
@@ -156,7 +158,7 @@ pub enum LoadReply {
 }
 
 /// `Player` that records calls. `position()` is scripted: `load` and `stop` set it to frame 0,
-/// `seek` to the target (unclamped), and [`FakePlayer::set_position`] to anything. `pcm()` is
+/// `seek` and `release` to the target (unclamped), and [`FakePlayer::set_position`] to anything. `pcm()` is
 /// whatever [`FakePlayer::set_pcm`] last set; no call changes it.
 #[derive(Clone)]
 pub struct FakePlayer {
@@ -269,6 +271,14 @@ impl Player for FakePlayer {
 
     fn set_loop(&mut self, region: Option<Region>) {
         drop(self.record(PlayerCall::SetLoop(region)));
+    }
+
+    fn hold(&mut self, region: Region, crossfade: u64) {
+        drop(self.record(PlayerCall::Hold { region, crossfade }));
+    }
+
+    fn release(&mut self, at: Frame) {
+        self.record(PlayerCall::Release(at)).position = Some(at);
     }
 
     fn position(&self) -> Option<Frame> {

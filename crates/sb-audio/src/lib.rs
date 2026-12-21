@@ -156,6 +156,14 @@ impl Player for GstPlayer {
         self.send(Command::SetLoop(region), None);
     }
 
+    fn hold(&mut self, region: Region, crossfade: u64) {
+        self.send(Command::Hold { region, crossfade }, None);
+    }
+
+    fn release(&mut self, at: Frame) {
+        self.send(Command::Release(at), None);
+    }
+
     fn position(&self) -> Option<Frame> {
         let (playhead, rate) = {
             let deck = deck::lock(&self.deck);

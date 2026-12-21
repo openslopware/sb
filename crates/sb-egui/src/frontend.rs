@@ -725,10 +725,11 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         let held = pane.scrub.map_or(following, |(held, _)| held);
         let f = held.frame_at(pos.x, rect.left(), width) / total.get() as f64;
         if pane.scrub.map(|(_, sent)| sent) != Some(f) {
-            out.push(Input::Action(Action::SeekToFraction(f)));
+            out.push(Input::Action(Action::ScrubHold(f)));
         }
         pane.scrub = Some((held, f));
-    } else if let Some((held, _)) = pane.scrub.take() {
+    } else if let Some((held, f)) = pane.scrub.take() {
+        out.push(Input::Action(Action::ScrubRelease(f)));
         pane.release = Some((held, now));
     }
     if let Some((strip, r)) = &minimap
@@ -788,6 +789,16 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             waveform::paint_spectrogram(ui.painter(), rect, picture, Some(playhead), &colors);
         }
     }
+    if let Some(hold) = np.hold {
+        let x = |f: sb_core::Frame| {
+            visible
+                .x_of(f.0 as f64, rect.left(), width)
+                .clamp(rect.left(), rect.right())
+        };
+        let span = egui::Rect::from_x_y_ranges(x(hold.start())..=x(hold.end()), rect.y_range());
+        ui.painter()
+            .rect_filled(span, 0.0, colors.window.gamma_multiply(0.25));
+    }
     if visible.frames < total.get() as f64
         && let Some(rate) = file.rate
     {
@@ -830,6 +841,7 @@ fn status_bar(ui: &mut Ui, view: &ViewModel) {
     // Flags first, so a long status message truncates instead of pushing them out.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(format::hold_width(view.hold)).weak());
             flag(ui, "loop", view.looping);
             flag(ui, "play next", view.play_next);
             flag(ui, "play on select", view.autoplay);
