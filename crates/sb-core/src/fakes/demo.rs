@@ -218,7 +218,7 @@ impl DemoApp {
             Action::SeekToFraction(f) | Action::ScrubHold(f) | Action::ScrubRelease(f) => {
                 self.seek_to((f * FRAMES as f64).round() as i64)
             }
-            Action::SeekByWidthFraction(f) => {
+            Action::SeekByWidthFraction(f) | Action::ScrubScroll(f) => {
                 self.seek_by((f64::from(f) * FRAMES as f64).round() as i64)
             }
             Action::SeekLines(lines) => {

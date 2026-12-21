@@ -1,6 +1,6 @@
 # ADR-0022: Holding the pointer on the waveform loops around it with a crossfade
 
-- Status: accepted
+- Status: accepted; amended 2026-12-21 (touchpad scroll holds, see Amendment)
 - Date: 2026-12-21
 - View: adr_0022 (`architecture/images/adr/adr_0022.png`)
 - Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0012 and
@@ -89,3 +89,24 @@ source frame within the loop, as for an ordinary loop wrap.
   crossfade or phase-keeping move; the user's `L` loop would also have to be saved and restored by
   the app.
 - **Touchpad hold by resting two fingers:** not reported by winit on Linux.
+
+## Amendment (2026-12-21): touchpad scroll gestures hold too
+
+The Context above says winit reports touchpad scrolling as deltas only. That holds on X11. On
+Wayland, winit 0.30 marks each scroll event with a phase, and egui 0.38 passes it on: `Start` on
+the first event of a gesture, `Move` after, `End` from the compositor's axis stop when the fingers
+lift. Fingers resting on the pad send nothing and do not end the gesture. Mouse wheels report
+discrete steps with no reliable end.
+
+A horizontal two-finger scroll over the zoomable waveform that began with `Start` now holds:
+`Action::ScrubScroll(width fraction)` starts a hold at the playhead or moves the running one by
+the distance a scroll seek would move (with `scroll_sensitivity` and `invert_scroll`), and the
+`End` or `Cancel` phase sends `Action::ScrubScrollEnd`, which releases at the held frame as a
+pointer release does. Vertical scrolls still zoom. Scrolls without a `Start` phase (wheels, X11)
+still seek.
+
+A scroll only starts once the fingers move past the touchpad's threshold, so a hold is "touch,
+nudge, rest". A lost `End` leaves the loop running until the next gesture ends.
+
+Rejected: a modifier for scroll holds (the user wants plain scrolling to hold), and a setting
+choosing between hold and seek (no second use for it yet).

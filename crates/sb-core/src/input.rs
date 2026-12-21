@@ -122,6 +122,11 @@ pub enum Action {
     ScrubHold(f64),
     /// The held pointer was let go at this fraction of the file: play on from there.
     ScrubRelease(f64),
+    /// A touchpad scroll gesture over the waveform, as `SeekByWidthFraction`: starts a hold at
+    /// the playhead, or moves the running one, by this share of the waveform width.
+    ScrubScroll(f32),
+    /// The touchpad scroll gesture ended (fingers lifted): play on from the held frame.
+    ScrubScrollEnd,
     /// Switch the hold loop's width between milliseconds and beats.
     ToggleHoldUnit,
     /// Pixel scroll delta divided by the waveform width (horizontal and vertical summed,

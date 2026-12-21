@@ -2,8 +2,8 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, CentralPanel, Color32, CursorIcon, Event, FontId, Id, Modifiers, Panel, Rect, RichText,
-    ScrollArea, Sense, Stroke, TextStyle, Ui, ViewportCommand, vec2,
+    Align2, CentralPanel, Color32, CursorIcon, Event, FontId, Id, Modifiers, MouseWheelUnit, Panel,
+    Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, TouchPhase, Ui, ViewportCommand, vec2,
 };
 use sb_core::{
     Action, AppHandle, EntryKind, Input, Level, ListView, Modal, Pane, Peaks, PickerItem,
@@ -157,6 +157,11 @@ struct WaveformPane {
     scrub: Option<(Visible, f64)>,
     /// After a scrub: the view at release and when, from which it glides back to following.
     release: Option<(Visible, f64)>,
+    /// A touchpad scroll gesture began over the waveform and has not ended (ADR-0022). Only
+    /// backends that report scroll phases (Wayland) start one; wheels never do.
+    scroll_gesture: bool,
+    /// That gesture is holding a loop, so its end releases it.
+    scroll_holding: bool,
     mid: MidCache,
     picture: Picture,
     spectro: SpectroCache,
@@ -690,27 +695,46 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     let minimap_held = minimap
         .as_ref()
         .is_some_and(|(_, r)| r.is_pointer_button_down_on());
-    if response.is_pointer_button_down_on() || minimap_held {
+    if response.is_pointer_button_down_on() || minimap_held || pane.scroll_holding {
         // Every scrub step is a seek; smoothing would treat small ones as clock noise.
         pane.playhead = Playhead::default();
     }
     let position = pane.playhead.at(&np.path, reading, now);
 
-    if response.contains_pointer() {
-        let share = pane.view.visible(position, file, width).frames / total.get() as f64;
-        ui.input(|i| {
-            for gesture in i
-                .events
-                .iter()
-                .filter_map(|e| wave_gesture(e, width, share as f32))
-            {
+    let over = response.contains_pointer();
+    let share = pane.view.visible(position, file, width).frames / total.get() as f64;
+    ui.input(|i| {
+        for event in &i.events {
+            let phase = match event {
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    phase,
+                    ..
+                } => Some(*phase),
+                _ => None,
+            };
+            if over && phase == Some(TouchPhase::Start) {
+                pane.scroll_gesture = true;
+            }
+            if over && let Some(gesture) = wave_gesture(event, width, share as f32) {
                 match gesture {
                     Gesture::Zoom(factor) => zooms.push(Zoom::By(factor)),
+                    Gesture::Seek(Action::SeekByWidthFraction(w)) if pane.scroll_gesture => {
+                        out.push(Input::Action(Action::ScrubScroll(w)));
+                        pane.scroll_holding = true;
+                    }
                     Gesture::Seek(action) => out.push(Input::Action(action)),
                 }
             }
-        });
-    }
+            if matches!(phase, Some(TouchPhase::End | TouchPhase::Cancel)) {
+                if pane.scroll_holding {
+                    out.push(Input::Action(Action::ScrubScrollEnd));
+                }
+                pane.scroll_gesture = false;
+                pane.scroll_holding = false;
+            }
+        }
+    });
     for zoom in zooms {
         pane.view.zoom(zoom, file, width);
     }

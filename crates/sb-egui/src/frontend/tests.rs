@@ -222,10 +222,21 @@ impl Harness {
         modifiers: Modifiers,
     ) {
         self.move_to(at);
+        self.scroll(unit, delta, TouchPhase::Move, modifiers);
+    }
+
+    /// One scroll event at the current pointer position.
+    fn scroll(
+        &mut self,
+        unit: MouseWheelUnit,
+        delta: egui::Vec2,
+        phase: TouchPhase,
+        modifiers: Modifiers,
+    ) {
         self.frame(vec![Event::MouseWheel {
             unit,
             delta,
-            phase: TouchPhase::Move,
+            phase,
             source: MouseWheelSource::Unknown,
             modifiers,
         }]);
@@ -459,6 +470,51 @@ fn scrolling_over_the_waveform_seeks_and_over_the_tree_does_not() {
     let row = h.rect(row_id(Pane::Tree, 0)).center();
     h.wheel(row, MouseWheelUnit::Line, vec2(0.0, -2.0));
     assert_eq!(actions(&h.take_log()), vec![]);
+}
+
+#[test]
+fn a_phased_touchpad_scroll_holds_until_the_fingers_lift() {
+    let mut h = Harness::new();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.move_to(wave.center());
+    h.take_log();
+    let quarter = vec2(-wave.width() / 4.0, 0.0);
+    let point = MouseWheelUnit::Point;
+    h.scroll(point, quarter, TouchPhase::Start, Modifiers::NONE);
+    h.scroll(point, quarter, TouchPhase::Move, Modifiers::NONE);
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::Move, Modifiers::NONE);
+    let held = actions(&h.take_log());
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(
+        held.iter()
+            .all(|a| matches!(a, Action::ScrubScroll(f) if (f - 0.25).abs() < 1e-4)),
+        "{held:?}"
+    );
+    // The lift arrives wherever the pointer is.
+    h.move_to(h.rect(row_id(Pane::Tree, 0)).center());
+    h.take_log();
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::NONE);
+    assert_eq!(actions(&h.take_log()), [Action::ScrubScrollEnd]);
+
+    h.move_to(wave.center());
+    h.scroll(point, quarter, TouchPhase::Move, Modifiers::NONE);
+    assert!(
+        matches!(actions(&h.take_log())[..], [Action::SeekByWidthFraction(_)]),
+        "a scroll without a start phase seeks as before"
+    );
+}
+
+#[test]
+fn a_vertical_touchpad_gesture_zooms_and_ends_without_a_release() {
+    let mut h = Harness::new();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.move_to(wave.center());
+    h.take_log();
+    let point = MouseWheelUnit::Point;
+    h.scroll(point, vec2(0.0, 40.0), TouchPhase::Start, Modifiers::NONE);
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::NONE);
+    assert_eq!(actions(&h.take_log()), []);
+    assert!(h.zoom().is_some(), "zoomed in");
 }
 
 #[test]

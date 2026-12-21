@@ -104,6 +104,8 @@ struct Current {
     pending_hold: Option<Frame>,
     /// The region the player loops while the pointer is held.
     holding: Option<Region>,
+    /// The frame the hold is centred on, from the newest hold action.
+    hold_at: Option<Frame>,
     properties: Option<AudioProps>,
     peaks: Option<Arc<Peaks>>,
     tempo: Vec<TempoReading>,
@@ -238,7 +240,17 @@ impl App {
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_) => self.seek(&action),
             Action::ScrubHold(f) => self.scrub_hold(f),
-            Action::ScrubRelease(f) => self.scrub_release(f),
+            Action::ScrubRelease(f) => {
+                if let Some(at) = self.frame_at(f) {
+                    self.release_at(at);
+                }
+            }
+            Action::ScrubScroll(_) => self.scrub_scroll(&action),
+            Action::ScrubScrollEnd => {
+                if let Some(at) = self.current.as_ref().and_then(|c| c.hold_at) {
+                    self.release_at(at);
+                }
+            }
             _ => match self.mode {
                 Mode::Browse => self.browse(action),
                 Mode::Picker(_) => self.picker(action),
@@ -320,6 +332,8 @@ impl App {
             | Action::SeekLines(_)
             | Action::ScrubHold(_)
             | Action::ScrubRelease(_)
+            | Action::ScrubScroll(_)
+            | Action::ScrubScrollEnd
             | Action::SearchConfirm => {}
         }
     }
@@ -453,6 +467,7 @@ impl App {
             pending_seek: None,
             pending_hold: None,
             holding: None,
+            hold_at: None,
             properties: None,
             peaks: None,
             tempo: Vec::new(),
@@ -560,6 +575,7 @@ impl App {
         cur.pending_seek = None;
         cur.pending_hold = None;
         cur.holding = None;
+        cur.hold_at = None;
         cur.position = Frame(0);
         cur.transport = Transport::Stopped;
     }
@@ -615,20 +631,40 @@ impl App {
         if let Some(cur) = self.current.as_mut() {
             cur.pending_seek = None;
             cur.pending_hold = Some(at);
+            cur.hold_at = Some(at);
         }
     }
 
-    /// Plays on from the release point, held or not (ADR-0022).
-    fn scrub_release(&mut self, f: f64) {
-        let Some(at) = self.frame_at(f) else {
+    /// Starts a hold at the playhead or moves the running one, by a scroll's seek distance.
+    fn scrub_scroll(&mut self, action: &Action) {
+        let settings = &self.settings;
+        let Some(cur) = self.current.as_mut() else {
             return;
         };
+        let Some((frames, rate)) = cur.timeline() else {
+            return;
+        };
+        let Action::ScrubScroll(w) = *action else {
+            return;
+        };
+        let from = cur.hold_at.unwrap_or(cur.position);
+        let seek = Action::SeekByWidthFraction(w);
+        if let Some(to) = seek::target(&seek, from, frames, rate, settings) {
+            cur.pending_seek = None;
+            cur.pending_hold = Some(to);
+            cur.hold_at = Some(to);
+        }
+    }
+
+    /// Plays on from `at`, held or not (ADR-0022).
+    fn release_at(&mut self, at: Frame) {
         let Some(cur) = self.current.as_mut() else {
             return;
         };
         cur.pending_seek = None;
         cur.pending_hold = None;
         cur.holding = None;
+        cur.hold_at = None;
         cur.position = at;
         self.ports.player.release(at);
         self.set_transport(Transport::Playing);

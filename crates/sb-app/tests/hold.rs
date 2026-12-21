@@ -126,3 +126,43 @@ fn b_switches_the_width_unit_and_saves_it() {
     h.tick();
     assert_eq!(h.view().hold, HoldWidth::Millis(80));
 }
+
+#[test]
+fn a_touchpad_scroll_holds_from_the_playhead_and_releases_where_it_moved_to() {
+    let mut h = playing();
+    h.player.set_position(Some(Frame(100_000)));
+    h.tick();
+    h.player.take_calls();
+    // A quarter width of a whole-file view is a quarter of the file: 110 250 frames.
+    h.act(Action::ScrubScroll(0.25));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Hold {
+            region: around(210_250),
+            crossfade: CROSSFADE
+        }]
+    );
+    h.act(Action::ScrubScroll(-0.125));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Hold {
+            region: around(155_125),
+            crossfade: CROSSFADE
+        }],
+        "moves from the held frame, not the looping playhead"
+    );
+    h.act(Action::ScrubScrollEnd);
+    h.tick();
+    assert_eq!(h.player.take_calls(), [PlayerCall::Release(Frame(155_125))]);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().hold, None);
+}
+
+#[test]
+fn a_scroll_end_without_a_hold_does_nothing() {
+    let mut h = playing();
+    h.act(Action::ScrubScrollEnd);
+    h.tick();
+    assert_eq!(h.player.take_calls(), []);
+}
