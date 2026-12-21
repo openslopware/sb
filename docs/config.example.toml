@@ -10,6 +10,7 @@ scroll_sensitivity = 1.0     # touchpad scrubbing over the waveform; 1.0 = one w
 invert_scroll = false
 autoplay = true
 loop = false
+play_next = false            # start the next file of the folder or shelf when one ends
 audition_debounce_ms = 80
 # export_root = "/home/me/Music/samplebrowser-export"   # unset = $XDG_MUSIC_DIR/samplebrowser-export
 # last_root = "/home/me/samples"                         # written by the app

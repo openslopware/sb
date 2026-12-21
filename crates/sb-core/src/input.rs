@@ -106,6 +106,8 @@ pub enum Action {
     Stop,
     ToggleLoop,
     ToggleAutoplay,
+    /// Start the next file of the focused pane's folder or shelf when the playing file ends.
+    TogglePlayNext,
     SeekStep {
         forward: bool,
         large: bool,
@@ -120,6 +122,13 @@ pub enum Action {
     /// Number of tree rows the frontend can show; used for PageUp/PageDown.
     SetPageSize(usize),
     FocusNext,
+    /// Open the tree search prompt.
+    OpenSearch,
+    /// Make the prompt's text the active search term and jump to the first match.
+    SearchConfirm,
+    /// Cursor to the next / previous row matching the active search term, wrapping.
+    SearchNext,
+    SearchPrev,
     OpenShelfPicker,
     AddToLastShelf,
     PickerConfirm,

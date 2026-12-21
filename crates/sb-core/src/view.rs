@@ -3,6 +3,7 @@
 //! The view model is presentation-ready: names are display strings, lists carry their cursor, and
 //! the frontend never computes positions. Redraw strategy is the frontend's choice.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ pub struct ViewModel {
     pub status: Option<Status>,
     pub autoplay: bool,
     pub looping: bool,
+    pub play_next: bool,
     /// The view changes continuously (the playhead while playing), so the frontend should keep
     /// calling `tick` and redrawing at a rate of its choice.
     pub animating: bool,
@@ -75,6 +77,8 @@ pub struct TreeRow {
     pub loading: bool,
     /// Names of the shelves this file sits on, in shelf display order.
     pub shelves: Vec<String>,
+    /// Byte range in `name` matching the search term.
+    pub matched: Option<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +131,8 @@ pub struct TempoReading {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Modal {
+    /// The tree search prompt with the text typed so far.
+    Search { text: String },
     ShelfPicker {
         filter: String,
         items: Vec<PickerItem>,

@@ -632,7 +632,7 @@ fn modals(ui: &Ui, view: &ViewModel) {
                 });
             });
         }
-        None => {}
+        Some(Modal::Search { .. }) | None => {}
     }
     if let Some(rows) = &view.help {
         egui::Modal::new(Id::unique("help")).show(ctx, |ui| {

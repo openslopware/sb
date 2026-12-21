@@ -252,7 +252,12 @@ impl App {
             | Action::SeekStep { .. }
             | Action::SeekToFraction(_)
             | Action::SeekByWidthFraction(_)
-            | Action::SeekLines(_) => {}
+            | Action::SeekLines(_)
+            | Action::TogglePlayNext
+            | Action::OpenSearch
+            | Action::SearchConfirm
+            | Action::SearchNext
+            | Action::SearchPrev => {}
         }
     }
 
@@ -818,6 +823,7 @@ impl App {
                         expanded: dir && self.tree.is_expanded(path),
                         loading: dir && self.tree.is_loading(path),
                         shelves: badges.get(path).cloned().unwrap_or_default(),
+                        matched: None,
                     }
                 })
                 .collect(),
@@ -886,6 +892,7 @@ impl App {
             status: self.status.clone(),
             autoplay: self.settings.autoplay,
             looping: self.settings.looping,
+            play_next: self.settings.play_next,
             animating,
         }
     }

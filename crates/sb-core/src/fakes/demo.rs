@@ -329,6 +329,7 @@ fn tree_row(depth: u16, name: &str, kind: EntryKind, expanded: bool, shelves: &[
         expanded,
         loading: false,
         shelves: shelves.iter().map(|s| (*s).into()).collect(),
+        matched: None,
     }
 }
 
@@ -424,6 +425,7 @@ fn canned_view() -> ViewModel {
         }),
         autoplay: true,
         looping: false,
+        play_next: false,
         animating: false,
     }
 }

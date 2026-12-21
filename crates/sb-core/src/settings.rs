@@ -24,6 +24,7 @@ pub struct Settings {
     pub autoplay: bool,
     #[serde(rename = "loop")]
     pub looping: bool,
+    pub play_next: bool,
     pub audition_debounce_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_root: Option<PathBuf>,
@@ -45,6 +46,7 @@ impl Default for Settings {
             invert_scroll: false,
             autoplay: true,
             looping: false,
+            play_next: false,
             audition_debounce_ms: 80,
             last_root: None,
         }
@@ -242,6 +244,7 @@ mod tests {
         assert!(!s.invert_scroll);
         assert!(s.autoplay);
         assert!(!s.looping);
+        assert!(!s.play_next);
         assert_eq!(s.audition_debounce(), Duration::from_millis(80));
         assert_eq!(s.export_root, None);
         assert_eq!(s.last_root, None);
@@ -257,6 +260,7 @@ mod tests {
             invert_scroll: true,
             autoplay: false,
             looping: true,
+            play_next: true,
             audition_debounce_ms: 120,
             last_root: Some("/samples".into()),
         };
