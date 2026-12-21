@@ -1,4 +1,5 @@
-//! T4: `ShelfStore` (JSON) and `SettingsStore` (TOML) adapters.
+//! T4: `ShelfStore` (JSON) and `SettingsStore` (TOML) adapters, and the `SessionStore` (TOML)
+//! state file, which is quarantined like the shelves file.
 //!
 //! A missing file loads as empty shelves or default settings. Saves are atomic and create missing
 //! parent directories.
@@ -10,13 +11,15 @@
 
 mod file;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
-use sb_core::{Settings, SettingsStore, ShelfSet, ShelfStore, StoreError};
-use serde::Serialize;
+use sb_core::{Session, SessionStore, Settings, SettingsStore, ShelfSet, ShelfStore, StoreError};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 fn project_dirs() -> Option<ProjectDirs> {
@@ -138,6 +141,122 @@ impl TomlSettingsStore {
         merge(table, &fresh, &owned);
         file::save(&self.path, doc.to_string().as_bytes())
     }
+}
+
+/// Per-root sessions as `[[roots]]`, most recent first, plus frontend tables such as `[waveform]`.
+/// Each save rewrites only the item it owns.
+#[derive(Clone, Debug)]
+pub struct TomlSessionStore {
+    path: PathBuf,
+}
+
+/// Sessions kept for the most recently saved roots.
+const MAX_ROOTS: usize = 50;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Roots {
+    #[serde(default)]
+    roots: Vec<RootEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RootEntry {
+    path: PathBuf,
+    #[serde(flatten)]
+    session: Session,
+}
+
+impl TomlSessionStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// `$XDG_STATE_HOME/samplebrowser/state.toml` on Linux, the data directory elsewhere, or
+    /// `None` when no home directory is known.
+    pub fn default_path() -> Option<PathBuf> {
+        project_dirs().map(|d| {
+            d.state_dir()
+                .unwrap_or_else(|| d.data_dir())
+                .join("state.toml")
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The table `name`, or `T::default()` when the file or the table is missing.
+    pub fn load_table<T: DeserializeOwned + Default>(&self, name: &str) -> Result<T, StoreError> {
+        self.parse(|text| {
+            let mut doc: toml::Table = toml::from_str(text).map_err(|e| de_error(text, &e))?;
+            doc.remove(name).map_or(Ok(T::default()), |value| {
+                value.try_into().map_err(|e| de_error(text, &e))
+            })
+        })
+    }
+
+    /// Replaces the table `name` and keeps everything else in the file.
+    pub fn save_table(&self, name: &str, value: &impl Serialize) -> Result<(), StoreError> {
+        let doc = self.parse(parse_document)?;
+        self.write(doc, &BTreeMap::from([(name, value)]))
+    }
+
+    /// Quarantines a file `parse` rejects; a missing file parses as `T::default()`.
+    fn parse<T: Default>(
+        &self,
+        parse: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Result<T, StoreError> {
+        file::load_or_quarantine(&self.path, |bytes| parse(utf8(bytes)?))
+    }
+
+    /// Writes `doc` with each top-level item of `fresh` replacing the item of the same name.
+    fn write(&self, mut doc: DocumentMut, fresh: &impl Serialize) -> Result<(), StoreError> {
+        let text = toml::to_string(fresh).map_err(io::Error::other)?;
+        let fresh: DocumentMut = text.parse().map_err(io::Error::other)?;
+        for (key, item) in fresh.iter() {
+            doc.insert(key, item.clone());
+        }
+        file::save(&self.path, doc.to_string().as_bytes())
+    }
+}
+
+impl SessionStore for TomlSessionStore {
+    fn load(&self, root: &Path) -> Result<Option<Session>, StoreError> {
+        let roots = self.parse(parse_roots)?;
+        Ok(roots
+            .roots
+            .into_iter()
+            .find(|entry| entry.path == root)
+            .map(|entry| entry.session))
+    }
+
+    fn save(&self, root: &Path, session: &Session) -> Result<(), StoreError> {
+        let (doc, mut roots) =
+            self.parse(|text| Ok((parse_document(text)?, parse_roots(text)?)))?;
+        roots.roots.retain(|entry| entry.path != root);
+        roots.roots.insert(
+            0,
+            RootEntry {
+                path: root.to_owned(),
+                session: session.clone(),
+            },
+        );
+        roots.roots.truncate(MAX_ROOTS);
+        self.write(doc, &roots)
+    }
+}
+
+fn parse_document(text: &str) -> Result<DocumentMut, String> {
+    text.parse::<DocumentMut>()
+        .map_err(|e| located(text, e.span(), e.message()))
+}
+
+fn parse_roots(text: &str) -> Result<Roots, String> {
+    toml::from_str(text).map_err(|e| de_error(text, &e))
+}
+
+fn de_error(text: &str, e: &toml::de::Error) -> String {
+    located(text, e.span(), e.message())
 }
 
 fn utf8(bytes: &[u8]) -> Result<&str, String> {
