@@ -7,6 +7,7 @@ mod format;
 mod frontend;
 mod input;
 mod layout;
+mod playhead;
 mod theme;
 mod wave_view;
 mod waveform;

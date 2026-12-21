@@ -4,8 +4,6 @@
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use sb_core::Frame;
-
 /// Deepest zoom.
 const MAX_PX_PER_FRAME: f64 = 8.0;
 /// One `+` or `-` press.
@@ -61,12 +59,9 @@ impl WaveView {
         };
     }
 
-    pub(crate) fn visible(&self, position: Frame, total: NonZeroU64, width: f32) -> Visible {
-        follow(
-            clamp_span(self.span, total, width),
-            position.0 as f64,
-            total,
-        )
+    /// `position` is fractional: the drawn playhead moves between frames at deep zoom.
+    pub(crate) fn visible(&self, position: f64, total: NonZeroU64, width: f32) -> Visible {
+        follow(clamp_span(self.span, total, width), position, total)
     }
 }
 
@@ -130,7 +125,7 @@ mod tests {
 
     #[test]
     fn follow_centres_the_playhead_in_the_middle() {
-        let v = zoomed(1000.0).visible(Frame(50_000), total(100_000), WIDTH);
+        let v = zoomed(1000.0).visible(50_000.0, total(100_000), WIDTH);
         assert_eq!(
             v,
             Visible {
@@ -143,13 +138,13 @@ mod tests {
     #[test]
     fn follow_stops_at_both_ends() {
         let view = zoomed(1000.0);
-        assert_eq!(view.visible(Frame(200), total(100_000), WIDTH).start, 0.0);
+        assert_eq!(view.visible(200.0, total(100_000), WIDTH).start, 0.0);
         assert_eq!(
-            view.visible(Frame(99_900), total(100_000), WIDTH).start,
+            view.visible(99_900.0, total(100_000), WIDTH).start,
             99_000.0
         );
         assert_eq!(
-            view.visible(Frame(100_000), total(100_000), WIDTH).start,
+            view.visible(100_000.0, total(100_000), WIDTH).start,
             99_000.0
         );
     }
@@ -159,7 +154,7 @@ mod tests {
         let view = WaveView::default();
         for pos in [0, 30_000, 100_000] {
             assert_eq!(
-                view.visible(Frame(pos), total(100_000), WIDTH),
+                view.visible(pos as f64, total(100_000), WIDTH),
                 Visible {
                     start: 0.0,
                     frames: 100_000.0
@@ -173,7 +168,7 @@ mod tests {
         let n = total(1_000_000);
         let mut view = WaveView::default();
         view.zoom(Zoom::By(1e9), n, WIDTH);
-        assert_eq!(view.visible(Frame(0), n, WIDTH).frames, 125.0);
+        assert_eq!(view.visible(0.0, n, WIDTH).frames, 125.0);
         view.zoom(Zoom::By(1e-9), n, WIDTH);
         assert_eq!(
             view.span,
@@ -181,16 +176,16 @@ mod tests {
             "zooming out past the file is whole"
         );
         view.zoom(Zoom::By(KEY_STEP), n, WIDTH);
-        assert_eq!(view.visible(Frame(0), n, WIDTH).frames, 500_000.0);
+        assert_eq!(view.visible(0.0, n, WIDTH).frames, 500_000.0);
         view.zoom(Zoom::Whole, n, WIDTH);
-        assert_eq!(view.visible(Frame(0), n, WIDTH).frames, 1_000_000.0);
+        assert_eq!(view.visible(0.0, n, WIDTH).frames, 1_000_000.0);
     }
 
     #[test]
     fn a_file_shorter_than_the_deepest_zoom_does_not_zoom() {
         let mut view = WaveView::default();
         view.zoom(Zoom::By(4.0), total(50), WIDTH);
-        assert_eq!(view.visible(Frame(0), total(50), WIDTH).frames, 50.0);
+        assert_eq!(view.visible(0.0, total(50), WIDTH).frames, 50.0);
     }
 
     #[test]
@@ -198,9 +193,9 @@ mod tests {
         let n = total(1_000_000);
         let mut view = WaveView::default();
         view.zoom(Zoom::By(4.0), n, WIDTH);
-        let before = view.visible(Frame(400_000), n, WIDTH);
+        let before = view.visible(400_000.0, n, WIDTH);
         view.zoom(Zoom::By(3.0), n, WIDTH);
-        let after = view.visible(Frame(400_000), n, WIDTH);
+        let after = view.visible(400_000.0, n, WIDTH);
         assert_eq!(before.x_of(400_000.0, 0.0, WIDTH), WIDTH / 2.0);
         assert_eq!(after.x_of(400_000.0, 0.0, WIDTH), WIDTH / 2.0);
         assert!(after.frames < before.frames);

@@ -70,7 +70,11 @@ impl Sources<'_> {
 #[derive(Debug, Default)]
 pub(crate) struct Picture {
     /// One min/max per pixel column; `None` where nothing is known or the sample line covers it.
+    /// Column `k` always covers the same frames of the file at a given zoom, so scrolling moves
+    /// the picture instead of re-binning it, which would alias high frequencies.
     pub columns: Vec<Option<PeakBucket>>,
+    /// Where column 0 starts, in pixels from the view's left edge: in `(-1, 0]`.
+    pub shift: f32,
     /// `(frame, mono sample)` for the sample line, one frame past each edge of the view.
     pub samples: Vec<(u64, f32)>,
 }
@@ -85,6 +89,7 @@ impl Picture {
     pub(crate) fn draw(&mut self, sources: Sources<'_>, visible: Visible, width: usize) {
         self.columns.clear();
         self.samples.clear();
+        self.shift = 0.0;
         if width == 0 {
             return;
         }
@@ -94,8 +99,11 @@ impl Picture {
         if let (Level::Samples, Some(pcm)) = (level, sources.pcm) {
             read_samples(pcm, visible, &mut self.samples);
         }
-        for c in 0..width {
-            let from = visible.start + c as f64 * per_column;
+        let first = (visible.start / per_column).floor();
+        self.shift = (first - visible.start / per_column) as f32;
+        let count = ((visible.end() / per_column).ceil() - first).max(0.0) as usize;
+        for c in 0..count {
+            let from = (first + c as f64) * per_column;
             let to = from + per_column;
             let (a, b) = frame_span(from, to);
             let covered = match (level, sources.mid) {
@@ -522,6 +530,39 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_moves_the_columns_without_rebinning_them() {
+        let audio = stereo(20_000, 1000, true);
+        let sources = Sources {
+            overview: None,
+            pcm: Some(&audio),
+            mid: None,
+        };
+        let at = |start: f64| {
+            drawn(
+                sources,
+                Visible {
+                    start,
+                    frames: 1000.0,
+                },
+                100,
+            )
+        };
+        let base = at(5000.0);
+        assert_eq!((base.shift, base.columns.len()), (0.0, 100));
+        for (start, shift) in [(5002.5, -0.25), (5007.5, -0.75), (5012.5, -0.25)] {
+            let moved = at(start);
+            assert_eq!(moved.shift, shift, "{start}");
+            assert_eq!(moved.columns.len(), 101, "{start}");
+            let skipped = usize::from(start >= 5010.0);
+            assert_eq!(
+                moved.columns[..100 - skipped],
+                base.columns[skipped..],
+                "{start}: same frames per column"
+            );
+        }
+    }
+
+    #[test]
     fn samples_run_one_frame_past_each_edge_within_the_decoded_frames() {
         let audio = pcm(108, 2, 3, false, |f, c| f as f32 + f32::from(c));
         let sources = Sources {
@@ -540,7 +581,10 @@ mod tests {
                 .map(|f| (f, f as f32 + 0.5))
                 .to_vec()
         );
-        assert_eq!(p.columns, vec![None; 10], "the line covers every column");
+        assert!(
+            p.columns.iter().all(Option::is_none),
+            "the line covers every column"
+        );
 
         let edge = Visible {
             start: 100.0,

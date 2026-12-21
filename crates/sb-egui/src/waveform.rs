@@ -43,7 +43,7 @@ pub(crate) fn paint(
     };
     for (i, col) in picture.columns.iter().enumerate() {
         let Some(col) = col else { continue };
-        let x = rect.left() + i as f32 + 0.5;
+        let x = rect.left() + picture.shift + i as f32 + 0.5;
         let top = y(col.max);
         let bottom = y(col.min).max(top + 1.0);
         painter.line_segment([pos2(x, top), pos2(x, bottom)], stroke);

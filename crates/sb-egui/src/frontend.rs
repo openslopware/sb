@@ -18,6 +18,7 @@ use crate::Layout;
 use crate::detail::{MidCache, Picture, Sources};
 use crate::format;
 use crate::input::{Gesture, Route, route, split_zoom_keys, wave_gesture};
+use crate::playhead::{Playhead, Reading};
 use crate::wave_view::{Visible, WaveView, Zoom};
 use crate::waveform;
 
@@ -124,6 +125,7 @@ struct WaveformPane {
     scrub: Option<(Visible, f64)>,
     mid: MidCache,
     picture: Picture,
+    playhead: Playhead,
 }
 
 impl Frontend {
@@ -495,9 +497,20 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         return;
     };
     let width = rect.width();
+    let reading = Reading {
+        frame: np.position.0 as f64,
+        rate: f64::from(np.sample_rate.unwrap_or(1)),
+        speed: if np.state == PlayState::Playing {
+            1.0
+        } else {
+            0.0
+        },
+        total: total.get() as f64,
+    };
+    let position = pane.playhead.at(&np.path, reading, ui.input(|i| i.time));
 
     if response.contains_pointer() {
-        let share = pane.view.visible(np.position, total, width).frames / total.get() as f64;
+        let share = pane.view.visible(position, total, width).frames / total.get() as f64;
         ui.input(|i| {
             for gesture in i
                 .events
@@ -514,7 +527,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     for zoom in zooms {
         pane.view.zoom(zoom, total, width);
     }
-    let following = pane.view.visible(np.position, total, width);
+    let following = pane.view.visible(position, total, width);
 
     if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()
@@ -539,7 +552,6 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         mid: pane.mid.level(),
     };
     pane.picture.draw(sources, visible, width.max(0.0) as usize);
-    let position = (np.position.0.min(total.get())) as f64;
     let playhead = visible.x_of(position, rect.left(), width);
     waveform::paint(
         ui.painter(),
