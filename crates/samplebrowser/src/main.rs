@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use samplebrowser::{Cli, Locations, compose, load_layout, load_theme, save_layout};
+use samplebrowser::{
+    Cli, Locations, compose, load_layout, load_theme, load_waveform, save_layout, save_waveform,
+};
 use sb_audio::GstPlayer;
 
 fn main() -> ExitCode {
@@ -30,6 +32,7 @@ fn run(mut cli: Cli) -> Result<(), String> {
     let config = cli.config_path(&locations);
     let theme = load_theme(&config);
     let layout = load_layout(&config);
+    let waveform = load_waveform(&locations.state);
 
     gstreamer::init().map_err(|e| format!("GStreamer is not available: {e}"))?;
     let (sink, queue, wake) = sb_core::event_channel();
@@ -48,10 +51,15 @@ fn run(mut cli: Cli) -> Result<(), String> {
         native,
         theme,
         layout,
+        waveform,
     };
-    let left = sb_egui::run(Box::new(app), wake, options).map_err(|e| format!("window: {e}"))?;
+    let (left, zoom) =
+        sb_egui::run(Box::new(app), wake, options).map_err(|e| format!("window: {e}"))?;
     if left != layout {
         save_layout(&config, &left);
+    }
+    if zoom != waveform {
+        save_waveform(&locations.state, &zoom);
     }
     Ok(())
 }

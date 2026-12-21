@@ -34,3 +34,48 @@ impl Default for Layout {
         }
     }
 }
+
+/// The waveform zoom, one value for every file; the state file's `[waveform]` table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Waveform {
+    /// Seconds across the waveform width; `None` shows each whole file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zoom_seconds: Option<f64>,
+}
+
+impl Waveform {
+    /// Drops a zoom that is not a positive, finite number of seconds.
+    pub fn clamped(self) -> Self {
+        Self {
+            zoom_seconds: self.zoom_seconds.filter(|s| s.is_finite() && *s > 0.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(toml: &str) -> Waveform {
+        toml::from_str::<Waveform>(toml).unwrap().clamped()
+    }
+
+    #[test]
+    fn a_zoom_that_is_not_a_positive_finite_number_of_seconds_is_whole() {
+        assert_eq!(parsed("zoom_seconds = 1.5").zoom_seconds, Some(1.5));
+        assert_eq!(parsed("").zoom_seconds, None);
+        for bad in ["0.0", "-2.0", "nan", "inf", "-inf"] {
+            assert_eq!(
+                parsed(&format!("zoom_seconds = {bad}")).zoom_seconds,
+                None,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_file_zoom_writes_nothing() {
+        assert_eq!(toml::to_string(&Waveform::default()).unwrap(), "");
+    }
+}

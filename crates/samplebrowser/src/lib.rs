@@ -11,15 +11,15 @@ use sb_analyzer_peaks::PeaksAnalyzerFactory;
 use sb_analyzer_tempo::TempoAnalyzerFactory;
 use sb_app::{App, Ports, Startup};
 use sb_core::{
-    EventQueue, EventSink, FacetKind, Player, Settings, SettingsStore, ShelfStore, StoreError,
-    SystemClock,
+    EventQueue, EventSink, FacetKind, Player, SessionStore, Settings, SettingsStore, ShelfStore,
+    StoreError, SystemClock,
 };
 use sb_decode_gst::{GstDecoder, GstProbe};
-use sb_egui::{Layout, Theme};
+use sb_egui::{Layout, Theme, Waveform};
 use sb_export::FsExporter;
 use sb_extract_filename::FileNameTempo;
 use sb_library::FsLibrary;
-use sb_shelves::{JsonShelfStore, TomlSettingsStore};
+use sb_shelves::{JsonShelfStore, TomlSessionStore, TomlSettingsStore};
 use serde::de::DeserializeOwned;
 
 /// Peak buckets per file: enough for one column per pixel on a 4K-wide waveform.
@@ -54,6 +54,8 @@ pub struct Locations {
     /// The default config file, holding the settings and the theme.
     pub config: PathBuf,
     pub shelves: PathBuf,
+    /// The app-written session state (ADR-0016).
+    pub state: PathBuf,
     pub home: PathBuf,
     pub default_export_root: PathBuf,
 }
@@ -69,6 +71,7 @@ impl Locations {
         Some(Self {
             config: TomlSettingsStore::default_path()?,
             shelves: JsonShelfStore::default_path()?,
+            state: TomlSessionStore::default_path()?,
             default_export_root: music.join("samplebrowser-export"),
             home,
         })
@@ -125,6 +128,9 @@ pub fn compose(
         root.display(),
         export_root.display()
     );
+    let session_store = TomlSessionStore::new(&locations.state);
+    let session = session_store.load(&root);
+    log_load("session", &locations.state, &session);
 
     App::new(
         Ports {
@@ -134,6 +140,7 @@ pub fn compose(
             exporter: Box::new(FsExporter::new(sink)),
             shelf_store: Box::new(shelf_store),
             settings_store: Box::new(settings_store),
+            session_store: Box::new(session_store),
             clock: Box::new(SystemClock),
             file_exists: Box::new(|p: &Path| p.exists()),
         },
@@ -142,6 +149,7 @@ pub fn compose(
             export_root,
             settings,
             shelves,
+            session,
         },
         queue,
     )
@@ -166,6 +174,23 @@ pub fn save_layout(path: &Path, layout: &Layout) {
     match TomlSettingsStore::new(path).save_table("layout", layout) {
         Ok(()) => log::debug!("saved layout to {}", path.display()),
         Err(e) => log::warn!("layout not saved to {}: {e}", path.display()),
+    }
+}
+
+/// The `[waveform]` table of the state file at `path`; the whole-file zoom when it is missing or
+/// unreadable.
+pub fn load_waveform(path: &Path) -> Waveform {
+    TomlSessionStore::new(path)
+        .load_table("waveform")
+        .unwrap_or_else(|e| {
+            log::warn!("waveform zoom at {}: {e}", path.display());
+            Waveform::default()
+        })
+}
+
+pub fn save_waveform(path: &Path, waveform: &Waveform) {
+    if let Err(e) = TomlSessionStore::new(path).save_table("waveform", waveform) {
+        log::warn!("waveform zoom not saved to {}: {e}", path.display());
     }
 }
 

@@ -18,7 +18,7 @@ use std::rc::Rc;
 use sb_core::{AppHandle, WakeSlot};
 
 pub use eframe::{NativeOptions, Result};
-pub use layout::Layout;
+pub use layout::{Layout, Waveform};
 pub use theme::{ColorName, Flavour, FontSize, Hex, Palette, Theme};
 
 /// Window options and the look of the UI.
@@ -27,22 +27,30 @@ pub struct Options {
     pub native: NativeOptions,
     pub theme: Theme,
     pub layout: Layout,
+    pub waveform: Waveform,
 }
 
 /// Opens the main window and runs until it closes or the app asks to quit, then returns the
-/// layout as the user left it.
+/// layout and the waveform zoom as the user left them. Closing the window calls
+/// [`AppHandle::close`].
 ///
 /// Installs a wake function into `wake` that requests a repaint, so adapter events reach the UI
 /// without polling. Each frame calls `tick` and renders `view()`; while `view().animating` the
 /// window redraws at the display rate, otherwise only on input and wake-ups.
-pub fn run(app: Box<dyn AppHandle>, wake: WakeSlot, options: Options) -> Result<Layout> {
+pub fn run(
+    app: Box<dyn AppHandle>,
+    wake: WakeSlot,
+    options: Options,
+) -> Result<(Layout, Waveform)> {
     let Options {
         native,
         theme,
         layout,
+        waveform,
     } = options;
     let layout = Rc::new(Cell::new(layout.clamped()));
-    let shared = layout.clone();
+    let zoom = Rc::new(Cell::new(waveform.clamped()));
+    let (shared_layout, shared_zoom) = (layout.clone(), zoom.clone());
     eframe::run_native(
         "samplebrowser",
         native,
@@ -50,10 +58,14 @@ pub fn run(app: Box<dyn AppHandle>, wake: WakeSlot, options: Options) -> Result<
             install(&cc.egui_ctx, &theme);
             let ctx = cc.egui_ctx.clone();
             wake.set(move || ctx.request_repaint());
-            Ok(Box::new(frontend::Frontend::new(app, shared)))
+            Ok(Box::new(frontend::Frontend::new(
+                app,
+                shared_layout,
+                shared_zoom,
+            )))
         }),
     )?;
-    Ok(layout.get())
+    Ok((layout.get(), zoom.get()))
 }
 
 /// Writes the theme into both of egui's light and dark styles, so the desktop's light/dark

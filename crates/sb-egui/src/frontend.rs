@@ -11,17 +11,17 @@ use sb_core::{
 };
 
 use std::cell::Cell;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::Layout;
 use crate::detail::{MidCache, Picture, Sources};
 use crate::format;
 use crate::input::{Gesture, Route, route, split_zoom_keys, wave_gesture};
 use crate::playhead::{Playhead, Reading};
-use crate::wave_view::{Visible, WaveView, Zoom};
+use crate::wave_view::{Extent, Visible, WaveView, Zoom};
 use crate::waveform;
+use crate::{Layout, Waveform};
 
 /// How long the view takes to return to following the playhead after a scrub.
 const RELEASE_GLIDE_SECONDS: f64 = 0.25;
@@ -111,6 +111,8 @@ pub(crate) struct Frontend {
     pub(crate) app: Box<dyn AppHandle>,
     /// Shared with `run`, which hands the final value to the caller after the window closes.
     pub(crate) layout: Rc<Cell<Layout>>,
+    /// Shared with `run` like `layout`.
+    pub(crate) zoom: Rc<Cell<Waveform>>,
     modifiers: Modifiers,
     pub(crate) tree: ListScroll,
     shelves: ListScroll,
@@ -135,15 +137,23 @@ struct WaveformPane {
 }
 
 impl Frontend {
-    pub(crate) fn new(app: Box<dyn AppHandle>, layout: Rc<Cell<Layout>>) -> Self {
+    pub(crate) fn new(
+        app: Box<dyn AppHandle>,
+        layout: Rc<Cell<Layout>>,
+        zoom: Rc<Cell<Waveform>>,
+    ) -> Self {
         Self {
             app,
             layout,
+            waveform: WaveformPane {
+                view: WaveView::new(zoom.get()),
+                ..WaveformPane::default()
+            },
+            zoom,
             modifiers: Modifiers::NONE,
             tree: ListScroll::default(),
             shelves: ListScroll::default(),
             page_size: None,
-            waveform: WaveformPane::default(),
         }
     }
 
@@ -209,6 +219,7 @@ impl Frontend {
         self.layout.set(Layout {
             waveform_pane_height: transport_height.round(),
         });
+        self.zoom.set(self.waveform.view.saved());
         Panel::right("shelves")
             .frame(egui::Frame::central_panel(ui.style()))
             .default_size(300.0)
@@ -249,6 +260,10 @@ impl eframe::App for Frontend {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.app.close();
     }
 }
 
@@ -513,10 +528,13 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         ui.painter().rect_filled(rect, 2.0, colors.background);
         return;
     };
-    pane.view.follow_file(&np.path);
     let Some(total) = format::total_frames(np).and_then(NonZeroU64::new) else {
         waveform::paint(ui.painter(), rect, None, None, &colors);
         return;
+    };
+    let file = Extent {
+        frames: total,
+        rate: format::sample_rate(np).and_then(NonZeroU32::new),
     };
     let width = rect.width();
     let reading = Reading {
@@ -537,7 +555,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     let position = pane.playhead.at(&np.path, reading, now);
 
     if response.contains_pointer() {
-        let share = pane.view.visible(position, total, width).frames / total.get() as f64;
+        let share = pane.view.visible(position, file, width).frames / total.get() as f64;
         ui.input(|i| {
             for gesture in i
                 .events
@@ -552,9 +570,9 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         });
     }
     for zoom in zooms {
-        pane.view.zoom(zoom, total, width);
+        pane.view.zoom(zoom, file, width);
     }
-    let following = pane.view.visible(position, total, width);
+    let following = pane.view.visible(position, file, width);
 
     if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()

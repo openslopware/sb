@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use sb_core::{PickerItem, ShelfItem, ShelfName, ShelfSet};
+use sb_core::{PickerItem, ShelfCursor, ShelfItem, ShelfName, ShelfSet, ShelvesSession};
 
 /// Identity of a shelves-pane row. The view's `ShelfRow::Member` carries no path, so the app keeps
 /// this mapping.
@@ -21,13 +21,63 @@ impl ShelfRowId {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct ShelfPane {
     expanded: HashSet<ShelfName>,
     cursor: usize,
 }
 
 impl ShelfPane {
+    /// Expands the saved shelves that still exist and puts the cursor on the saved row: the
+    /// member, else its shelf, else the first row.
+    pub(crate) fn restore(set: &ShelfSet, session: &ShelvesSession) -> Self {
+        let mut pane = Self {
+            expanded: session
+                .expanded
+                .iter()
+                .filter(|name| set.get(name).is_some())
+                .cloned()
+                .collect(),
+            cursor: 0,
+        };
+        let rows = pane.rows(set);
+        let on_member = |row: &ShelfRowId| match (row, &session.cursor) {
+            (ShelfRowId::Member(shelf, item), Some(ShelfCursor::Member(name, path))) => {
+                shelf == name && item.path == *path
+            }
+            _ => false,
+        };
+        let on_shelf = |row: &ShelfRowId| match (row, &session.cursor) {
+            (
+                ShelfRowId::Shelf(shelf),
+                Some(ShelfCursor::Shelf(name) | ShelfCursor::Member(name, _)),
+            ) => shelf == name,
+            _ => false,
+        };
+        pane.cursor = rows
+            .iter()
+            .position(on_member)
+            .or_else(|| rows.iter().position(on_shelf))
+            .unwrap_or(0);
+        pane
+    }
+
+    /// The expanded shelves in display order and the cursor row.
+    pub(crate) fn session(&self, set: &ShelfSet) -> ShelvesSession {
+        ShelvesSession {
+            expanded: set
+                .shelves()
+                .iter()
+                .map(|shelf| shelf.name())
+                .filter(|name| self.expanded.contains(*name))
+                .cloned()
+                .collect(),
+            cursor: self.selected(set).map(|row| match row {
+                ShelfRowId::Shelf(name) => ShelfCursor::Shelf(name),
+                ShelfRowId::Member(name, item) => ShelfCursor::Member(name, item.path),
+            }),
+        }
+    }
+
     /// Shelves in display order, each followed by its members when expanded.
     pub(crate) fn rows(&self, set: &ShelfSet) -> Vec<ShelfRowId> {
         let mut rows = Vec::new();

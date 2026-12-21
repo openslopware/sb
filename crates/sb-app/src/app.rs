@@ -7,8 +7,8 @@ use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
     Library, ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
-    Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, Status,
-    StoreError, Tempo, TempoReading, TreeRow, ViewModel,
+    Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
+    ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
 };
 
 use crate::keymap::{Context, Keymap};
@@ -25,9 +25,10 @@ pub struct Ports {
     pub exporter: Box<dyn Exporter>,
     pub shelf_store: Box<dyn ShelfStore>,
     pub settings_store: Box<dyn SettingsStore>,
+    pub session_store: Box<dyn SessionStore>,
     pub clock: Box<dyn Clock>,
-    /// Whether a shelf member's file still exists, for the missing marker. Called when a shelf
-    /// is expanded, once per member; `|p| p.exists()` in production.
+    /// Whether a path exists: once per member when a shelf is expanded, for the missing marker,
+    /// and once per saved expanded directory at startup. `|p| p.exists()` in production.
     pub file_exists: Box<dyn Fn(&Path) -> bool>,
 }
 
@@ -38,12 +39,14 @@ pub struct Startup {
     /// Where shelves are exported (`--export-root`, else `settings.export_root`, else the
     /// platform default). Not written back to the settings.
     pub export_root: PathBuf,
-    /// The results of `SettingsStore::load` and `ShelfStore::load`. On `Err` the core starts
-    /// from defaults and shows a warning. After `StoreError::Corrupt` it saves as usual (the
-    /// store kept a backup); after any other error, `StoreError::Invalid` included, it never
-    /// saves that store, so an unreadable or hand-edited file is not overwritten.
+    /// The results of `SettingsStore::load`, `ShelfStore::load` and `SessionStore::load` for
+    /// `root`. On `Err` the core starts from defaults and shows a warning. After
+    /// `StoreError::Corrupt` it saves as usual (the store kept a backup); after any other error,
+    /// `StoreError::Invalid` included, it never saves that store, so an unreadable or hand-edited
+    /// file is not overwritten.
     pub settings: Result<Settings, StoreError>,
     pub shelves: Result<ShelfSet, StoreError>,
+    pub session: Result<Option<Session>, StoreError>,
 }
 
 const DEFAULT_PAGE_SIZE: usize = 10;
@@ -119,6 +122,7 @@ pub struct App {
     export_root: PathBuf,
     shelves: ShelfSet,
     shelves_writable: bool,
+    session_writable: bool,
     tree: Tree,
     shelf_pane: ShelfPane,
     missing: HashSet<PathBuf>,
@@ -135,11 +139,24 @@ pub struct App {
 }
 
 impl App {
-    /// Lists the root, and saves the settings if the root differs from `last_root`.
+    /// Lists the root, restores the root's session, and saves the settings if the root differs
+    /// from `last_root`.
     pub fn new(ports: Ports, startup: Startup, queue: EventQueue) -> Self {
         let mut warnings = Vec::new();
         let (settings, settings_writable) = loaded(startup.settings, "settings", &mut warnings);
         let (shelves, shelves_writable) = loaded(startup.shelves, "shelves", &mut warnings);
+        let (session, session_writable) = loaded(startup.session, "session", &mut warnings);
+        let session = session.unwrap_or_default();
+        let mut tree = Tree::new(startup.root.clone());
+        let restored_dirs = tree.restore(
+            session
+                .tree
+                .expanded
+                .into_iter()
+                .filter(|dir| (ports.file_exists)(dir)),
+            session.tree.cursor,
+        );
+        let shelf_pane = ShelfPane::restore(&shelves, &session.shelves);
         let mut app = Self {
             ports,
             queue,
@@ -149,10 +166,11 @@ impl App {
             export_root: startup.export_root,
             shelves,
             shelves_writable,
-            tree: Tree::new(startup.root.clone()),
-            shelf_pane: ShelfPane::default(),
+            session_writable,
+            tree,
+            shelf_pane,
             missing: HashSet::new(),
-            focus: Pane::Tree,
+            focus: session.focus,
             mode: Mode::Browse,
             search: None,
             page_size: DEFAULT_PAGE_SIZE,
@@ -166,6 +184,13 @@ impl App {
             app.say(Level::Warn, warnings.join("; "));
         }
         app.ports.library.list(&startup.root);
+        for dir in &restored_dirs {
+            app.ports.library.list(dir);
+        }
+        for name in &session.shelves.expanded {
+            app.check_members(name);
+        }
+        app.restored(Pane::Shelves);
         if app.settings.last_root.as_deref() != Some(startup.root.as_path()) {
             app.settings.last_root = Some(startup.root);
             app.save_settings();
@@ -298,6 +323,14 @@ impl App {
     fn landed(&mut self) {
         let due = self.ports.clock.now() + self.settings.audition_debounce();
         self.audition = self.selected_file().map(|path| Audition { path, due });
+    }
+
+    /// A restored cursor settled in `pane`: audition it like a cursor move when the setting asks
+    /// for it and `pane` has the focus.
+    fn restored(&mut self, pane: Pane) {
+        if self.settings.audition_restored && self.focus == pane {
+            self.landed();
+        }
     }
 
     /// The audio file under the cursor of the focused pane.
@@ -806,6 +839,9 @@ impl App {
                         format!("cannot open {}: {message}", dir.display()),
                     );
                 }
+                if self.tree.settle_restore() {
+                    self.restored(Pane::Tree);
+                }
             }
             AdapterEvent::Loaded {
                 path,
@@ -1052,7 +1088,20 @@ impl AppHandle for App {
         self.quit
     }
 
-    fn close(&mut self) {}
+    /// Saves the root's session. A failed save is only logged: the window is closing.
+    fn close(&mut self) {
+        if !self.session_writable {
+            return;
+        }
+        let session = Session {
+            focus: self.focus,
+            tree: self.tree.session(),
+            shelves: self.shelf_pane.session(&self.shelves),
+        };
+        if let Err(e) = self.ports.session_store.save(self.tree.root(), &session) {
+            log::warn!("could not save the session: {e}");
+        }
+    }
 }
 
 /// The loaded value (or the default) and whether the store may be written.

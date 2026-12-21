@@ -40,3 +40,5 @@ Press `?` in the app for the full list.
 ## Config
 
 `~/.config/samplebrowser/config.toml`. Every key is in [`docs/config.example.toml`](docs/config.example.toml). Full behaviour: [`docs/mvp-spec.md`](docs/mvp-spec.md).
+
+Open folders, cursors, focus and the waveform zoom are restored per root folder from `~/.local/state/samplebrowser/state.toml`, which only the app writes.

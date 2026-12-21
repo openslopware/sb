@@ -1,8 +1,9 @@
 //! The waveform's view (ADR-0014): which frames it shows. Presentation only; the core never sees
 //! this state.
 
-use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::num::{NonZeroU32, NonZeroU64};
+
+use crate::Waveform;
 
 /// Deepest zoom.
 const MAX_PX_PER_FRAME: f64 = 8.0;
@@ -16,52 +17,61 @@ pub(crate) enum Zoom {
     Whole,
 }
 
-/// The zoom of the selected file. The visible range is not stored: it follows from the zoom and
-/// the playback position each frame.
-#[derive(Debug)]
-pub(crate) struct WaveView {
-    path: Option<PathBuf>,
-    /// Frames across the waveform width; infinite shows the whole file whatever its length.
-    span: f64,
+/// The length of the shown file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Extent {
+    pub frames: NonZeroU64,
+    /// `None` until known; the file then shows whole and does not zoom.
+    pub rate: Option<NonZeroU32>,
 }
 
-impl Default for WaveView {
-    fn default() -> Self {
-        Self {
-            path: None,
-            span: f64::INFINITY,
-        }
-    }
+/// The zoom, in seconds so that it carries across files. The visible range is not stored: it
+/// follows from the zoom and the playback position each frame.
+#[derive(Debug, Default)]
+pub(crate) struct WaveView {
+    /// Seconds across the waveform width; `None` shows the whole file whatever its length.
+    seconds: Option<f64>,
 }
 
 impl WaveView {
-    /// Resets to the whole file when `path` is not the file this view belongs to.
-    pub(crate) fn follow_file(&mut self, path: &Path) {
-        if self.path.as_deref() != Some(path) {
-            *self = Self {
-                path: Some(path.to_path_buf()),
-                ..Self::default()
-            };
+    pub(crate) fn new(saved: Waveform) -> Self {
+        Self {
+            seconds: saved.zoom_seconds,
         }
     }
 
-    pub(crate) fn zoom(&mut self, zoom: Zoom, total: NonZeroU64, width: f32) {
-        self.span = match zoom {
-            Zoom::Whole => f64::INFINITY,
-            Zoom::By(factor) => {
-                let span = clamp_span(self.span, total, width) / factor;
-                if span >= total.get() as f64 {
-                    f64::INFINITY
-                } else {
-                    clamp_span(span, total, width)
-                }
+    pub(crate) fn saved(&self) -> Waveform {
+        Waveform {
+            zoom_seconds: self.seconds,
+        }
+    }
+
+    /// Applies to the frames shown, so zooming a file shorter than the stored zoom starts from
+    /// the whole file.
+    pub(crate) fn zoom(&mut self, zoom: Zoom, file: Extent, width: f32) {
+        self.seconds = match (zoom, file.rate) {
+            (Zoom::Whole, _) => None,
+            (Zoom::By(_), None) => self.seconds,
+            (Zoom::By(factor), Some(rate)) => {
+                let span = self.span(file, width) / factor;
+                (span < file.frames.get() as f64)
+                    .then(|| clamp_span(span, file.frames, width) / f64::from(rate.get()))
             }
         };
     }
 
     /// `position` is fractional: the drawn playhead moves between frames at deep zoom.
-    pub(crate) fn visible(&self, position: f64, total: NonZeroU64, width: f32) -> Visible {
-        follow(clamp_span(self.span, total, width), position, total)
+    pub(crate) fn visible(&self, position: f64, file: Extent, width: f32) -> Visible {
+        follow(self.span(file, width), position, file.frames)
+    }
+
+    /// Frames across the width for `file`, which leaves the stored seconds as they are.
+    fn span(&self, file: Extent, width: f32) -> f64 {
+        let frames = match (self.seconds, file.rate) {
+            (Some(seconds), Some(rate)) => seconds * f64::from(rate.get()),
+            _ => f64::INFINITY,
+        };
+        clamp_span(frames, file.frames, width)
     }
 }
 
@@ -123,13 +133,23 @@ mod tests {
     use super::*;
 
     const WIDTH: f32 = 1000.0;
+    const RATE: u32 = 1000;
 
-    fn total(n: u64) -> NonZeroU64 {
-        NonZeroU64::new(n).unwrap()
+    fn at(frames: u64, rate: u32) -> Extent {
+        Extent {
+            frames: NonZeroU64::new(frames).unwrap(),
+            rate: NonZeroU32::new(rate),
+        }
     }
 
-    fn zoomed(span: f64) -> WaveView {
-        WaveView { path: None, span }
+    fn file(frames: u64) -> Extent {
+        at(frames, RATE)
+    }
+
+    fn zoomed(seconds: f64) -> WaveView {
+        WaveView {
+            seconds: Some(seconds),
+        }
     }
 
     #[test]
@@ -154,7 +174,7 @@ mod tests {
 
     #[test]
     fn follow_centres_the_playhead_in_the_middle() {
-        let v = zoomed(1000.0).visible(50_000.0, total(100_000), WIDTH);
+        let v = zoomed(1.0).visible(50_000.0, file(100_000), WIDTH);
         assert_eq!(
             v,
             Visible {
@@ -166,14 +186,11 @@ mod tests {
 
     #[test]
     fn follow_stops_at_both_ends() {
-        let view = zoomed(1000.0);
-        assert_eq!(view.visible(200.0, total(100_000), WIDTH).start, 0.0);
+        let view = zoomed(1.0);
+        assert_eq!(view.visible(200.0, file(100_000), WIDTH).start, 0.0);
+        assert_eq!(view.visible(99_900.0, file(100_000), WIDTH).start, 99_000.0);
         assert_eq!(
-            view.visible(99_900.0, total(100_000), WIDTH).start,
-            99_000.0
-        );
-        assert_eq!(
-            view.visible(100_000.0, total(100_000), WIDTH).start,
+            view.visible(100_000.0, file(100_000), WIDTH).start,
             99_000.0
         );
     }
@@ -183,7 +200,7 @@ mod tests {
         let view = WaveView::default();
         for pos in [0, 30_000, 100_000] {
             assert_eq!(
-                view.visible(pos as f64, total(100_000), WIDTH),
+                view.visible(pos as f64, file(100_000), WIDTH),
                 Visible {
                     start: 0.0,
                     frames: 100_000.0
@@ -194,32 +211,33 @@ mod tests {
 
     #[test]
     fn zoom_stays_between_eight_px_per_frame_and_the_whole_file() {
-        let n = total(1_000_000);
+        let n = file(1_000_000);
         let mut view = WaveView::default();
         view.zoom(Zoom::By(1e9), n, WIDTH);
         assert_eq!(view.visible(0.0, n, WIDTH).frames, 125.0);
         view.zoom(Zoom::By(1e-9), n, WIDTH);
         assert_eq!(
-            view.span,
-            f64::INFINITY,
+            view.saved().zoom_seconds,
+            None,
             "zooming out past the file is whole"
         );
         view.zoom(Zoom::By(KEY_STEP), n, WIDTH);
         assert_eq!(view.visible(0.0, n, WIDTH).frames, 500_000.0);
         view.zoom(Zoom::Whole, n, WIDTH);
         assert_eq!(view.visible(0.0, n, WIDTH).frames, 1_000_000.0);
+        assert_eq!(view.saved().zoom_seconds, None);
     }
 
     #[test]
     fn a_file_shorter_than_the_deepest_zoom_does_not_zoom() {
         let mut view = WaveView::default();
-        view.zoom(Zoom::By(4.0), total(50), WIDTH);
-        assert_eq!(view.visible(0.0, total(50), WIDTH).frames, 50.0);
+        view.zoom(Zoom::By(4.0), file(50), WIDTH);
+        assert_eq!(view.visible(0.0, file(50), WIDTH).frames, 50.0);
     }
 
     #[test]
     fn zoom_keeps_a_centred_playhead_in_place() {
-        let n = total(1_000_000);
+        let n = file(1_000_000);
         let mut view = WaveView::default();
         view.zoom(Zoom::By(4.0), n, WIDTH);
         let before = view.visible(400_000.0, n, WIDTH);
@@ -231,14 +249,46 @@ mod tests {
     }
 
     #[test]
-    fn another_file_resets_the_zoom() {
+    fn the_zoom_carries_to_another_file_as_seconds() {
         let mut view = WaveView::default();
-        view.follow_file(Path::new("/a.wav"));
-        view.zoom(Zoom::By(8.0), total(1000), WIDTH);
-        view.follow_file(Path::new("/a.wav"));
-        assert!(view.span.is_finite(), "same file keeps its zoom");
-        view.follow_file(Path::new("/b.wav"));
-        assert_eq!(view.span, f64::INFINITY);
+        view.zoom(Zoom::By(4.0), file(100_000), WIDTH);
+        assert_eq!(view.saved().zoom_seconds, Some(25.0));
+        assert_eq!(view.visible(0.0, file(400_000), WIDTH).frames, 25_000.0);
+        assert_eq!(
+            view.visible(0.0, at(400_000, 2 * RATE), WIDTH).frames,
+            50_000.0,
+            "twice the rate shows twice the frames"
+        );
+    }
+
+    #[test]
+    fn a_shorter_file_shows_whole_and_keeps_the_stored_zoom() {
+        let view = zoomed(25.0);
+        assert_eq!(view.visible(0.0, file(10_000), WIDTH).frames, 10_000.0);
+        assert_eq!(view.saved().zoom_seconds, Some(25.0));
+        assert_eq!(view.visible(0.0, file(100_000), WIDTH).frames, 25_000.0);
+    }
+
+    #[test]
+    fn zooming_a_shorter_file_starts_from_what_it_shows() {
+        let mut view = zoomed(25.0);
+        view.zoom(Zoom::By(2.0), file(10_000), WIDTH);
+        assert_eq!(view.saved().zoom_seconds, Some(5.0));
+        let mut view = zoomed(25.0);
+        view.zoom(Zoom::By(0.5), file(10_000), WIDTH);
+        assert_eq!(view.saved().zoom_seconds, None);
+    }
+
+    #[test]
+    fn an_unknown_rate_shows_the_whole_file_and_keeps_the_zoom() {
+        let unknown = Extent {
+            frames: NonZeroU64::new(100_000).unwrap(),
+            rate: None,
+        };
+        let mut view = zoomed(25.0);
+        view.zoom(Zoom::By(2.0), unknown, WIDTH);
+        assert_eq!(view.visible(0.0, unknown, WIDTH).frames, 100_000.0);
+        assert_eq!(view.saved().zoom_seconds, Some(25.0));
     }
 
     #[test]

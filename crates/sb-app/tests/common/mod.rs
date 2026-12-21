@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use sb_app::{App, Ports, Startup};
 use sb_core::fakes::{
-    FakeAnalysis, FakeExporter, FakeLibrary, FakePlayer, LoadReply, ManualClock, MemSettingsStore,
-    MemShelfStore, PlayerCall,
+    FakeAnalysis, FakeExporter, FakeLibrary, FakePlayer, LoadReply, ManualClock, MemSessionStore,
+    MemSettingsStore, MemShelfStore, PlayerCall,
 };
 use sb_core::{
-    Action, AppHandle, EventSink, Input, Key, KeyPress, Mods, Settings, ShelfItem, ShelfName,
-    ShelfSet, StoreError, ViewModel, event_channel,
+    Action, AppHandle, EventSink, Input, Key, KeyPress, Library, Mods, Session, SessionStore,
+    Settings, ShelfItem, ShelfName, ShelfSet, StoreError, ViewModel, event_channel,
 };
 
 pub const ROOT: &str = "/lib";
@@ -49,6 +49,23 @@ pub struct Setup {
     reply: LoadReply,
     missing: Vec<PathBuf>,
     root_error: Option<String>,
+    session_store: MemSessionStore,
+    session_error: Option<StoreError>,
+    hold_listings: bool,
+}
+
+/// A library that answers a `list` only when the test releases that directory, so listings can
+/// arrive in any order.
+#[derive(Clone)]
+pub struct HeldLibrary {
+    inner: FakeLibrary,
+    pending: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl Library for HeldLibrary {
+    fn list(&self, dir: &Path) {
+        self.pending.lock().unwrap().push(dir.to_path_buf());
+    }
 }
 
 pub fn setup(files: &[&'static str]) -> Setup {
@@ -62,6 +79,9 @@ pub fn setup(files: &[&'static str]) -> Setup {
         },
         missing: Vec::new(),
         root_error: None,
+        session_store: MemSessionStore::new(),
+        session_error: None,
+        hold_listings: false,
     }
 }
 
@@ -96,6 +116,30 @@ impl Setup {
         self
     }
 
+    /// The session store; startup loads `ROOT`'s entry from it.
+    pub fn session_store(mut self, store: MemSessionStore) -> Self {
+        self.session_store = store;
+        self
+    }
+
+    /// Stores `session` for `ROOT` before startup.
+    pub fn session(mut self, session: Session) -> Self {
+        self.session_store = self.session_store.with(ROOT, session);
+        self
+    }
+
+    /// Startup gets this error in place of loading the session.
+    pub fn session_error(mut self, error: StoreError) -> Self {
+        self.session_error = Some(error);
+        self
+    }
+
+    /// Directory listings wait for [`H::release`].
+    pub fn hold_listings(mut self) -> Self {
+        self.hold_listings = true;
+        self
+    }
+
     /// Paths the file probe reports as absent.
     pub fn missing(mut self, rel: &str) -> Self {
         self.missing.push(path(rel));
@@ -120,13 +164,27 @@ impl Setup {
         let missing: Arc<Mutex<HashSet<PathBuf>>> =
             Arc::new(Mutex::new(self.missing.into_iter().collect()));
         let probe = missing.clone();
+        let held = HeldLibrary {
+            inner: library.clone(),
+            pending: Arc::default(),
+        };
+        let library_port: Box<dyn Library> = if self.hold_listings {
+            Box::new(held.clone())
+        } else {
+            Box::new(library.clone())
+        };
+        let session = match self.session_error {
+            Some(error) => Err(error),
+            None => self.session_store.load(Path::new(ROOT)),
+        };
         let ports = Ports {
-            library: Box::new(library.clone()),
+            library: library_port,
             player: Box::new(player.clone()),
             analysis: Box::new(analysis.clone()),
             exporter: Box::new(exporter.clone()),
             shelf_store: Box::new(shelf_store.clone()),
             settings_store: Box::new(settings_store.clone()),
+            session_store: Box::new(self.session_store.clone()),
             clock: Box::new(clock.clone()),
             file_exists: Box::new(move |p: &Path| !probe.lock().unwrap().contains(p)),
         };
@@ -135,6 +193,7 @@ impl Setup {
             export_root: PathBuf::from(EXPORT_ROOT),
             settings: self.settings,
             shelves: self.shelves,
+            session,
         };
         let app = App::new(ports, startup, queue);
         let mut h = H {
@@ -146,6 +205,8 @@ impl Setup {
             exporter,
             shelf_store,
             settings_store,
+            session_store: self.session_store,
+            held,
             clock,
             missing,
         };
@@ -163,6 +224,8 @@ pub struct H {
     pub exporter: FakeExporter,
     pub shelf_store: MemShelfStore,
     pub settings_store: MemSettingsStore,
+    pub session_store: MemSessionStore,
+    pub held: HeldLibrary,
     pub clock: ManualClock,
     pub missing: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -174,6 +237,29 @@ impl H {
 
     pub fn tick(&mut self) -> bool {
         self.app.tick()
+    }
+
+    pub fn close(&mut self) {
+        self.app.close();
+    }
+
+    /// Directories listed but not yet answered, with [`Setup::hold_listings`].
+    pub fn held(&self) -> Vec<PathBuf> {
+        self.held.pending.lock().unwrap().clone()
+    }
+
+    /// Answers the held listing of `ROOT/rel` and ticks.
+    pub fn release(&mut self, rel: &str) {
+        let dir = path(rel);
+        let mut pending = self.held.pending.lock().unwrap();
+        let index = pending
+            .iter()
+            .position(|d| *d == dir)
+            .unwrap_or_else(|| panic!("{} is not waiting for a listing", dir.display()));
+        pending.remove(index);
+        drop(pending);
+        self.held.inner.list(&dir);
+        self.tick();
     }
 
     pub fn press(&mut self, key: Key) {

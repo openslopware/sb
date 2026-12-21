@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use sb_core::{DirEntry, EntryKind};
+use sb_core::{DirEntry, EntryKind, TreeSession};
 
 pub(crate) struct Tree {
     root: PathBuf,
@@ -12,6 +12,9 @@ pub(crate) struct Tree {
     rows: Vec<Row>,
     /// Index into `rows`; meaningless while `rows` is empty.
     cursor: usize,
+    /// A restored cursor path that has no visible row yet. Cleared by any cursor move, expand
+    /// or collapse.
+    pending_cursor: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -49,7 +52,75 @@ impl Tree {
             dirs,
             rows: Vec::new(),
             cursor: 0,
+            pending_cursor: None,
         }
+    }
+
+    /// Marks the saved directories expanded and loading and aims the cursor at `cursor` until
+    /// [`Tree::settle_restore`] resolves it. Directories outside the root are skipped. Returns
+    /// the directories to list.
+    pub(crate) fn restore(
+        &mut self,
+        expanded: impl IntoIterator<Item = PathBuf>,
+        cursor: Option<PathBuf>,
+    ) -> Vec<PathBuf> {
+        self.pending_cursor = cursor;
+        let mut to_list = Vec::new();
+        for dir in expanded {
+            if dir == self.root || !dir.starts_with(&self.root) || self.dirs.contains_key(&dir) {
+                continue;
+            }
+            self.dirs.insert(
+                dir.clone(),
+                Dir {
+                    expanded: true,
+                    listing: Listing::Loading,
+                },
+            );
+            to_list.push(dir);
+        }
+        to_list
+    }
+
+    /// Puts the cursor on the pending target once its row is visible, or, once nothing is
+    /// loading, on its nearest visible ancestor. Returns whether the target resolved.
+    pub(crate) fn settle_restore(&mut self) -> bool {
+        let Some(target) = &self.pending_cursor else {
+            return false;
+        };
+        let index = match self.row_of(target) {
+            Some(index) => Some(index),
+            None if self
+                .dirs
+                .values()
+                .any(|d| matches!(d.listing, Listing::Loading)) =>
+            {
+                return false;
+            }
+            None => target.ancestors().skip(1).find_map(|dir| self.row_of(dir)),
+        };
+        if let Some(index) = index {
+            self.cursor = index;
+        }
+        self.pending_cursor = None;
+        true
+    }
+
+    /// The expanded directories (sorted, root excluded) and the cursor path, or the pending
+    /// target while a restore is still settling.
+    pub(crate) fn session(&self) -> TreeSession {
+        let mut expanded: Vec<PathBuf> = self
+            .dirs
+            .iter()
+            .filter(|(path, dir)| dir.expanded && **path != self.root)
+            .map(|(path, _)| path.clone())
+            .collect();
+        expanded.sort();
+        let cursor = self
+            .pending_cursor
+            .clone()
+            .or_else(|| self.selected().map(|r| r.entry.path.clone()));
+        TreeSession { expanded, cursor }
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -70,6 +141,7 @@ impl Tree {
 
     /// Clamps `index` to the rows; returns whether the cursor moved.
     pub(crate) fn set_cursor(&mut self, index: usize) -> bool {
+        self.pending_cursor = None;
         let Some(last) = self.rows.len().checked_sub(1) else {
             return false;
         };
@@ -114,6 +186,7 @@ impl Tree {
     /// Expands or collapses the directory under the cursor. Returns the directory to list when it
     /// was expanded for the first time.
     pub(crate) fn toggle(&mut self) -> Option<PathBuf> {
+        self.pending_cursor = None;
         let row = self.selected().filter(|r| r.entry.kind == EntryKind::Dir)?;
         let path = row.entry.path.clone();
         let dir = self.dirs.entry(path.clone()).or_default();
@@ -128,6 +201,7 @@ impl Tree {
 
     /// Collapses the expanded directory under the cursor, or moves the cursor to the parent row.
     pub(crate) fn collapse_or_parent(&mut self) -> bool {
+        self.pending_cursor = None;
         let Some(row) = self.selected() else {
             return false;
         };

@@ -76,7 +76,13 @@ impl Harness {
             inner: DemoApp::new(),
             log: log.clone(),
         };
-        Self::run(Box::new(app), log, size, Layout::default())
+        Self::run(
+            Box::new(app),
+            log,
+            size,
+            Layout::default(),
+            Waveform::default(),
+        )
     }
 
     fn with_layout(layout: Layout) -> Self {
@@ -84,11 +90,21 @@ impl Harness {
             inner: DemoApp::new(),
             log: Rc::default(),
         };
-        Self::run(Box::new(app), Rc::default(), vec2(1200.0, 800.0), layout)
+        Self::run(
+            Box::new(app),
+            Rc::default(),
+            vec2(1200.0, 800.0),
+            layout,
+            Waveform::default(),
+        )
     }
 
     fn layout(&self) -> Layout {
         self.frontend.layout.get()
+    }
+
+    fn zoom(&self) -> Option<f64> {
+        self.frontend.zoom.get().zoom_seconds
     }
 
     /// A frontend over an app whose view never changes; dispatched input is dropped.
@@ -98,6 +114,7 @@ impl Harness {
             Rc::default(),
             vec2(1200.0, 800.0),
             Layout::default(),
+            Waveform::default(),
         )
     }
 
@@ -106,10 +123,11 @@ impl Harness {
         log: Rc<RefCell<Vec<Input>>>,
         size: egui::Vec2,
         layout: Layout,
+        zoom: Waveform,
     ) -> Self {
         let mut h = Self {
             ctx: Context::default(),
-            frontend: Frontend::new(app, Rc::new(Cell::new(layout))),
+            frontend: Frontend::new(app, Rc::new(Cell::new(layout)), Rc::new(Cell::new(zoom))),
             log,
             time: 0.0,
             size,
@@ -568,6 +586,7 @@ fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
         log,
         vec2(1200.0, 800.0),
         Layout::default(),
+        Waveform::default(),
     );
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     h.take_log();
@@ -602,6 +621,96 @@ fn clicking_a_zoomed_waveform_seeks_within_the_visible_range() {
         (seeks[0] - 0.25).abs() < 0.01,
         "a quarter of the file shows from the start: {seeks:?}"
     );
+}
+
+#[test]
+fn zoom_keys_update_the_saved_zoom_and_zero_clears_it() {
+    let mut h = Harness::new();
+    assert_eq!(h.zoom(), None);
+    h.frame(vec![text("++")]);
+    let np = h.view().now_playing.clone().expect("the demo plays a file");
+    let seconds = np.frames.unwrap() as f64 / f64::from(np.sample_rate.unwrap());
+    let zoom = h.zoom().expect("zoomed");
+    assert!((zoom - seconds / 4.0).abs() < 1e-9, "{zoom} of {seconds}");
+    h.frame(vec![text("0")]);
+    assert_eq!(h.zoom(), None);
+}
+
+#[test]
+fn a_saved_zoom_opens_zoomed() {
+    let np = DemoApp::new()
+        .view()
+        .now_playing
+        .clone()
+        .expect("demo file");
+    let seconds = np.frames.unwrap() as f64 / f64::from(np.sample_rate.unwrap());
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let app = Recorder {
+        inner: DemoApp::new(),
+        log: log.clone(),
+    };
+    let mut h = Harness::run(
+        Box::new(app),
+        log,
+        vec2(1200.0, 800.0),
+        Layout::default(),
+        Waveform {
+            zoom_seconds: Some(seconds / 4.0),
+        },
+    );
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.take_log();
+    h.click(pos2(wave.right() - 1.0, wave.center().y));
+    let seeks: Vec<f64> = actions(&h.take_log())
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SeekToFraction(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeks.len(), 1, "{seeks:?}");
+    assert!((seeks[0] - 0.25).abs() < 0.01, "{seeks:?}");
+    assert_eq!(h.zoom(), Some(seconds / 4.0), "clicking keeps the zoom");
+}
+
+/// Counts `close` calls.
+#[derive(Default)]
+struct Closing {
+    closed: Rc<Cell<u32>>,
+    view: ViewModel,
+}
+
+impl AppHandle for Closing {
+    fn dispatch(&mut self, _: Input) {}
+    fn tick(&mut self) -> bool {
+        false
+    }
+    fn view(&self) -> &ViewModel {
+        &self.view
+    }
+    fn should_quit(&self) -> bool {
+        false
+    }
+    fn close(&mut self) {
+        self.closed.set(self.closed.get() + 1);
+    }
+}
+
+#[test]
+fn exiting_closes_the_app_once() {
+    let app = Closing::default();
+    let closed = app.closed.clone();
+    let mut h = Harness::run(
+        Box::new(app),
+        Rc::default(),
+        vec2(1200.0, 800.0),
+        Layout::default(),
+        Waveform::default(),
+    );
+    h.frame(vec![]);
+    assert_eq!(closed.get(), 0);
+    eframe::App::on_exit(&mut h.frontend);
+    assert_eq!(closed.get(), 1);
 }
 
 #[test]
@@ -879,6 +988,7 @@ fn slash_opens_the_search_prompt_and_zoom_keys_type_into_it() {
         log,
         vec2(1200.0, 800.0),
         Layout::default(),
+        Waveform::default(),
     );
     h.take_log();
     h.frame(vec![text("/"), text("0n-")]);
