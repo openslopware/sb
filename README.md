@@ -2,6 +2,8 @@
 
 Keyboard-first browser for folders of audio samples. Hear each file as the cursor lands on it, collect keepers on shelves, export a shelf as a folder.
 
+![Screenshot](docs/screenshot.png)
+
 ## Run
 
 Needs Rust (pinned in `rust-toolchain.toml`) and GStreamer. On Arch:
