@@ -1,0 +1,9 @@
+views {
+  view adr_0023 {
+    title 'ADR-0023: vinyl scrubbing'
+    include user, sb.egui, sb.app, sb.audio, sb.shelves, sb.configFile
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0023'
+    autoLayout LeftRight
+  }
+}

@@ -5,7 +5,7 @@
 //! [`ShelfStore`] and [`SettingsStore`], which load and save synchronously (small files).
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::analysis::{FacetKind, Priority};
 use crate::pcm::Pcm;
@@ -61,7 +61,20 @@ pub trait Library {
 /// - `release(at)` ends a hold: plays from `at` (clamped like `seek`) after the crossfade, and
 ///   the `set_loop` region applies again. Without a hold it is `seek(at)` then `play`. `load`
 ///   also ends a hold.
-/// - `stop` halts playback and rewinds to frame 0; the file stays loaded and any hold ends.
+/// - `scrub(target, feel)` plays like a record under the hand (ADR-0023), also when paused,
+///   ending any hold. Targets are source frames; the first is the frame being heard. The read
+///   position, ahead of it by the output still queued, closes that lead over about 100 ms
+///   (`vinyl::LEAD_SECONDS`), then rests exactly on a still target. The read position moves
+///   toward the target with a time constant of `feel.smoothing`, at most `feel.max_speed` times
+///   normal speed either way, starting from the current speed (1 when playing, 0 when paused);
+///   the speed changes without steps, and pitch follows speed. The read position stops at the
+///   first and last frame. While scrubbing, `set_loop` only records the region, no
+///   `PlaybackEnded` is emitted, and `position()` reports the source frame being played.
+/// - `scrub_end(spin_up)` ramps the speed from where it is to 1× over `spin_up`, then plays on
+///   sample-exactly from the nearest whole frame; the `set_loop` region applies again. Without
+///   a scrub it does nothing.
+/// - `stop` halts playback and rewinds to frame 0; the file stays loaded and any hold or scrub
+///   ends.
 /// - `pcm()` is the current file's audio decoded so far, exactly the frames `play` renders, and
 ///   cheap to call every frame (ADR-0015). `None` between `load` and the first decoded buffer
 ///   and after `PlayerError`. Once `is_complete`, its length is the file's length.
@@ -75,8 +88,18 @@ pub trait Player {
     fn set_loop(&mut self, region: Option<Region>);
     fn hold(&mut self, region: Region, crossfade: u64);
     fn release(&mut self, at: Frame);
+    fn scrub(&mut self, target: Frame, feel: ScrubFeel);
+    fn scrub_end(&mut self, spin_up: Duration);
     fn position(&self) -> Option<Frame>;
     fn pcm(&self) -> Option<Pcm>;
+}
+
+/// How a scrub follows its target (ADR-0023).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScrubFeel {
+    pub smoothing: Duration,
+    /// Times normal speed, in either direction.
+    pub max_speed: f32,
 }
 
 /// Facet requests (ADR-0006/0007).

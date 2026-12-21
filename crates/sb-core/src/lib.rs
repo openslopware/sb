@@ -28,6 +28,7 @@ pub mod settings;
 pub mod shelf;
 pub mod timeline;
 pub mod view;
+pub mod vinyl;
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
@@ -46,7 +47,7 @@ pub use event::{AdapterEvent, DirEntry, EventQueue, EventSink, WakeSlot, event_c
 pub use input::{Action, Input, Key, KeyPress, Mods, Pane};
 pub use pcm::Pcm;
 pub use ports::{
-    Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, Player,
+    Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, Player, ScrubFeel,
     SessionStore, SettingsStore, ShelfStore, StoreError, SystemClock,
 };
 pub use session::{Session, ShelfCursor, ShelvesSession, TreeSession};

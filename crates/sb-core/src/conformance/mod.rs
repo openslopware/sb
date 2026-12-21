@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use crate::analysis::{AudioProps, AudioSpec, BlockSink, CancelToken, DecodeError, Decoder};
 use crate::event::{AdapterEvent, EventQueue, EventSink, event_channel};
 use crate::pcm::Pcm;
-use crate::ports::Player;
+use crate::ports::{Player, ScrubFeel};
 use crate::timeline::{Frame, Region};
 
 /// How long a check waits for any single expected event or amount of output.
@@ -654,6 +654,9 @@ fn player_fixtures(dir: &FixtureDir) -> Result<(Fixture, Fixture), ConformanceEr
 ///   of `Player::hold`; a second `hold` moves it to the new region;
 /// - `release(at)` after a hold plays from `at` to the end, bit-exactly once the crossfade is
 ///   over, and `PlaybackEnded` follows;
+/// - `scrub` while paused moves through the impulse forwards, no faster than `max_speed`, and
+///   back through it in reverse, and comes to rest on a still target; `scrub_end` then plays on
+///   to the end, bit-exactly once spun up, and `PlaybackEnded` follows;
 /// - after a `load` replaces a playing file, no event names the replaced file;
 /// - `pcm()` becomes complete and then holds exactly the source, at its rate and channel count.
 ///
@@ -671,6 +674,7 @@ pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
     }
     check_hold(make, &noise)?;
     check_release(make, &noise)?;
+    check_scrub(make, &impulse)?;
     check_replacement(make, &noise, &impulse)?;
     check_pcm(make, &noise)
 }
@@ -769,6 +773,91 @@ fn check_hold(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceErro
         moved_at,
         "settled hold loop after a move",
     )
+}
+
+/// Frames where the scrubbed impulse is heard; interpolation lowers its peak between frames.
+fn scrubbed_impulse(samples: &[f32], channels: usize) -> Vec<usize> {
+    samples
+        .chunks(channels)
+        .enumerate()
+        .filter(|(_, frame)| frame.iter().any(|s| s.abs() > 0.25))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn check_scrub(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
+    let Content::Impulse { at } = fixture.spec.content else {
+        unreachable!("impulse fixture")
+    };
+    let feel = ScrubFeel {
+        smoothing: Duration::from_millis(20),
+        max_speed: 1.0,
+    };
+    let ch = usize::from(fixture.spec.channels);
+    let second = fixture.spec.sample_rate as usize;
+    let start = 20_000;
+    let mut s = Session::new(make, "scrub through an impulse and back, then spin up");
+    s.load_paused(fixture)?;
+    s.player.seek(Frame(start));
+    s.pump();
+    s.captured.clear();
+    s.player.scrub(Frame(start), feel);
+    s.player.scrub(Frame(35_000), feel);
+    s.wait_frames(second, "scrub plays while paused")?;
+    let forward = scrubbed_impulse(&s.captured, ch);
+    let earliest = (at - start) as usize;
+    ensure(!forward.is_empty(), &s.check, "scrub moves forward", || {
+        "the impulse was never heard".into()
+    })?;
+    ensure(
+        forward[0] + 64 >= earliest,
+        &s.check,
+        "scrub speed limit",
+        || {
+            format!(
+                "impulse heard at output frame {}, earlier than {earliest} at 1x",
+                forward[0]
+            )
+        },
+    )?;
+    let tail = &s.captured[s.captured.len() - second / 10 * ch..];
+    let still = tail.windows(2 * ch).all(|w| (w[0] - w[ch]).abs() < 1e-4);
+    ensure(still, &s.check, "scrub rests on a still target", || {
+        "output still changing after a second".into()
+    })?;
+
+    let back_from = s.captured.len() / ch;
+    s.player.scrub(Frame(25_000), feel);
+    s.wait_frames(back_from + second, "reverse scrub plays")?;
+    let reverse = scrubbed_impulse(&s.captured[back_from * ch..], ch);
+    ensure(
+        !reverse.is_empty(),
+        &s.check,
+        "scrub plays in reverse",
+        || "the impulse was not heard on the way back".into(),
+    )?;
+
+    let end_from = s.captured.len();
+    let from = s.events.len();
+    s.player.scrub_end(Duration::from_millis(100));
+    s.wait_event(
+        from,
+        "PlaybackEnded after scrub_end",
+        |e| matches!(e, AdapterEvent::PlaybackEnded { path } if path == &fixture.path),
+    )?;
+    s.pump();
+    let around = &fixture.signal.samples[(at as usize - 100) * ch..(at as usize + 100) * ch];
+    let found = s.captured[end_from..]
+        .windows(around.len())
+        .step_by(ch)
+        .any(|w| {
+            w.iter()
+                .zip(around)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        });
+    ensure(found, &s.check, "scrub_end plays on sample-exactly", || {
+        "the impulse after the spin-up is not the source's, bit for bit".into()
+    })
 }
 
 fn check_release(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {

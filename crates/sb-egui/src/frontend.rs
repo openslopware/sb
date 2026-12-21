@@ -146,6 +146,17 @@ pub(crate) struct Frontend {
     waveform: WaveformPane,
 }
 
+/// A Shift-drag of the waveform: the frame under the playhead and the pointer at the press, and
+/// the view's scale then. The frame under the pointer stays under it.
+#[derive(Clone, Copy, Debug)]
+struct Grab {
+    x: f32,
+    frame: f64,
+    frames_per_point: f64,
+    /// The last fraction sent.
+    sent: Option<f64>,
+}
+
 #[derive(Default)]
 struct WaveformPane {
     view: WaveView,
@@ -162,6 +173,10 @@ struct WaveformPane {
     scroll_gesture: bool,
     /// That gesture is holding a loop, so its end releases it.
     scroll_holding: bool,
+    /// The waveform is grabbed by a Shift-drag (ADR-0023).
+    grab: Option<Grab>,
+    /// A Shift touchpad scroll gesture grabbed the waveform; its end lets go.
+    scroll_grab: bool,
     mid: MidCache,
     picture: Picture,
     spectro: SpectroCache,
@@ -695,7 +710,8 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     let minimap_held = minimap
         .as_ref()
         .is_some_and(|(_, r)| r.is_pointer_button_down_on());
-    if response.is_pointer_button_down_on() || minimap_held || pane.scroll_holding {
+    let grabbed = pane.grab.is_some() || pane.scroll_grab || np.scrubbing;
+    if response.is_pointer_button_down_on() || minimap_held || pane.scroll_holding || grabbed {
         // Every scrub step is a seek; smoothing would treat small ones as clock noise.
         pane.playhead = Playhead::default();
     }
@@ -714,7 +730,9 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
                 _ => None,
             };
             if over && phase == Some(TouchPhase::Start) {
-                pane.scroll_gesture = true;
+                let shift = matches!(event, Event::MouseWheel { modifiers, .. } if modifiers.shift);
+                pane.scroll_gesture = !shift;
+                pane.scroll_grab = shift;
             }
             if over && let Some(gesture) = wave_gesture(event, width, share as f32) {
                 match gesture {
@@ -723,6 +741,9 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
                         out.push(Input::Action(Action::ScrubScroll(w)));
                         pane.scroll_holding = true;
                     }
+                    Gesture::Seek(Action::SeekByWidthFraction(w)) if pane.scroll_grab => {
+                        out.push(Input::Action(Action::RubberBy(w)));
+                    }
                     Gesture::Seek(action) => out.push(Input::Action(action)),
                 }
             }
@@ -730,8 +751,12 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
                 if pane.scroll_holding {
                     out.push(Input::Action(Action::ScrubScrollEnd));
                 }
+                if pane.scroll_grab {
+                    out.push(Input::Action(Action::RubberRelease));
+                }
                 pane.scroll_gesture = false;
                 pane.scroll_holding = false;
+                pane.scroll_grab = false;
             }
         }
     });
@@ -743,7 +768,27 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         ui.ctx().request_repaint();
     }
 
+    let shift = ui.input(|i| i.modifiers.shift);
     if response.is_pointer_button_down_on()
+        && let Some(pos) = response.interact_pointer_pos()
+        && (pane.grab.is_some() || (pane.scrub.is_none() && shift))
+    {
+        let grab = pane.grab.get_or_insert(Grab {
+            x: pos.x,
+            frame: position,
+            frames_per_point: following.frames / f64::from(width.max(1.0)),
+            sent: None,
+        });
+        let frame = grab.frame - f64::from(pos.x - grab.x) * grab.frames_per_point;
+        let f = (frame / total.get() as f64).clamp(0.0, 1.0);
+        if grab.sent != Some(f) {
+            out.push(Input::Action(Action::RubberTo(f)));
+            grab.sent = Some(f);
+        }
+    } else if pane.grab.take().is_some() {
+        out.push(Input::Action(Action::RubberRelease));
+        pane.release = Some((following, now));
+    } else if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()
     {
         let held = pane.scrub.map_or(following, |(held, _)| held);
@@ -852,20 +897,25 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     waveform::paint_window(ui.painter(), strip, x, &colors);
 }
 
+fn chip(ui: &mut Ui, text: RichText) {
+    egui::Frame::new()
+        .fill(ui.visuals().widgets.inactive.bg_fill)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .corner_radius(3)
+        .show(ui, |ui| ui.label(text));
+}
+
 fn flag(ui: &mut Ui, name: &str, on: bool) {
     let text = RichText::new(format!("{name} {}", if on { "on" } else { "off" }));
-    if on {
-        ui.label(text.strong());
-    } else {
-        ui.label(text.weak());
-    }
+    chip(ui, if on { text.strong() } else { text.weak() });
 }
 
 fn status_bar(ui: &mut Ui, view: &ViewModel) {
     // Flags first, so a long status message truncates instead of pushing them out.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(format::hold_width(view.hold)).weak());
+            ui.spacing_mut().item_spacing.x = 6.0;
+            chip(ui, RichText::new(format::hold_width(view.hold)).weak());
             flag(ui, "loop", view.looping);
             flag(ui, "play next", view.play_next);
             flag(ui, "play on select", view.autoplay);

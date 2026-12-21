@@ -505,6 +505,59 @@ fn a_phased_touchpad_scroll_holds_until_the_fingers_lift() {
 }
 
 #[test]
+fn shift_dragging_grabs_the_waveform_and_letting_go_releases_it() {
+    let mut h = paused_at_start();
+    h.frame(vec![text("++")]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+    h.take_log();
+    h.press(wave.center());
+    h.move_to(wave.center() - vec2(wave.width() / 4.0, 0.0));
+    h.release();
+    let log = actions(&h.take_log());
+    let targets: Vec<f64> = log
+        .iter()
+        .filter_map(|a| match a {
+            Action::RubberTo(f) => Some(*f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets.len(), 2, "{log:?}");
+    assert!(
+        targets[0] < 0.01,
+        "grabbed where the playhead is: {targets:?}"
+    );
+    assert!(
+        (targets[1] - targets[0] - 0.0625).abs() < 0.01,
+        "a quarter width left at quarter zoom plays a sixteenth of the file on: {targets:?}"
+    );
+    assert_eq!(log.last(), Some(&Action::RubberRelease));
+    assert!(holds(&h.log.borrow()).is_empty(), "no hold: {log:?}");
+}
+
+#[test]
+fn a_shift_touchpad_scroll_grabs_until_the_fingers_lift() {
+    let mut h = Harness::new();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.move_to(wave.center());
+    h.take_log();
+    let quarter = vec2(-wave.width() / 4.0, 0.0);
+    let point = MouseWheelUnit::Point;
+    h.scroll(point, quarter, TouchPhase::Start, Modifiers::SHIFT);
+    h.scroll(point, quarter, TouchPhase::Move, Modifiers::SHIFT);
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::SHIFT);
+    let log = actions(&h.take_log());
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert!(
+        log[..2]
+            .iter()
+            .all(|a| matches!(a, Action::RubberBy(f) if (f - 0.25).abs() < 1e-4)),
+        "{log:?}"
+    );
+    assert_eq!(log[2], Action::RubberRelease);
+}
+
+#[test]
 fn a_vertical_touchpad_gesture_zooms_and_ends_without_a_release() {
     let mut h = Harness::new();
     let wave = h.rect(Id::unique(WAVEFORM_ID));

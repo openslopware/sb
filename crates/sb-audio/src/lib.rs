@@ -22,10 +22,11 @@ use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use sb_core::{EventSink, Frame, Pcm, Player, Region};
+use sb_core::{EventSink, Frame, Pcm, Player, Region, ScrubFeel};
 
 #[cfg(feature = "test-capture")]
 pub use capture::Capture;
@@ -162,6 +163,14 @@ impl Player for GstPlayer {
 
     fn release(&mut self, at: Frame) {
         self.send(Command::Release(at), None);
+    }
+
+    fn scrub(&mut self, target: Frame, feel: ScrubFeel) {
+        self.send(Command::Scrub { target, feel }, None);
+    }
+
+    fn scrub_end(&mut self, spin_up: Duration) {
+        self.send(Command::ScrubEnd(spin_up), None);
     }
 
     fn position(&self) -> Option<Frame> {

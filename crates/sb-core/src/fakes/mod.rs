@@ -25,7 +25,7 @@ use crate::analysis::{
 use crate::event::{AdapterEvent, DirEntry, EventSink};
 use crate::pcm::Pcm;
 use crate::ports::{
-    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, SessionStore,
+    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, ScrubFeel, SessionStore,
     SettingsStore, ShelfStore, StoreError,
 };
 use crate::session::Session;
@@ -143,6 +143,8 @@ pub enum PlayerCall {
     SetLoop(Option<Region>),
     Hold { region: Region, crossfade: u64 },
     Release(Frame),
+    Scrub { target: Frame, feel: ScrubFeel },
+    ScrubEnd(Duration),
 }
 
 /// What [`FakePlayer`] emits when a file is loaded.
@@ -279,6 +281,14 @@ impl Player for FakePlayer {
 
     fn release(&mut self, at: Frame) {
         self.record(PlayerCall::Release(at)).position = Some(at);
+    }
+
+    fn scrub(&mut self, target: Frame, feel: ScrubFeel) {
+        drop(self.record(PlayerCall::Scrub { target, feel }));
+    }
+
+    fn scrub_end(&mut self, spin_up: Duration) {
+        drop(self.record(PlayerCall::ScrubEnd(spin_up)));
     }
 
     fn position(&self) -> Option<Frame> {

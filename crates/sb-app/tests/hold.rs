@@ -172,3 +172,116 @@ fn a_scroll_end_without_a_hold_does_nothing() {
     h.tick();
     assert_eq!(h.player.take_calls(), []);
 }
+
+fn feel() -> sb_core::ScrubFeel {
+    sb_core::ScrubFeel {
+        smoothing: std::time::Duration::from_millis(20),
+        max_speed: 4.0,
+    }
+}
+
+#[test]
+fn grabbing_scrubs_to_the_newest_target_once_per_tick() {
+    let mut h = playing();
+    h.act(Action::RubberTo(0.5));
+    h.act(Action::RubberTo(0.25));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Scrub {
+            target: Frame(110_250),
+            feel: feel()
+        }]
+    );
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.position, Frame(110_250), "the hand, not the player");
+    assert_eq!(np.state, PlayState::Playing);
+
+    h.act(Action::RubberTo(0.25));
+    h.tick();
+    assert_eq!(h.player.take_calls(), [], "an unmoved hand sends nothing");
+}
+
+#[test]
+fn a_scroll_grab_moves_from_the_playhead_then_from_the_hand() {
+    let mut h = playing();
+    h.player.set_position(Some(Frame(100_000)));
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::RubberBy(0.25));
+    h.act(Action::RubberBy(-0.125));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Scrub {
+            target: Frame(155_125),
+            feel: feel()
+        }]
+    );
+}
+
+#[test]
+fn letting_go_spins_up_even_without_a_tick_in_between() {
+    let mut h = playing();
+    h.act(Action::TogglePlay);
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::RubberTo(0.5));
+    h.act(Action::RubberRelease);
+    assert_eq!(
+        h.player.take_calls(),
+        [
+            PlayerCall::Scrub {
+                target: Frame(220_500),
+                feel: feel()
+            },
+            PlayerCall::ScrubEnd(std::time::Duration::from_millis(300))
+        ]
+    );
+    h.tick();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().state,
+        PlayState::Playing
+    );
+}
+
+#[test]
+fn grabbing_ends_a_hold() {
+    let mut h = playing();
+    h.act(Action::ScrubHold(0.5));
+    h.tick();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    assert_eq!(h.view().now_playing.as_ref().unwrap().hold, None);
+}
+
+#[test]
+fn a_release_without_a_grab_does_nothing() {
+    let mut h = playing();
+    h.act(Action::RubberRelease);
+    h.tick();
+    assert_eq!(h.player.take_calls(), []);
+}
+
+#[test]
+fn the_position_counts_as_scrubbing_until_the_spin_up_ends() {
+    let mut h = playing();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    assert!(h.view().now_playing.as_ref().unwrap().scrubbing, "grabbed");
+    h.act(Action::RubberRelease);
+    h.tick();
+    assert!(
+        h.view().now_playing.as_ref().unwrap().scrubbing,
+        "spinning up"
+    );
+    h.advance_ms(299);
+    h.tick();
+    assert!(
+        h.view().now_playing.as_ref().unwrap().scrubbing,
+        "still spinning up"
+    );
+    h.advance_ms(1);
+    h.tick();
+    assert!(!h.view().now_playing.as_ref().unwrap().scrubbing, "spun up");
+}

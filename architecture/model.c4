@@ -416,6 +416,30 @@ model {
     link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
     metadata { adr 'ADR-0022' }
   }
+  user -> sb.egui 'Shift-drags / Shift-scrolls the waveform like vinyl' {
+    #accepted
+    technology 'mouse, touchpad'
+    link ./adr/0023-vinyl-scrubbing.md 'ADR-0023'
+    metadata { adr 'ADR-0023' }
+  }
+  sb.egui -> sb.app 'RubberTo / RubberBy / RubberRelease' {
+    #accepted
+    technology 'Input::Action'
+    link ./adr/0023-vinyl-scrubbing.md 'ADR-0023'
+    metadata { adr 'ADR-0023' }
+  }
+  sb.app -> sb.audio 'scrub(target, feel) / scrub_end(spin_up)' {
+    #accepted
+    technology 'Player port'
+    link ./adr/0023-vinyl-scrubbing.md 'ADR-0023'
+    metadata { adr 'ADR-0023' }
+  }
+  sb.shelves -> sb.configFile 'rubber_smoothing_ms, _max_speed, _spinup_ms' {
+    #accepted
+    technology 'TOML, top-level settings'
+    link ./adr/0023-vinyl-scrubbing.md 'ADR-0023'
+    metadata { adr 'ADR-0023' }
+  }
   sb.analysis.engine -> sb.classify 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }

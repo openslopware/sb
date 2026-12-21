@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
     Library, ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
-    Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
-    ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
+    ScrubFeel, Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow,
+    ShelfSet, ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
 };
 
 use crate::hold;
@@ -106,6 +106,12 @@ struct Current {
     holding: Option<Region>,
     /// The frame the hold is centred on, from the newest hold action.
     hold_at: Option<Frame>,
+    /// While the waveform is grabbed (ADR-0023): the frame the hand puts under the playhead.
+    rubber_at: Option<Frame>,
+    /// `rubber_at` changed since the last `Player::scrub`.
+    rubber_moved: bool,
+    /// When the spin-up after letting go of the waveform ends.
+    spun_up_at: Option<Instant>,
     properties: Option<AudioProps>,
     peaks: Option<Arc<Peaks>>,
     tempo: Vec<TempoReading>,
@@ -246,6 +252,25 @@ impl App {
                 }
             }
             Action::ScrubScroll(_) => self.scrub_scroll(&action),
+            Action::RubberTo(f) => {
+                if let Some(at) = self.frame_at(f) {
+                    self.rubber(at);
+                }
+            }
+            Action::RubberBy(w) => {
+                let from = self
+                    .current
+                    .as_ref()
+                    .map(|c| c.rubber_at.unwrap_or(c.position));
+                let target = self.current.as_ref().and_then(Current::timeline).zip(from);
+                if let Some(((frames, rate), from)) = target {
+                    let seek = Action::SeekByWidthFraction(w);
+                    if let Some(to) = seek::target(&seek, from, frames, rate, &self.settings) {
+                        self.rubber(to);
+                    }
+                }
+            }
+            Action::RubberRelease => self.rubber_release(),
             Action::ScrubScrollEnd => {
                 if let Some(at) = self.current.as_ref().and_then(|c| c.hold_at) {
                     self.release_at(at);
@@ -331,6 +356,9 @@ impl App {
             | Action::ScrubRelease(_)
             | Action::ScrubScroll(_)
             | Action::ScrubScrollEnd
+            | Action::RubberTo(_)
+            | Action::RubberBy(_)
+            | Action::RubberRelease
             | Action::SearchConfirm => {}
         }
     }
@@ -465,6 +493,9 @@ impl App {
             pending_hold: None,
             holding: None,
             hold_at: None,
+            rubber_at: None,
+            rubber_moved: false,
+            spun_up_at: None,
             properties: None,
             peaks: None,
             tempo: Vec::new(),
@@ -573,6 +604,9 @@ impl App {
         cur.pending_hold = None;
         cur.holding = None;
         cur.hold_at = None;
+        cur.rubber_at = None;
+        cur.rubber_moved = false;
+        cur.spun_up_at = None;
         cur.position = Frame(0);
         cur.transport = Transport::Stopped;
     }
@@ -650,6 +684,51 @@ impl App {
             cur.pending_seek = None;
             cur.pending_hold = Some(to);
             cur.hold_at = Some(to);
+        }
+    }
+
+    /// Grabs the waveform, or moves it, so that `at` plays (ADR-0023). Ends any hold.
+    fn rubber(&mut self, at: Frame) {
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        cur.pending_seek = None;
+        cur.pending_hold = None;
+        cur.holding = None;
+        cur.hold_at = None;
+        cur.rubber_moved |= cur.rubber_at != Some(at);
+        cur.rubber_at = Some(at);
+    }
+
+    fn flush_rubber(&mut self) {
+        let feel = ScrubFeel {
+            smoothing: Duration::from_millis(u64::from(self.settings.rubber_smoothing_ms)),
+            max_speed: self.settings.rubber_max_speed,
+        };
+        let player = &mut self.ports.player;
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        if let (true, Some(at)) = (cur.rubber_moved, cur.rubber_at) {
+            player.scrub(at, feel);
+            cur.rubber_moved = false;
+            cur.transport = Transport::Playing;
+            cur.started = true;
+        }
+    }
+
+    /// Lets go of the waveform: playback spins back up to normal speed.
+    fn rubber_release(&mut self) {
+        self.flush_rubber();
+        let spin_up = Duration::from_millis(u64::from(self.settings.rubber_spinup_ms));
+        let now = self.ports.clock.now();
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        if let Some(at) = cur.rubber_at.take() {
+            cur.position = at;
+            cur.spun_up_at = Some(now + spin_up);
+            self.ports.player.scrub_end(spin_up);
         }
     }
 
@@ -1166,6 +1245,7 @@ impl App {
             || self.current.as_ref().is_some_and(|c| {
                 c.pending_seek.is_some()
                     || c.pending_hold.is_some()
+                    || c.rubber_moved
                     || (c.transport == Transport::Playing && c.media != Media::Failed)
             });
         ViewModel {
@@ -1225,6 +1305,13 @@ impl AppHandle for App {
             self.handle(event);
         }
         self.flush_hold();
+        self.flush_rubber();
+        let now = self.ports.clock.now();
+        if let Some(cur) = self.current.as_mut()
+            && cur.spun_up_at.is_some_and(|t| now >= t)
+        {
+            cur.spun_up_at = None;
+        }
         // A real player may still report the old position right after a seek.
         if !self.flush_seek() {
             self.read_playhead();
@@ -1305,7 +1392,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
             Transport::Paused => PlayState::Paused,
             Transport::Playing | Transport::Stopped | Transport::Ended => PlayState::Stopped,
         },
-        position: cur.pending_seek.unwrap_or(cur.position),
+        position: cur.rubber_at.or(cur.pending_seek).unwrap_or(cur.position),
         frames,
         sample_rate,
         properties: cur.properties.clone(),
@@ -1313,6 +1400,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
         tempo: cur.tempo.clone(),
         pcm: cur.pcm.clone(),
         hold: cur.holding,
+        scrubbing: cur.rubber_at.is_some() || cur.spun_up_at.is_some(),
     }
 }
 

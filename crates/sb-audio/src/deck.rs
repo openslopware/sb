@@ -1,5 +1,6 @@
 //! The state shared by every thread that touches the current file: decoded samples, the feed
-//! cursor into them, the loop region, the hold loop and the playhead read model.
+//! cursor into them, the loop region, the hold loop, the vinyl scrub and the playhead read
+//! model.
 //!
 //! Writers, all under the one `Mutex<Deck>`:
 //! - the decoder's streaming thread appends samples and pumps;
@@ -14,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gstreamer as gst;
 use gstreamer_app as gst_app;
-use sb_core::{Frame, Pcm, Region};
+use sb_core::vinyl::{Vinyl, interpolate};
+use sb_core::{Frame, Pcm, Region, ScrubFeel};
 
 use crate::time::frames_to_ns;
 use crate::worker::Msg;
@@ -150,11 +152,13 @@ impl Decoded {
     }
 }
 
-/// Output frame `out` plays source frame `src`, and onwards contiguously until the next span.
+/// Output frame `out` plays source frame `src`, and onwards `speed` source frames per output
+/// frame until the next span.
 #[derive(Clone, Copy, Debug)]
 struct Span {
     out: u64,
-    src: u64,
+    src: f64,
+    speed: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +186,11 @@ impl Feed {
         Self {
             cursor: src,
             out: 0,
-            spans: VecDeque::from([Span { out: 0, src }]),
+            spans: VecDeque::from([Span {
+                out: 0,
+                src: src as f64,
+                speed: 1.0,
+            }]),
             state: FeedState::Running,
         }
     }
@@ -200,10 +208,18 @@ impl Feed {
 
     fn jump(&mut self, src: u64) {
         self.cursor = src;
+        self.span(src as f64, 1.0);
+    }
+
+    fn span(&mut self, src: f64, speed: f64) {
         if self.spans.len() == MAX_SPANS {
             self.spans.pop_front();
         }
-        self.spans.push_back(Span { out: self.out, src });
+        self.spans.push_back(Span {
+            out: self.out,
+            src,
+            speed,
+        });
     }
 
     /// The source frame playing at output frame `out` (clamped to what was pushed).
@@ -216,8 +232,13 @@ impl Feed {
             .find(|s| s.out <= out)
             .or(self.spans.front())
             .copied()
-            .unwrap_or(Span { out: 0, src: 0 });
-        span.src + out.saturating_sub(span.out)
+            .unwrap_or(Span {
+                out: 0,
+                src: 0.0,
+                speed: 1.0,
+            });
+        let src = span.src + out.saturating_sub(span.out) as f64 * span.speed;
+        src.round().max(0.0) as u64
     }
 }
 
@@ -285,6 +306,8 @@ pub(crate) struct Deck {
     /// A hold move that waits for the running fade to finish, so fades never cut each other off.
     pending_hold: Option<Hold>,
     fade: Option<Fade>,
+    /// A vinyl scrub (ADR-0023); overrides everything else while set.
+    vinyl: Option<Vinyl>,
     pub feed: Feed,
     /// Where the next output flush restarts the feed; taken by `appsrc`'s `seek-data`.
     pub flush_target: Option<u64>,
@@ -310,6 +333,7 @@ impl Deck {
             hold: None,
             pending_hold: None,
             fade: None,
+            vinyl: None,
             feed: Feed::at(0),
             flush_target: None,
             live: false,
@@ -326,6 +350,7 @@ impl Deck {
         self.pcm = Decoded::default();
         self.loop_region = None;
         self.end_hold();
+        self.vinyl = None;
         self.feed = Feed::at(0);
         self.flush_target = None;
         self.live = false;
@@ -339,6 +364,7 @@ impl Deck {
     /// Starts or moves the hold loop. A start crossfades from the cursor into `region.start`; a
     /// move keeps the offset into the loop and waits for a running fade.
     pub fn start_hold(&mut self, region: Region, crossfade: u64) {
+        self.vinyl = None;
         let hold = Hold::new(region, crossfade);
         if self.hold.is_some() && self.fade.is_some() {
             self.pending_hold = Some(hold);
@@ -350,9 +376,40 @@ impl Deck {
 
     /// Ends the hold, crossfading into `at`.
     pub fn release(&mut self, at: u64) {
+        self.vinyl = None;
         let crossfade = self.hold.map_or(0, |h| h.crossfade);
         self.end_hold();
         self.cross_to(at, crossfade);
+    }
+
+    /// Starts or retargets a vinyl scrub, from the current speed: `rolling` is 1×, else 0.
+    pub fn scrub(&mut self, target: Frame, feel: ScrubFeel, rolling: bool) {
+        self.end_hold();
+        self.fade = None;
+        let rate = self.pcm.rate;
+        match self.vinyl.as_mut() {
+            Some(v) => v.retarget(target.0, feel, rate),
+            None => {
+                let speed = if rolling { 1.0 } else { 0.0 };
+                let pos = self.feed.cursor as f64;
+                self.vinyl = Some(Vinyl::new(pos, speed, target.0, feel, rate));
+            }
+        }
+        self.feed.state = FeedState::Running;
+    }
+
+    pub fn scrub_end(&mut self, frames: u64) {
+        if let Some(v) = self.vinyl.as_mut() {
+            v.end(frames);
+        }
+    }
+
+    pub fn end_scrub(&mut self) {
+        self.vinyl = None;
+    }
+
+    pub fn is_scrubbing(&self) -> bool {
+        self.vinyl.is_some()
     }
 
     fn cross_to(&mut self, to: u64, len: u64) {
@@ -426,7 +483,9 @@ impl Deck {
         while self.feed.state == FeedState::Running && src.current_level_bytes() < self.lead_bytes {
             match self.next_step() {
                 Step::Push(frames) => {
-                    let pushed = if self.hold.is_some() || self.fade.is_some() {
+                    let pushed = if self.vinyl.is_some() {
+                        self.push_scrubbed(src, frames)
+                    } else if self.hold.is_some() || self.fade.is_some() {
                         self.push_mixed(src, frames)
                     } else {
                         self.push(src, frames)
@@ -455,6 +514,13 @@ impl Deck {
         let available = self.pcm.frames();
         let end_of_file = self.pcm.complete.then_some(available);
         let cursor = self.feed.cursor;
+        if self.vinyl.is_some() {
+            return if available == 0 {
+                Step::Wait
+            } else {
+                Step::Push(self.block_frames)
+            };
+        }
         if let Some(hold) = self.hold {
             let end = self.hold_end(hold);
             if cursor == end && hold.start < end {
@@ -544,6 +610,48 @@ impl Deck {
                 if let Some(hold) = self.pending_hold.take() {
                     self.start_hold_now(hold);
                 }
+            }
+        }
+        true
+    }
+
+    /// Pushes up to `frames` frames read along the vinyl's path. Ends the scrub at the frame its
+    /// spin-up completes, so normal playback continues from a whole frame.
+    fn push_scrubbed(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
+        let ch = usize::from(self.pcm.channels);
+        let last = self.pcm.frames().saturating_sub(1) as f64;
+        let Some(mut vinyl) = self.vinyl.take() else {
+            return true;
+        };
+        let mut samples = Vec::with_capacity(frames as usize * ch);
+        let mut first = None;
+        let mut done = None;
+        let mut n = 0;
+        while n < frames {
+            if let Some(frame) = vinyl.spun_up() {
+                done = Some(frame);
+                break;
+            }
+            let at = vinyl.step(last);
+            first.get_or_insert(at);
+            for j in 0..ch {
+                samples.push(interpolate(|f| self.pcm.sample(f, j), at));
+            }
+            n += 1;
+        }
+        if let Some(start) = first {
+            let speed = (vinyl.position() - start) / n as f64;
+            self.feed.span(start, speed);
+            if !self.push_samples(src, n, &samples) {
+                self.vinyl = Some(vinyl);
+                return false;
+            }
+        }
+        match done {
+            Some(frame) => self.feed.jump(frame),
+            None => {
+                self.feed.cursor = vinyl.position().round().max(0.0) as u64;
+                self.vinyl = Some(vinyl);
             }
         }
         true

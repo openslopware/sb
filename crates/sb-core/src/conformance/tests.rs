@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::analysis::{Codec, ProviderInfo};
 use crate::signals::Signal;
+use crate::vinyl::{Vinyl, interpolate};
 
 /// Decodes any format through `ffmpeg` into a float WAV, then serves it like a real decoder.
 /// An independent reader for the fixture writers.
@@ -228,6 +229,7 @@ enum Fault {
     ResumeOnSeekAfterEnd,
     PcmLosesLastFrame,
     HoldWithoutCrossfade,
+    ScrubIgnoresSpeedLimit,
 }
 
 struct Loaded {
@@ -247,6 +249,7 @@ struct RefState {
     hold: Option<(Region, u64)>,
     /// Outgoing source frame at fade start, frames faded, fade length.
     fade: Option<(u64, u64, u64)>,
+    vinyl: Option<Vinyl>,
     fault: Fault,
 }
 
@@ -277,6 +280,7 @@ impl RefPlayer {
                 loop_region: None,
                 hold: None,
                 fade: None,
+                vinyl: None,
                 fault,
             })));
             (Box::new(p.clone()), Box::new(p))
@@ -302,6 +306,7 @@ impl Player for RefPlayer {
         s.loop_region = None;
         s.hold = None;
         s.fade = None;
+        s.vinyl = None;
         s.sink.emit(AdapterEvent::Loaded {
             path: path.to_path_buf(),
             frames: Some(frames),
@@ -368,6 +373,32 @@ impl Player for RefPlayer {
         s.cross_to(at.0, c);
     }
 
+    fn scrub(&mut self, target: Frame, mut feel: ScrubFeel) {
+        let mut s = self.0.lock().unwrap();
+        if s.fault == Fault::ScrubIgnoresSpeedLimit {
+            feel.max_speed *= 1.3;
+        }
+        let rate = s.file.as_ref().map_or(44_100, |f| f.rate);
+        s.hold = None;
+        s.fade = None;
+        match s.vinyl.as_mut() {
+            Some(v) => v.retarget(target.0, feel, rate),
+            None => {
+                let speed = if s.playing { 1.0 } else { 0.0 };
+                s.vinyl = Some(Vinyl::new(s.position as f64, speed, target.0, feel, rate));
+            }
+        }
+        s.playing = true;
+    }
+
+    fn scrub_end(&mut self, spin_up: Duration) {
+        let mut s = self.0.lock().unwrap();
+        let rate = s.file.as_ref().map_or(44_100, |f| f.rate);
+        if let Some(v) = s.vinyl.as_mut() {
+            v.end((spin_up.as_secs_f64() * f64::from(rate)).round() as u64);
+        }
+    }
+
     fn position(&self) -> Option<Frame> {
         let s = self.0.lock().unwrap();
         s.file.as_ref().map(|_| Frame(s.position))
@@ -411,6 +442,19 @@ impl CaptureOutput for RefPlayer {
         };
         let mut ended = false;
         for _ in 0..4096 {
+            if let Some(v) = s.vinyl.as_mut() {
+                if let Some(frame) = v.spun_up() {
+                    s.vinyl = None;
+                    s.position = frame;
+                } else {
+                    let at = v.step(total.saturating_sub(1) as f64);
+                    for j in 0..ch {
+                        out.push(interpolate(|f| sample(f, j), at));
+                    }
+                    s.position = v.position().round().max(0.0) as u64;
+                    continue;
+                }
+            }
             if let Some((r, c)) = s.hold {
                 if s.position == r.end().0 {
                     s.position = r.start().0;
@@ -480,6 +524,7 @@ fn check_player_catches_each_broken_guarantee() {
         ),
         (Fault::PcmLosesLastFrame, "pcm holds the decoded file"),
         (Fault::HoldWithoutCrossfade, "settled hold loop"),
+        (Fault::ScrubIgnoresSpeedLimit, "scrub speed limit"),
     ] {
         let err = check_player(&RefPlayer::make(fault)).expect_err(property);
         assert_eq!(err.property, property, "{err}");

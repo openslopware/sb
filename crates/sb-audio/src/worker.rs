@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
-use sb_core::{AdapterEvent, EventSink, Frame, Region};
+use sb_core::{AdapterEvent, EventSink, Frame, Region, ScrubFeel};
 
 use crate::deck::{self, Deck, Feed, Playhead};
 use crate::pipeline::{Decoder, Output};
@@ -51,6 +51,8 @@ pub(crate) enum Command {
     SetLoop(Option<Region>),
     Hold { region: Region, crossfade: u64 },
     Release(Frame),
+    Scrub { target: Frame, feel: ScrubFeel },
+    ScrubEnd(Duration),
 }
 
 /// Emits events only for the newest load. `GstPlayer::load` advances the generation under the
@@ -227,7 +229,9 @@ impl Worker {
                 Command::Stop => {
                     opening.play = false;
                     opening.seek = Some(Frame(0));
-                    deck::lock(&self.deck).end_hold();
+                    let mut deck = deck::lock(&self.deck);
+                    deck.end_hold();
+                    deck.end_scrub();
                 }
                 Command::Seek(to) => opening.seek = Some(to),
                 Command::SetLoop(region) => deck::lock(&self.deck).loop_region = region,
@@ -239,6 +243,15 @@ impl Worker {
                     opening.play = true;
                     opening.seek = Some(at);
                     deck::lock(&self.deck).end_hold();
+                }
+                Command::Scrub { target, feel } => {
+                    opening.play = true;
+                    deck::lock(&self.deck).scrub(target, feel, false);
+                }
+                Command::ScrubEnd(spin_up) => {
+                    let mut deck = deck::lock(&self.deck);
+                    let frames = frames_of(spin_up, deck.pcm.rate);
+                    deck.scrub_end(frames);
                 }
             },
             Phase::Open(open) => open.command(command, &self.output, &self.deck),
@@ -462,6 +475,10 @@ impl Worker {
     }
 }
 
+fn frames_of(duration: Duration, rate: u32) -> u64 {
+    (duration.as_secs_f64() * f64::from(rate)).round() as u64
+}
+
 fn clamp(frame: Frame, length: Option<u64>) -> Frame {
     Frame(length.map_or(frame.0, |n| frame.0.min(n)))
 }
@@ -483,13 +500,33 @@ impl Open {
             Command::Stop => {
                 self.playing = false;
                 output.set_playing(false);
-                deck::lock(deck).end_hold();
+                {
+                    let mut d = deck::lock(deck);
+                    d.end_hold();
+                    d.end_scrub();
+                }
                 self.seek(Frame(0), output, deck);
             }
             Command::Seek(to) => self.seek(to, output, deck),
             Command::SetLoop(region) => self.set_loop(region, output, deck),
             Command::Hold { region, crossfade } => self.hold(region, crossfade, output, deck),
             Command::Release(at) => self.release(at, output, deck),
+            Command::Scrub { target, feel } => {
+                let rolling = self.playing && self.end == End::Feeding;
+                let cursor = {
+                    let mut d = deck::lock(deck);
+                    d.scrub(target, feel, rolling);
+                    Frame(d.feed.cursor())
+                };
+                self.resume_feed(cursor, output, deck);
+                self.playing = true;
+                output.set_playing(true);
+            }
+            Command::ScrubEnd(spin_up) => {
+                let mut d = deck::lock(deck);
+                let frames = frames_of(spin_up, self.rate);
+                d.scrub_end(frames);
+            }
         }
     }
 
@@ -558,7 +595,7 @@ impl Open {
     fn set_loop(&mut self, region: Option<Region>, output: &Output, deck: &Mutex<Deck>) {
         let mut d = deck::lock(deck);
         d.loop_region = region;
-        if d.hold.is_some() || self.end == End::Ended {
+        if d.hold.is_some() || d.is_scrubbing() || self.end == End::Ended {
             return;
         }
         drop(d);

@@ -126,6 +126,9 @@ pub struct NowPlaying {
     pub pcm: Option<Pcm>,
     /// The region looped while the pointer is held on the waveform (ADR-0022).
     pub hold: Option<Region>,
+    /// The waveform is grabbed or spinning back up (ADR-0023): the position moves at a speed
+    /// other than the play state suggests, so draw it as read.
+    pub scrubbing: bool,
 }
 
 /// The configured hold-loop width.

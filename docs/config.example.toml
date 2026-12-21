@@ -18,6 +18,9 @@ scrub_loop_unit = "ms"       # ms | beats: width of the loop while the pointer i
 scrub_loop_ms = 80           # loop width in ms; also used in beats mode when the file has no tempo
 scrub_loop_beats = 0.25      # loop width in beats of the tempo under the pointer (0.25 = a sixteenth note)
 scrub_crossfade_ms = 20      # crossfade at each loop wrap and pointer move, capped at half the width
+rubber_smoothing_ms = 20     # Shift-drag vinyl scrubbing: how closely playback follows the hand
+rubber_max_speed = 4.0       # fastest vinyl speed, times normal, either direction
+rubber_spinup_ms = 300       # how long playback takes to spin back up to normal after letting go
 # export_root = "/home/me/Music/samplebrowser-export"   # unset = $XDG_MUSIC_DIR/samplebrowser-export
 # last_root = "/home/me/samples"                         # written by the app
 

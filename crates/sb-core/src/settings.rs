@@ -35,6 +35,12 @@ pub struct Settings {
     pub scrub_loop_beats: f32,
     /// Capped at half the loop width.
     pub scrub_crossfade_ms: u32,
+    /// Vinyl scrubbing (ADR-0023): how closely playback follows the hand.
+    pub rubber_smoothing_ms: u32,
+    /// Times normal speed, either way.
+    pub rubber_max_speed: f32,
+    /// How long playback takes to spin back up to normal speed after letting go.
+    pub rubber_spinup_ms: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_root: Option<PathBuf>,
 }
@@ -62,6 +68,9 @@ impl Default for Settings {
             scrub_loop_ms: DEFAULT_SCRUB_LOOP_MS,
             scrub_loop_beats: 0.25,
             scrub_crossfade_ms: 20,
+            rubber_smoothing_ms: 20,
+            rubber_max_speed: 4.0,
+            rubber_spinup_ms: 300,
             last_root: None,
         }
     }
@@ -291,6 +300,9 @@ mod tests {
             scrub_loop_ms: 120,
             scrub_loop_beats: 0.5,
             scrub_crossfade_ms: 10,
+            rubber_smoothing_ms: 30,
+            rubber_max_speed: 2.0,
+            rubber_spinup_ms: 500,
             last_root: Some("/samples".into()),
         };
         let text = toml::to_string(&s).unwrap();

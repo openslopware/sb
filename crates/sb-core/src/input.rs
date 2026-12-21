@@ -127,6 +127,13 @@ pub enum Action {
     ScrubScroll(f32),
     /// The touchpad scroll gesture ended (fingers lifted): play on from the held frame.
     ScrubScrollEnd,
+    /// Vinyl scrubbing (ADR-0023): the grabbed waveform puts this fraction of the file under
+    /// the playhead. The first rubber action of a grab starts at the playhead.
+    RubberTo(f64),
+    /// Vinyl scrubbing by a touchpad scroll, as `SeekByWidthFraction`.
+    RubberBy(f32),
+    /// The waveform was let go: spin back up to normal speed.
+    RubberRelease,
     /// Step the hold loop's width through milliseconds, 1/4, 1/2 and 1 beat.
     CycleHoldWidth,
     /// Pixel scroll delta divided by the waveform width (horizontal and vertical summed,

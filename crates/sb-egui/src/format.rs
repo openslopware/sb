@@ -194,6 +194,7 @@ mod tests {
             tempo: Vec::new(),
             pcm: None,
             hold: None,
+            scrubbing: false,
         }
     }
 
