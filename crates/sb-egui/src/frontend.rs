@@ -84,12 +84,12 @@ pub(crate) struct ListScroll {
 }
 
 impl ListScroll {
-    fn target(&mut self, cursor: Option<usize>, pitch: f32) -> Option<f32> {
+    fn target(&mut self, cursor: Option<usize>, rows: usize, pitch: f32) -> Option<f32> {
         if cursor == self.followed || self.viewport <= 0.0 {
             return None;
         }
         self.followed = cursor;
-        keep_in_view(cursor?, pitch, self.offset, self.viewport)
+        follow_offset(cursor?, rows, pitch, self.offset, self.viewport)
     }
 
     pub(crate) fn rows_visible(&self, pitch: f32) -> usize {
@@ -97,18 +97,35 @@ impl ListScroll {
     }
 }
 
-/// The scroll offset that makes row `cursor` fully visible, or `None` if it already is.
-pub(crate) fn keep_in_view(cursor: usize, pitch: f32, offset: f32, viewport: f32) -> Option<f32> {
+/// Rows of context kept above and below the cursor while it moves within the viewport.
+pub(crate) const SCROLLOFF: usize = 5;
+
+/// The scroll offset after the cursor moved to row `cursor` of `rows`, or `None` to stay put.
+/// A cursor outside the viewport is centred; one inside scrolls minimally to keep `SCROLLOFF`
+/// rows around it, fewer in a short viewport.
+pub(crate) fn follow_offset(
+    cursor: usize,
+    rows: usize,
+    pitch: f32,
+    offset: f32,
+    viewport: f32,
+) -> Option<f32> {
     let top = cursor as f32 * pitch;
     let bottom = top + pitch;
-    // A row taller than the viewport aligns its top.
-    let target = if top < offset {
-        top
-    } else if bottom > offset + viewport {
-        (bottom - viewport).min(top)
+    let target = if bottom <= offset || top >= offset + viewport {
+        top + pitch / 2.0 - viewport / 2.0
     } else {
-        offset
+        let fit = (viewport / pitch).floor() as usize;
+        let margin = SCROLLOFF.min(fit.saturating_sub(1) / 2) as f32 * pitch;
+        if top - margin < offset {
+            top - margin
+        } else if bottom + margin > offset + viewport {
+            bottom + margin - viewport
+        } else {
+            offset
+        }
     };
+    let target = target.clamp(0.0, (rows as f32 * pitch - viewport).max(0.0));
     (target != offset).then_some(target)
 }
 
@@ -338,7 +355,7 @@ fn list<T>(
     let pitch = ui.text_style_height(&TextStyle::Body) + 4.0;
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = ScrollArea::vertical().id_salt(pane).auto_shrink(false);
-    if let Some(offset) = scroll.target(rows.cursor, pitch) {
+    if let Some(offset) = scroll.target(rows.cursor, rows.rows.len(), pitch) {
         area = area.vertical_scroll_offset(offset);
     }
     let output = area.show_rows(ui, pitch, rows.rows.len(), |ui, range| {
@@ -361,6 +378,9 @@ fn list<T>(
             if response.double_clicked() {
                 out.push(Input::Action(Action::Activate));
             } else if response.clicked() {
+                // The row is under the pointer already; scrolling it away would misplace a
+                // second click.
+                scroll.followed = Some(index);
                 out.push(Input::Action(Action::SelectRow { pane, index }));
             }
         }

@@ -752,12 +752,101 @@ fn cursor_moving_out_of_view_scrolls_the_tree() {
     );
 }
 
+/// The tree's visible part, between its top edge and the pane's clip, as `(top, bottom)` in
+/// screen space: rows drawn outside it are clipped.
+fn tree_viewport(h: &Harness) -> (f32, f32) {
+    let first = h.frontend.tree.offset;
+    let pitch = h
+        .rect(row_id(Pane::Tree, h.view().tree.cursor.unwrap()))
+        .height();
+    let top = h
+        .rect(row_id(Pane::Tree, h.view().tree.cursor.unwrap()))
+        .top()
+        - (h.view().tree.cursor.unwrap() as f32 * pitch - first);
+    (top, top + h.frontend.tree.viewport)
+}
+
 #[test]
-fn keep_in_view_scrolls_minimally() {
-    assert_eq!(keep_in_view(2, 20.0, 0.0, 100.0), None);
-    assert_eq!(keep_in_view(5, 20.0, 0.0, 100.0), Some(20.0));
-    assert_eq!(keep_in_view(1, 20.0, 60.0, 100.0), Some(20.0));
-    assert_eq!(keep_in_view(0, 20.0, 0.0, 10.0), None);
+fn a_jump_out_of_view_centres_the_cursor_row() {
+    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    h.settle();
+    let target = h.view().tree.rows.len() - 3;
+    assert!(
+        h.frontend
+            .tree
+            .rows_visible(h.rect(row_id(Pane::Tree, 0)).height())
+            < target,
+        "the demo tree must not fit the viewport"
+    );
+    h.frontend.app.dispatch(Input::Action(Action::SelectRow {
+        pane: Pane::Tree,
+        index: target,
+    }));
+    h.settle();
+    let row = h.rect(row_id(Pane::Tree, target));
+    let (top, bottom) = tree_viewport(&h);
+    let centre = (top + bottom) / 2.0;
+    assert!(
+        (row.center().y - centre).abs() <= row.height(),
+        "row {row:?} not centred in {top}..{bottom}"
+    );
+}
+
+#[test]
+fn moving_down_keeps_scrolloff_rows_below_the_cursor() {
+    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    h.settle();
+    let rows = h.view().tree.rows.len();
+    let pitch = h.rect(row_id(Pane::Tree, 0)).height();
+    let fit = h.frontend.tree.rows_visible(pitch);
+    let margin = SCROLLOFF.min(fit.saturating_sub(1) / 2);
+    let mut scrolled = false;
+    while h.view().tree.cursor.unwrap() + margin + 1 < rows {
+        h.frame(vec![key(egui::Key::ArrowDown)]);
+        h.settle();
+        scrolled |= h.frontend.tree.offset > 0.0;
+        let cursor = h.view().tree.cursor.unwrap();
+        let (_, bottom) = tree_viewport(&h);
+        let below = h.rect(row_id(Pane::Tree, cursor)).bottom() + margin as f32 * pitch;
+        assert!(
+            below <= bottom + 0.5,
+            "cursor {cursor}: {margin} rows below end at {below}, viewport ends at {bottom}"
+        );
+    }
+    assert!(scrolled, "the tree never scrolled");
+}
+
+#[test]
+fn clicking_a_row_does_not_scroll() {
+    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    h.settle();
+    let pitch = h.rect(row_id(Pane::Tree, 0)).height();
+    let last = h.frontend.tree.rows_visible(pitch) - 1;
+    let before = h.frontend.tree.offset;
+    h.click(h.rect(row_id(Pane::Tree, last)).center());
+    h.settle();
+    assert_eq!(h.view().tree.cursor, Some(last));
+    assert_eq!(h.frontend.tree.offset, before);
+}
+
+#[test]
+fn follow_offset_keeps_a_margin_and_centres_jumps() {
+    // 10 rows of 20 px visible out of 100; margin is SCROLLOFF (5) capped at (10 - 1) / 2 = 4.
+    let (pitch, view, rows) = (20.0, 200.0, 100);
+    assert_eq!(follow_offset(5, rows, pitch, 0.0, view), None);
+    assert_eq!(follow_offset(6, rows, pitch, 0.0, view), Some(20.0));
+    assert_eq!(follow_offset(13, rows, pitch, 200.0, view), Some(180.0));
+    assert_eq!(follow_offset(50, rows, pitch, 0.0, view), Some(910.0));
+    assert_eq!(follow_offset(2, rows, pitch, 900.0, view), Some(0.0));
+    assert_eq!(follow_offset(98, rows, pitch, 0.0, view), Some(1800.0));
+    assert_eq!(follow_offset(3, 5, pitch, 0.0, view), None);
+    // A taller viewport uses the full SCROLLOFF.
+    assert_eq!(follow_offset(14, rows, pitch, 0.0, 400.0), None);
+    assert_eq!(follow_offset(15, rows, pitch, 0.0, 400.0), Some(20.0));
+    // A 4-row viewport keeps one row of margin and does not oscillate.
+    assert_eq!(follow_offset(2, rows, pitch, 0.0, 80.0), None);
+    assert_eq!(follow_offset(3, rows, pitch, 0.0, 80.0), Some(20.0));
+    assert_eq!(follow_offset(3, rows, pitch, 20.0, 80.0), None);
 }
 
 #[test]
