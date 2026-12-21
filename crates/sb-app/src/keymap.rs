@@ -174,7 +174,8 @@ impl Default for Keymap {
         bind(Global, &[ch('0')], Restart, "restart from the beginning");
         bind(Global, &[plain(Key::Esc)], Cancel, "stop playback");
         bind(Global, &[ch('L')], ToggleLoop, "toggle loop");
-        bind(Global, &[ch('a')], ToggleAutoplay, "toggle autoplay");
+        bind(Global, &[ch('a')], ToggleAutoplay, "toggle play on select");
+        bind(Global, &[ch('A')], TogglePlayNext, "toggle play next");
         bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");
         bind(Global, &[ch('?')], ToggleHelp, "help");
         bind(Global, &[ch('q'), ctrl(Key::Char('q'))], Quit, "quit");

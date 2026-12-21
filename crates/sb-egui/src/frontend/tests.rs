@@ -655,12 +655,59 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
         "⚠ hat_x.wav missing",
         "44.1 kHz · 24 bit · stereo · WAV",
         "demo mode: canned data",
-        "autoplay on",
+        "play on select on",
+        "play next off",
         "loop off",
     ] {
         assert!(
             shown.contains(expected),
             "missing {expected:?} in:\n{shown}"
+        );
+    }
+}
+
+/// Top edges of the text shapes whose text is exactly `wanted`.
+fn text_tops(output: &FullOutput, wanted: &str) -> Vec<f32> {
+    fn collect(shape: &Shape, wanted: &str, out: &mut Vec<f32>) {
+        match shape {
+            Shape::Text(t) if t.galley.text() == wanted => out.push(t.visual_bounding_rect().top()),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, wanted, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, wanted, &mut out);
+    }
+    out
+}
+
+#[test]
+fn the_player_flags_sit_in_the_status_bar_below_the_waveform() {
+    let mut h = Harness::showing(ViewModel {
+        autoplay: true,
+        play_next: true,
+        looping: false,
+        status: Some(sb_core::Status {
+            text: "a status message".into(),
+            level: sb_core::Level::Info,
+        }),
+        ..ViewModel::default()
+    });
+    let output = h.frame(vec![]);
+    let wave_bottom = h.rect(Id::unique(WAVEFORM_ID)).bottom();
+    for label in [
+        "play on select on",
+        "play next on",
+        "loop off",
+        "a status message",
+    ] {
+        let tops = text_tops(&output, label);
+        assert_eq!(tops.len(), 1, "{label:?} drawn once, at {tops:?}");
+        assert!(
+            tops[0] >= wave_bottom,
+            "{label:?} at {} is above the waveform bottom {wave_bottom}",
+            tops[0]
         );
     }
 }

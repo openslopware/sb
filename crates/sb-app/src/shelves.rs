@@ -1,6 +1,7 @@
 //! The shelves pane rows, the picker, and export naming.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use sb_core::{PickerItem, ShelfItem, ShelfName, ShelfSet};
 
@@ -99,6 +100,21 @@ impl ShelfPane {
         }
         self.cursor = self.cursor.min(rows.len().saturating_sub(1));
     }
+}
+
+/// The member after the first occurrence of `file` in shelf `name`; `None` when `file` is not on
+/// the shelf or is its last member.
+pub(crate) fn next_member_after(
+    set: &ShelfSet,
+    name: &ShelfName,
+    file: &Path,
+) -> Option<ShelfItem> {
+    set.get(name)?
+        .items()
+        .iter()
+        .skip_while(|item| item.path != file)
+        .nth(1)
+        .cloned()
 }
 
 /// Picker entries for `filter`: shelves whose name contains it (case-insensitive), then a new

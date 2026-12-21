@@ -195,7 +195,7 @@ impl Frontend {
         let view = self.app.view();
         let animating = view.animating;
 
-        Panel::bottom("status").show(ui, |ui| status_line(ui, view));
+        Panel::bottom("status").show(ui, |ui| status_bar(ui, view));
         // Side panels default to a 2 px vertical margin; the central panel uses 8 px all round.
         let transport_height = Panel::bottom("transport")
             .frame(egui::Frame::central_panel(ui.style()))
@@ -479,28 +479,22 @@ fn paint_shelf_row(ui: &Ui, rect: Rect, row: &ShelfRow, color: Color32) {
 }
 
 fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut Vec<Input>) {
-    ui.horizontal(|ui| {
-        match &view.now_playing {
-            Some(np) => {
-                ui.label(RichText::new(&np.name).strong());
-                ui.monospace(format::position(np));
-                ui.label(match np.state {
-                    PlayState::Playing => glyph::PLAYING,
-                    PlayState::Paused => glyph::PAUSED,
-                    PlayState::Stopped => glyph::STOPPED,
-                });
-                if let Some(details) = format::details(np) {
-                    ui.label(details);
-                }
-            }
-            None => {
-                ui.weak("nothing loaded");
+    ui.horizontal(|ui| match &view.now_playing {
+        Some(np) => {
+            ui.label(RichText::new(&np.name).strong());
+            ui.monospace(format::position(np));
+            ui.label(match np.state {
+                PlayState::Playing => glyph::PLAYING,
+                PlayState::Paused => glyph::PAUSED,
+                PlayState::Stopped => glyph::STOPPED,
+            });
+            if let Some(details) = format::details(np) {
+                ui.label(details);
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            flag(ui, "autoplay", view.autoplay);
-            flag(ui, "loop", view.looping);
-        });
+        None => {
+            ui.weak("nothing loaded");
+        }
     });
 
     let height = ui.available_height().max(WAVEFORM_MIN_HEIGHT);
@@ -616,6 +610,20 @@ fn flag(ui: &mut Ui, name: &str, on: bool) {
     }
 }
 
+fn status_bar(ui: &mut Ui, view: &ViewModel) {
+    // Flags first, so a long status message truncates instead of pushing them out.
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            flag(ui, "loop", view.looping);
+            flag(ui, "play next", view.play_next);
+            flag(ui, "play on select", view.autoplay);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                status_line(ui, view)
+            });
+        });
+    });
+}
+
 fn status_line(ui: &mut Ui, view: &ViewModel) {
     if let Some(Modal::Search { text }) = &view.modal {
         ui.monospace(format!("/{text}_"));
@@ -631,7 +639,7 @@ fn status_line(ui: &mut Ui, view: &ViewModel) {
         Level::Warn => visuals.warn_fg_color,
         Level::Error => visuals.error_fg_color,
     };
-    ui.label(RichText::new(&status.text).color(color));
+    ui.add(egui::Label::new(RichText::new(&status.text).color(color)).truncate());
 }
 
 fn modals(ui: &Ui, view: &ViewModel) {

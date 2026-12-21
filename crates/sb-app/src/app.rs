@@ -14,7 +14,7 @@ use sb_core::{
 use crate::keymap::{Context, Keymap};
 use crate::search::find;
 use crate::seek;
-use crate::shelves::{Picker, ShelfPane, ShelfRowId, picker_items};
+use crate::shelves::{Picker, ShelfPane, ShelfRowId, next_member_after, picker_items};
 use crate::tree::Tree;
 
 /// Everything the core talks to. The composition root builds one adapter per port.
@@ -233,6 +233,10 @@ impl App {
                 self.settings.autoplay = !self.settings.autoplay;
                 self.save_settings();
             }
+            Action::TogglePlayNext => {
+                self.settings.play_next = !self.settings.play_next;
+                self.save_settings();
+            }
             Action::FocusNext => {
                 self.focus = match self.focus {
                     Pane::Tree => Pane::Shelves,
@@ -264,7 +268,6 @@ impl App {
             | Action::SeekToFraction(_)
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_)
-            | Action::TogglePlayNext
             | Action::SearchConfirm => {}
         }
     }
@@ -399,6 +402,42 @@ impl App {
             self.restart();
         } else {
             self.start(path, true);
+        }
+    }
+
+    /// Plays the file after `ended` in the focused pane: its folder in the tree, the shelf under
+    /// the cursor in the shelves. The cursor follows only if it sat on `ended`.
+    fn play_next_after(&mut self, ended: &Path) {
+        let on_ended = self.selected_file().as_deref() == Some(ended);
+        let next = match self.focus {
+            Pane::Tree => {
+                let next = self.tree.next_file_after(ended);
+                if on_ended && let Some(row) = next.as_deref().and_then(|p| self.tree.row_of(p)) {
+                    self.tree.set_cursor(row);
+                }
+                next
+            }
+            Pane::Shelves => {
+                let Some(shelf) = self
+                    .shelf_pane
+                    .selected(&self.shelves)
+                    .map(|r| r.shelf().clone())
+                else {
+                    return;
+                };
+                let next = next_member_after(&self.shelves, &shelf, ended);
+                if on_ended && let Some(item) = &next {
+                    let target = ShelfRowId::Member(shelf, item.clone());
+                    let rows = self.shelf_pane.rows(&self.shelves);
+                    if let Some(row) = rows.iter().position(|r| *r == target) {
+                        self.shelf_pane.set_cursor(&self.shelves, row);
+                    }
+                }
+                next.map(|item| item.path)
+            }
+        };
+        if let Some(next) = next {
+            self.play_from_start(next);
         }
     }
 
@@ -786,12 +825,16 @@ impl App {
                 }
             }
             AdapterEvent::PlaybackEnded { path } => {
-                if let Some(cur) = current_for(&mut self.current, &path) {
-                    cur.transport = Transport::Ended;
-                    cur.pending_seek = None;
-                    if let Some((frames, _)) = cur.timeline() {
-                        cur.position = Frame(frames);
-                    }
+                let Some(cur) = current_for(&mut self.current, &path) else {
+                    return;
+                };
+                cur.transport = Transport::Ended;
+                cur.pending_seek = None;
+                if let Some((frames, _)) = cur.timeline() {
+                    cur.position = Frame(frames);
+                }
+                if self.settings.play_next && !self.settings.looping {
+                    self.play_next_after(&path);
                 }
             }
             AdapterEvent::PlayerError { path, message } => {

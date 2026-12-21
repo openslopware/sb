@@ -78,6 +78,29 @@ impl Tree {
         self.cursor != before
     }
 
+    /// The visible row showing `path`.
+    pub(crate) fn row_of(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().position(|r| r.entry.path == path)
+    }
+
+    /// The file after `file` in its directory's listing, skipping directories. Independent of what
+    /// is expanded or visible; `None` when the directory is not listed or `file` is its last file.
+    pub(crate) fn next_file_after(&self, file: &Path) -> Option<PathBuf> {
+        let Some(Dir {
+            listing: Listing::Listed(entries),
+            ..
+        }) = self.dirs.get(file.parent()?)
+        else {
+            return None;
+        };
+        entries
+            .iter()
+            .skip_while(|e| e.path != file)
+            .skip(1)
+            .find(|e| e.kind == EntryKind::File)
+            .map(|e| e.path.clone())
+    }
+
     pub(crate) fn is_expanded(&self, dir: &Path) -> bool {
         self.dirs.get(dir).is_some_and(|d| d.expanded)
     }
