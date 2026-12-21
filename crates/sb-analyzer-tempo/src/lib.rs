@@ -46,10 +46,18 @@ const BEATS_PER_BAR: f64 = 4.0;
 /// beats, not as a fraction, so a long file whose reading is a beat or two off a bar line stays
 /// unsnapped while a short loop with a slightly coarse reading still snaps.
 const SNAP_TOLERANCE_BEATS: f64 = 0.25;
-/// Readings below this confidence fail: fewer than half the windows agreeing on a period whose
-/// multiples correlate at 0.2 is no beat a listener would tap to, and a failed reading lets the
-/// file name's claim stand alone instead of under a wrong detected value.
+/// Readings below this confidence fail unless the map holds a steady section
+/// ([`MIN_STEADY_WINDOWS`]); frontends then show the map only. Fewer than half the windows
+/// agreeing on a period whose multiples correlate at 0.2 is no beat a listener would tap to, and
+/// a failed reading lets the file name's claim stand alone instead of under a wrong detected
+/// value.
 const MIN_CONFIDENCE: f64 = 0.1;
+/// A stream whose overall reading fails still reports its map when this many consecutive windows
+/// (about 16 s) read the same tempo at [`MIN_CONFIDENCE`] or more: a section held that long is a
+/// beat, while drones and vocals on the corpus hold one for at most 7.
+const MIN_STEADY_WINDOWS: usize = 8;
+/// Consecutive windows read the same tempo when their periods differ by at most this share.
+const SAME_TEMPO: f64 = 0.02;
 
 /// Creates [`TempoAnalyzer`]s.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -195,17 +203,42 @@ fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
     let path = viterbi::decode(&likelihoods, &log_transition());
     let period = period::refine(&onsets, period_of(most_frequent(&path)));
     let confidence = salience(&combs, period) * stability(&likelihoods, period);
-    if confidence < MIN_CONFIDENCE {
+    let map_path = viterbi::decode(&likelihoods, &map_transition());
+    let map = tempo_map(&onsets, &windows, &combs, &map_path);
+    if confidence < MIN_CONFIDENCE && longest_steady_run(&map) < MIN_STEADY_WINDOWS {
         return Err(format!(
             "no steady beat: tempo confidence {confidence:.2} is below {MIN_CONFIDENCE:.2}"
         ));
     }
-    let map_path = viterbi::decode(&likelihoods, &map_transition());
     Ok(Estimate {
         bpm: bpm_of(period),
         confidence,
-        map: tempo_map(&onsets, &windows, &combs, &map_path),
+        map,
     })
+}
+
+/// The most consecutive readings at [`MIN_CONFIDENCE`] or more whose neighbours read the same
+/// tempo.
+fn longest_steady_run(map: &[Reading]) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    let mut previous: Option<&Reading> = None;
+    for reading in map {
+        run = match previous {
+            _ if reading.salience < MIN_CONFIDENCE => 0,
+            Some(p) if p.salience >= MIN_CONFIDENCE && same_tempo(p.period, reading.period) => {
+                run + 1
+            }
+            _ => 1,
+        };
+        longest = longest.max(run);
+        previous = Some(reading);
+    }
+    longest
+}
+
+fn same_tempo(a: f64, b: f64) -> bool {
+    (a - b).abs() <= SAME_TEMPO * a.max(b)
 }
 
 /// One reading per window, its span starting halfway between the previous window's centre and

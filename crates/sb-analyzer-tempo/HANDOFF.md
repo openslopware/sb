@@ -57,7 +57,8 @@ Implemented from these descriptions only. No implementation's source was read.
    period (±1 sample), averaged over windows: how strongly the onsets repeat at its multiples.
    Stability is the fraction of windows whose own best period, without the decoder, lies within
    one sample of the result.
-7. Readings below confidence 0.10 fail, then the loop snap applies.
+7. Readings below confidence 0.10 fail unless 8 consecutive map windows read the same tempo
+   within 2 % at confidence 0.10 or more (ADR-0017 amendment); then the loop snap applies.
 8. Tempo map (ADR-0017). The window likelihoods are decoded a second time with the transition
    floored at `SWITCH_COST` (-7), so a jump between tempos costs a constant instead of growing
    with its size; uncapped, a 90 → 140 BPM change reads as a glide through tempos never played.

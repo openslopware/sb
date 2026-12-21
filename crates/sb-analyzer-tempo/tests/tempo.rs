@@ -243,3 +243,23 @@ fn a_tempo_change_jumps_without_passing_through_tempos_never_played() {
         assert!(between.len() <= 1, "{first}->{second}: {between:?}");
     }
 }
+
+#[test]
+fn a_mixed_tempo_file_in_noise_keeps_its_map_below_the_confidence_floor() {
+    let mixed = with_noise(&tempo_change(90.0, 140.0), 0.5);
+    let (_, confidence) = analyse(&mixed, false, 4096).unwrap();
+    assert!(confidence < 0.1, "confidence {confidence}");
+    let map = tempo_map(&mixed, RATE);
+    for (seconds, want) in [(12.0, 90.0), (48.0, 140.0)] {
+        let found = f64::from(bpm_at(&map, seconds, RATE));
+        assert!(
+            (found - want).abs() / want < 0.02,
+            "at {seconds} s: {found}"
+        );
+    }
+}
+
+#[test]
+fn noise_without_a_steady_section_still_fails() {
+    assert!(analyse(&noise(9, 0.6, RATE, 1, frames(60.0)), false, 4096).is_err());
+}

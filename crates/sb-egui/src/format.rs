@@ -43,8 +43,8 @@ pub(crate) fn properties(p: &AudioProps) -> String {
     parts.join(" · ")
 }
 
-/// A live tempo below this confidence is not shown.
-const LIVE_MIN_CONFIDENCE: f32 = 0.1;
+/// A detected tempo, of the file or of a span, below this confidence is not shown.
+const MIN_CONFIDENCE: f32 = 0.1;
 /// A live tempo within this share of the file's BPM is not shown.
 const LIVE_MIN_DIFFERENCE: f32 = 0.02;
 
@@ -62,12 +62,21 @@ pub(crate) fn details(np: &NowPlaying, at: u64) -> Option<String> {
 }
 
 /// `127.9 BPM · name 128`, `127.9 BPM`, or `128 BPM (name)`; the detected value gains
-/// `· now 140.2` where the tempo at source frame `at` differs from it (ADR-0017).
+/// `· now 140.2` where the tempo at source frame `at` differs from it (ADR-0017). A detected
+/// value below [`MIN_CONFIDENCE`] is replaced by the tempo at `at` alone (`now 140.2`), or
+/// dropped where that is not confident either.
 pub(crate) fn tempo(readings: &[TempoReading], at: u64) -> Option<String> {
     let reading = |basis| readings.iter().find(|r| r.tempo.basis == basis);
-    let signal = reading(Basis::Signal).map(|r| match live(&r.tempo, at) {
-        Some(now) => format!("{} BPM · now {}", bpm(r.tempo.bpm), bpm(now)),
-        None => format!("{} BPM", bpm(r.tempo.bpm)),
+    let signal = reading(Basis::Signal).and_then(|r| {
+        if r.confidence.is_some_and(|c| c < MIN_CONFIDENCE) {
+            return live(&r.tempo, at).map(|now| format!("now {}", bpm(now)));
+        }
+        Some(
+            match live(&r.tempo, at).filter(|&now| differs(now, r.tempo.bpm)) {
+                Some(now) => format!("{} BPM · now {}", bpm(r.tempo.bpm), bpm(now)),
+                None => format!("{} BPM", bpm(r.tempo.bpm)),
+            },
+        )
     });
     let name = reading(Basis::Name).map(|r| bpm(r.tempo.bpm));
     match (signal, name) {
@@ -78,11 +87,14 @@ pub(crate) fn tempo(readings: &[TempoReading], at: u64) -> Option<String> {
     }
 }
 
-/// The map's tempo at `at` when it is confident and differs from the file's tempo.
+/// The map's tempo at `at` when it is confident.
 fn live(tempo: &Tempo, at: u64) -> Option<f32> {
     let span = tempo.map.as_ref()?.at(at)?;
-    let differs = (span.bpm - tempo.bpm).abs() > LIVE_MIN_DIFFERENCE * tempo.bpm;
-    (span.confidence >= LIVE_MIN_CONFIDENCE && differs).then_some(span.bpm)
+    (span.confidence >= MIN_CONFIDENCE).then_some(span.bpm)
+}
+
+fn differs(now: f32, file: f32) -> bool {
+    (now - file).abs() > LIVE_MIN_DIFFERENCE * file
 }
 
 /// Rounded to 0.1 with a trailing `.0` dropped.
@@ -199,6 +211,24 @@ mod tests {
         // Below the confidence floor.
         assert_eq!(at(2_500), "120 BPM · name 120");
         assert_eq!(tempo(&[signal], 1_000).unwrap(), "120 BPM · now 140.2");
+    }
+
+    #[test]
+    fn an_unconfident_file_tempo_shows_only_the_live_value() {
+        let mut signal = mapped(120.0, &[(0, 120.4, 0.5), (1_000, 90.0, 0.05)]);
+        signal.confidence = Some(0.05);
+        let name = reading(128.0, Basis::Name);
+        let at = |readings: &[TempoReading], frame| tempo(readings, frame);
+        assert_eq!(at(&[signal.clone()], 0).unwrap(), "now 120.4");
+        assert_eq!(
+            at(&[signal.clone(), name.clone()], 0).unwrap(),
+            "now 120.4 · name 128"
+        );
+        assert_eq!(
+            at(&[signal.clone(), name.clone()], 1_000).unwrap(),
+            "128 BPM (name)"
+        );
+        assert_eq!(at(&[signal], 1_000), None);
     }
 
     #[test]

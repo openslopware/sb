@@ -1,6 +1,11 @@
 # ADR-0017: Live tempo comes from a tempo map, looked up at the playhead
 
-- Status: accepted
+- Status: accepted; amended: a file whose overall reading falls below the confidence floor
+  still reports its map when 8 consecutive windows (about 16 s) read the same tempo within 2 %
+  at confidence 0.1 or more, so mixed-tempo files, which score about a third of a steady file's
+  confidence, keep their map. Such a facet carries its sub-floor confidence; frontends then show
+  only the tempo under the playhead (`now 90`). Drones and vocals on the corpus hold a tempo for
+  at most 7 windows, so none gains a reading, and files shorter than about 16 s never qualify.
 - Date: 2026-12-21
 - View: adr_0017 (`architecture/images/adr/adr_0017.png`)
 - Extends: ADR-0012 (tempo facet), ADR-0008 (source-frame timeline)
