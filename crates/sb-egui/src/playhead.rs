@@ -3,6 +3,9 @@
 //! steps, more so once another stream has played. At close zoom 16 ms can be wider than the view,
 //! so the drawn playhead advances at the playback speed and corrects toward the readings slowly,
 //! never changing its speed by more than [`MAX_CORRECTION`].
+//!
+//! Audio starts some tens of milliseconds after a resume, a load or a seek, and the reading stands
+//! still until it does; so after each of those the playhead waits for the reading to move.
 
 use std::path::{Path, PathBuf};
 
@@ -16,8 +19,17 @@ const MAX_CORRECTION: f64 = 0.01;
 
 #[derive(Debug, Default)]
 pub(crate) struct Playhead {
-    /// The file, and the frame drawn at `time` seconds.
-    last: Option<(PathBuf, f64, f64)>,
+    last: Option<Drawn>,
+}
+
+#[derive(Debug)]
+struct Drawn {
+    path: PathBuf,
+    frame: f64,
+    /// Seconds.
+    time: f64,
+    /// `frame` is a reading the playhead stays on until the readings move.
+    held: bool,
 }
 
 /// One frame's inputs: the player's position and what it means.
@@ -34,27 +46,32 @@ pub(crate) struct Reading {
 impl Playhead {
     /// The frame to draw at `time` (seconds, monotonic).
     pub(crate) fn at(&mut self, path: &Path, reading: Reading, time: f64) -> f64 {
-        let drawn = match &self.last {
-            Some((p, frame, at)) if p == path && reading.speed > 0.0 => {
-                let dt = (time - at).max(0.0);
-                let predicted = frame + dt * reading.rate * reading.speed;
-                let error = reading.frame - predicted;
+        let read = reading.frame.clamp(0.0, reading.total);
+        let last = self.last.as_ref().filter(|d| d.path == path);
+        let (frame, held) = match last {
+            Some(d) if reading.speed > 0.0 && d.held => (read, read == d.frame),
+            Some(d) if reading.speed > 0.0 => {
+                let dt = (time - d.time).max(0.0);
+                let predicted = d.frame + dt * reading.rate * reading.speed;
+                let error = read - predicted;
                 if error.abs() > SNAP_SECONDS * reading.rate {
-                    reading.frame
+                    (read, true)
                 } else {
                     let limit = MAX_CORRECTION * dt * reading.rate * reading.speed;
                     let correction = error * (1.0 - (-dt / SETTLE_SECONDS).exp());
-                    predicted + correction.clamp(-limit, limit)
+                    let frame = predicted + correction.clamp(-limit, limit);
+                    (frame.clamp(0.0, reading.total), false)
                 }
             }
-            _ => reading.frame,
-        }
-        .clamp(0.0, reading.total);
-        match &mut self.last {
-            Some((p, frame, at)) if p == path => (*frame, *at) = (drawn, time),
-            _ => self.last = Some((path.to_path_buf(), drawn, time)),
-        }
-        drawn
+            _ => (read, true),
+        };
+        self.last = Some(Drawn {
+            path: path.to_path_buf(),
+            frame,
+            time,
+            held,
+        });
+        frame
     }
 }
 
@@ -112,6 +129,28 @@ mod tests {
             drawn = head.at(path, playing(t * RATE + late), t);
         }
         assert!((drawn - (10.0 * RATE + late)).abs() < 0.002 * RATE);
+    }
+
+    #[test]
+    fn after_a_resume_the_playhead_waits_for_the_audio_to_start() {
+        let path = Path::new("/a.flac");
+        let mut head = Playhead::default();
+        let paused = Reading {
+            speed: 0.0,
+            ..playing(5_000.0)
+        };
+        head.at(path, paused, 0.0);
+        let start_latency = 3;
+        for n in 1..=start_latency {
+            let t = n as f64 * FRAME;
+            assert_eq!(head.at(path, playing(5_000.0), t), 5_000.0, "frame {n}");
+        }
+        for n in start_latency + 1..200 {
+            let t = n as f64 * FRAME;
+            let heard = 5_000.0 + (t - start_latency as f64 * FRAME) * RATE;
+            let drawn = head.at(path, playing(heard), t);
+            assert!((drawn - heard).abs() < 1.0, "frame {n}: {drawn} vs {heard}");
+        }
     }
 
     #[test]
