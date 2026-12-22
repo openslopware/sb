@@ -300,7 +300,7 @@ model {
     link ./adr/0015-zoom-from-player-pcm.md 'ADR-0015'
     metadata { adr 'ADR-0015' }
   }
-  user -> sb.egui 'toggles waveform / spectrogram: f' {
+  user -> sb.egui 'toggles waveform / spectrogram: v' {
     #accepted
     technology 'keyboard'
     link ./adr/0021-spectrogram-mode.md 'ADR-0021'

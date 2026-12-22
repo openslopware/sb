@@ -162,7 +162,7 @@ pub(crate) enum WaveKey {
     ToggleMode,
 }
 
-/// Splits typed text into waveform keys (`+` and `=` zoom in, `-` out, `0` whole file, `f`
+/// Splits typed text into waveform keys (`+` and `=` zoom in, `-` out, `0` whole file, `v`
 /// toggles the spectrogram) and the rest, which goes on to the core.
 pub(crate) fn split_wave_keys(text: &str) -> (Vec<WaveKey>, String) {
     let mut keys = Vec::new();
@@ -173,7 +173,7 @@ pub(crate) fn split_wave_keys(text: &str) -> (Vec<WaveKey>, String) {
                 '+' | '=' => WaveKey::Zoom(Zoom::By(KEY_STEP)),
                 '-' => WaveKey::Zoom(Zoom::By(1.0 / KEY_STEP)),
                 '0' => WaveKey::Zoom(Zoom::Whole),
-                'f' => WaveKey::ToggleMode,
+                'v' => WaveKey::ToggleMode,
                 _ => return true,
             };
             keys.push(key);
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn waveform_keys_are_split_from_typed_text() {
         assert_eq!(
-            split_wave_keys("a+=-0fb"),
+            split_wave_keys("a+=-0vb"),
             (
                 vec![
                     WaveKey::Zoom(Zoom::By(KEY_STEP)),

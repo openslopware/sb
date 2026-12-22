@@ -723,15 +723,15 @@ fn textured_mesh_in(output: &FullOutput, rect: Rect) -> bool {
 }
 
 #[test]
-fn f_toggles_the_saved_mode() {
+fn v_toggles_the_saved_mode() {
     let mut h = Harness::new();
     h.take_log();
     assert_eq!(h.frontend.zoom.get().mode, WaveMode::Waveform);
-    h.frame(vec![text("f")]);
+    h.frame(vec![text("v")]);
     assert_eq!(h.frontend.zoom.get().mode, WaveMode::Spectrogram);
-    h.frame(vec![text("f")]);
+    h.frame(vec![text("v")]);
     assert_eq!(h.frontend.zoom.get().mode, WaveMode::Waveform);
-    assert_eq!(actions(&h.take_log()), vec![], "f never reaches the core");
+    assert_eq!(actions(&h.take_log()), vec![], "v never reaches the core");
 }
 
 #[test]

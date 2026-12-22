@@ -67,7 +67,7 @@ const ZOOM_HELP: [(&str, &str); 4] = [
     ("+ / =", "zoom waveform in"),
     ("-", "zoom waveform out"),
     ("0", "show whole waveform"),
-    ("f", "toggle spectrogram"),
+    ("v", "toggle spectrogram"),
 ];
 
 pub(crate) const WAVEFORM_ID: &str = "waveform";
