@@ -1150,8 +1150,8 @@ fn the_waveform_pane_opens_at_the_stored_height() {
 fn dragging_the_pane_edge_stores_the_new_height() {
     let mut h = Harness::new();
     let before = h.layout().waveform_pane_height;
-    let wave = h.rect(Id::unique(WAVEFORM_ID));
-    let edge = pos2(wave.center().x, wave.bottom() + 8.0 - before);
+    let strip = minimap(&h).expect("minimap");
+    let edge = pos2(strip.center().x, strip.bottom() + 8.0 - before);
     h.move_to(edge);
     h.press(edge);
     h.move_to(edge - vec2(0.0, 50.0));
@@ -1318,31 +1318,46 @@ fn minimap(h: &Harness) -> Option<Rect> {
     h.ctx.read_response(Id::unique(MINIMAP_ID)).map(|r| r.rect)
 }
 
-#[test]
-fn the_minimap_shows_under_the_waveform_only_while_zoomed() {
-    let mut h = Harness::new();
-    let whole = h.rect(Id::unique(WAVEFORM_ID));
-    assert_eq!(minimap(&h), None, "hidden at whole zoom");
+/// Outlined rectangles on the minimap: the window marking the visible range.
+fn minimap_windows(h: &mut Harness) -> usize {
+    let strip = minimap(h).expect("minimap");
+    h.frame(vec![])
+        .shapes
+        .iter()
+        .filter(|c| match &c.shape {
+            Shape::Rect(r) => r.stroke.width > 0.0 && strip.contains_rect(r.rect),
+            _ => false,
+        })
+        .count()
+}
 
-    h.frame(vec![text("+")]);
-    // `Harness::rect` reads the previous frame's rects while a widget was in both frames.
-    h.frame(vec![]);
-    let strip = minimap(&h).expect("zoomed");
+#[test]
+fn the_minimap_stays_under_the_waveform_at_every_zoom() {
+    let mut h = Harness::new();
     let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let strip = minimap(&h).expect("at whole zoom");
     assert_eq!(strip.height(), MINIMAP_MIN_HEIGHT);
     assert!(strip.top() >= wave.bottom(), "{strip:?} under {wave:?}");
-    assert_eq!(strip.bottom(), whole.bottom());
     assert!(wave.height() >= MINIMAP_MIN_HEIGHT, "{wave:?}");
-    assert_eq!(h.layout(), Layout::default(), "the pane keeps its height");
+    assert_eq!(minimap_windows(&mut h), 0, "nothing to mark at whole zoom");
 
-    h.frame(vec![text("0")]);
-    h.frame(vec![]);
-    assert_eq!(minimap(&h), None);
-    assert_eq!(
-        h.rect(Id::unique(WAVEFORM_ID)),
-        whole,
-        "the waveform takes its height back"
-    );
+    for (zoom, windows) in [("+", 1), ("0", 0)] {
+        h.frame(vec![text(zoom)]);
+        h.frame(vec![]);
+        assert_eq!(minimap(&h), Some(strip), "after {zoom}");
+        assert_eq!(h.rect(Id::unique(WAVEFORM_ID)), wave, "after {zoom}");
+        assert_eq!(minimap_windows(&mut h), windows, "after {zoom}");
+    }
+    assert_eq!(h.layout(), Layout::default(), "the pane keeps its height");
+}
+
+#[test]
+fn the_minimap_keeps_its_place_while_nothing_is_loaded() {
+    let mut view = DemoApp::new().view().clone();
+    let loaded = minimap(&Harness::showing(view.clone()));
+    view.now_playing = None;
+    assert!(loaded.is_some());
+    assert_eq!(minimap(&Harness::showing(view)), loaded);
 }
 
 #[test]
@@ -1352,7 +1367,6 @@ fn a_pane_too_short_for_both_shows_no_minimap_and_keeps_its_height() {
         ..Layout::default()
     });
     let before = h.layout();
-    h.frame(vec![text("+")]);
     h.frame(vec![]);
     assert_eq!(minimap(&h), None);
     assert_eq!(h.layout(), before);

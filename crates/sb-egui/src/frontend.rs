@@ -632,21 +632,13 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             WaveKey::ToggleMode => pane.view.mode = pane.view.mode.toggled(),
         }
     }
-    // Keys apply before the layout so the minimap appears in the frame that zooms in; wheel
-    // gestures need the waveform's response and show it a frame later.
-    if let Some(file) = file {
-        for zoom in zooms.drain(..) {
-            pane.view.zoom(zoom, file, width);
-        }
-    }
-    let zoomed = file.is_some_and(|file| pane.view.is_zoomed(file, width));
     let height = ui.available_height().max(WAVEFORM_MIN_HEIGHT);
     let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     // The minimap takes its room from the waveform: growing the pane would store the new height.
     // It leaves the waveform at least the minimap's minimum height; a pane too short for both at
     // their minimum shows no minimap.
     let room = height - MINIMAP_GAP - MINIMAP_MIN_HEIGHT;
-    let with_minimap = zoomed && room >= MINIMAP_MIN_HEIGHT;
+    let with_minimap = room >= MINIMAP_MIN_HEIGHT;
     let strip_height = pane
         .minimap_height
         .clamp(MINIMAP_MIN_HEIGHT, room.max(MINIMAP_MIN_HEIGHT));
@@ -692,6 +684,9 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             None => {
                 ui.painter().rect_filled(rect, 2.0, colors.background);
             }
+        }
+        if let Some((strip, _)) = &minimap {
+            ui.painter().rect_filled(*strip, 2.0, colors.background);
         }
         return;
     };
@@ -764,9 +759,6 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         pane.view.zoom(zoom, file, width);
     }
     let following = pane.view.visible(position, file, width);
-    if pane.view.is_zoomed(file, width) != zoomed {
-        ui.ctx().request_repaint();
-    }
 
     let shift = ui.input(|i| i.modifiers.shift);
     if response.is_pointer_button_down_on()
@@ -868,9 +860,8 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         ui.painter()
             .rect_filled(span, 0.0, colors.window.gamma_multiply(0.25));
     }
-    if visible.frames < total.get() as f64
-        && let Some(rate) = file.rate
-    {
+    let zoomed = visible.frames < total.get() as f64;
+    if zoomed && let Some(rate) = file.rate {
         waveform::paint_range(ui.painter(), rect, visible, rate.get(), &colors);
     }
 
@@ -893,8 +884,10 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         Some(all.x_of(position, strip.left(), strip.width())),
         &colors,
     );
-    let x = waveform::window(visible, total.get() as f64, strip.left(), strip.width());
-    waveform::paint_window(ui.painter(), strip, x, &colors);
+    if zoomed {
+        let x = waveform::window(visible, total.get() as f64, strip.left(), strip.width());
+        waveform::paint_window(ui.painter(), strip, x, &colors);
+    }
 }
 
 fn chip(ui: &mut Ui, text: RichText) {

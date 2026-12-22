@@ -12,6 +12,11 @@
   (orange), mid `#b324cc` (magenta), high `#13abf7` (sky). The user chose both from mock-ups of
   the track's band data, over stacking from the bottom edge, a heat strip, colouring by the
   dominant band, and other palettes.
+  Amended 2026-12-22: the minimap is shown at every zoom, not only while the waveform is zoomed in.
+  The bands show the file's sections, which the min/max waveform above does not even when it shows
+  the whole file, and the panes no longer change size on zooming. At whole-file zoom the minimap
+  draws no window, since there is no part to mark. While no file is loaded its place stays, empty.
+  A pane too short for both still shows only the waveform.
 - Date: 2026-12-21
 - View: adr_0020 (`architecture/images/adr/adr_0020.png`)
 - Supersedes: ADR-0019 (minimap RMS)

@@ -4,6 +4,8 @@ Hand-off brief. Read `CLAUDE.md`, `architecture/adr/0014-waveform-zoom.md`,
 `architecture/adr/0015-zoom-from-player-pcm.md` first. Frontend only: everything lives in
 `crates/sb-egui`, no `sb-core` contract change, no ADR.
 
+Superseded in part: the minimap is shown at every zoom, see the 2026-12-22 amendment of ADR-0020.
+
 ## Behaviour
 
 - While the waveform is zoomed in (the followed view shows fewer frames than the file), a

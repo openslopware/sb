@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct Layout {
     /// Logical pixels, including the transport row above the waveform.
     pub waveform_pane_height: f32,
-    /// Logical pixels of the whole-file strip under a zoomed waveform. A shorter pane shows it
+    /// Logical pixels of the whole-file strip under the waveform. A shorter pane shows it
     /// shorter, down to [`Layout::MINIMAP_HEIGHTS`]' start.
     pub minimap_height: f32,
 }
