@@ -247,11 +247,7 @@ impl App {
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_) => self.seek(&action),
             Action::ScrubHold(f) => self.scrub_hold(f),
-            Action::ScrubRelease(f) => {
-                if let Some(at) = self.frame_at(f) {
-                    self.release_at(at);
-                }
-            }
+            Action::ScrubRelease => self.scrub_release(),
             Action::ScrubScroll(_) => self.scrub_scroll(&action),
             Action::RubberTo(f) => {
                 if let Some(at) = self.frame_at(f) {
@@ -272,11 +268,6 @@ impl App {
                 }
             }
             Action::RubberRelease => self.rubber_release(),
-            Action::ScrubScrollEnd => {
-                if let Some(at) = self.current.as_ref().and_then(|c| c.hold_at) {
-                    self.release_at(at);
-                }
-            }
             _ => match self.mode {
                 Mode::Browse => self.browse(action),
                 Mode::Picker(_) => self.picker(action),
@@ -354,9 +345,8 @@ impl App {
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_)
             | Action::ScrubHold(_)
-            | Action::ScrubRelease(_)
+            | Action::ScrubRelease
             | Action::ScrubScroll(_)
-            | Action::ScrubScrollEnd
             | Action::RubberTo(_)
             | Action::RubberBy(_)
             | Action::RubberRelease
@@ -737,18 +727,18 @@ impl App {
         }
     }
 
-    /// Plays on from `at`, held or not (ADR-0022).
-    fn release_at(&mut self, at: Frame) {
+    /// Ends the hold; playback goes on from the playhead (ADR-0025). A click presses and releases
+    /// between two ticks, so the pending hold goes out first.
+    fn scrub_release(&mut self) {
+        self.flush_hold();
         let Some(cur) = self.current.as_mut() else {
             return;
         };
-        cur.pending_seek = None;
-        cur.pending_hold = None;
-        cur.holding = None;
         cur.hold_at = None;
-        cur.position = at;
-        self.ports.player.release(at);
-        self.set_transport(Transport::Playing);
+        if cur.holding.take().is_some() {
+            self.ports.player.release();
+            self.set_transport(Transport::Playing);
+        }
     }
 
     fn flush_hold(&mut self) -> bool {
@@ -767,7 +757,7 @@ impl App {
             return false;
         };
         if cur.holding != Some(region) {
-            player.hold(region, crossfade);
+            player.hold(region, at, crossfade);
             cur.holding = Some(region);
         }
         cur.transport = Transport::Playing;

@@ -168,7 +168,7 @@ struct WaveformPane {
     scrub: Option<(Visible, f64)>,
     /// After a scrub: the view at release and when, from which it glides back to following.
     release: Option<(Visible, f64)>,
-    /// A touchpad scroll gesture began over the waveform and has not ended (ADR-0022). Only
+    /// A touchpad scroll gesture began over the waveform and has not ended (ADR-0025). Only
     /// backends that report scroll phases (Wayland) start one; wheels never do.
     scroll_gesture: bool,
     /// That gesture is holding a loop, so its end releases it.
@@ -749,7 +749,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             }
             if matches!(phase, Some(TouchPhase::End | TouchPhase::Cancel)) {
                 if pane.scroll_holding {
-                    out.push(Input::Action(Action::ScrubScrollEnd));
+                    out.push(Input::Action(Action::ScrubRelease));
                 }
                 if pane.scroll_grab {
                     out.push(Input::Action(Action::RubberRelease));
@@ -797,8 +797,8 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             out.push(Input::Action(Action::ScrubHold(f)));
         }
         pane.scrub = Some((held, f));
-    } else if let Some((held, f)) = pane.scrub.take() {
-        out.push(Input::Action(Action::ScrubRelease(f)));
+    } else if let Some((held, _)) = pane.scrub.take() {
+        out.push(Input::Action(Action::ScrubRelease));
         pane.release = Some((held, now));
     }
     if let Some((strip, r)) = &minimap

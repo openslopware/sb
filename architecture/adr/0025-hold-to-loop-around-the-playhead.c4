@@ -1,0 +1,9 @@
+views {
+  view adr_0025 {
+    title 'ADR-0025: a hold loops around the pointer without moving the playhead needlessly'
+    include user, sb.egui, sb.app, sb.audio, sb.shelves, sb.configFile
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0025'
+    autoLayout LeftRight
+  }
+}

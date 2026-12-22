@@ -43,7 +43,7 @@ pub(crate) fn properties(p: &AudioProps) -> String {
     parts.join(" · ")
 }
 
-/// `hold 80 ms`, `hold 1/4 beat`, or `hold 1/4 beat · no tempo, 80 ms` (ADR-0022).
+/// `hold 80 ms`, `hold 1/4 beat`, or `hold 1/4 beat · no tempo, 80 ms` (ADR-0025).
 pub(crate) fn hold_width(width: HoldWidth) -> String {
     match width {
         HoldWidth::Millis(ms) => format!("hold {ms} ms"),

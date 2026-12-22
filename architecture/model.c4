@@ -395,26 +395,26 @@ model {
   user -> sb.egui 'holds / drags on the waveform; b toggles ms / beats' {
     #accepted
     technology 'mouse, touchpad press'
-    link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
-    metadata { adr 'ADR-0022' }
+    link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
+    metadata { adr 'ADR-0025' }
   }
-  sb.egui -> sb.app 'ScrubHold / ScrubRelease at the pointer' {
+  sb.egui -> sb.app 'ScrubHold at the pointer / ScrubRelease' {
     #accepted
     technology 'Input::Action'
-    link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
-    metadata { adr 'ADR-0022' }
+    link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
+    metadata { adr 'ADR-0025' }
   }
-  sb.app -> sb.audio 'hold(region, crossfade) / release(at)' {
+  sb.app -> sb.audio 'hold(region, from, crossfade) / release()' {
     #accepted
     technology 'Player port'
-    link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
-    metadata { adr 'ADR-0022' }
+    link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
+    metadata { adr 'ADR-0025' }
   }
   sb.shelves -> sb.configFile 'saves scrub_loop_unit with the settings' {
     #accepted
     technology 'TOML, top-level settings'
-    link ./adr/0022-hold-to-loop-scrubbing.md 'ADR-0022'
-    metadata { adr 'ADR-0022' }
+    link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
+    metadata { adr 'ADR-0025' }
   }
   user -> sb.egui 'Shift-drags / Shift-scrolls the waveform like vinyl' {
     #accepted

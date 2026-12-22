@@ -1,0 +1,112 @@
+# ADR-0025: A hold loops around the pointer and moves the playhead only when it must
+
+- Status: accepted
+- Date: 2026-12-22
+- View: adr_0025 (`architecture/images/adr/adr_0025.png`)
+- Supersedes: ADR-0022 (hold-to-loop scrubbing)
+- Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0012 and
+  ADR-0017 (tempo and tempo map), ADR-0014 (waveform gestures)
+
+## Context
+
+Holding the pointer on the zoomable waveform keeps the sound around it audible as a short,
+crossfaded loop. ADR-0022 tied the playhead to the pointer: every press started the loop at its
+left edge, every move shifted the playhead with the loop, and releasing jumped to the pointer. In
+use, those jumps were the problem. The user wants the loop to be laid around the sound that is
+playing, and to be left without interrupting it.
+
+The player decides frame by frame what it pushes to the output and keeps only 20 ms queued ahead of
+the sink, so a loop can start, move and end without a flush.
+
+winit reports touchpad scrolls with phases on Wayland (`Start`, `Move`, and `End` when the fingers
+lift), and as bare deltas on X11. Mouse wheels have no reliable end.
+
+## Decision
+
+**The rule.** The playhead moves only when the loop would otherwise not contain it.
+
+| Event | Playhead inside the loop | Playhead outside the loop |
+|---|---|---|
+| Press | plays on, into the loop | jumps to the pointer |
+| Move | plays on | jumps into the loop, keeping its offset from the loop's start |
+| Release | plays on, past the loop's end | cannot happen |
+
+The loop is centred on the pointer and shifted to stay inside the file. A press, and so a release,
+always plays, also when playback was paused before.
+
+A click is a press and a release, so it seeks only when the playhead lies outside the loop a hold
+there would play: more than half a loop width away. The minimap always seeks.
+
+**Gestures (`sb-egui`).** The primary button held on the zoomable waveform holds, and dragging moves
+the loop. A horizontal two-finger scroll that began with `Start` holds too: the loop is centred on
+the playhead plus the scrolled distance (with `scroll_sensitivity` and `invert_scroll`), and lifting
+the fingers releases. Scrolls without a `Start` phase seek; vertical scrolls zoom. With Shift, both
+gestures scrub like vinyl instead (ADR-0023).
+
+The frontend emits `Action::ScrubHold(fraction)` on press and on every pointer step,
+`Action::ScrubScroll(width fraction)` for scroll steps, and `Action::ScrubRelease` at the end of
+either. While held, the waveform shades the looped span.
+
+**Width (`sb-app`).** The app turns the pointer into a region, at most once per tick:
+
+- `scrub_loop_unit = "ms" | "beats"`, `scrub_loop_ms = 80`, `scrub_loop_beats = 0.25`;
+- beats use the tempo under the pointer: the tempo map's span there, else the file's BPM, else the
+  one in the file name. Without a usable tempo the width is `scrub_loop_ms`, and the status bar says
+  so;
+- `b` steps through `scrub_loop_ms`, 1/4, 1/2 and 1 beat, then 1, 2 and 4 bars, and saves the
+  setting. A configured beat width between steps moves to the next larger one. A bar is 4 beats: the
+  app detects no time signature;
+- `scrub_crossfade_ms = 20`, capped at half the width.
+
+**Player contract (`sb-core`).**
+
+```rust
+fn hold(&mut self, region: Region, from: Frame, crossfade: u64);
+fn release(&mut self);
+```
+
+- `hold` loops `region`, with an equal-power crossfade at every wrap. When the read position is
+  within `region` it plays on. Otherwise a first hold starts at `from`, and a further one keeps the
+  phase. It overrides the `set_loop` region until the release.
+- `release` ends the hold without a jump. Without a hold it does nothing.
+
+The player applies the rule, not the app: only the player knows the exact read position, and the
+position the app sees trails it by the output delay.
+
+**Player adapter (`sb-audio`).** Jumps crossfade from the audio already queued.
+
+- A move waits for a running fade or wrap crossfade to finish, at most one crossfade length, so
+  fades never cut each other off.
+- A release within the wrap crossfade fades the loop's start back out and plays on forwards. A move
+  still waiting then counts only if it would have taken the playhead elsewhere.
+
+## Consequences
+
+- Wide loops can be placed and shifted around the playing sound without disturbing it.
+- After a drag the playhead can be up to half a loop width from the pointer, and playback goes on
+  from the playhead.
+- Clicks near the playhead do not seek. At 80 ms this is not noticeable; with a 4-bar loop it covers
+  2 bars either side.
+- Narrow loops are left behind by small moves, so dragging them still sounds like a scan through the
+  file.
+- A lost `End` phase leaves the loop running until the next gesture ends.
+- The conformance kit checks starting, moving and releasing for every player.
+
+## Alternatives considered
+
+Built under ADR-0022 and replaced after use:
+
+- **Releasing plays on from the pointer:** heard and seen as the playhead being repositioned.
+- **A press always starts the loop at its left edge:** jumps away from the sound being looped, and
+  with wide loops a click would play from bars before the pointer.
+- **Every move takes the playhead along:** repositions it although the loop still contains it.
+
+Not built:
+
+- **Jumping to the pointer only after short clicks:** needs a time threshold.
+- **Applying the rule in the app:** its position is late by the output delay.
+- **Starting the loop only after the pointer stays still:** the loop should follow the pointer from
+  the press.
+- **Width in milliseconds only:** beat-sized loops stay musical across tempos.
+- **Reusing `set_loop` plus `seek`:** a seek flushes and cuts the audio, and the user's own loop would
+  have to be saved and restored.

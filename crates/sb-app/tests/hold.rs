@@ -1,4 +1,4 @@
-//! Hold-to-loop scrubbing (ADR-0022).
+//! Hold-to-loop scrubbing (ADR-0025).
 
 mod common;
 
@@ -30,6 +30,7 @@ fn holding_loops_around_the_newest_pointer_position_once_per_tick() {
         h.player.take_calls(),
         [PlayerCall::Hold {
             region,
+            from: Frame(264_600),
             crossfade: CROSSFADE
         }]
     );
@@ -55,29 +56,31 @@ fn holding_near_the_start_keeps_the_loop_inside_the_file() {
         h.player.take_calls(),
         [PlayerCall::Hold {
             region: Region::new(Frame(0), Frame(3_528)).unwrap(),
+            from: Frame(0),
             crossfade: CROSSFADE
         }]
     );
 }
 
 #[test]
-fn releasing_plays_on_from_the_release_point() {
+fn releasing_plays_on_from_the_playhead() {
     let mut h = playing();
     h.act(Action::TogglePlay);
     h.act(Action::ScrubHold(0.5));
     h.tick();
     h.player.take_calls();
-    h.act(Action::ScrubRelease(0.25));
+    h.player.set_position(Some(Frame(219_000)));
+    h.act(Action::ScrubRelease);
     h.tick();
-    assert_eq!(h.player.take_calls(), [PlayerCall::Release(Frame(110_250))]);
+    assert_eq!(h.player.take_calls(), [PlayerCall::Release]);
     let np = h.view().now_playing.clone().unwrap();
     assert_eq!(np.hold, None);
     assert_eq!(np.state, PlayState::Playing);
-    assert_eq!(np.position, Frame(110_250));
+    assert_eq!(np.position, Frame(219_000));
 }
 
 #[test]
-fn a_click_without_a_hold_plays_from_the_click() {
+fn a_click_between_ticks_plays_from_the_click() {
     let mut h = playing();
     h.act(Action::TogglePlay);
     h.tick();
@@ -87,9 +90,19 @@ fn a_click_without_a_hold_plays_from_the_click() {
         h.view().animating,
         "a pending hold keeps a paused frontend ticking"
     );
-    h.act(Action::ScrubRelease(0.5));
+    h.act(Action::ScrubRelease);
     h.tick();
-    assert_eq!(h.player.take_calls(), [PlayerCall::Release(Frame(220_500))]);
+    assert_eq!(
+        h.player.take_calls(),
+        [
+            PlayerCall::Hold {
+                region: around(220_500),
+                from: Frame(220_500),
+                crossfade: CROSSFADE
+            },
+            PlayerCall::Release
+        ]
+    );
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().state,
         PlayState::Playing
@@ -104,6 +117,10 @@ fn stop_forgets_the_hold() {
     h.act(Action::Stop);
     h.tick();
     assert_eq!(h.view().now_playing.as_ref().unwrap().hold, None);
+    h.player.take_calls();
+    h.act(Action::ScrubRelease);
+    h.tick();
+    assert_eq!(h.player.take_calls(), [], "letting go stays stopped");
 }
 
 #[test]
@@ -134,7 +151,7 @@ fn b_cycles_the_width_and_saves_it() {
 }
 
 #[test]
-fn a_touchpad_scroll_holds_from_the_playhead_and_releases_where_it_moved_to() {
+fn a_touchpad_scroll_holds_from_the_playhead_until_released() {
     let mut h = playing();
     h.player.set_position(Some(Frame(100_000)));
     h.tick();
@@ -146,6 +163,7 @@ fn a_touchpad_scroll_holds_from_the_playhead_and_releases_where_it_moved_to() {
         h.player.take_calls(),
         [PlayerCall::Hold {
             region: around(210_250),
+            from: Frame(210_250),
             crossfade: CROSSFADE
         }]
     );
@@ -155,20 +173,21 @@ fn a_touchpad_scroll_holds_from_the_playhead_and_releases_where_it_moved_to() {
         h.player.take_calls(),
         [PlayerCall::Hold {
             region: around(155_125),
+            from: Frame(155_125),
             crossfade: CROSSFADE
         }],
         "moves from the held frame, not the looping playhead"
     );
-    h.act(Action::ScrubScrollEnd);
+    h.act(Action::ScrubRelease);
     h.tick();
-    assert_eq!(h.player.take_calls(), [PlayerCall::Release(Frame(155_125))]);
+    assert_eq!(h.player.take_calls(), [PlayerCall::Release]);
     assert_eq!(h.view().now_playing.as_ref().unwrap().hold, None);
 }
 
 #[test]
-fn a_scroll_end_without_a_hold_does_nothing() {
+fn a_release_without_a_hold_does_nothing() {
     let mut h = playing();
-    h.act(Action::ScrubScrollEnd);
+    h.act(Action::ScrubRelease);
     h.tick();
     assert_eq!(h.player.take_calls(), []);
 }

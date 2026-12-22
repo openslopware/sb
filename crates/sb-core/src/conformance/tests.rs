@@ -229,6 +229,10 @@ enum Fault {
     ResumeOnSeekAfterEnd,
     PcmLosesLastFrame,
     HoldWithoutCrossfade,
+    HoldStartsAtRegionStart,
+    HoldAlwaysJumps,
+    MoveAlwaysJumps,
+    ReleaseJumps,
     ScrubIgnoresSpeedLimit,
 }
 
@@ -249,6 +253,8 @@ struct RefState {
     hold: Option<(Region, u64)>,
     /// Outgoing source frame at fade start, frames faded, fade length.
     fade: Option<(u64, u64, u64)>,
+    /// As `fade`: the loop start fading back out after a release within a wrap crossfade.
+    unwrap: Option<(i64, u64, u64)>,
     vinyl: Option<Vinyl>,
     fault: Fault,
 }
@@ -280,6 +286,7 @@ impl RefPlayer {
                 loop_region: None,
                 hold: None,
                 fade: None,
+                unwrap: None,
                 vinyl: None,
                 fault,
             })));
@@ -306,6 +313,7 @@ impl Player for RefPlayer {
         s.loop_region = None;
         s.hold = None;
         s.fade = None;
+        s.unwrap = None;
         s.vinyl = None;
         s.sink.emit(AdapterEvent::Loaded {
             path: path.to_path_buf(),
@@ -348,29 +356,47 @@ impl Player for RefPlayer {
         self.0.lock().unwrap().loop_region = region;
     }
 
-    fn hold(&mut self, region: Region, crossfade: u64) {
+    fn hold(&mut self, region: Region, from: Frame, crossfade: u64) {
         let mut s = self.0.lock().unwrap();
         let c = if s.fault == Fault::HoldWithoutCrossfade {
             0
         } else {
             crossfade.min(region.frames() / 2)
         };
+        let within = (region.start().0..region.end().0 - c).contains(&s.position);
+        let jumps = match s.hold {
+            None => s.fault == Fault::HoldAlwaysJumps,
+            Some(_) => s.fault == Fault::MoveAlwaysJumps,
+        };
+        if within && !jumps {
+            s.hold = Some((region, c));
+            s.playing = true;
+            return;
+        }
         let to = match s.hold {
             Some((old, _)) if s.position >= old.start().0 => {
                 region.start().0 + (s.position - old.start().0) % region.frames()
             }
-            _ => region.start().0,
+            _ if s.fault == Fault::HoldStartsAtRegionStart => region.start().0,
+            _ => from.0,
         };
         s.hold = Some((region, c));
         s.playing = true;
         s.cross_to(to, c);
     }
 
-    fn release(&mut self, at: Frame) {
+    fn release(&mut self) {
         let mut s = self.0.lock().unwrap();
-        let c = s.hold.take().map_or(0, |(_, c)| c);
-        s.playing = true;
-        s.cross_to(at.0, c);
+        let Some((region, c)) = s.hold.take() else {
+            return;
+        };
+        if s.fault == Fault::ReleaseJumps {
+            s.cross_to(15_000, c);
+        }
+        let left = region.end().0.saturating_sub(s.position);
+        if left < c {
+            s.unwrap = Some((region.start().0 as i64 - 2 * left as i64, left, c));
+        }
     }
 
     fn scrub(&mut self, target: Frame, velocity: f32, mut feel: ScrubFeel) {
@@ -381,6 +407,7 @@ impl Player for RefPlayer {
         let rate = s.file.as_ref().map_or(44_100, |f| f.rate);
         s.hold = None;
         s.fade = None;
+        s.unwrap = None;
         let speed = if s.playing { 1.0 } else { 0.0 };
         let position = s.position as f64;
         s.vinyl
@@ -477,11 +504,18 @@ impl CaptureOutput for RefPlayer {
                     let (out, inc) = gains(k, c);
                     v = out * v + inc * sample(r.start().0 as i64 - c as i64 + k as i64, j);
                 }
+                if let Some((from, done, len)) = s.unwrap {
+                    let (out, inc) = gains(done, len);
+                    v = out * sample(from + done as i64, j) + inc * v;
+                }
                 if let Some((from, done, len)) = s.fade {
                     let (out, inc) = gains(done, len);
                     v = out * sample((from + done) as i64, j) + inc * v;
                 }
                 out.push(v);
+            }
+            if let Some((from, done, len)) = s.unwrap {
+                s.unwrap = (done + 1 < len).then_some((from, done + 1, len));
             }
             if let Some((from, done, len)) = s.fade {
                 s.fade = (done + 1 < len).then_some((from, done + 1, len));
@@ -522,6 +556,16 @@ fn check_player_catches_each_broken_guarantee() {
         ),
         (Fault::PcmLosesLastFrame, "pcm holds the decoded file"),
         (Fault::HoldWithoutCrossfade, "settled hold loop"),
+        (
+            Fault::HoldStartsAtRegionStart,
+            "hold starts at its from frame",
+        ),
+        (Fault::HoldAlwaysJumps, "hold around the playhead plays on"),
+        (
+            Fault::MoveAlwaysJumps,
+            "moved hold around the playhead plays on",
+        ),
+        (Fault::ReleaseJumps, "release plays straight on"),
         (Fault::ScrubIgnoresSpeedLimit, "scrub speed limit"),
     ] {
         let err = check_player(&RefPlayer::make(fault)).expect_err(property);

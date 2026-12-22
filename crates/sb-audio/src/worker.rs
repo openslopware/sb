@@ -51,9 +51,10 @@ pub(crate) enum Command {
     SetLoop(Option<Region>),
     Hold {
         region: Region,
+        from: Frame,
         crossfade: u64,
     },
-    Release(Frame),
+    Release,
     Scrub {
         target: Frame,
         velocity: f32,
@@ -242,14 +243,25 @@ impl Worker {
                 }
                 Command::Seek(to) => opening.seek = Some(to),
                 Command::SetLoop(region) => deck::lock(&self.deck).loop_region = region,
-                Command::Hold { region, crossfade } => {
+                Command::Hold {
+                    region,
+                    from,
+                    crossfade,
+                } => {
                     opening.play = true;
-                    deck::lock(&self.deck).start_hold(region, crossfade);
+                    let mut deck = deck::lock(&self.deck);
+                    if let Some(to) = opening.seek {
+                        deck.feed = Feed::at(to.0);
+                    }
+                    deck.start_hold(region, from, crossfade);
+                    opening.seek = Some(Frame(deck.feed.cursor()));
                 }
-                Command::Release(at) => {
-                    opening.play = true;
-                    opening.seek = Some(at);
-                    deck::lock(&self.deck).end_hold();
+                Command::Release => {
+                    let mut deck = deck::lock(&self.deck);
+                    if deck.release() {
+                        opening.play = true;
+                        opening.seek = Some(Frame(deck.feed.cursor()));
+                    }
                 }
                 Command::Scrub {
                     target,
@@ -520,8 +532,29 @@ impl Open {
             }
             Command::Seek(to) => self.seek(to, output, deck),
             Command::SetLoop(region) => self.set_loop(region, output, deck),
-            Command::Hold { region, crossfade } => self.hold(region, crossfade, output, deck),
-            Command::Release(at) => self.release(at, output, deck),
+            Command::Hold {
+                region,
+                from,
+                crossfade,
+            } => {
+                let cursor = {
+                    let mut d = deck::lock(deck);
+                    d.start_hold(region, from, crossfade);
+                    Frame(d.flush_target.unwrap_or(d.feed.cursor()))
+                };
+                self.resume_feed(cursor, output, deck);
+                self.playing = true;
+                output.set_playing(true);
+            }
+            Command::Release => {
+                let mut d = deck::lock(deck);
+                if d.release() {
+                    d.pump(&output.src);
+                    drop(d);
+                    self.playing = true;
+                    output.set_playing(true);
+                }
+            }
             Command::Scrub {
                 target,
                 velocity,
@@ -543,28 +576,6 @@ impl Open {
                 d.scrub_end(frames);
             }
         }
-    }
-
-    fn hold(&mut self, region: Region, crossfade: u64, output: &Output, deck: &Mutex<Deck>) {
-        deck::lock(deck).start_hold(region, crossfade);
-        self.resume_feed(region.start(), output, deck);
-        self.playing = true;
-        output.set_playing(true);
-    }
-
-    fn release(&mut self, at: Frame, output: &Output, deck: &Mutex<Deck>) {
-        let at = clamp(at, deck::lock(deck).length(self.estimate));
-        let held = deck::lock(deck).hold.is_some();
-        if held && matches!(self.flush, Flush::Idle) && self.end == End::Feeding {
-            let mut d = deck::lock(deck);
-            d.release(at.0);
-            d.pump(&output.src);
-        } else {
-            deck::lock(deck).end_hold();
-            self.seek(at, output, deck);
-        }
-        self.playing = true;
-        output.set_playing(true);
     }
 
     /// Restarts a feed that reached the end of the file because a loop now continues it.

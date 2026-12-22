@@ -157,12 +157,19 @@ impl Player for GstPlayer {
         self.send(Command::SetLoop(region), None);
     }
 
-    fn hold(&mut self, region: Region, crossfade: u64) {
-        self.send(Command::Hold { region, crossfade }, None);
+    fn hold(&mut self, region: Region, from: Frame, crossfade: u64) {
+        self.send(
+            Command::Hold {
+                region,
+                from,
+                crossfade,
+            },
+            None,
+        );
     }
 
-    fn release(&mut self, at: Frame) {
-        self.send(Command::Release(at), None);
+    fn release(&mut self) {
+        self.send(Command::Release, None);
     }
 
     fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel) {

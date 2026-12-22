@@ -673,6 +673,7 @@ pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
         check_loop(make, &noise, region)?;
     }
     check_hold(make, &noise)?;
+    check_hold_around_playhead(make, &noise)?;
     check_release(make, &noise)?;
     check_scrub(make, &impulse)?;
     check_replacement(make, &noise, &impulse)?;
@@ -747,14 +748,27 @@ impl Session {
     }
 }
 
+/// Frames of `captured` where the source from `frame` on is heard unmixed.
+fn find_source<'a>(
+    captured: &'a [f32],
+    fixture: &'a Fixture,
+    frame: u64,
+) -> impl DoubleEndedIterator<Item = usize> + 'a {
+    let ch = usize::from(fixture.spec.channels);
+    let head = &fixture.signal.samples[frame as usize * ch..(frame as usize + 32) * ch];
+    (0..(captured.len() / ch).saturating_sub(31))
+        .filter(move |&o| captured[o * ch..(o + 32) * ch] == *head)
+}
+
 fn check_hold(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
     let first = Region::new(Frame(5_001), Frame(9_000)).expect("valid region");
     let second = Region::new(Frame(12_001), Frame(14_500)).expect("valid region");
+    let from = 7_000;
     let mut s = Session::new(make, "hold while paused, then move the hold");
     s.load_paused(fixture)?;
     s.pump();
     s.captured.clear();
-    s.player.hold(first, HOLD_CROSSFADE);
+    s.player.hold(first, Frame(from), HOLD_CROSSFADE);
     let len = first.frames() as usize;
     s.wait_frames(6 * len, "hold plays while paused")?;
     s.ensure_settled(
@@ -763,8 +777,18 @@ fn check_hold(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceErro
         0,
         "settled hold loop",
     )?;
+    let entered = find_source(&s.captured, fixture, from + HOLD_CROSSFADE).next();
+    let wrapped = find_source(&s.captured, fixture, first.start().0).next();
+    let begun = find_source(&s.captured, fixture, first.start().0 + HOLD_CROSSFADE).next();
+    let first_pass = (first.end().0 - from - HOLD_CROSSFADE) as usize;
+    ensure(
+        entered.is_some() && entered.map(|e| e + first_pass) == wrapped && begun > wrapped,
+        &s.check,
+        "hold starts at its from frame",
+        || format!("from + crossfade heard at {entered:?}, first wrap at {wrapped:?}"),
+    )?;
     let moved_at = s.captured.len() / usize::from(fixture.spec.channels);
-    s.player.hold(second, HOLD_CROSSFADE);
+    s.player.hold(second, second.start(), HOLD_CROSSFADE);
     s.wait_frames(moved_at + 6 * second.frames() as usize, "moved hold plays")?;
     s.player.stop();
     s.ensure_settled(
@@ -772,6 +796,48 @@ fn check_hold(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceErro
         &hold_period(fixture, second, HOLD_CROSSFADE),
         moved_at,
         "settled hold loop after a move",
+    )
+}
+
+fn check_hold_around_playhead(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
+    let region = Region::new(Frame(5_001), Frame(12_000)).expect("valid region");
+    // Past the output an adapter may have queued before the hold.
+    let probe = 9_000;
+    let mut s = Session::new(make, "hold a region around the playhead");
+    s.load_paused(fixture)?;
+    s.player.seek(Frame(6_000));
+    s.pump();
+    s.captured.clear();
+    s.player.hold(region, Frame(11_000), HOLD_CROSSFADE);
+    s.wait_frames(2 * region.frames() as usize, "hold plays while paused")?;
+    let wider = Region::new(Frame(4_000), Frame(13_000)).expect("valid region");
+    s.player.hold(wider, Frame(8_500), HOLD_CROSSFADE);
+    let moved_at = s.captured.len() / usize::from(fixture.spec.channels);
+    s.wait_frames(moved_at + 3 * wider.frames() as usize, "moved hold plays")?;
+    s.player.stop();
+    let heard = find_source(&s.captured, fixture, probe).next();
+    let wrapped = find_source(&s.captured, fixture, region.start().0).next();
+    ensure(
+        heard.is_some() && heard.map(|h| h + (region.end().0 - probe) as usize) == wrapped,
+        &s.check,
+        "hold around the playhead plays on",
+        || format!("frame {probe} heard at {heard:?}, first wrap at {wrapped:?}"),
+    )?;
+    // The last pass through the first region runs on to the end of the wider one.
+    let wider_wrap = find_source(&s.captured, fixture, wider.start().0).next();
+    let last_wrap = find_source(&s.captured, fixture, region.start().0)
+        .take_while(|&o| wider_wrap.is_none_or(|w| o < w))
+        .last();
+    ensure(
+        last_wrap.is_some()
+            && last_wrap.map(|o| o + (wider.end().0 - region.start().0) as usize) == wider_wrap,
+        &s.check,
+        "moved hold around the playhead plays on",
+        || {
+            format!(
+                "last wrap of the first region at {last_wrap:?}, of the wider at {wider_wrap:?}"
+            )
+        },
     )
 }
 
@@ -862,36 +928,42 @@ fn check_scrub(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceErr
 
 fn check_release(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
     let region = Region::new(Frame(5_001), Frame(9_000)).expect("valid region");
-    let at = 15_000;
     let mut s = Session::new(make, "release a hold");
     s.load_paused(fixture)?;
-    s.player.hold(region, HOLD_CROSSFADE);
-    s.wait_frames(2 * region.frames() as usize, "hold plays while paused")?;
+    s.player.hold(region, region.start(), HOLD_CROSSFADE);
+    s.wait_frames(3 * region.frames() as usize, "hold plays while paused")?;
     let from = s.events.len();
-    s.player.release(Frame(at));
+    s.player.release();
     s.wait_event(
         from,
         "PlaybackEnded after a release",
         |e| matches!(e, AdapterEvent::PlaybackEnded { path } if path == &fixture.path),
     )?;
     s.pump();
+    // From the last wrap on, the source plays to its end; only a wrap crossfade the release cut
+    // short may differ from it.
     let ch = usize::from(fixture.spec.channels);
-    let expected = &fixture.signal.samples[(at + HOLD_CROSSFADE) as usize * ch..];
-    let rendered = &s.captured[s.captured.len().saturating_sub(expected.len())..];
+    let start = region.start().0;
+    let expected = &fixture.signal.samples[start as usize * ch..];
+    let last_wrap = find_source(&s.captured, fixture, start).next_back();
+    let rendered = last_wrap.map_or(&[][..], |o| &s.captured[o * ch..]);
+    let crossfade = region.frames() - HOLD_CROSSFADE..region.frames() + HOLD_CROSSFADE;
     let mismatch = rendered
         .iter()
         .zip(expected)
-        .position(|(a, b)| a.to_bits() != b.to_bits());
+        .enumerate()
+        .filter(|(n, _)| !crossfade.contains(&((n / ch) as u64)))
+        .find(|(_, (a, b))| a.to_bits() != b.to_bits());
     ensure(
         rendered.len() == expected.len() && mismatch.is_none(),
         &s.check,
-        "release plays on from its frame",
+        "release plays straight on",
         || {
             format!(
-                "the last {} frames differ from the source from frame {} at frame {:?}",
+                "{} frames from the last wrap to the end, expected {}; first mismatch at frame {:?}",
+                rendered.len() / ch,
                 expected.len() / ch,
-                at + HOLD_CROSSFADE,
-                mismatch.map(|n| n / ch)
+                mismatch.map(|(n, _)| n / ch)
             )
         },
     )

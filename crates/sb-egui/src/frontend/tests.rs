@@ -441,11 +441,7 @@ fn pressing_and_dragging_in_the_waveform_holds_and_releases_at_fractions() {
     assert!((seeks[0] - 0.25).abs() < 1e-3, "{seeks:?}");
     assert!((seeks[1] - 0.5).abs() < 1e-3, "{seeks:?}");
     assert_eq!(seeks[2], 1.0, "clamped past the right edge");
-    assert_eq!(
-        releases(&log),
-        [1.0],
-        "released where the pointer was last held"
-    );
+    assert_eq!(releases(&log), 1);
 }
 
 #[test]
@@ -494,7 +490,7 @@ fn a_phased_touchpad_scroll_holds_until_the_fingers_lift() {
     h.move_to(h.rect(row_id(Pane::Tree, 0)).center());
     h.take_log();
     h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::NONE);
-    assert_eq!(actions(&h.take_log()), [Action::ScrubScrollEnd]);
+    assert_eq!(actions(&h.take_log()), [Action::ScrubRelease]);
 
     h.move_to(wave.center());
     h.scroll(point, quarter, TouchPhase::Move, Modifiers::NONE);
@@ -1180,7 +1176,7 @@ fn holding_still_on_a_zoomed_waveform_holds_once() {
     h.release();
     let log = h.take_log();
     assert_eq!(holds(&log).len(), 1, "{log:?}");
-    assert_eq!(releases(&log).len(), 1, "{log:?}");
+    assert_eq!(releases(&log), 1, "{log:?}");
 }
 
 /// `DemoApp` with a search prompt: `/` opens it and text appends to it.
@@ -1284,14 +1280,11 @@ fn holds(log: &[Input]) -> Vec<f64> {
         .collect()
 }
 
-fn releases(log: &[Input]) -> Vec<f64> {
+fn releases(log: &[Input]) -> usize {
     actions(log)
         .into_iter()
-        .filter_map(|a| match a {
-            Action::ScrubRelease(f) => Some(f),
-            _ => None,
-        })
-        .collect()
+        .filter(|a| *a == Action::ScrubRelease)
+        .count()
 }
 
 fn seeks(log: &[Input]) -> Vec<f64> {

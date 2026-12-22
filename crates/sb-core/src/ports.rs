@@ -48,18 +48,20 @@ pub trait Library {
 ///   `r.end` plays on to the end of the file, then wraps to `r.start`. Setting, changing or
 ///   clearing the region takes effect without interrupting playback. `None` = play to the end
 ///   of the file, then emit `PlaybackEnded`.
-/// - `hold(r, c)` loops `r` (ADR-0022) and plays, also when paused. The crossfade length is
+/// - `hold(r, from, c)` loops `r` (ADR-0025) and plays, also when paused. The crossfade length is
 ///   `c' = min(c, r.frames / 2)`. Once settled, every period renders frame `i` of `r` as
 ///   `source[r.start + i]` for `i < r.frames - c'`, and for the last `c'` frames
 ///   (`k = i - (r.frames - c')`) as `cos(θ) * source[r.start + i] + sin(θ) * source[r.start - c' + k]`
-///   with `θ = π/2 * (k + 0.5) / c'` and frames before the file reading as silence. The first
-///   hold starts at `r.start`; a further hold keeps the phase, `(cursor - old.start) mod
-///   new.frames`. Every start, move and `release` crossfades from what is already queued over
+///   with `θ = π/2 * (k + 0.5) / c'` and frames before the file reading as silence. A hold,
+///   first or further, plays straight on when the read position is within `r`. Else the first
+///   starts at `from`, a frame within `r`, and a further one keeps the phase, `(cursor -
+///   old.start) mod new.frames`. Every jump into or with the loop crossfades from what is already queued over
 ///   `c'` frames with the same gains, so it is heard about 20 ms later without a gap. While
 ///   holding, `set_loop` only records the region; `position()` reports the source frame
 ///   within `r`; no `PlaybackEnded` is emitted.
-/// - `release(at)` ends a hold: plays from `at` (clamped like `seek`) after the crossfade, and
-///   the `set_loop` region applies again. Without a hold it is `seek(at)` then `play`. `load`
+/// - `release()` ends a hold: plays straight on from the frame the loop has reached, past
+///   `r.end`, without a jump, and the `set_loop` region applies again. A release within the
+///   wrap's crossfade fades the incoming audio back out. Without a hold it does nothing. `load`
 ///   also ends a hold.
 /// - `scrub(target, velocity, feel)` plays like a record under the hand (ADR-0023), also when
 ///   paused,
@@ -89,8 +91,8 @@ pub trait Player {
     fn stop(&mut self);
     fn seek(&mut self, to: Frame);
     fn set_loop(&mut self, region: Option<Region>);
-    fn hold(&mut self, region: Region, crossfade: u64);
-    fn release(&mut self, at: Frame);
+    fn hold(&mut self, region: Region, from: Frame, crossfade: u64);
+    fn release(&mut self);
     fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel);
     fn scrub_end(&mut self, spin_up: Duration);
     fn position(&self) -> Option<Frame>;

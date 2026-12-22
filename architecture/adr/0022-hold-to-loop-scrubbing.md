@@ -1,6 +1,8 @@
 # ADR-0022: Holding the pointer on the waveform loops around it with a crossfade
 
-- Status: accepted; amended 2026-12-21 (touchpad scroll holds; `b` cycles widths up to 4 bars, see Amendments)
+- Status: superseded by ADR-0025 (releasing, pressing and moving no longer reposition the playhead
+  needlessly); amended 2026-12-21 (touchpad scroll holds; `b` cycles widths up to 4 bars, see
+  Amendments)
 - Date: 2026-12-21
 - View: adr_0022 (`architecture/images/adr/adr_0022.png`)
 - Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0012 and

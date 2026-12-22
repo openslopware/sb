@@ -28,7 +28,7 @@ pub struct Settings {
     pub audition_debounce_ms: u64,
     /// Audition the file under the restored cursor on start.
     pub audition_restored: bool,
-    /// Hold-to-loop scrubbing (ADR-0022): the unit of the loop width.
+    /// Hold-to-loop scrubbing (ADR-0025): the unit of the loop width.
     pub scrub_loop_unit: LoopUnit,
     pub scrub_loop_ms: u32,
     /// In beats of the tempo under the pointer; 0.25 is a sixteenth note.

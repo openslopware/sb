@@ -118,15 +118,15 @@ pub enum Action {
     /// Click or drag in the waveform; `0.0..=1.0` of the file, clamped by the core.
     SeekToFraction(f64),
     /// The pointer is held on the waveform at this fraction of the file: loop around it
-    /// (ADR-0022). Sent on press and on every pointer move while held.
+    /// (ADR-0025). A loop that takes in the playhead leaves it
+    /// where it is; else playback starts at the pointer. Sent on press and on every pointer move while held.
     ScrubHold(f64),
-    /// The held pointer was let go at this fraction of the file: play on from there.
-    ScrubRelease(f64),
     /// A touchpad scroll gesture over the waveform, as `SeekByWidthFraction`: starts a hold at
     /// the playhead, or moves the running one, by this share of the waveform width.
     ScrubScroll(f32),
-    /// The touchpad scroll gesture ended (fingers lifted): play on from the held frame.
-    ScrubScrollEnd,
+    /// The held pointer was let go, or the fingers of a scroll hold lifted: play on from the
+    /// playhead.
+    ScrubRelease,
     /// Vinyl scrubbing (ADR-0023): the grabbed waveform puts this fraction of the file under
     /// the playhead. The first rubber action of a grab starts at the playhead.
     RubberTo(f64),

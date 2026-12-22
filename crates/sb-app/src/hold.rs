@@ -1,4 +1,4 @@
-//! Hold-to-loop scrubbing (ADR-0022): the loop width from settings and tempo, and the region
+//! Hold-to-loop scrubbing (ADR-0025): the loop width from settings and tempo, and the region
 //! around the held pointer.
 
 use sb_core::{Basis, Frame, HoldWidth, LoopUnit, Region, Settings, TempoReading};

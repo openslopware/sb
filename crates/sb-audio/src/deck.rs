@@ -251,19 +251,23 @@ enum Step {
     Wait,
 }
 
-/// A loop around the held pointer (ADR-0022), with the crossfade already capped.
+/// A loop around the held pointer (ADR-0025), with the crossfade already capped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Hold {
     start: u64,
     end: u64,
+    /// Where the loop is entered from outside it.
+    from: u64,
     crossfade: u64,
 }
 
 impl Hold {
-    fn new(region: Region, crossfade: u64) -> Self {
+    fn new(region: Region, from: Frame, crossfade: u64) -> Self {
+        let (start, end) = (region.start().0, region.end().0);
         Self {
-            start: region.start().0,
-            end: region.end().0,
+            start,
+            end,
+            from: from.0.clamp(start, end),
             crossfade: crossfade.min(region.frames() / 2),
         }
     }
@@ -277,7 +281,7 @@ impl Hold {
 fn moved_cursor(old: Option<Hold>, new: Hold, cursor: u64) -> u64 {
     match old {
         Some(old) if cursor >= old.start => new.start + (cursor - old.start) % new.frames(),
-        _ => new.start,
+        _ => new.from,
     }
 }
 
@@ -290,8 +294,9 @@ fn gains(k: u64, len: u64) -> (f32, f32) {
 /// The stream the cursor left, faded out while the cursor's stream fades in.
 #[derive(Clone, Copy, Debug)]
 struct Fade {
-    /// Source frame of the outgoing stream at fade frame 0; it continues linearly.
-    from: u64,
+    /// Source frame of the outgoing stream at fade frame 0; it continues linearly. Negative is
+    /// silence before the file.
+    from: i64,
     done: u64,
     len: u64,
 }
@@ -306,6 +311,8 @@ pub(crate) struct Deck {
     /// A hold move that waits for the running fade to finish, so fades never cut each other off.
     pending_hold: Option<Hold>,
     fade: Option<Fade>,
+    /// The rest of a wrap's crossfade that a release undid: the loop start fading back out.
+    unwrap: Option<Fade>,
     /// A vinyl scrub (ADR-0023); overrides everything else while set.
     vinyl: Option<Vinyl>,
     pub feed: Feed,
@@ -333,6 +340,7 @@ impl Deck {
             hold: None,
             pending_hold: None,
             fade: None,
+            unwrap: None,
             vinyl: None,
             feed: Feed::at(0),
             flush_target: None,
@@ -350,6 +358,7 @@ impl Deck {
         self.pcm = Decoded::default();
         self.loop_region = None;
         self.end_hold();
+        self.unwrap = None;
         self.vinyl = None;
         self.feed = Feed::at(0);
         self.flush_target = None;
@@ -361,31 +370,97 @@ impl Deck {
         self.pending_hold = None;
     }
 
-    /// Starts or moves the hold loop. A start crossfades from the cursor into `region.start`; a
-    /// move keeps the offset into the loop and waits for a running fade.
-    pub fn start_hold(&mut self, region: Region, crossfade: u64) {
-        self.vinyl = None;
-        let hold = Hold::new(region, crossfade);
-        if self.hold.is_some() && self.fade.is_some() {
+    /// Starts or moves the hold loop. The cursor plays on when it is within `region`; else a start
+    /// crossfades into `from`, and a move keeps the offset into the loop. A move waits for a
+    /// running fade or wrap crossfade.
+    pub fn start_hold(&mut self, region: Region, from: Frame, crossfade: u64) {
+        if self.vinyl.take().is_some() {
+            // Back to 1x for the position mapping.
+            self.feed.jump(self.feed.cursor);
+        }
+        let hold = Hold::new(region, from, crossfade);
+        if self.hold.is_some() && (self.fade.is_some() || self.is_wrapping()) {
             self.pending_hold = Some(hold);
             return;
         }
         self.pending_hold = None;
-        self.start_hold_now(hold);
+        self.place_hold(hold);
     }
 
-    /// Ends the hold, crossfading into `at`.
-    pub fn release(&mut self, at: u64) {
-        self.vinyl = None;
-        let crossfade = self.hold.map_or(0, |h| h.crossfade);
-        self.end_hold();
-        self.cross_to(at, crossfade);
+    fn place_hold(&mut self, hold: Hold) {
+        if !self.plays_within(hold) {
+            self.start_hold_now(hold);
+            return;
+        }
+        self.hold = Some(hold);
+        if self.flush_target.is_some() {
+            return;
+        }
+        let (_, end, len) = self.wrap(hold);
+        let at = self.feed.cursor;
+        if at > end - len {
+            // The loop's wrap crossfade is already part-way through here; ease into it.
+            self.cross_to(at, len);
+        }
+        self.feed.state = FeedState::Running;
+    }
+
+    /// Whether the cursor, or the target of a flush under way, is within `hold`'s region.
+    fn plays_within(&self, hold: Hold) -> bool {
+        let (start, end, _) = self.wrap(hold);
+        (start..end).contains(&self.flush_target.unwrap_or(self.feed.cursor))
+    }
+
+    /// Part-way through the hold's wrap crossfade.
+    fn is_wrapping(&self) -> bool {
+        self.hold.is_some_and(|h| self.undo_wrap(h).is_some())
+    }
+
+    fn place_pending_hold(&mut self) {
+        if self.fade.is_none()
+            && !self.is_wrapping()
+            && let Some(hold) = self.pending_hold.take()
+        {
+            self.place_hold(hold);
+        }
+    }
+
+    /// Ends the hold; the cursor plays straight on, unless a move still waiting would have taken it
+    /// elsewhere. False when nothing was held.
+    pub fn release(&mut self) -> bool {
+        let Some(hold) = self.hold else {
+            return false;
+        };
+        match self.pending_hold.take() {
+            Some(moved) if !self.plays_within(moved) => self.start_hold_now(moved),
+            _ => self.unwrap = self.undo_wrap(hold).or(self.unwrap),
+        }
+        self.hold = None;
+        true
+    }
+
+    /// The fade back to the cursor's stream from within `hold`'s wrap crossfade. It mirrors the
+    /// crossfade, so the gains go on from where they are.
+    fn undo_wrap(&self, hold: Hold) -> Option<Fade> {
+        let (start, end, len) = self.wrap(hold);
+        let cursor = self.feed.cursor;
+        if len == 0 || cursor <= end - len || cursor > end {
+            return None;
+        }
+        let left = end - cursor;
+        // The loop start's stream is at `start - left` now, `left` frames into the mirrored fade.
+        Some(Fade {
+            from: start as i64 - 2 * left as i64,
+            done: left,
+            len,
+        })
     }
 
     /// Starts or retargets a vinyl scrub, from the current speed: `rolling` is 1×, else 0.
     pub fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel, rolling: bool) {
         self.end_hold();
         self.fade = None;
+        self.unwrap = None;
         let rate = self.pcm.rate;
         let speed = if rolling { 1.0 } else { 0.0 };
         let pos = self.feed.cursor as f64;
@@ -411,11 +486,16 @@ impl Deck {
 
     fn cross_to(&mut self, to: u64, len: u64) {
         self.fade = (len > 0).then_some(Fade {
-            from: self.feed.cursor,
+            from: self.feed.cursor as i64,
             done: 0,
             len,
         });
+        self.unwrap = None;
         self.feed.jump(to);
+        // A flush under way would otherwise restart the feed where it was going before.
+        if let Some(target) = self.flush_target.as_mut() {
+            *target = to;
+        }
         self.feed.state = FeedState::Running;
     }
 
@@ -465,6 +545,7 @@ impl Deck {
         if let Some(target) = self.flush_target.take() {
             self.feed = Feed::at(target);
             self.fade = None;
+            self.unwrap = None;
             if let Some(hold) = self.pending_hold.take() {
                 self.hold = Some(hold);
             }
@@ -482,7 +563,7 @@ impl Deck {
                 Step::Push(frames) => {
                     let pushed = if self.vinyl.is_some() {
                         self.push_scrubbed(src, frames)
-                    } else if self.hold.is_some() || self.fade.is_some() {
+                    } else if self.hold.is_some() || self.fade.is_some() || self.unwrap.is_some() {
                         self.push_mixed(src, frames)
                     } else {
                         self.push(src, frames)
@@ -491,7 +572,10 @@ impl Deck {
                         return;
                     }
                 }
-                Step::Wrap(to) => self.feed.jump(to),
+                Step::Wrap(to) => {
+                    self.feed.jump(to);
+                    self.place_pending_hold();
+                }
                 Step::Enter(to) => {
                     let len = self.hold.map_or(0, |h| h.crossfade);
                     self.cross_to(to, len);
@@ -524,7 +608,7 @@ impl Deck {
                 return Step::Wrap(hold.start);
             }
             if cursor < hold.start || cursor > end {
-                return Step::Enter(hold.start);
+                return Step::Enter(hold.from.min(end));
             }
             let upto = end.min(available);
             return if upto <= cursor {
@@ -565,15 +649,18 @@ impl Deck {
         }
     }
 
-    /// Like `push`, with the hold's wrap crossfade and the running fade mixed in.
+    /// The hold's start, end and wrap crossfade length, cut to the file.
+    fn wrap(&self, hold: Hold) -> (u64, u64, u64) {
+        let end = self.hold_end(hold);
+        let len = hold.crossfade.min(end.saturating_sub(hold.start) / 2);
+        (hold.start, end, len)
+    }
+
+    /// Like `push`, with the hold's wrap crossfade and the running fades mixed in.
     fn push_mixed(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
         let ch = usize::from(self.pcm.channels);
         let cursor = self.feed.cursor;
-        let wrap = self.hold.map(|h| {
-            let end = self.hold_end(h);
-            let len = h.crossfade.min((end - h.start) / 2);
-            (h.start, end, len)
-        });
+        let wrap = self.hold.map(|h| self.wrap(h));
         let mut samples = Vec::with_capacity(frames as usize * ch);
         for i in 0..frames {
             let frame = cursor + i;
@@ -587,12 +674,12 @@ impl Deck {
                     let (out, inc) = gains(k, len);
                     v = out * v + inc * self.pcm.sample(start as i64 - len as i64 + k as i64, j);
                 }
-                if let Some(fade) = self.fade
-                    && fade.done + i < fade.len
-                {
+                for fade in [self.unwrap, self.fade].into_iter().flatten() {
                     let k = fade.done + i;
-                    let (out, inc) = gains(k, fade.len);
-                    v = out * self.pcm.sample((fade.from + k) as i64, j) + inc * v;
+                    if k < fade.len {
+                        let (out, inc) = gains(k, fade.len);
+                        v = out * self.pcm.sample(fade.from + k as i64, j) + inc * v;
+                    }
                 }
                 samples.push(v);
             }
@@ -600,13 +687,17 @@ impl Deck {
         if !self.push_samples(src, frames, &samples) {
             return false;
         }
+        if let Some(fade) = self.unwrap.as_mut() {
+            fade.done += frames;
+            if fade.done >= fade.len {
+                self.unwrap = None;
+            }
+        }
         if let Some(fade) = self.fade.as_mut() {
             fade.done += frames;
             if fade.done >= fade.len {
                 self.fade = None;
-                if let Some(hold) = self.pending_hold.take() {
-                    self.start_hold_now(hold);
-                }
+                self.place_pending_hold();
             }
         }
         true
@@ -703,7 +794,8 @@ mod tests {
     use super::*;
 
     fn hold(start: u64, end: u64) -> Hold {
-        Hold::new(Region::new(Frame(start), Frame(end)).expect("valid"), 10)
+        let region = Region::new(Frame(start), Frame(end)).expect("valid");
+        Hold::new(region, Frame(start + 5), 10)
     }
 
     #[test]
@@ -713,8 +805,104 @@ mod tests {
     }
 
     #[test]
-    fn a_first_hold_starts_at_the_region_start() {
-        assert_eq!(moved_cursor(None, hold(500, 600), 130), 500);
+    fn a_first_hold_starts_at_its_from_frame() {
+        assert_eq!(moved_cursor(None, hold(500, 600), 130), 505);
+    }
+
+    fn held_at(cursor: u64) -> Deck {
+        let mut deck = Deck::new(std::sync::mpsc::channel().0);
+        deck.hold = Some(hold(100, 200));
+        deck.feed.cursor = cursor;
+        deck
+    }
+
+    #[test]
+    fn a_release_plays_on_from_the_cursor() {
+        let mut deck = held_at(150);
+        assert!(deck.release());
+        assert_eq!((deck.feed.cursor, deck.hold), (150, None));
+        assert!(deck.fade.is_none() && deck.unwrap.is_none());
+        assert!(!deck.release(), "nothing held any more");
+    }
+
+    #[test]
+    fn a_release_within_the_wrap_crossfade_fades_the_loop_start_out_from_its_level() {
+        // Frame 193 is 3 frames into the 10-frame crossfade, where the loop start's stream is
+        // at 100 - 10 + 3.
+        let mut deck = held_at(193);
+        deck.release();
+        assert_eq!(deck.feed.cursor, 193);
+        let fade = deck.unwrap.expect("fading out");
+        assert_eq!(fade.from + fade.done as i64, 93);
+        let (bleed, _) = gains(fade.done, fade.len);
+        let (_, before) = gains(2, 10);
+        assert!((bleed - before).abs() < 1e-6, "{bleed} vs {before}");
+    }
+
+    #[test]
+    fn a_release_applies_a_waiting_move_first() {
+        let mut deck = held_at(130);
+        deck.pending_hold = Some(hold(500, 600));
+        deck.release();
+        assert_eq!((deck.feed.cursor, deck.hold), (530, None));
+    }
+
+    #[test]
+    fn a_hold_around_the_cursor_plays_on_and_one_elsewhere_jumps() {
+        let region = Region::new(Frame(100), Frame(200)).expect("valid");
+        for (cursor, heard) in [(99, 150), (100, 100), (170, 170), (195, 195), (200, 150)] {
+            let mut deck = held_at(cursor);
+            deck.hold = None;
+            deck.start_hold(region, Frame(150), 10);
+            assert_eq!(deck.feed.cursor, heard, "from {cursor}");
+            let fades = !(100..=190).contains(&cursor);
+            assert_eq!(deck.fade.is_some(), fades, "from {cursor}");
+        }
+    }
+
+    #[test]
+    fn a_move_repositions_the_cursor_only_when_the_loop_leaves_it() {
+        let region = |start, end| Region::new(Frame(start), Frame(end)).expect("valid");
+        let mut deck = held_at(150);
+        deck.start_hold(region(120, 220), Frame(170), 10);
+        assert_eq!(deck.feed.cursor, 150);
+        assert!(deck.fade.is_none());
+        deck.start_hold(region(160, 260), Frame(210), 10);
+        assert_eq!(deck.feed.cursor, 190, "30 frames into the loop, as before");
+    }
+
+    #[test]
+    fn a_move_during_the_wrap_crossfade_waits_for_the_wrap() {
+        let moved = Region::new(Frame(90), Frame(190)).expect("valid");
+        let mut deck = held_at(195);
+        deck.start_hold(moved, Frame(140), 10);
+        assert_eq!((deck.feed.cursor, deck.hold), (195, Some(hold(100, 200))));
+        deck.feed.jump(100);
+        deck.place_pending_hold();
+        assert_eq!(deck.feed.cursor, 100);
+        assert_eq!(deck.hold.map(|h| h.start), Some(90));
+    }
+
+    #[test]
+    fn a_hold_around_the_target_of_a_flush_keeps_the_target() {
+        let mut deck = held_at(9);
+        deck.hold = None;
+        deck.flush_target = Some(520);
+        let region = Region::new(Frame(500), Frame(600)).expect("valid");
+        deck.start_hold(region, Frame(550), 10);
+        assert_eq!(deck.flush_target, Some(520));
+    }
+
+    #[test]
+    fn a_hold_redirects_a_flush_under_way() {
+        let mut deck = held_at(150);
+        deck.hold = None;
+        deck.flush_target = Some(9);
+        let region = Region::new(Frame(500), Frame(600)).expect("valid");
+        deck.start_hold(region, Frame(550), 10);
+        deck.release();
+        deck.apply_flush();
+        assert_eq!(deck.feed.cursor, 550);
     }
 
     #[test]

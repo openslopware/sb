@@ -146,9 +146,10 @@ pub enum PlayerCall {
     SetLoop(Option<Region>),
     Hold {
         region: Region,
+        from: Frame,
         crossfade: u64,
     },
-    Release(Frame),
+    Release,
     Scrub {
         target: Frame,
         velocity: f32,
@@ -285,12 +286,16 @@ impl Player for FakePlayer {
         drop(self.record(PlayerCall::SetLoop(region)));
     }
 
-    fn hold(&mut self, region: Region, crossfade: u64) {
-        drop(self.record(PlayerCall::Hold { region, crossfade }));
+    fn hold(&mut self, region: Region, from: Frame, crossfade: u64) {
+        drop(self.record(PlayerCall::Hold {
+            region,
+            from,
+            crossfade,
+        }));
     }
 
-    fn release(&mut self, at: Frame) {
-        self.record(PlayerCall::Release(at)).position = Some(at);
+    fn release(&mut self) {
+        drop(self.record(PlayerCall::Release));
     }
 
     fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel) {
