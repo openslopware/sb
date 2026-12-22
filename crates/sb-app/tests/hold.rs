@@ -196,7 +196,51 @@ fn feel() -> sb_core::ScrubFeel {
     sb_core::ScrubFeel {
         smoothing: std::time::Duration::from_millis(20),
         max_speed: 4.0,
+        max_lag: std::time::Duration::from_millis(300),
+        crossfade: std::time::Duration::from_millis(20),
     }
+}
+
+#[test]
+fn letting_go_of_a_moving_hand_ends_exactly_where_it_is() {
+    let mut h = playing();
+    for tick in 0..6u32 {
+        h.act(Action::RubberTo(0.1 + 0.05 * f64::from(tick)));
+        h.tick();
+        h.advance_ms(16);
+    }
+    h.player.take_calls();
+    h.act(Action::RubberTo(0.5));
+    h.act(Action::RubberRelease);
+    assert_eq!(
+        h.player.take_calls()[0],
+        PlayerCall::Scrub {
+            target: Frame(220_500),
+            velocity: 0.0,
+            feel: feel()
+        }
+    );
+}
+
+#[test]
+fn the_playhead_stays_where_it_was_let_go_until_the_jump_there_is_heard() {
+    let mut h = playing();
+    let position = |h: &H| h.view().now_playing.as_ref().unwrap().position;
+    h.act(Action::RubberTo(0.5));
+    h.act(Action::RubberRelease);
+    h.player.set_position(Some(Frame(1_000)));
+    h.tick();
+    assert_eq!(
+        position(&h),
+        Frame(220_500),
+        "a reading from before the jump"
+    );
+    h.player.set_position(Some(Frame(220_900)));
+    h.tick();
+    assert_eq!(position(&h), Frame(220_900));
+    h.player.set_position(Some(Frame(1_000)));
+    h.tick();
+    assert_eq!(position(&h), Frame(1_000), "readings count again");
 }
 
 #[test]

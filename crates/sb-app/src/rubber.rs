@@ -46,6 +46,15 @@ impl Hand {
         })
     }
 
+    /// The hand lets go at `at`: the last target to follow, unless it was the last one sent.
+    pub(crate) fn settle(&mut self, at: Frame) -> Option<(Frame, f32)> {
+        let target = (at, 0.0);
+        (self.sent != Some(target)).then(|| {
+            self.sent = Some(target);
+            target
+        })
+    }
+
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }

@@ -72,18 +72,26 @@ pub trait Library {
 ///   (`vinyl::LEAD_SECONDS`), then rests exactly on a still target. The read position moves
 ///   toward the target with a time constant of `feel.smoothing`, at most `feel.max_speed` times
 ///   normal speed either way, starting from the current speed (1 when playing, 0 when paused);
-///   the speed changes without steps, and pitch follows speed. The read position stops at the
-///   first and last frame. While scrubbing, `set_loop` only records the region, no
-///   `PlaybackEnded` is emitted, and `position()` reports the source frame being played.
-/// - `scrub_end(spin_up)` ramps the speed from where it is to 1× over `spin_up`, then plays on
-///   sample-exactly from the nearest whole frame; the `set_loop` region applies again. Without
-///   a scrub it does nothing.
+///   the speed changes without steps, and pitch follows speed. When it is more than
+///   `feel.max_lag` from the target it jumps there instead, crossfading over `feel.crossfade`
+///   (ADR-0024); a jump due during a crossfade waits for its end. Audio not decoded yet is
+///   silent. The read position stops at the first and last frame. While scrubbing, `set_loop`
+///   only records the region, no `PlaybackEnded` is emitted, and `position()` reports the source
+///   frame being played.
+/// - `scrub_end(spin_up)` ramps the speed from where it is to 1× over `spin_up`, after jumping to
+///   the newest target if that is more than `feel.max_lag` away, then plays on sample-exactly
+///   from the nearest whole frame; the `set_loop` region applies again. Without a scrub it does
+///   nothing.
 /// - `stop` halts playback and rewinds to frame 0; the file stays loaded and any hold or scrub
 ///   ends.
 /// - `pcm()` is the current file's audio decoded so far, exactly the frames `play` renders, and
 ///   cheap to call every frame (ADR-0015). `None` between `load` and the first decoded buffer
 ///   and after `PlayerError`. Once `is_complete`, its length is the file's length.
 /// - Every call returns immediately.
+///
+/// The sound is always where the caller put the playhead (ADR-0024). Every call that moves it
+/// jumps there or, as `scrub` does, follows within a stated limit; it never plays its way there
+/// from further off.
 pub trait Player {
     fn load(&mut self, path: &Path, play: bool);
     fn play(&mut self);
@@ -105,6 +113,11 @@ pub struct ScrubFeel {
     pub smoothing: Duration,
     /// Times normal speed, in either direction.
     pub max_speed: f32,
+    /// How far, in time at normal speed, playback may be from the target before it jumps there
+    /// (ADR-0024).
+    pub max_lag: Duration,
+    /// Length of that jump's crossfade.
+    pub crossfade: Duration,
 }
 
 /// Facet requests (ADR-0006/0007).

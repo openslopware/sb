@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::analysis::{Codec, ProviderInfo};
 use crate::signals::Signal;
-use crate::vinyl::{Vinyl, interpolate};
+use crate::vinyl::{Extent, Vinyl, equal_power as gains};
 
 /// Decodes any format through `ffmpeg` into a float WAV, then serves it like a real decoder.
 /// An independent reader for the fixture writers.
@@ -234,6 +234,8 @@ enum Fault {
     MoveAlwaysJumps,
     ReleaseJumps,
     ScrubIgnoresSpeedLimit,
+    ScrubNeverJumps,
+    ScrubAlwaysJumps,
 }
 
 struct Loaded {
@@ -264,11 +266,6 @@ impl RefState {
         self.fade = (len > 0).then_some((self.position, 0, len));
         self.position = to;
     }
-}
-
-fn gains(k: u64, len: u64) -> (f32, f32) {
-    let theta = std::f32::consts::FRAC_PI_2 * (k as f32 + 0.5) / len as f32;
-    (theta.cos(), theta.sin())
 }
 
 /// An in-memory player for float WAVs that renders lazily, 4096 frames per `take`.
@@ -404,6 +401,11 @@ impl Player for RefPlayer {
         if s.fault == Fault::ScrubIgnoresSpeedLimit {
             feel.max_speed *= 1.3;
         }
+        match s.fault {
+            Fault::ScrubNeverJumps => feel.max_lag = Duration::MAX,
+            Fault::ScrubAlwaysJumps => feel.max_lag = Duration::ZERO,
+            _ => {}
+        }
         let rate = s.file.as_ref().map_or(44_100, |f| f.rate);
         s.hold = None;
         s.fade = None;
@@ -472,9 +474,14 @@ impl CaptureOutput for RefPlayer {
                     s.vinyl = None;
                     s.position = frame;
                 } else {
-                    let at = v.step(total.saturating_sub(1) as f64);
+                    let extent = Extent {
+                        decoded: total,
+                        complete: true,
+                    };
+                    v.catch_up(extent);
+                    let heard = v.step(extent);
                     for j in 0..ch {
-                        out.push(interpolate(|f| sample(f, j), at));
+                        out.push(heard.mix(|f| sample(f, j)));
                     }
                     s.position = v.position().round().max(0.0) as u64;
                     continue;
@@ -567,6 +574,8 @@ fn check_player_catches_each_broken_guarantee() {
         ),
         (Fault::ReleaseJumps, "release plays straight on"),
         (Fault::ScrubIgnoresSpeedLimit, "scrub speed limit"),
+        (Fault::ScrubNeverJumps, "scrub jumps to a far target"),
+        (Fault::ScrubAlwaysJumps, "scrub moves forward"),
     ] {
         let err = check_player(&RefPlayer::make(fault)).expect_err(property);
         assert_eq!(err.property, property, "{err}");

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gstreamer as gst;
 use gstreamer_app as gst_app;
-use sb_core::vinyl::{Vinyl, interpolate};
+use sb_core::vinyl::{Extent, Vinyl, equal_power as gains};
 use sb_core::{Frame, Pcm, Region, ScrubFeel};
 
 use crate::time::frames_to_ns;
@@ -283,12 +283,6 @@ fn moved_cursor(old: Option<Hold>, new: Hold, cursor: u64) -> u64 {
         Some(old) if cursor >= old.start => new.start + (cursor - old.start) % new.frames(),
         _ => new.from,
     }
-}
-
-/// Equal-power gains `(outgoing, incoming)` for frame `k` of a `len`-frame crossfade.
-fn gains(k: u64, len: u64) -> (f32, f32) {
-    let theta = std::f32::consts::FRAC_PI_2 * (k as f32 + 0.5) / len as f32;
-    (theta.cos(), theta.sin())
 }
 
 /// The stream the cursor left, faded out while the cursor's stream fades in.
@@ -707,10 +701,15 @@ impl Deck {
     /// spin-up completes, so normal playback continues from a whole frame.
     fn push_scrubbed(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
         let ch = usize::from(self.pcm.channels);
-        let last = self.pcm.frames().saturating_sub(1) as f64;
+        let extent = Extent {
+            decoded: self.pcm.frames(),
+            complete: self.pcm.complete,
+        };
         let Some(mut vinyl) = self.vinyl.take() else {
             return true;
         };
+        // Before the block's span is recorded, so that a jump never falls inside one.
+        vinyl.catch_up(extent);
         let mut samples = Vec::with_capacity(frames as usize * ch);
         let mut first = None;
         let mut done = None;
@@ -720,10 +719,10 @@ impl Deck {
                 done = Some(frame);
                 break;
             }
-            let at = vinyl.step(last);
-            first.get_or_insert(at);
+            let heard = vinyl.step(extent);
+            first.get_or_insert(heard.at);
             for j in 0..ch {
-                samples.push(interpolate(|f| self.pcm.sample(f, j), at));
+                samples.push(heard.mix(|f| self.pcm.sample(f, j)));
             }
             n += 1;
         }

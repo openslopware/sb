@@ -21,6 +21,7 @@ scrub_crossfade_ms = 20      # crossfade at each loop wrap and pointer move, cap
 rubber_smoothing_ms = 20     # Shift-drag vinyl scrubbing: how closely playback follows the hand
 rubber_max_speed = 4.0       # fastest vinyl speed, times normal, either direction
 rubber_spinup_ms = 300       # how long playback takes to spin back up to normal after letting go
+max_audio_lag_ms = 300       # the sound jumps to the playhead when it is further away than this (at least 100)
 # export_root = "/home/me/Music/samplebrowser-export"   # unset = $XDG_MUSIC_DIR/samplebrowser-export
 # last_root = "/home/me/samples"                         # written by the app
 

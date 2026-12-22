@@ -113,6 +113,9 @@ struct Current {
     hand: Hand,
     /// When the spin-up after letting go of the waveform ends.
     spun_up_at: Option<Instant>,
+    /// Where the waveform was let go. The player still reports what is heard from before its jump
+    /// there; until the time given, readings further away than the allowed lag are ignored.
+    landing: Option<(Frame, Instant)>,
     properties: Option<AudioProps>,
     peaks: Option<Arc<Peaks>>,
     tempo: Vec<TempoReading>,
@@ -487,6 +490,7 @@ impl App {
             rubber_at: None,
             hand: Hand::default(),
             spun_up_at: None,
+            landing: None,
             properties: None,
             peaks: None,
             tempo: Vec::new(),
@@ -598,6 +602,7 @@ impl App {
         cur.rubber_at = None;
         cur.hand.clear();
         cur.spun_up_at = None;
+        cur.landing = None;
         cur.position = Frame(0);
         cur.transport = Transport::Stopped;
     }
@@ -687,14 +692,22 @@ impl App {
         cur.pending_hold = None;
         cur.holding = None;
         cur.hold_at = None;
+        cur.landing = None;
         cur.rubber_at = Some(at);
     }
 
-    fn flush_rubber(&mut self) {
-        let feel = ScrubFeel {
-            smoothing: Duration::from_millis(u64::from(self.settings.rubber_smoothing_ms)),
+    fn scrub_feel(&self) -> ScrubFeel {
+        let ms = |ms: u32| Duration::from_millis(u64::from(ms));
+        ScrubFeel {
+            smoothing: ms(self.settings.rubber_smoothing_ms),
             max_speed: self.settings.rubber_max_speed,
-        };
+            max_lag: self.settings.max_audio_lag(),
+            crossfade: ms(self.settings.scrub_crossfade_ms),
+        }
+    }
+
+    fn flush_rubber(&mut self) {
+        let feel = self.scrub_feel();
         let now = self.ports.clock.now();
         let player = &mut self.ports.player;
         let Some(cur) = self.current.as_mut() else {
@@ -711,18 +724,24 @@ impl App {
         }
     }
 
-    /// Lets go of the waveform: playback spins back up to normal speed.
+    /// Lets go of the waveform: playback spins back up to normal speed from where the hand is.
     fn rubber_release(&mut self) {
-        self.flush_rubber();
+        let feel = self.scrub_feel();
         let spin_up = Duration::from_millis(u64::from(self.settings.rubber_spinup_ms));
         let now = self.ports.clock.now();
         let Some(cur) = self.current.as_mut() else {
             return;
         };
         if let Some(at) = cur.rubber_at.take() {
+            if let Some((target, velocity)) = cur.hand.settle(at) {
+                self.ports.player.scrub(target, velocity, feel);
+                cur.transport = Transport::Playing;
+                cur.started = true;
+            }
             cur.hand.clear();
             cur.position = at;
             cur.spun_up_at = Some(now + spin_up);
+            cur.landing = Some((at, now + feel.max_lag));
             self.ports.player.scrub_end(spin_up);
         }
     }
@@ -758,6 +777,7 @@ impl App {
         };
         if cur.holding != Some(region) {
             player.hold(region, at, crossfade);
+            cur.landing = None;
             cur.holding = Some(region);
         }
         cur.transport = Transport::Playing;
@@ -777,11 +797,14 @@ impl App {
             cur.transport = Transport::Paused;
         }
         player.seek(to);
+        cur.landing = None;
         cur.position = to;
         true
     }
 
     fn read_playhead(&mut self) {
+        let now = self.ports.clock.now();
+        let max_lag = self.settings.max_audio_lag().as_secs_f64();
         let player = &self.ports.player;
         let Some(cur) = self.current.as_mut() else {
             return;
@@ -790,6 +813,13 @@ impl App {
             return;
         }
         if let Some(Frame(at)) = player.position() {
+            if let Some((to, until)) = cur.landing {
+                let rate = cur.timeline().map_or(0, |(_, rate)| rate);
+                if now < until && at.abs_diff(to.0) as f64 > max_lag * f64::from(rate) {
+                    return;
+                }
+                cur.landing = None;
+            }
             let end = cur.timeline().map_or(u64::MAX, |(n, _)| n);
             cur.position = Frame(at.min(end));
         }

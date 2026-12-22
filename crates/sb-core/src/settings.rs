@@ -41,6 +41,9 @@ pub struct Settings {
     pub rubber_max_speed: f32,
     /// How long playback takes to spin back up to normal speed after letting go.
     pub rubber_spinup_ms: u32,
+    /// How much audio playback may be from the playhead before it jumps there (ADR-0024). Use
+    /// [`Settings::max_audio_lag`], which applies the minimum.
+    pub max_audio_lag_ms: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_root: Option<PathBuf>,
 }
@@ -48,6 +51,10 @@ pub struct Settings {
 impl Settings {
     pub fn audition_debounce(&self) -> Duration {
         Duration::from_millis(self.audition_debounce_ms)
+    }
+
+    pub fn max_audio_lag(&self) -> Duration {
+        Duration::from_millis(u64::from(self.max_audio_lag_ms.max(MIN_AUDIO_LAG_MS)))
     }
 }
 
@@ -71,12 +78,16 @@ impl Default for Settings {
             rubber_smoothing_ms: 20,
             rubber_max_speed: 4.0,
             rubber_spinup_ms: 300,
+            max_audio_lag_ms: 300,
             last_root: None,
         }
     }
 }
 
 pub const DEFAULT_SCRUB_LOOP_MS: u32 = 80;
+
+/// The output delay at a grab counts as lag; a lower limit could make every grab jump.
+const MIN_AUDIO_LAG_MS: u32 = 100;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -284,6 +295,23 @@ mod tests {
     }
 
     #[test]
+    fn the_audio_lag_has_a_minimum() {
+        let lag = |ms| {
+            Settings {
+                max_audio_lag_ms: ms,
+                ..Settings::default()
+            }
+            .max_audio_lag()
+        };
+        assert_eq!(
+            Settings::default().max_audio_lag(),
+            Duration::from_millis(300)
+        );
+        assert_eq!(lag(150), Duration::from_millis(150));
+        assert_eq!(lag(0), Duration::from_millis(100));
+    }
+
+    #[test]
     fn toml_roundtrip_preserves_every_field() {
         let s = Settings {
             export_root: Some("/exports".into()),
@@ -303,6 +331,7 @@ mod tests {
             rubber_smoothing_ms: 30,
             rubber_max_speed: 2.0,
             rubber_spinup_ms: 500,
+            max_audio_lag_ms: 200,
             last_root: Some("/samples".into()),
         };
         let text = toml::to_string(&s).unwrap();

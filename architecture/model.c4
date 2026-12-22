@@ -440,6 +440,30 @@ model {
     link ./adr/0023-vinyl-scrubbing.md 'ADR-0023'
     metadata { adr 'ADR-0023' }
   }
+  user -> sb.egui 'moves the playhead' {
+    #accepted
+    technology 'mouse, touchpad, keys'
+    link ./adr/0024-sound-follows-the-playhead.md 'ADR-0024'
+    metadata { adr 'ADR-0024' }
+  }
+  sb.egui -> sb.app 'where the playhead should be' {
+    #accepted
+    technology 'Input::Action'
+    link ./adr/0024-sound-follows-the-playhead.md 'ADR-0024'
+    metadata { adr 'ADR-0024' }
+  }
+  sb.app -> sb.audio 'scrub with max_lag: follow, or jump beyond it' {
+    #accepted
+    technology 'Player port, ScrubFeel'
+    link ./adr/0024-sound-follows-the-playhead.md 'ADR-0024'
+    metadata { adr 'ADR-0024' }
+  }
+  sb.shelves -> sb.configFile 'max_audio_lag_ms' {
+    #accepted
+    technology 'TOML, top-level settings'
+    link ./adr/0024-sound-follows-the-playhead.md 'ADR-0024'
+    metadata { adr 'ADR-0024' }
+  }
   sb.analysis.engine -> sb.classify 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }

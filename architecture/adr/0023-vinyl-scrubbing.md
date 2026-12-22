@@ -1,6 +1,7 @@
 # ADR-0023: Shift-dragging the waveform scrubs it like vinyl
 
-- Status: accepted; amended 2026-12-21 (absolute scrub targets, see Amendment)
+- Status: accepted; amended 2026-12-21 (absolute scrub targets, see Amendment);
+  the lag behind the hand is limited by ADR-0024
 - Date: 2026-12-21
 - View: adr_0023 (`architecture/images/adr/adr_0023.png`)
 - Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0014 (zoom
