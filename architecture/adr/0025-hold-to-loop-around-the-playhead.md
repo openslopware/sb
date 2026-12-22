@@ -1,6 +1,6 @@
 # ADR-0025: A hold loops around the pointer and moves the playhead only when it must
 
-- Status: accepted
+- Status: accepted; amended 2026-12-22 (`f` loops from the playhead on, see Amendment)
 - Date: 2026-12-22
 - View: adr_0025 (`architecture/images/adr/adr_0025.png`)
 - Supersedes: ADR-0022 (hold-to-loop scrubbing)
@@ -110,3 +110,25 @@ Not built:
 - **Width in milliseconds only:** beat-sized loops stay musical across tempos.
 - **Reusing `set_loop` plus `seek`:** a seek flushes and cuts the audio, and the user's own loop would
   have to be saved and restored.
+
+## Amendment (2026-12-22): `f` loops from the playhead on
+
+Holding `f` holds a loop as the pointer does, but the loop starts at the playhead instead of being
+centred on the pointer. Letting go plays on from the playhead. Width, crossfade and the player calls
+are the same; the frontend sends `Action::HoldFromPlayhead` on the press and `Action::ScrubRelease`
+on the release.
+
+- The start is the frame heard at the press. The player has read slightly ahead of it and plays on
+  to the loop's end before the first wrap. If the loop is shorter than that lead, it jumps to the
+  start at once.
+- Less than one width before the end of the file, the loop shifts back to stay inside it.
+- A touchpad scroll while `f` is down moves the loop's start.
+- Left and Right while `f` holds a loop move it by 2 % of the visible range, or 0.4 % with Shift,
+  instead of seeking. The frontend sends `Action::NudgeHold(fraction of the file)`, as only it knows
+  the zoom. The playhead follows the rule above.
+- A zoomed view stands still while `f` holds, shifts only as far as a moved loop needs to stay in
+  view, and glides back to following afterwards.
+- Losing the window's focus lets go, as the key's release may not be delivered.
+- `Ctrl+Up` and `Ctrl+Down` step the width through the same sizes as `b`, wider and narrower,
+  stopping at either end. A new width, also from `b`, applies to a running hold at once: a loop held
+  by `f` keeps its start, one held by the pointer its centre.

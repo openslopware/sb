@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rangef, Rect, Stroke, StrokeKind, pos2};
 
-use sb_core::PeakBucket;
+use sb_core::{Frame, PeakBucket, Region};
 
 use crate::detail::Picture;
 use crate::format;
@@ -256,6 +256,24 @@ pub(crate) fn paint_window(painter: &Painter, rect: Rect, x: Rangef, colors: &Co
         Stroke::new(1.0, colors.window),
         StrokeKind::Inside,
     );
+}
+
+/// Shades the visible part of `region`.
+pub(crate) fn paint_span(
+    painter: &Painter,
+    rect: Rect,
+    visible: Visible,
+    region: Region,
+    strength: f32,
+    colors: &Colors,
+) {
+    let x = |f: Frame| {
+        visible
+            .x_of(f.0 as f64, rect.left(), rect.width())
+            .clamp(rect.left(), rect.right())
+    };
+    let span = Rect::from_x_y_ranges(x(region.start())..=x(region.end()), rect.y_range());
+    painter.rect_filled(span, 0.0, colors.window.gamma_multiply(strength));
 }
 
 /// The times of the first and last visible frame in the bottom corners of `rect`.

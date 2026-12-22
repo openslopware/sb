@@ -11,7 +11,7 @@ use sb_core::{
     ShelfSet, ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
 };
 
-use crate::hold;
+use crate::hold::{self, Anchor};
 use crate::keymap::{Context, Keymap};
 use crate::rubber::Hand;
 use crate::search::find;
@@ -101,12 +101,12 @@ struct Current {
     position: Frame,
     /// Target of seeks issued since the last tick; flushed as one `Player::seek`.
     pending_seek: Option<Frame>,
-    /// Where the pointer is held since the last tick; flushed as one `Player::hold`.
-    pending_hold: Option<Frame>,
-    /// The region the player loops while the pointer is held.
+    /// Where a hold was put since the last tick; flushed as one `Player::hold`.
+    pending_hold: Option<(Frame, Anchor)>,
+    /// The region the player loops while the hold lasts.
     holding: Option<Region>,
-    /// The frame the hold is centred on, from the newest hold action.
-    hold_at: Option<Frame>,
+    /// Where the hold is, from the newest hold action.
+    hold_at: Option<(Frame, Anchor)>,
     /// While the waveform is grabbed (ADR-0023): the frame the hand puts under the playhead.
     rubber_at: Option<Frame>,
     /// The hand's recent positions, fitted into what `Player::scrub` follows.
@@ -126,6 +126,12 @@ struct Current {
 }
 
 impl Current {
+    fn place_hold(&mut self, at: Frame, anchor: Anchor) {
+        self.pending_seek = None;
+        self.pending_hold = Some((at, anchor));
+        self.hold_at = Some((at, anchor));
+    }
+
     /// `(frames, sample_rate)` once the player has loaded the file and its length is known.
     fn timeline(&self) -> Option<(u64, u32)> {
         match self.media {
@@ -250,6 +256,8 @@ impl App {
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_) => self.seek(&action),
             Action::ScrubHold(f) => self.scrub_hold(f),
+            Action::HoldFromPlayhead => self.hold_from_playhead(),
+            Action::NudgeHold(f) => self.nudge_hold(f),
             Action::ScrubRelease => self.scrub_release(),
             Action::ScrubScroll(_) => self.scrub_scroll(&action),
             Action::RubberTo(f) => {
@@ -314,7 +322,12 @@ impl App {
             }
             Action::CycleHoldWidth => {
                 hold::cycle(&mut self.settings);
-                self.save_settings();
+                self.hold_width_changed();
+            }
+            Action::StepHoldWidth { wider } => {
+                if hold::step(&mut self.settings, wider) {
+                    self.hold_width_changed();
+                }
             }
             Action::FocusNext => {
                 self.focus = match self.focus {
@@ -348,6 +361,8 @@ impl App {
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_)
             | Action::ScrubHold(_)
+            | Action::HoldFromPlayhead
+            | Action::NudgeHold(_)
             | Action::ScrubRelease
             | Action::ScrubScroll(_)
             | Action::RubberTo(_)
@@ -656,9 +671,43 @@ impl App {
             return;
         };
         if let Some(cur) = self.current.as_mut() {
-            cur.pending_seek = None;
-            cur.pending_hold = Some(at);
-            cur.hold_at = Some(at);
+            cur.place_hold(at, Anchor::Centre);
+        }
+    }
+
+    fn hold_from_playhead(&mut self) {
+        if let Some(cur) = self.current.as_mut()
+            && cur.timeline().is_some()
+        {
+            let at = cur.pending_seek.unwrap_or(cur.position);
+            cur.place_hold(at, Anchor::Start);
+        }
+    }
+
+    /// Saves the width and gives it to a running hold, which stays where it was put.
+    fn hold_width_changed(&mut self) {
+        self.save_settings();
+        if let Some(cur) = self.current.as_mut()
+            && let Some((at, anchor)) = cur.hold_at
+        {
+            cur.place_hold(at, anchor);
+        }
+    }
+
+    /// Moves the loop from where it lies, not from the last target: at the end of the file the
+    /// loop stops short of that, and nudging back must take effect at once.
+    fn nudge_hold(&mut self, f: f64) {
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        let Some((frames, _)) = cur.timeline() else {
+            return;
+        };
+        let start = cur.holding.map(|region| (region.start(), Anchor::Start));
+        if let Some((from, anchor)) = cur.pending_hold.or(start) {
+            let to = from.0 as f64 + f * frames as f64;
+            let to = Frame(to.round().clamp(0.0, frames as f64) as u64);
+            cur.place_hold(to, anchor);
         }
     }
 
@@ -674,12 +723,10 @@ impl App {
         let Action::ScrubScroll(w) = *action else {
             return;
         };
-        let from = cur.hold_at.unwrap_or(cur.position);
+        let (from, anchor) = cur.hold_at.unwrap_or((cur.position, Anchor::Centre));
         let seek = Action::SeekByWidthFraction(w);
         if let Some(to) = seek::target(&seek, from, frames, rate, settings) {
-            cur.pending_seek = None;
-            cur.pending_hold = Some(to);
-            cur.hold_at = Some(to);
+            cur.place_hold(to, anchor);
         }
     }
 
@@ -776,7 +823,7 @@ impl App {
             return false;
         };
         if cur.holding != Some(region) {
-            player.hold(region, at, crossfade);
+            player.hold(region, at.0, crossfade);
             cur.landing = None;
             cur.holding = Some(region);
         }

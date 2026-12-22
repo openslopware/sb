@@ -392,13 +392,13 @@ model {
   sb.analysis.engine -> sb.keyDet 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }
-  user -> sb.egui 'holds / drags on the waveform; b toggles ms / beats' {
+  user -> sb.egui 'holds / drags on the waveform; holds f to loop from the playhead, arrows nudge; b toggles ms / beats' {
     #accepted
-    technology 'mouse, touchpad press'
+    technology 'mouse, touchpad press, keyboard'
     link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
     metadata { adr 'ADR-0025' }
   }
-  sb.egui -> sb.app 'ScrubHold at the pointer / ScrubRelease' {
+  sb.egui -> sb.app 'ScrubHold at the pointer / HoldFromPlayhead / NudgeHold / ScrubRelease' {
     #accepted
     technology 'Input::Action'
     link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'

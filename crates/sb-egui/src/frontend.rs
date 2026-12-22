@@ -6,8 +6,8 @@ use egui::{
     Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, TouchPhase, Ui, ViewportCommand, vec2,
 };
 use sb_core::{
-    Action, AppHandle, EntryKind, Input, Level, ListView, Modal, Pane, Peaks, PickerItem,
-    PlayState, ShelfRow, TreeRow, ViewModel,
+    Action, AppHandle, EntryKind, Input, Level, ListView, Modal, NowPlaying, Pane, Peaks,
+    PickerItem, PlayState, Region, ShelfRow, TreeRow, ViewModel,
 };
 
 use std::cell::Cell;
@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::detail::{MidCache, Picture, Sources};
 use crate::format;
-use crate::input::{Gesture, Route, WaveKey, route, split_wave_keys, wave_gesture};
+use crate::input::{Gesture, Route, WaveKey, nudge_key, route, split_wave_keys, wave_gesture};
 use crate::playhead::{Playhead, Reading};
 use crate::spectrogram::{SpectroCache, SpectroPicture};
 use crate::wave_view::{Extent, Visible, WaveView, Zoom};
@@ -62,12 +62,17 @@ const MINIMAP_MIN_HEIGHT: f32 = *Layout::MINIMAP_HEIGHTS.start();
 const MINIMAP_GAP: f32 = 4.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
-/// Zoom keys the frontend handles itself (ADR-0014), appended to the core's help rows.
-const ZOOM_HELP: [(&str, &str); 4] = [
+/// Waveform keys the frontend handles itself, appended to the core's help rows.
+const WAVE_HELP: [(&str, &str); 6] = [
     ("+ / =", "zoom waveform in"),
     ("-", "zoom waveform out"),
     ("0", "show whole waveform"),
     ("v", "toggle spectrogram"),
+    ("f (hold)", "loop from the playhead"),
+    (
+        "f + Left/Right",
+        "move the loop; with Shift, in finer steps",
+    ),
 ];
 
 pub(crate) const WAVEFORM_ID: &str = "waveform";
@@ -157,6 +162,14 @@ struct Grab {
     sent: Option<f64>,
 }
 
+#[derive(Debug)]
+struct HeldView {
+    path: PathBuf,
+    view: Visible,
+    /// The loop `view` was last fitted to.
+    fitted: Region,
+}
+
 #[derive(Default)]
 struct WaveformPane {
     view: WaveView,
@@ -173,6 +186,11 @@ struct WaveformPane {
     scroll_gesture: bool,
     /// That gesture is holding a loop, so its end releases it.
     scroll_holding: bool,
+    /// The loop key is down (ADR-0025).
+    hold_key: bool,
+    /// The range shown while the loop key holds a loop; following the looping playhead
+    /// would shift the waveform back at every wrap.
+    held_view: Option<HeldView>,
     /// The waveform is grabbed by a Shift-drag (ADR-0023).
     grab: Option<Grab>,
     /// A Shift touchpad scroll gesture grabbed the waveform; its end lets go.
@@ -224,6 +242,37 @@ impl Minimap {
     }
 }
 
+impl WaveformPane {
+    /// Keeps the view still while the loop key's loop plays, moving it only as far as the
+    /// loop needs to stay in view. A zoom refits it.
+    fn hold_view(&mut self, np: &NowPlaying, following: Visible, now: f64) {
+        let hold = np.hold.filter(|_| self.hold_key);
+        let last = self.held_view.take().filter(|held| held.path == np.path);
+        let Some(region) = hold else {
+            if let Some(held) = last.filter(|_| !self.hold_key) {
+                self.release = Some((held.view, now));
+            }
+            return;
+        };
+        let fit = |view: Visible| view.showing(region.start().0 as f64, region.end().0 as f64);
+        let view = match last {
+            Some(held) if held.view.frames == following.frames => {
+                if held.fitted == region {
+                    held.view
+                } else {
+                    fit(held.view)
+                }
+            }
+            _ => following,
+        };
+        self.held_view = Some(HeldView {
+            path: np.path.clone(),
+            view,
+            fitted: region,
+        });
+    }
+}
+
 fn whole(total: NonZeroU64) -> Visible {
     Visible {
         start: 0.0,
@@ -265,15 +314,26 @@ impl Frontend {
                 }
                 _ => {}
             }
+            self.loop_key(event);
             let view = self.app.view();
             let text_mode = matches!(
                 view.modal,
                 Some(Modal::ShelfPicker { .. } | Modal::Search { .. })
             );
-            if view.modal.is_none()
-                && view.help.is_none()
-                && let Event::Text(text) = event
+            let browsing = view.modal.is_none() && view.help.is_none();
+            let looping = view
+                .now_playing
+                .as_ref()
+                .is_some_and(|np| np.hold.is_some());
+            if browsing
+                && self.waveform.hold_key
+                && looping
+                && let Some(nudge) = nudge_key(event)
             {
+                self.waveform.keys.push(nudge);
+                return false;
+            }
+            if browsing && let Event::Text(text) = event {
                 let (keys, rest) = split_wave_keys(text);
                 self.waveform.keys.extend(keys);
                 *text = rest;
@@ -286,6 +346,34 @@ impl Frontend {
                 }
             }
         });
+    }
+
+    /// Loops from the playhead while `f` is down. egui marks key repeats only after this hook, so
+    /// presses while it is down already are ignored here. Losing the window's focus lets go, as
+    /// the release may then never arrive.
+    fn loop_key(&mut self, event: &Event) {
+        let down = match event {
+            Event::Key {
+                key: egui::Key::F,
+                pressed,
+                modifiers,
+                ..
+            } => {
+                let view = self.app.view();
+                let free = modifiers.is_none() && view.modal.is_none() && view.help.is_none();
+                *pressed && (self.waveform.hold_key || free)
+            }
+            Event::WindowFocused(false) => false,
+            _ => return,
+        };
+        if down != self.waveform.hold_key {
+            self.waveform.hold_key = down;
+            self.app.dispatch(Input::Action(if down {
+                Action::HoldFromPlayhead
+            } else {
+                Action::ScrubRelease
+            }));
+        }
     }
 
     /// Runs once per pass before `show`. A window closed by the platform becomes
@@ -626,10 +714,12 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     });
     let width = ui.available_width();
     let mut zooms = Vec::new();
+    let mut nudge = 0.0;
     for key in std::mem::take(&mut pane.keys) {
         match key {
             WaveKey::Zoom(zoom) => zooms.push(zoom),
             WaveKey::ToggleMode => pane.view.mode = pane.view.mode.toggled(),
+            WaveKey::Nudge(step) => nudge += step,
         }
     }
     let height = ui.available_height().max(WAVEFORM_MIN_HEIGHT);
@@ -706,7 +796,8 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         .as_ref()
         .is_some_and(|(_, r)| r.is_pointer_button_down_on());
     let grabbed = pane.grab.is_some() || pane.scroll_grab || np.scrubbing;
-    if response.is_pointer_button_down_on() || minimap_held || pane.scroll_holding || grabbed {
+    let holding = pane.scroll_holding || pane.hold_key;
+    if response.is_pointer_button_down_on() || minimap_held || holding || grabbed {
         // Every scrub step is a seek; smoothing would treat small ones as clock noise.
         pane.playhead = Playhead::default();
     }
@@ -759,6 +850,12 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         pane.view.zoom(zoom, file, width);
     }
     let following = pane.view.visible(position, file, width);
+    pane.hold_view(np, following, now);
+    let shown = pane.held_view.as_ref().map_or(following, |held| held.view);
+    if nudge != 0.0 {
+        let f = nudge * shown.frames / total.get() as f64;
+        out.push(Input::Action(Action::NudgeHold(f)));
+    }
 
     let shift = ui.input(|i| i.modifiers.shift);
     if response.is_pointer_button_down_on()
@@ -783,7 +880,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     } else if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let held = pane.scrub.map_or(following, |(held, _)| held);
+        let held = pane.scrub.map_or(shown, |(held, _)| held);
         let f = held.frame_at(pos.x, rect.left(), width) / total.get() as f64;
         if pane.scrub.map(|(_, sent)| sent) != Some(f) {
             out.push(Input::Action(Action::ScrubHold(f)));
@@ -805,8 +902,12 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     } else {
         pane.minimap.held = None;
     }
-    let visible = match (pane.scrub, pane.release) {
-        (Some((held, _)), _) => held,
+    let held = pane
+        .scrub
+        .map(|(held, _)| held)
+        .or(pane.held_view.as_ref().map(|held| held.view));
+    let visible = match (held, pane.release) {
+        (Some(held), _) => held,
         (None, Some((from, at))) => {
             let along = (now - at) / RELEASE_GLIDE_SECONDS;
             if along >= 1.0 {
@@ -851,14 +952,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         }
     }
     if let Some(hold) = np.hold {
-        let x = |f: sb_core::Frame| {
-            visible
-                .x_of(f.0 as f64, rect.left(), width)
-                .clamp(rect.left(), rect.right())
-        };
-        let span = egui::Rect::from_x_y_ranges(x(hold.start())..=x(hold.end()), rect.y_range());
-        ui.painter()
-            .rect_filled(span, 0.0, colors.window.gamma_multiply(0.25));
+        waveform::paint_span(ui.painter(), rect, visible, hold, 0.25, &colors);
     }
     let zoomed = visible.frames < total.get() as f64;
     if zoomed && let Some(rate) = file.rate {
@@ -975,7 +1069,7 @@ fn modals(ui: &Ui, view: &ViewModel) {
                     for (keys, description) in rows
                         .iter()
                         .map(|(k, d)| (k.as_str(), d.as_str()))
-                        .chain(ZOOM_HELP)
+                        .chain(WAVE_HELP)
                     {
                         ui.monospace(keys);
                         ui.label(description);

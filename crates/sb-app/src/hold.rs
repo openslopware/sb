@@ -1,5 +1,5 @@
 //! Hold-to-loop scrubbing (ADR-0025): the loop width from settings and tempo, and the region
-//! around the held pointer.
+//! around the held pointer or from the playhead on.
 
 use sb_core::{Basis, Frame, HoldWidth, LoopUnit, Region, Settings, TempoReading};
 
@@ -7,6 +7,13 @@ use sb_core::{Basis, Frame, HoldWidth, LoopUnit, Region, Settings, TempoReading}
 const MIN_CONFIDENCE: f32 = 0.1;
 /// A loop narrower than this is a buzz, not a sound.
 const MIN_WIDTH_MS: f64 = 5.0;
+
+/// Where a hold's loop lies relative to its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Anchor {
+    Centre,
+    Start,
+}
 
 /// The tempo at source frame `at`: the detected map's span there, else the detected file
 /// tempo, else the one in the file name.
@@ -53,6 +60,22 @@ pub(crate) fn cycle(settings: &mut Settings) {
     }
 }
 
+/// One step wider or narrower through the widths of [`cycle`], without wrapping around. Returns
+/// whether the width changed.
+pub(crate) fn step(settings: &mut Settings, wider: bool) -> bool {
+    let beats = settings.scrub_loop_beats;
+    match (settings.scrub_loop_unit, wider) {
+        (LoopUnit::Ms, false) => return false,
+        (LoopUnit::Beats, true) if BEAT_STEPS.iter().all(|&b| b <= beats + 1e-4) => return false,
+        (_, true) => cycle(settings),
+        (LoopUnit::Beats, false) => match BEAT_STEPS.iter().rfind(|&&b| b < beats - 1e-4) {
+            Some(&narrower) => settings.scrub_loop_beats = narrower,
+            None => settings.scrub_loop_unit = LoopUnit::Ms,
+        },
+    }
+    true
+}
+
 /// The configured width as the view shows it, for the tempo at `at`.
 pub(crate) fn width(settings: &Settings, readings: &[TempoReading], at: u64) -> HoldWidth {
     match settings.scrub_loop_unit {
@@ -85,18 +108,21 @@ fn width_ms(settings: &Settings, readings: &[TempoReading], at: u64) -> f64 {
 pub(crate) fn region(
     settings: &Settings,
     readings: &[TempoReading],
-    centre: Frame,
+    (at, anchor): (Frame, Anchor),
     frames: u64,
     rate: u32,
 ) -> Option<(Region, u64)> {
     let to_frames = |ms: f64| (ms * f64::from(rate) / 1000.0).round() as u64;
-    let width = to_frames(width_ms(settings, readings, centre.0))
+    let width = to_frames(width_ms(settings, readings, at.0))
         .max(1)
         .min(frames);
-    let start = centre
-        .0
-        .saturating_sub(width / 2)
-        .min(frames.saturating_sub(width));
+    let before = match anchor {
+        Anchor::Centre => width / 2,
+        Anchor::Start => 0,
+    };
+    let start =
+        at.0.saturating_sub(before)
+            .min(frames.saturating_sub(width));
     let region = Region::new(Frame(start), Frame(start + width)).ok()?;
     let crossfade = to_frames(f64::from(settings.scrub_crossfade_ms));
     Some((region, crossfade))
@@ -132,8 +158,42 @@ mod tests {
     }
 
     fn span_of(settings: &Settings, readings: &[TempoReading], centre: u64) -> (u64, u64) {
-        let (r, _) = region(settings, readings, Frame(centre), 10 * RATE as u64, RATE).unwrap();
+        anchored(settings, readings, (Frame(centre), Anchor::Centre))
+    }
+
+    fn anchored(settings: &Settings, readings: &[TempoReading], at: (Frame, Anchor)) -> (u64, u64) {
+        let (r, _) = region(settings, readings, at, 10 * RATE as u64, RATE).unwrap();
         (r.start().0, r.end().0)
+    }
+
+    #[test]
+    fn a_start_anchored_loop_begins_at_its_frame_and_stays_inside_the_file() {
+        let from = |at| anchored(&Settings::default(), &[], (Frame(at), Anchor::Start));
+        assert_eq!(from(48_000), (48_000, 48_000 + 3_840));
+        assert_eq!(from(0), (0, 3_840));
+        let end = 10 * RATE as u64;
+        assert_eq!(from(end - 100), (end - 3_840, end));
+    }
+
+    #[test]
+    fn stepping_stops_at_the_narrowest_and_the_widest() {
+        let mut s = Settings::default();
+        assert!(!step(&mut s, false), "milliseconds are the narrowest");
+        let mut seen = Vec::new();
+        while step(&mut s, true) {
+            seen.push(s.scrub_loop_beats);
+        }
+        assert_eq!(seen, BEAT_STEPS);
+        for want in [8.0, 4.0, 1.0, 0.5, 0.25] {
+            assert!(step(&mut s, false));
+            assert_eq!(s.scrub_loop_beats, want);
+        }
+        assert!(step(&mut s, false));
+        assert_eq!(s.scrub_loop_unit, LoopUnit::Ms);
+
+        let mut between = beats(2.0);
+        assert!(step(&mut between, false));
+        assert_eq!(between.scrub_loop_beats, 1.0);
     }
 
     #[test]
@@ -193,7 +253,14 @@ mod tests {
 
     #[test]
     fn a_short_file_loops_whole() {
-        let (r, _) = region(&Settings::default(), &[], Frame(10), 1_000, RATE).unwrap();
+        let (r, _) = region(
+            &Settings::default(),
+            &[],
+            (Frame(10), Anchor::Centre),
+            1_000,
+            RATE,
+        )
+        .unwrap();
         assert_eq!((r.start().0, r.end().0), (0, 1_000));
     }
 

@@ -160,6 +160,34 @@ pub(crate) enum WaveKey {
     Zoom(Zoom),
     /// Switches between waveform and spectrogram (ADR-0021).
     ToggleMode,
+    /// Moves the held loop by this share of the visible range, forward when positive.
+    Nudge(f64),
+}
+
+/// Share of the visible range one arrow press moves a held loop, and with Shift.
+const NUDGE: f64 = 0.02;
+const NUDGE_FINE: f64 = 0.004;
+
+/// The nudge an arrow key makes while the loop key holds a loop.
+pub(crate) fn nudge_key(event: &Event) -> Option<WaveKey> {
+    let Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if modifiers.ctrl || modifiers.alt || modifiers.command {
+        return None;
+    }
+    let step = if modifiers.shift { NUDGE_FINE } else { NUDGE };
+    match key {
+        egui::Key::ArrowLeft => Some(WaveKey::Nudge(-step)),
+        egui::Key::ArrowRight => Some(WaveKey::Nudge(step)),
+        _ => None,
+    }
 }
 
 /// Splits typed text into waveform keys (`+` and `=` zoom in, `-` out, `0` whole file, `v`

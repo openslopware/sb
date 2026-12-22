@@ -121,11 +121,16 @@ pub enum Action {
     /// (ADR-0025). A loop that takes in the playhead leaves it
     /// where it is; else playback starts at the pointer. Sent on press and on every pointer move while held.
     ScrubHold(f64),
+    /// Loop from the playhead on (ADR-0025), until `ScrubRelease`.
+    HoldFromPlayhead,
+    /// Move the running hold loop by this fraction of the file, forward when positive. Without a
+    /// hold it does nothing.
+    NudgeHold(f64),
     /// A touchpad scroll gesture over the waveform, as `SeekByWidthFraction`: starts a hold at
     /// the playhead, or moves the running one, by this share of the waveform width.
     ScrubScroll(f32),
-    /// The held pointer was let go, or the fingers of a scroll hold lifted: play on from the
-    /// playhead.
+    /// The held pointer or key was let go, or the fingers of a scroll hold lifted: play on from
+    /// the playhead.
     ScrubRelease,
     /// Vinyl scrubbing (ADR-0023): the grabbed waveform puts this fraction of the file under
     /// the playhead. The first rubber action of a grab starts at the playhead.
@@ -136,6 +141,10 @@ pub enum Action {
     RubberRelease,
     /// Step the hold loop's width through milliseconds, 1/4, 1/2 and 1 beat.
     CycleHoldWidth,
+    /// Step the hold loop's width once, stopping at the narrowest and the widest.
+    StepHoldWidth {
+        wider: bool,
+    },
     /// Pixel scroll delta divided by the waveform width (horizontal and vertical summed,
     /// right/down positive). The core applies sensitivity and inversion.
     SeekByWidthFraction(f32),

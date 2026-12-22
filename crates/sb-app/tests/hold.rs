@@ -4,7 +4,10 @@ mod common;
 
 use common::*;
 use sb_core::fakes::PlayerCall;
-use sb_core::{Action, Frame, HoldWidth, PlayState, Region};
+use sb_core::{
+    Action, AdapterEvent, AppHandle, Basis, FacetValue, Frame, HoldWidth, Input, Key, KeyPress,
+    Mods, PlayState, Provenance, Region, Tempo,
+};
 
 /// 80 ms at 44.1 kHz is 3 528 frames, so the loop runs 1 764 frames either side.
 fn around(centre: u64) -> Region {
@@ -391,4 +394,170 @@ fn a_steady_drag_sends_the_hands_velocity_and_a_stop_sends_zero() {
     assert_eq!(stopped.last(), Some(&0.0), "{stopped:?}");
     h.tick();
     assert_eq!(h.player.take_calls(), [], "then nothing while still");
+}
+
+#[test]
+fn the_loop_key_loops_from_the_playhead_on_and_plays_on_when_let_go() {
+    let mut h = playing();
+    h.player.set_position(Some(Frame(100_000)));
+    h.tick();
+    h.act(Action::TogglePlay);
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::HoldFromPlayhead);
+    h.tick();
+    let region = Region::new(Frame(100_000), Frame(103_528)).unwrap();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Hold {
+            region,
+            from: Frame(100_000),
+            crossfade: CROSSFADE
+        }]
+    );
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!((np.hold, np.state), (Some(region), PlayState::Playing));
+
+    h.act(Action::ScrubRelease);
+    h.tick();
+    assert_eq!(h.player.take_calls(), [PlayerCall::Release]);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().hold, None);
+}
+
+#[test]
+fn the_loop_key_starts_at_a_seek_still_pending() {
+    let mut h = playing();
+    h.act(Action::SeekToFraction(0.5));
+    h.act(Action::HoldFromPlayhead);
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Hold {
+            region: Region::new(Frame(220_500), Frame(224_028)).unwrap(),
+            from: Frame(220_500),
+            crossfade: CROSSFADE
+        }]
+    );
+}
+
+#[test]
+fn scrolling_while_the_loop_key_is_down_moves_the_loops_start() {
+    let mut h = playing();
+    h.player.set_position(Some(Frame(100_000)));
+    h.tick();
+    h.act(Action::HoldFromPlayhead);
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::ScrubScroll(0.25));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Hold {
+            region: Region::new(Frame(210_250), Frame(213_778)).unwrap(),
+            from: Frame(210_250),
+            crossfade: CROSSFADE
+        }]
+    );
+}
+
+#[test]
+fn nudging_moves_the_loop_by_a_fraction_of_the_file_and_adds_up() {
+    let mut h = playing();
+    h.player.set_position(Some(Frame(100_000)));
+    h.tick();
+    h.act(Action::HoldFromPlayhead);
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::NudgeHold(0.1));
+    h.act(Action::NudgeHold(-0.05));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Hold {
+            region: Region::new(Frame(122_050), Frame(125_578)).unwrap(),
+            from: Frame(122_050),
+            crossfade: CROSSFADE
+        }]
+    );
+}
+
+#[test]
+fn nudging_back_from_the_end_of_the_file_moves_at_once() {
+    let mut h = playing();
+    h.act(Action::HoldFromPlayhead);
+    h.tick();
+    let start = |h: &H| {
+        let np = h.view().now_playing.as_ref().unwrap();
+        np.hold.unwrap().start().0
+    };
+    h.act(Action::NudgeHold(2.0));
+    h.tick();
+    assert_eq!(start(&h), 441_000 - 3_528);
+    h.act(Action::NudgeHold(-0.001));
+    h.tick();
+    assert_eq!(start(&h), 441_000 - 3_528 - 441);
+}
+
+#[test]
+fn nudging_without_a_hold_does_nothing() {
+    let mut h = playing();
+    h.act(Action::NudgeHold(0.1));
+    h.tick();
+    assert_eq!(h.player.take_calls(), []);
+}
+
+#[test]
+fn ctrl_up_and_down_resize_the_held_loop_from_its_start() {
+    let mut h = playing();
+    h.sink.emit(AdapterEvent::FacetReady {
+        path: path("a.wav"),
+        value: FacetValue::Tempo(Tempo {
+            bpm: 60.0,
+            basis: Basis::Name,
+            map: None,
+        }),
+        provenance: Provenance {
+            provider: "test".into(),
+            version: "1".into(),
+            confidence: None,
+        },
+    });
+    h.player.set_position(Some(Frame(100_000)));
+    h.tick();
+    h.act(Action::HoldFromPlayhead);
+    h.tick();
+    h.player.take_calls();
+    // At 60 BPM a beat is 44 100 frames.
+    for (key, frames) in [
+        (Key::Up, 11_025),
+        (Key::Up, 22_050),
+        (Key::Down, 11_025),
+        (Key::Down, 3_528),
+    ] {
+        h.app.dispatch(Input::Key(KeyPress::new(key, Mods::CTRL)));
+        h.tick();
+        let region = Region::new(Frame(100_000), Frame(100_000 + frames)).unwrap();
+        assert_eq!(
+            h.player.take_calls(),
+            [PlayerCall::Hold {
+                region,
+                from: Frame(100_000),
+                crossfade: CROSSFADE
+            }]
+        );
+        assert_eq!(h.view().now_playing.as_ref().unwrap().hold, Some(region));
+    }
+}
+
+#[test]
+fn ctrl_up_without_a_hold_only_changes_the_width() {
+    let mut h = playing();
+    h.app
+        .dispatch(Input::Key(KeyPress::new(Key::Up, Mods::CTRL)));
+    h.tick();
+    assert_eq!(h.player.take_calls(), []);
+    assert!(matches!(
+        h.view().hold,
+        HoldWidth::Beats { beats: 0.25, .. }
+    ));
 }

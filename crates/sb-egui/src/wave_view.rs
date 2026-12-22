@@ -100,6 +100,15 @@ impl Visible {
         }
     }
 
+    /// This view moved just far enough to show `start..end`; of a longer range, its start.
+    pub(crate) fn showing(self, start: f64, end: f64) -> Visible {
+        let to_end = self.start.max(end - self.frames);
+        Visible {
+            start: to_end.min(start),
+            ..self
+        }
+    }
+
     pub(crate) fn x_of(self, frame: f64, left: f32, width: f32) -> f32 {
         left + ((frame - self.start) / self.frames * f64::from(width)) as f32
     }
@@ -230,6 +239,19 @@ mod tests {
         view.zoom(Zoom::Whole, n, WIDTH);
         assert_eq!(view.visible(0.0, n, WIDTH).frames, 1_000_000.0);
         assert_eq!(view.saved().zoom_seconds, None);
+    }
+
+    #[test]
+    fn showing_a_range_moves_the_view_no_further_than_needed() {
+        let view = Visible {
+            start: 100.0,
+            frames: 50.0,
+        };
+        let start = |from, to| view.showing(from, to).start;
+        assert_eq!(start(110.0, 120.0), 100.0, "in view already");
+        assert_eq!(start(145.0, 160.0), 110.0, "past the right edge");
+        assert_eq!(start(90.0, 95.0), 90.0, "past the left edge");
+        assert_eq!(start(120.0, 300.0), 120.0, "longer than the view");
     }
 
     #[test]

@@ -124,7 +124,7 @@ pub struct NowPlaying {
     pub tempo: Vec<TempoReading>,
     /// The player's decoded audio of this file, for zoomed detail (ADR-0015).
     pub pcm: Option<Pcm>,
-    /// The region looped while the pointer is held on the waveform (ADR-0025).
+    /// The region looped while a hold lasts (ADR-0025).
     pub hold: Option<Region>,
     /// The waveform is grabbed or spinning back up (ADR-0023): the position moves at a speed
     /// other than the play state suggests, so draw it as read.

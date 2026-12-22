@@ -1517,3 +1517,182 @@ fn a_zoomed_waveform_shows_the_times_of_its_visible_range() {
         "a quarter of the file from the start: {shown}"
     );
 }
+
+fn loop_key(pressed: bool) -> Event {
+    Event::Key {
+        key: egui::Key::F,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn holding_f_loops_once_until_it_is_let_go() {
+    let mut h = Harness::new();
+    h.take_log();
+    for _ in 0..3 {
+        h.frame(vec![loop_key(true), text("f")]);
+    }
+    assert_eq!(actions(&h.take_log()), [Action::HoldFromPlayhead]);
+    h.frame(vec![loop_key(false)]);
+    assert_eq!(actions(&h.take_log()), [Action::ScrubRelease]);
+    h.frame(vec![loop_key(false)]);
+    assert_eq!(actions(&h.take_log()), []);
+}
+
+#[test]
+fn losing_the_window_focus_lets_go_of_f() {
+    let mut h = Harness::new();
+    h.frame(vec![loop_key(true)]);
+    h.take_log();
+    h.frame(vec![Event::WindowFocused(false)]);
+    h.frame(vec![loop_key(false)]);
+    assert_eq!(actions(&h.take_log()), [Action::ScrubRelease]);
+}
+
+#[test]
+fn f_types_into_the_shelf_picker_but_is_still_let_go_there() {
+    let mut h = Harness::new();
+    h.frame(vec![loop_key(true)]);
+    h.frame(vec![text("s")]);
+    h.take_log();
+    h.frame(vec![loop_key(false)]);
+    assert_eq!(actions(&h.take_log()), [Action::ScrubRelease]);
+    h.frame(vec![loop_key(true), text("f"), loop_key(false)]);
+    assert_eq!(h.take_log(), [Input::Text("f".into())]);
+}
+
+#[test]
+fn the_zoomed_view_stands_still_while_f_holds_a_loop() {
+    let mut view = DemoApp::new().view().clone();
+    let np = view.now_playing.as_mut().expect("demo file");
+    let (frames, rate) = (np.frames.unwrap(), np.sample_rate.unwrap());
+    let mut show = |h: &mut Harness, at: u64, held: bool| {
+        let np = view.now_playing.as_mut().unwrap();
+        np.state = PlayState::Paused;
+        np.position = sb_core::Frame(at);
+        let end = sb_core::Frame(frames * 3 / 4);
+        np.hold = held.then(|| sb_core::Region::new(sb_core::Frame(frames / 2), end).unwrap());
+        h.frontend.app = Box::new(Fixed(view.clone()));
+        rendered_text(&h.frame(vec![]))
+    };
+    // Two key steps show a quarter of the file, centred on the playhead.
+    let left_edge = |at: u64| format::time(at - frames / 8, rate);
+    let (from, to) = (frames / 2, frames * 5 / 8);
+
+    let mut h = Harness::new();
+    h.frame(vec![text("++")]);
+    assert!(show(&mut h, from, false).contains(&left_edge(from)));
+    h.frame(vec![loop_key(true)]);
+    show(&mut h, from, true);
+    let shown = show(&mut h, to, true);
+    assert!(shown.contains(&left_edge(from)), "stands still: {shown}");
+
+    h.frame(vec![loop_key(false)]);
+    show(&mut h, to, false);
+    h.time += RELEASE_GLIDE_SECONDS;
+    let shown = show(&mut h, to, false);
+    assert!(shown.contains(&left_edge(to)), "follows again: {shown}");
+}
+
+/// The demo file with a loop held at its start, and the harness showing it zoomed by `zoom`.
+fn holding_a_loop(zoom: &str) -> Harness {
+    let mut view = DemoApp::new().view().clone();
+    let np = view.now_playing.as_mut().expect("demo file");
+    np.hold = Some(sb_core::Region::new(sb_core::Frame(0), sb_core::Frame(1_000)).unwrap());
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let app = WithSearch {
+        inner: Recorder {
+            inner: DemoApp::new(),
+            log: log.clone(),
+        },
+        view,
+    };
+    let size = vec2(1200.0, 800.0);
+    let mut h = Harness::run(
+        Box::new(app),
+        log,
+        size,
+        Layout::default(),
+        Waveform::default(),
+    );
+    h.frame(vec![text(zoom)]);
+    h
+}
+
+fn nudges(h: &mut Harness, modifiers: Modifiers) -> Vec<f64> {
+    h.take_log();
+    for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft] {
+        h.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+    }
+    let log = h.take_log();
+    assert!(
+        !log.iter().any(|i| matches!(i, Input::Key(_))),
+        "the arrows do not seek too: {log:?}"
+    );
+    actions(&log)
+        .into_iter()
+        .map(|a| match a {
+            Action::NudgeHold(f) => f,
+            other => panic!("expected a nudge, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn arrows_nudge_the_held_loop_by_a_share_of_the_visible_range() {
+    // Two key steps show a quarter of the file.
+    for (zoom, share) in [("0", 1.0), ("++", 0.25)] {
+        let mut h = holding_a_loop(zoom);
+        h.frame(vec![loop_key(true)]);
+        for (modifiers, step) in [(Modifiers::NONE, 0.02), (Modifiers::SHIFT, 0.004)] {
+            let sent = nudges(&mut h, modifiers);
+            let want = [step * share, -step * share];
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            for (sent, want) in sent.iter().zip(want) {
+                assert!((sent - want).abs() < 1e-9, "{sent} vs {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn arrows_seek_again_once_f_is_let_go() {
+    let mut h = holding_a_loop("0");
+    h.frame(vec![loop_key(true)]);
+    h.frame(vec![loop_key(false)]);
+    h.take_log();
+    h.frame(vec![key(egui::Key::ArrowRight)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Right))],
+        "the core's seek key"
+    );
+}
+
+#[test]
+fn ctrl_arrows_reach_the_core_while_f_is_down() {
+    let mut h = holding_a_loop("0");
+    h.frame(vec![loop_key(true)]);
+    h.take_log();
+    h.frame(vec![Event::Key {
+        key: egui::Key::ArrowUp,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::CTRL,
+    }]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::new(Key::Up, Mods::CTRL))],
+        "and f stays down"
+    );
+}

@@ -38,8 +38,10 @@ Press `?` in the app for the full list.
 | `a` / `A` / `L` | Toggle play on select / play next / loop |
 | `+` `-` `0` | Zoom waveform in / out / whole |
 | hold on waveform | Loop around the pointer; drag to move it, release to play on from the playhead |
+| hold `f` | Loop from the playhead; `Left` / `Right` move the loop (`Shift` for finer steps) |
 | `v` | Toggle spectrogram |
 | `b` | Hold loop width: ms, 1/4, 1/2, 1 beat, 1, 2, 4 bars |
+| `Ctrl` + `Up` / `Down` | Wider / narrower hold loop, also while it plays |
 | `Shift` + drag on waveform | Scrub like vinyl; let go to spin back up |
 | `q` | Quit |
 

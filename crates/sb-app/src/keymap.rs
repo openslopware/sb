@@ -180,6 +180,18 @@ impl Default for Keymap {
             CycleHoldWidth,
             "hold loop width: ms, 1/4 to 1 beat, 1 to 4 bars",
         );
+        bind(
+            Global,
+            &[ctrl(Key::Up)],
+            StepHoldWidth { wider: true },
+            "wider hold loop",
+        );
+        bind(
+            Global,
+            &[ctrl(Key::Down)],
+            StepHoldWidth { wider: false },
+            "narrower hold loop",
+        );
         bind(Global, &[ch('a')], ToggleAutoplay, "toggle play on select");
         bind(Global, &[ch('A')], TogglePlayNext, "toggle play next");
         bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");
