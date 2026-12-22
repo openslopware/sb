@@ -654,6 +654,8 @@ fn player_fixtures(dir: &FixtureDir) -> Result<(Fixture, Fixture), ConformanceEr
 ///   of `Player::hold`; a second `hold` moves it to the new region;
 /// - `release(at)` after a hold plays from `at` to the end, bit-exactly once the crossfade is
 ///   over, and `PlaybackEnded` follows;
+/// - `set_loop(r)` during `hold(r, ..)`, then `release()`, goes on looping `r` bit-exactly without
+///   the crossfade, with no `PlaybackEnded`;
 /// - `scrub` while paused moves through the impulse forwards, no faster than `max_speed`, and
 ///   back through it in reverse, and comes to rest on a still target; `scrub_end` then plays on
 ///   to the end, bit-exactly once spun up, and `PlaybackEnded` follows;
@@ -677,6 +679,7 @@ pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
     check_hold(make, &noise)?;
     check_hold_around_playhead(make, &noise)?;
     check_release(make, &noise)?;
+    check_release_into_loop(make, &noise)?;
     check_scrub(make, &impulse)?;
     check_scrub_jumps(make, &impulse)?;
     check_replacement(make, &noise, &impulse)?;
@@ -1019,6 +1022,47 @@ fn check_release(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceE
             )
         },
     )
+}
+
+fn check_release_into_loop(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
+    let region = Region::new(Frame(5_001), Frame(9_000)).expect("valid region");
+    let len = region.frames() as usize;
+    let mut s = Session::new(make, "release a hold into a loop of its region");
+    s.load_paused(fixture)?;
+    s.player.hold(region, region.start(), HOLD_CROSSFADE);
+    s.wait_frames(2 * len, "hold plays while paused")?;
+    let from = s.events.len();
+    s.player.set_loop(Some(region));
+    s.player.release();
+    s.pump();
+    s.captured.clear();
+    s.wait_frames(6 * len, "loop keeps rendering after the release")?;
+    s.player.stop();
+    let ch = usize::from(fixture.spec.channels);
+    let start = region.start().0 as usize;
+    let settled = &s.captured[4 * len * ch..6 * len * ch];
+    let matches_from = |phase: usize| {
+        settled.chunks(ch).enumerate().all(|(i, frame)| {
+            let at = (start + (phase + i) % len) * ch;
+            let source = &fixture.signal.samples[at..at + ch];
+            frame
+                .iter()
+                .zip(source)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        })
+    };
+    ensure(
+        (0..len).any(matches_from),
+        &s.check,
+        "the released region loops gaplessly",
+        || "two periods after the release differ from the source region".into(),
+    )?;
+    let ended = s.events[from..]
+        .iter()
+        .find(|e| matches!(e, AdapterEvent::PlaybackEnded { .. }));
+    ensure(ended.is_none(), &s.check, "no PlaybackEnded", || {
+        format!("got {ended:?}")
+    })
 }
 
 fn check_pcm(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {

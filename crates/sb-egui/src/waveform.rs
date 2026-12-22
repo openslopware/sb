@@ -276,6 +276,23 @@ pub(crate) fn paint_span(
     painter.rect_filled(span, 0.0, colors.window.gamma_multiply(strength));
 }
 
+/// Shades `region` lightly, with a line at each end in view.
+pub(crate) fn paint_loop_points(
+    painter: &Painter,
+    rect: Rect,
+    visible: Visible,
+    region: Region,
+    colors: &Colors,
+) {
+    paint_span(painter, rect, visible, region, 0.12, colors);
+    for end in [region.start(), region.end()] {
+        let x = visible.x_of(end.0 as f64, rect.left(), rect.width());
+        if rect.x_range().contains(x) {
+            painter.vline(x, rect.y_range(), Stroke::new(1.0, colors.window));
+        }
+    }
+}
+
 /// The times of the first and last visible frame in the bottom corners of `rect`.
 pub(crate) fn paint_range(
     painter: &Painter,

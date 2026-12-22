@@ -126,6 +126,9 @@ pub struct NowPlaying {
     pub pcm: Option<Pcm>,
     /// The region looped while a hold lasts (ADR-0025).
     pub hold: Option<Region>,
+    /// The file's loop points while they are in effect (ADR-0026); `None` when loop mode is off or
+    /// loops the whole file.
+    pub loop_region: Option<Region>,
     /// The waveform is grabbed or spinning back up (ADR-0023): the position moves at a speed
     /// other than the play state suggests, so draw it as read.
     pub scrubbing: bool,

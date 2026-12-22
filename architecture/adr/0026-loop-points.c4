@@ -1,0 +1,9 @@
+views {
+  view adr_0026 {
+    title 'ADR-0026: loop points come from a held loop'
+    include user, sb.egui, sb.app, sb.audio
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0026'
+    autoLayout LeftRight
+  }
+}

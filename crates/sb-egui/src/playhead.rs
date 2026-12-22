@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// A reading this far from the prediction is a seek, a loop wrap or a stall, not clock noise:
 /// the playhead jumps to it.
-const SNAP_SECONDS: f64 = 0.06;
+pub(crate) const SNAP_SECONDS: f64 = 0.06;
 /// How fast the playhead converges on the readings.
 const SETTLE_SECONDS: f64 = 2.0;
 /// The largest share of the playback speed a correction adds or takes away.

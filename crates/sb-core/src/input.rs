@@ -126,6 +126,9 @@ pub enum Action {
     /// Move the running hold loop by this fraction of the file, forward when positive. Without a
     /// hold it does nothing.
     NudgeHold(f64),
+    /// End the hold and loop its region from now on: it becomes the file's loop points, and loop
+    /// mode is switched on (ADR-0026). Without a hold it does nothing.
+    LoopHeld,
     /// A touchpad scroll gesture over the waveform, as `SeekByWidthFraction`: starts a hold at
     /// the playhead, or moves the running one, by this share of the waveform width.
     ScrubScroll(f32),

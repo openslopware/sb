@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::detail::{MidCache, Picture, Sources};
 use crate::format;
 use crate::input::{Gesture, Route, WaveKey, nudge_key, route, split_wave_keys, wave_gesture};
-use crate::playhead::{Playhead, Reading};
+use crate::playhead::{Playhead, Reading, SNAP_SECONDS};
 use crate::spectrogram::{SpectroCache, SpectroPicture};
 use crate::wave_view::{Extent, Visible, WaveView, Zoom};
 use crate::waveform::{self, Columns, Stack};
@@ -63,7 +63,7 @@ const MINIMAP_GAP: f32 = 4.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 /// Waveform keys the frontend handles itself, appended to the core's help rows.
-const WAVE_HELP: [(&str, &str); 6] = [
+const WAVE_HELP: [(&str, &str); 7] = [
     ("+ / =", "zoom waveform in"),
     ("-", "zoom waveform out"),
     ("0", "show whole waveform"),
@@ -73,6 +73,7 @@ const WAVE_HELP: [(&str, &str); 6] = [
         "f + Left/Right",
         "move the loop; with Shift, in finer steps",
     ),
+    ("f + Enter", "keep looping this range; L ends it"),
 ];
 
 pub(crate) const WAVEFORM_ID: &str = "waveform";
@@ -188,7 +189,9 @@ struct WaveformPane {
     scroll_holding: bool,
     /// The loop key is down (ADR-0025).
     hold_key: bool,
-    /// The range shown while the loop key holds a loop; following the looping playhead
+    /// `Enter` went to the loop key's loop and is still down; its repeats must not reach the core.
+    enter_taken: bool,
+    /// The range shown while a loop shorter than the view plays; following the looping playhead
     /// would shift the waveform back at every wrap.
     held_view: Option<HeldView>,
     /// The waveform is grabbed by a Shift-drag (ADR-0023).
@@ -243,12 +246,28 @@ impl Minimap {
 }
 
 impl WaveformPane {
-    /// Keeps the view still while the loop key's loop plays, moving it only as far as the
-    /// loop needs to stay in view. A zoom refits it.
-    fn hold_view(&mut self, np: &NowPlaying, following: Visible, now: f64) {
-        let hold = np.hold.filter(|_| self.hold_key);
+    /// Keeps the view still while the loop key's loop or the file's loop points play, moving it
+    /// only as far as the loop needs to stay in view. A zoom refits it.
+    fn hold_view(
+        &mut self,
+        np: &NowPlaying,
+        following: Visible,
+        rate: f64,
+        now: f64,
+        grabbed: bool,
+    ) {
+        let key_loop = np.hold.filter(|_| self.hold_key);
+        // The position is approximate, so it may lie just outside the loop.
+        let around = SNAP_SECONDS * rate;
+        let at = np.position.0 as f64;
+        let points = np.loop_region.filter(|r| {
+            !grabbed
+                && r.frames() as f64 <= following.frames
+                && at >= r.start().0 as f64 - around
+                && at <= r.end().0 as f64 + around
+        });
         let last = self.held_view.take().filter(|held| held.path == np.path);
-        let Some(region) = hold else {
+        let Some(region) = key_loop.or(points) else {
             if let Some(held) = last.filter(|_| !self.hold_key) {
                 self.release = Some((held.view, now));
             }
@@ -263,7 +282,8 @@ impl WaveformPane {
                     fit(held.view)
                 }
             }
-            _ => following,
+            _ if key_loop.is_some() => following,
+            _ => fit(following),
         };
         self.held_view = Some(HeldView {
             path: np.path.clone(),
@@ -333,6 +353,9 @@ impl Frontend {
                 self.waveform.keys.push(nudge);
                 return false;
             }
+            if self.take_enter(event, browsing, looping) {
+                return false;
+            }
             if browsing && let Event::Text(text) = event {
                 let (keys, rest) = split_wave_keys(text);
                 self.waveform.keys.extend(keys);
@@ -346,6 +369,35 @@ impl Frontend {
                 }
             }
         });
+    }
+
+    /// `Enter` while the loop key is down keeps its loop (ADR-0026). Returns whether the event was
+    /// taken from the core, where `Enter` would restart the file.
+    fn take_enter(&mut self, event: &Event, browsing: bool, looping: bool) -> bool {
+        match event {
+            Event::Key {
+                key: egui::Key::Enter,
+                pressed: true,
+                ..
+            } => {
+                if !self.waveform.enter_taken && browsing && self.waveform.hold_key {
+                    self.waveform.enter_taken = true;
+                    if looping {
+                        self.app.dispatch(Input::Action(Action::LoopHeld));
+                    }
+                }
+                self.waveform.enter_taken
+            }
+            Event::Key {
+                key: egui::Key::Enter,
+                ..
+            }
+            | Event::WindowFocused(false) => {
+                self.waveform.enter_taken = false;
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Loops from the playhead while `f` is down. egui marks key repeats only after this hook, so
@@ -796,7 +848,11 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         .as_ref()
         .is_some_and(|(_, r)| r.is_pointer_button_down_on());
     let grabbed = pane.grab.is_some() || pane.scroll_grab || np.scrubbing;
-    let holding = pane.scroll_holding || pane.hold_key;
+    // The playhead takes a jump this short for clock noise.
+    let short_loop = np
+        .loop_region
+        .is_some_and(|r| (r.frames() as f64) < 2.0 * SNAP_SECONDS * reading.rate);
+    let holding = pane.scroll_holding || pane.hold_key || short_loop;
     if response.is_pointer_button_down_on() || minimap_held || holding || grabbed {
         // Every scrub step is a seek; smoothing would treat small ones as clock noise.
         pane.playhead = Playhead::default();
@@ -850,7 +906,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         pane.view.zoom(zoom, file, width);
     }
     let following = pane.view.visible(position, file, width);
-    pane.hold_view(np, following, now);
+    pane.hold_view(np, following, reading.rate, now, grabbed);
     let shown = pane.held_view.as_ref().map_or(following, |held| held.view);
     if nudge != 0.0 {
         let f = nudge * shown.frames / total.get() as f64;
@@ -951,6 +1007,9 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             waveform::paint_spectrogram(ui.painter(), rect, picture, Some(playhead), &colors);
         }
     }
+    if let Some(points) = np.loop_region {
+        waveform::paint_loop_points(ui.painter(), rect, visible, points, &colors);
+    }
     if let Some(hold) = np.hold {
         waveform::paint_span(ui.painter(), rect, visible, hold, 0.25, &colors);
     }
@@ -978,6 +1037,9 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         Some(all.x_of(position, strip.left(), strip.width())),
         &colors,
     );
+    if let Some(points) = np.loop_region {
+        waveform::paint_loop_points(ui.painter(), strip, all, points, &colors);
+    }
     if zoomed {
         let x = waveform::window(visible, total.get() as f64, strip.left(), strip.width());
         waveform::paint_window(ui.painter(), strip, x, &colors);

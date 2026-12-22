@@ -506,6 +506,72 @@ fn nudging_without_a_hold_does_nothing() {
     assert_eq!(h.player.take_calls(), []);
 }
 
+fn loop_of(h: &H) -> Option<Region> {
+    h.view().now_playing.as_ref().unwrap().loop_region
+}
+
+/// Plays a.wav and sets loop points at 100 000 for one hold width.
+fn looping_a_range() -> (H, Region) {
+    let mut h = setup(&["a.wav", "b.wav"]).build();
+    h.play("a.wav");
+    h.player.set_position(Some(Frame(100_000)));
+    h.tick();
+    h.act(Action::HoldFromPlayhead);
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::LoopHeld);
+    let region = Region::new(Frame(100_000), Frame(103_528)).unwrap();
+    (h, region)
+}
+
+#[test]
+fn looping_the_held_region_sets_the_loop_before_letting_go() {
+    let (mut h, region) = looping_a_range();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::SetLoop(Some(region)), PlayerCall::Release]
+    );
+    assert!(h.view().looping);
+    assert_eq!(loop_of(&h), Some(region));
+    assert_eq!(h.view().now_playing.as_ref().unwrap().hold, None);
+    h.act(Action::ScrubRelease);
+    h.tick();
+    assert_eq!(h.player.take_calls(), [], "letting go of the key is late");
+}
+
+#[test]
+fn loop_points_are_kept_per_file_until_looping_is_switched_off() {
+    let (mut h, region) = looping_a_range();
+    h.play("b.wav");
+    assert_eq!(loop_of(&h), None, "b.wav loops whole");
+    h.cursor_to("a.wav");
+    h.act(Action::Activate);
+    h.tick();
+    assert_eq!(loop_of(&h), Some(region));
+    assert!(
+        h.player
+            .take_calls()
+            .contains(&PlayerCall::SetLoop(Some(region)))
+    );
+
+    h.ch('L');
+    assert_eq!(loop_of(&h), None);
+    assert_eq!(h.player.take_calls(), [PlayerCall::SetLoop(None)]);
+    h.ch('L');
+    assert_eq!(loop_of(&h), None);
+    let whole = Region::whole(441_000).unwrap();
+    assert_eq!(h.player.take_calls(), [PlayerCall::SetLoop(Some(whole))]);
+}
+
+#[test]
+fn looping_without_a_hold_does_nothing() {
+    let mut h = playing();
+    h.act(Action::LoopHeld);
+    h.tick();
+    assert_eq!(h.player.take_calls(), []);
+    assert!(!h.view().looping);
+}
+
 #[test]
 fn ctrl_up_and_down_resize_the_held_loop_from_its_start() {
     let mut h = playing();

@@ -160,6 +160,8 @@ pub struct App {
     tree: Tree,
     shelf_pane: ShelfPane,
     missing: HashSet<PathBuf>,
+    /// Loop points set this session (ADR-0026); a file without any loops whole.
+    loop_points: HashMap<PathBuf, Region>,
     focus: Pane,
     mode: Mode,
     /// The confirmed tree search term, for `n`/`N` and highlighting outside the prompt.
@@ -203,6 +205,7 @@ impl App {
             session_writable,
             tree,
             shelf_pane,
+            loop_points: HashMap::new(),
             missing: HashSet::new(),
             focus: session.focus,
             mode: Mode::Browse,
@@ -258,6 +261,7 @@ impl App {
             Action::ScrubHold(f) => self.scrub_hold(f),
             Action::HoldFromPlayhead => self.hold_from_playhead(),
             Action::NudgeHold(f) => self.nudge_hold(f),
+            Action::LoopHeld => self.loop_held(),
             Action::ScrubRelease => self.scrub_release(),
             Action::ScrubScroll(_) => self.scrub_scroll(&action),
             Action::RubberTo(f) => {
@@ -363,6 +367,7 @@ impl App {
             | Action::ScrubHold(_)
             | Action::HoldFromPlayhead
             | Action::NudgeHold(_)
+            | Action::LoopHeld
             | Action::ScrubRelease
             | Action::ScrubScroll(_)
             | Action::RubberTo(_)
@@ -632,10 +637,35 @@ impl App {
     fn toggle_loop(&mut self) {
         self.settings.looping = !self.settings.looping;
         self.save_settings();
-        if let Some(region) = self.current.as_ref().and_then(Current::whole) {
+        let Some(cur) = self.current.as_ref() else {
+            return;
+        };
+        if !self.settings.looping {
+            self.loop_points.remove(&cur.path);
+        }
+        if let Some(region) = cur.whole() {
             self.ports
                 .player
                 .set_loop(self.settings.looping.then_some(region));
+        }
+    }
+
+    /// Turns the held loop into the file's loop points and lets go of it. The loop is set before
+    /// the release so that playback never leaves the region.
+    fn loop_held(&mut self) {
+        self.flush_hold();
+        let Some(cur) = self.current.as_ref() else {
+            return;
+        };
+        let Some(region) = cur.holding else {
+            return;
+        };
+        self.loop_points.insert(cur.path.clone(), region);
+        self.ports.player.set_loop(Some(region));
+        self.scrub_release();
+        if !self.settings.looping {
+            self.settings.looping = true;
+            self.save_settings();
         }
     }
 
@@ -1146,13 +1176,14 @@ impl App {
                 sample_rate,
             } => {
                 let looping = self.settings.looping;
+                let points = self.loop_points.get(&path).copied();
                 if let Some(cur) = current_for(&mut self.current, &path) {
                     cur.media = Media::Ready {
                         frames,
                         rate: sample_rate,
                     };
                     // Player::load clears the loop region.
-                    if looping && let Some(region) = cur.whole() {
+                    if looping && let Some(region) = points.or(cur.whole()) {
                         self.ports.player.set_loop(Some(region));
                     }
                 }
@@ -1326,7 +1357,14 @@ impl App {
             focus: self.focus,
             tree,
             shelves,
-            now_playing: self.current.as_ref().map(now_playing),
+            now_playing: self.current.as_ref().map(|cur| NowPlaying {
+                loop_region: self
+                    .loop_points
+                    .get(&cur.path)
+                    .copied()
+                    .filter(|_| self.settings.looping),
+                ..now_playing(cur)
+            }),
             modal,
             help,
             status: self.status.clone(),
@@ -1473,6 +1511,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
         tempo: cur.tempo.clone(),
         pcm: cur.pcm.clone(),
         hold: cur.holding,
+        loop_region: None,
         scrubbing: cur.rubber_at.is_some() || cur.spun_up_at.is_some(),
     }
 }

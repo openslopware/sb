@@ -416,6 +416,24 @@ model {
     link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
     metadata { adr 'ADR-0025' }
   }
+  user -> sb.egui 'presses Enter while holding f to keep the loop' {
+    #accepted
+    technology 'keyboard'
+    link ./adr/0026-loop-points.md 'ADR-0026'
+    metadata { adr 'ADR-0026' }
+  }
+  sb.egui -> sb.app 'LoopHeld' {
+    #accepted
+    technology 'Input::Action'
+    link ./adr/0026-loop-points.md 'ADR-0026'
+    metadata { adr 'ADR-0026' }
+  }
+  sb.app -> sb.audio 'set_loop(region), then release()' {
+    #accepted
+    technology 'Player port'
+    link ./adr/0026-loop-points.md 'ADR-0026'
+    metadata { adr 'ADR-0026' }
+  }
   user -> sb.egui 'Shift-drags / Shift-scrolls the waveform like vinyl' {
     #accepted
     technology 'mouse, touchpad'

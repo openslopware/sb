@@ -1678,6 +1678,64 @@ fn arrows_seek_again_once_f_is_let_go() {
     );
 }
 
+fn enter(pressed: bool) -> Event {
+    Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn enter_keeps_the_held_loop_and_its_repeats_never_restart_the_file() {
+    let mut h = holding_a_loop("0");
+    h.frame(vec![loop_key(true)]);
+    h.take_log();
+    h.frame(vec![enter(true)]);
+    h.frame(vec![enter(true)]);
+    assert_eq!(h.take_log(), [Input::Action(Action::LoopHeld)]);
+    h.frame(vec![loop_key(false), enter(true)]);
+    assert_eq!(h.take_log(), [Input::Action(Action::ScrubRelease)]);
+    h.frame(vec![enter(false), enter(true)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Enter))],
+        "a new press is the core's again"
+    );
+}
+
+#[test]
+fn the_zoomed_view_stands_still_while_loop_points_play_and_still_zooms() {
+    let mut view = DemoApp::new().view().clone();
+    let np = view.now_playing.as_mut().expect("demo file");
+    let (frames, rate) = (np.frames.unwrap(), np.sample_rate.unwrap());
+    let start = frames / 2;
+    let points =
+        sb_core::Region::new(sb_core::Frame(start), sb_core::Frame(start + frames / 16)).unwrap();
+    np.state = PlayState::Paused;
+    np.loop_region = Some(points);
+    let mut show = |h: &mut Harness, at: u64, events: Vec<Event>| {
+        view.now_playing.as_mut().unwrap().position = sb_core::Frame(at);
+        h.frontend.app = Box::new(Fixed(view.clone()));
+        rendered_text(&h.frame(events))
+    };
+    let mut h = Harness::new();
+    // Two key steps show a quarter of the file, centred on the playhead.
+    show(&mut h, start, vec![text("++")]);
+    let edge = format::time(start - frames / 8, rate);
+    assert!(show(&mut h, start, vec![]).contains(&edge));
+    let shown = show(&mut h, start + frames / 16, vec![]);
+    assert!(shown.contains(&edge), "stands still: {shown}");
+
+    // One more step shows an eighth, fitted to the playhead again.
+    show(&mut h, start, vec![text("+")]);
+    let edge = format::time(start - frames / 16, rate);
+    let shown = show(&mut h, start, vec![]);
+    assert!(shown.contains(&edge), "zooms: {shown}");
+}
+
 #[test]
 fn ctrl_arrows_reach_the_core_while_f_is_down() {
     let mut h = holding_a_loop("0");
