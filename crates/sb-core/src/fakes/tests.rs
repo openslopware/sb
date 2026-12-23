@@ -5,6 +5,7 @@ use crate::input::{Action, Input, Key, KeyPress, Pane};
 use crate::shelf::{ShelfItem, ShelfName};
 use crate::signals;
 use crate::view::{AppHandle, Modal, PickerItem, PlayState};
+use std::num::NonZeroUsize;
 
 fn channel() -> (EventSink, EventQueue) {
     let (sink, queue, _wake) = event_channel();
@@ -38,6 +39,369 @@ fn fake_library_lists_dirs_first_and_reports_unknown_dirs() {
         AdapterEvent::DirListed { result: Err(_), .. }
     ));
     assert_eq!(lib.requests().len(), 3);
+}
+
+#[test]
+fn fake_library_scripts_and_holds_scan_replies() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::with_files(sink, root, &["a.wav", "drums/b.wav"]);
+    let building = IndexStatus {
+        root: root.into(),
+        generation: 1,
+        coverage: ScanCoverage::Building,
+        persistence: IndexPersistence::Volatile,
+        directories: 1,
+        files: 0,
+        errors: 0,
+    };
+    let complete = IndexStatus {
+        coverage: ScanCoverage::Complete,
+        directories: 2,
+        files: 2,
+        ..building.clone()
+    };
+    lib.script_scan(
+        root,
+        [
+            IndexStatus {
+                root: "/ignored".into(),
+                generation: 99,
+                ..building.clone()
+            },
+            IndexStatus {
+                root: "/ignored".into(),
+                generation: 99,
+                ..complete.clone()
+            },
+        ],
+    );
+    lib.set_hold_replies(true);
+
+    assert!(lib.scan(root));
+    assert_eq!(lib.scan_requests(), [root]);
+    assert_eq!(queue.drain().count(), 0, "held scan emits nothing");
+    let pending = lib.pending();
+    assert_eq!(pending.len(), 1);
+    match &pending[0] {
+        PendingLibraryReply::Scan {
+            root: pending_root,
+            statuses,
+        } => {
+            assert_eq!(pending_root, root);
+            assert_eq!(statuses, &[building.clone(), complete.clone()]);
+        }
+        other => panic!("expected held scan, got {other:?}"),
+    }
+
+    lib.release(0);
+    assert_eq!(
+        queue.drain().collect::<Vec<_>>(),
+        [
+            AdapterEvent::IndexStatusChanged { status: building },
+            AdapterEvent::IndexStatusChanged { status: complete },
+        ]
+    );
+    assert!(lib.pending().is_empty());
+}
+
+#[test]
+fn fake_library_assigns_fresh_generations_to_immediate_scripted_scans() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::new(sink);
+    let status = |coverage| IndexStatus {
+        root: "/ignored".into(),
+        generation: 99,
+        coverage,
+        ..IndexStatus::default()
+    };
+    lib.script_scan(
+        root,
+        [
+            status(ScanCoverage::Building),
+            status(ScanCoverage::Complete),
+        ],
+    );
+    lib.script_scan(
+        root,
+        [
+            status(ScanCoverage::Building),
+            status(ScanCoverage::Complete),
+        ],
+    );
+
+    assert!(lib.scan(root));
+    assert!(lib.scan(root));
+    let statuses = queue
+        .drain()
+        .map(|event| match event {
+            AdapterEvent::IndexStatusChanged { status } => status,
+            other => panic!("expected index status, got {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.generation)
+            .collect::<Vec<_>>(),
+        [1, 1, 2, 2]
+    );
+    assert!(statuses.iter().all(|status| status.root.as_path() == root));
+}
+
+#[test]
+fn fake_library_releases_listings_and_scans_in_any_order() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::with_files(sink, root, &["a.wav", "drums/b.wav"]);
+    lib.set_hold_replies(true);
+    lib.list(root);
+    assert!(lib.scan(root));
+    lib.list(&root.join("drums"));
+    assert_eq!(lib.pending().len(), 3);
+
+    lib.release(1);
+    let first = queue.drain().collect::<Vec<_>>();
+    assert!(matches!(
+        first.as_slice(),
+        [AdapterEvent::IndexStatusChanged { status }] if status.generation == 1
+    ));
+    lib.release_all();
+    let remaining = queue.drain().collect::<Vec<_>>();
+    assert_eq!(remaining.len(), 2, "both held listings arrive");
+    assert!(matches!(
+        &remaining[0],
+        AdapterEvent::DirListed { dir, .. } if dir == root
+    ));
+    assert!(matches!(
+        &remaining[1],
+        AdapterEvent::DirListed { dir, .. } if dir == &root.join("drums")
+    ));
+}
+
+fn search_query(root: &Path, term: &str, limit: usize) -> IndexSearchQuery {
+    IndexSearchQuery {
+        root: root.into(),
+        generation: 3,
+        query_id: 7,
+        term: term.into(),
+        limit: NonZeroUsize::new(limit).unwrap(),
+    }
+}
+
+fn drain_searches(queue: &EventQueue) -> Vec<IndexSearchResults> {
+    queue
+        .drain()
+        .map(|event| match event {
+            AdapterEvent::IndexSearched { results } => results,
+            other => panic!("expected IndexSearched, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn fake_library_search_matches_its_tree_with_the_shared_matcher() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::with_files(
+        sink,
+        root,
+        &["Kick_01.wav", "kicks/snare.wav", "kicks/kick_02.wav"],
+    );
+    lib.insert_dir(
+        "/outside",
+        vec![DirEntry {
+            path: "/outside/kick_03.wav".into(),
+            name: "kick_03.wav".into(),
+            kind: EntryKind::File,
+        }],
+    );
+
+    assert!(lib.search(search_query(root, "kick", 10)));
+    let results = drain_searches(&queue);
+    assert_eq!(results.len(), 1);
+    let results = &results[0];
+    assert_eq!(results.root, root);
+    assert_eq!(results.generation, 3, "results carry the query identity");
+    assert_eq!(results.query_id, 7);
+    assert!(!results.truncated);
+    let names: Vec<_> = results
+        .hits
+        .iter()
+        .map(|hit| (hit.name.as_str(), hit.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("kicks", EntryKind::Dir),
+            ("Kick_01.wav", EntryKind::File),
+            ("kick_02.wav", EntryKind::File),
+        ],
+        "directories first, then case-insensitive name; /outside is excluded"
+    );
+    for hit in &results.hits {
+        assert!(
+            hit.name[hit.matched.clone()].eq_ignore_ascii_case("kick"),
+            "matched slices the display name: {hit:?}"
+        );
+        assert!(hit.path.starts_with(root));
+        assert!(hit.path.as_path() != root, "the root itself is never a hit");
+    }
+    assert_eq!(
+        &results.hits[1].name[results.hits[1].matched.clone()],
+        "Kick"
+    );
+}
+
+#[test]
+fn fake_library_search_honours_the_limit_and_empty_terms() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::with_files(sink, root, &["kick_01.wav", "kick_02.wav"]);
+
+    assert!(lib.search(search_query(root, "kick", 1)));
+    let results = drain_searches(&queue);
+    assert_eq!(results[0].hits.len(), 1);
+    assert!(results[0].truncated, "one match was omitted");
+    assert_eq!(results[0].hits[0].name, "kick_01.wav");
+
+    assert!(lib.search(search_query(root, "kick", 2)));
+    let results = drain_searches(&queue);
+    assert_eq!(results[0].hits.len(), 2);
+    assert!(!results[0].truncated);
+
+    assert!(lib.search(search_query(root, "", 10)));
+    let results = drain_searches(&queue);
+    assert!(results[0].hits.is_empty(), "an empty term matches nothing");
+    assert!(!results[0].truncated);
+}
+
+#[test]
+fn fake_library_scripts_and_holds_search_replies() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::new(sink);
+    let scripted = IndexSearchResults {
+        root: root.into(),
+        generation: 9,
+        query_id: 42,
+        hits: vec![IndexSearchHit {
+            path: "/lib/x.wav".into(),
+            name: "x.wav".into(),
+            kind: EntryKind::File,
+            matched: 0..1,
+        }],
+        truncated: true,
+    };
+    lib.script_search(root, scripted.clone());
+    lib.set_hold_replies(true);
+
+    assert!(lib.search(search_query(root, "x", 10)));
+    assert_eq!(queue.drain().count(), 0, "held search emits nothing");
+    assert_eq!(
+        lib.pending(),
+        [PendingLibraryReply::Searched {
+            results: scripted.clone()
+        }]
+    );
+
+    lib.release(0);
+    assert_eq!(
+        queue.drain().collect::<Vec<_>>(),
+        [AdapterEvent::IndexSearched { results: scripted }],
+        "scripted results are emitted verbatim, stale identity included"
+    );
+    assert!(lib.pending().is_empty());
+}
+
+#[test]
+fn fake_library_can_reject_searches() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::with_files(sink, root, &["a.wav"]);
+    lib.set_search_enabled(false);
+
+    assert!(!lib.search(search_query(root, "a", 10)));
+    assert_eq!(lib.search_requests(), [search_query(root, "a", 10)]);
+    assert_eq!(queue.drain().count(), 0);
+
+    lib.set_search_enabled(true);
+    assert!(lib.search(search_query(root, "a", 10)));
+    assert_eq!(lib.search_requests().len(), 2);
+    assert_eq!(drain_searches(&queue).len(), 1);
+}
+
+#[test]
+fn fake_library_can_reject_scans() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::new(sink);
+    lib.script_scan(root, [IndexStatus::default()]);
+    lib.set_scan_enabled(false);
+
+    assert!(!lib.scan(root));
+    assert_eq!(lib.scan_requests(), [root]);
+    assert_eq!(queue.drain().count(), 0);
+
+    lib.set_scan_enabled(true);
+    assert!(
+        lib.scan(root),
+        "the disabled call did not consume the script"
+    );
+    assert_eq!(lib.scan_requests(), [root, root]);
+    let events = queue.drain().collect::<Vec<_>>();
+    assert!(matches!(
+        events.as_slice(),
+        [AdapterEvent::IndexStatusChanged { status }]
+            if status.coverage == ScanCoverage::Building && status.generation == 1
+    ));
+}
+
+#[test]
+fn fake_library_default_scan_reports_counts_generation_and_degraded() {
+    let (sink, queue) = channel();
+    let root = Path::new("/lib");
+    let lib = FakeLibrary::with_files(sink, root, &["a.wav", "drums/b.wav"]);
+    lib.insert_error(root.join("bad"), "denied");
+    lib.insert_dir(
+        "/outside",
+        vec![DirEntry {
+            path: "/outside/other.wav".into(),
+            name: "other.wav".into(),
+            kind: EntryKind::File,
+        }],
+    );
+
+    assert!(lib.scan(root));
+    assert!(lib.scan(root));
+    let statuses = queue
+        .drain()
+        .map(|event| match event {
+            AdapterEvent::IndexStatusChanged { status } => status,
+            other => panic!("expected index status, got {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(statuses.len(), 2);
+    for (index, status) in statuses.iter().enumerate() {
+        assert_eq!(status.generation, index as u64 + 1);
+        assert_eq!(status.coverage, ScanCoverage::Degraded);
+        assert_eq!(status.persistence, IndexPersistence::Volatile);
+        assert_eq!(status.directories, 3);
+        assert_eq!(status.files, 2);
+        assert_eq!(status.errors, 1);
+    }
+
+    assert!(lib.scan(Path::new("/missing")));
+    let events = queue.drain().collect::<Vec<_>>();
+    assert!(matches!(
+        events.as_slice(),
+        [AdapterEvent::IndexStatusChanged { status }]
+            if status.coverage == ScanCoverage::Degraded
+                && status.directories == 0
+                && status.files == 0
+                && status.errors == 1
+    ));
 }
 
 #[test]
@@ -374,6 +738,36 @@ fn demo() -> (DemoApp, ManualClock) {
 
 fn key(c: char) -> Input {
     Input::Key(KeyPress::plain(Key::Char(c)))
+}
+
+#[test]
+fn demo_exposes_every_index_state() {
+    let (mut app, _clock) = demo();
+    for coverage in [
+        ScanCoverage::Building,
+        ScanCoverage::Complete,
+        ScanCoverage::Degraded,
+    ] {
+        for persistence in [
+            IndexPersistence::Volatile,
+            IndexPersistence::RootLocal,
+            IndexPersistence::XdgFallback,
+            IndexPersistence::Locked,
+            IndexPersistence::Unavailable,
+        ] {
+            let status = IndexStatus {
+                root: "/lib".into(),
+                generation: 9,
+                coverage,
+                persistence,
+                directories: 3,
+                files: 2,
+                errors: 0,
+            };
+            app.set_index_status(status.clone());
+            assert_eq!(app.view().index_status.as_ref(), Some(&status));
+        }
+    }
 }
 
 #[test]

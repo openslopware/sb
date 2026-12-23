@@ -9,7 +9,8 @@ use sb_app::App;
 use sb_audio::{Capture, GstPlayer};
 use sb_core::conformance::{CaptureOutput, Content, FixtureSpec, Format, write_fixture};
 use sb_core::{
-    Action, AppHandle, EntryKind, Input, Key, KeyPress, Mods, ShelfRow, TreeRow, ViewModel,
+    Action, AppHandle, EntryKind, EventSink, Input, Key, KeyPress, Mods, ShelfRow, TreeRow,
+    ViewModel,
 };
 
 pub const RATE: u32 = 44_100;
@@ -19,14 +20,16 @@ pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Driver {
     pub app: App,
     pub capture: Capture,
+    /// Test-only event injection for deterministic app-state transitions over the real composition.
+    pub sink: EventSink,
 }
 
 impl Driver {
     pub fn start(cli: Cli, locations: &Locations) -> Self {
         let (sink, queue, _wake) = sb_core::event_channel();
         let (player, capture) = GstPlayer::with_capture(sink.clone()).expect("player");
-        let app = compose(cli, locations, Box::new(player), sink, queue);
-        Self { app, capture }
+        let app = compose(cli, locations, Box::new(player), sink.clone(), queue);
+        Self { app, capture, sink }
     }
 
     pub fn view(&self) -> &ViewModel {

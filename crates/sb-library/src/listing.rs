@@ -1,48 +1,127 @@
 use std::cmp::Ordering;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sb_core::{DirEntry, EntryKind};
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "oga", "opus", "m4a",
 ];
+pub(crate) const INDEX_DIRECTORY: &str = ".samplebrowser";
+
+/// Names used for display and search are derived from, but never replace, the raw OS name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EntryMeta {
+    pub(crate) raw_name: OsString,
+    pub(crate) display_name: String,
+    pub(crate) search_name: String,
+    pub(crate) kind: EntryKind,
+}
+
+impl EntryMeta {
+    pub(crate) fn new(raw_name: OsString, kind: EntryKind) -> Self {
+        let display_name = raw_name.to_string_lossy().into_owned();
+        let search_name = display_name.to_lowercase();
+        Self {
+            raw_name,
+            display_name,
+            search_name,
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VisibleEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) meta: EntryMeta,
+}
+
+impl VisibleEntry {
+    #[cfg(test)]
+    pub(crate) fn new(path: PathBuf, kind: EntryKind) -> Self {
+        let raw_name = path
+            .file_name()
+            .unwrap_or_else(|| path.as_os_str())
+            .to_os_string();
+        Self {
+            path,
+            meta: EntryMeta::new(raw_name, kind),
+        }
+    }
+
+    pub(crate) fn dir_entry(&self) -> DirEntry {
+        DirEntry {
+            path: self.path.clone(),
+            name: self.meta.display_name.clone(),
+            kind: self.meta.kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reading {
+    pub(crate) entries: Vec<VisibleEntry>,
+    pub(crate) entry_errors: u64,
+}
+
+impl Reading {
+    pub(crate) fn dir_entries(&self) -> Vec<DirEntry> {
+        self.entries.iter().map(VisibleEntry::dir_entry).collect()
+    }
+}
 
 /// Reads `dir` and returns its visible entries in display order (spec §2).
 ///
-/// `Err` only when the directory itself cannot be read; an entry that fails is skipped.
-pub(crate) fn read_listing(dir: &Path) -> Result<Vec<DirEntry>, String> {
-    let mut entries: Vec<DirEntry> = fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(|entry| match entry {
-            Ok(entry) => visible_entry(&entry),
+/// `Err` only when the directory itself cannot be read. Entry failures are counted for the index
+/// and skipped in the interactive listing.
+pub(crate) fn read_listing(dir: &Path) -> Result<Reading, String> {
+    let mut reading = Reading::default();
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        match entry {
+            Ok(entry) => match visible_entry(&entry) {
+                Ok(Some(entry)) => reading.entries.push(entry),
+                Ok(None) => {}
+                Err(e) => {
+                    reading.entry_errors += 1;
+                    log::debug!(
+                        "skipping {} after an entry error: {e}",
+                        entry.path().display()
+                    );
+                }
+            },
             Err(e) => {
+                reading.entry_errors += 1;
                 log::debug!("skipping unreadable entry in {}: {e}", dir.display());
-                None
             }
-        })
-        .collect();
-    entries.sort_by(display_order);
-    Ok(entries)
+        }
+    }
+    reading
+        .entries
+        .sort_by(|a, b| display_order(&a.meta, &b.meta));
+    Ok(reading)
 }
 
-fn visible_entry(entry: &fs::DirEntry) -> Option<DirEntry> {
-    let name = entry.file_name().to_string_lossy().into_owned();
-    if name.starts_with('.') {
-        return None;
+fn visible_entry(entry: &fs::DirEntry) -> std::io::Result<Option<VisibleEntry>> {
+    let raw_name = entry.file_name();
+    if raw_name.as_os_str() == OsStr::new(INDEX_DIRECTORY)
+        || raw_name.as_encoded_bytes().starts_with(b".")
+    {
+        return Ok(None);
     }
     let path = entry.path();
-    let kind = match classify(entry, &path) {
-        Ok(kind) => kind?,
-        Err(e) => {
-            log::debug!("skipping {}: {e}", path.display());
-            return None;
-        }
+    let kind = match classify(entry, &path)? {
+        Some(kind) => kind,
+        None => return Ok(None),
     };
     if kind == EntryKind::File && !is_audio(&path) {
-        return None;
+        return Ok(None);
     }
-    Some(DirEntry { path, name, kind })
+    Ok(Some(VisibleEntry {
+        path,
+        meta: EntryMeta::new(raw_name, kind),
+    }))
 }
 
 /// `Ok(None)` for entries that are never shown: symlinked directories and special files.
@@ -69,12 +148,13 @@ fn is_audio(path: &Path) -> bool {
         })
 }
 
-/// Directories first, then natural case-insensitive order; the exact name breaks ties so the
-/// order is deterministic for names differing only in case.
-fn display_order(a: &DirEntry, b: &DirEntry) -> Ordering {
-    let dirs_first = |e: &DirEntry| e.kind != EntryKind::Dir;
+/// Directories first, then natural case-insensitive display order. Exact display and raw OS names
+/// break ties before `DirEntry` construction, including when lossy Unicode names collide.
+pub(crate) fn display_order(a: &EntryMeta, b: &EntryMeta) -> Ordering {
+    let dirs_first = |e: &EntryMeta| e.kind != EntryKind::Dir;
     dirs_first(a)
         .cmp(&dirs_first(b))
-        .then_with(|| natord::compare_ignore_case(&a.name, &b.name))
-        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| natord::compare_ignore_case(&a.display_name, &b.display_name))
+        .then_with(|| a.display_name.cmp(&b.display_name))
+        .then_with(|| a.raw_name.cmp(&b.raw_name))
 }

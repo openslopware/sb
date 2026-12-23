@@ -7,9 +7,32 @@ Format: `- [ ] <crate>: <what> — <why>`
 
 ## Open
 
-None.
-
 ## Resolved
+
+- [x] T14, sb-library, sb-app: non-blocking latest-wins `Library::search` with app-issued query
+  ids, current-Complete generation checks, deterministic bounded hits, and `IndexSearched` results
+  — whole-library filename search must not use partial/older snapshots or flood the UI thread.
+- [x] T14, sb-app, sb-egui: `OpenLibrarySearch`, kind-tagged `Modal::Search`, and one shared
+  Unicode filename matcher in `sb-core` — `/` opens library search, `f` keeps visible-row search,
+  and adapter hits must have the same whole-character match ranges as browser highlighting.
+- [x] T14, sb-core fakes: scriptable search queries/results with hold/release and enable/disable
+  controls — deterministic source-switching, query-storm, stale-result, and reveal tests.
+
+- [x] T10, sb-library, sb-app: cooperative drop/cancellation and observation semantics — cancel at
+  directory/transaction boundaries, keep `DirListed` unchanged, emit adapter-internal observations
+  for actual reads only, and let generations invalidate superseded scans without a terminal event.
+  Deduplicated calls do not invent fresh observations; urgent observations refresh working state but
+  do not advance background scan counts or coverage.
+- [x] sb-library, sb-app: non-blocking `Library::scan(root)` returning whether the scan was accepted,
+  and index progress events with root, generation, counts, and coverage — start a full scan without
+  blocking lazy listings; document the approximately 4 Hz bound and degraded summary counts so scans
+  cannot flood the unbounded event queue.
+- [x] sb-app, sb-egui: dedicated `ViewModel` index status with `Building`/`Complete`/`Degraded` and
+  `Volatile`/`RootLocal`/`XdgFallback`/`Locked`/`Unavailable` persistence health — render scan state
+  independently of transient status; the first slice reports `Volatile`.
+- [x] sb-core fakes: scriptable `FakeLibrary` list/scan gates, request logs, progress, generations, and
+  degraded outcomes, plus every scan state in `DemoApp` — deterministic responsiveness tests and
+  frontend development without real workers.
 
 - [x] sb-export, sb-app: shelf-name sanitising in `sb-core` — `ShelfName::dir_name`; both copies
   deleted.

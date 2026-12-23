@@ -1331,6 +1331,8 @@ fn event_path(event: &AdapterEvent) -> Option<&Path> {
         AdapterEvent::DirListed { dir, .. } => Some(dir),
         AdapterEvent::ExportProgress { .. }
         | AdapterEvent::ExportDone { .. }
+        | AdapterEvent::IndexStatusChanged { .. }
+        | AdapterEvent::IndexSearched { .. }
         | AdapterEvent::QuitRequested => None,
     }
 }

@@ -1,0 +1,10 @@
+views {
+  view adr_0027 {
+    title 'ADR-0027: adapter-owned whole-library index'
+    include sb.app, sb.library.interactive, sb.library.indexer, fs
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0027'
+    include sb.library.indexer -> fs
+    autoLayout LeftRight
+  }
+}

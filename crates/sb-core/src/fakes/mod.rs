@@ -12,7 +12,7 @@ mod demo;
 
 pub use demo::DemoApp;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -23,11 +23,16 @@ use crate::analysis::{
     DecodeError, Decoder, Facet, FacetKind, FileAnalyzer, Priority, Provenance, ProviderInfo,
 };
 use crate::event::{AdapterEvent, DirEntry, EventSink};
+use crate::index::{
+    IndexPersistence, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus,
+    ScanCoverage,
+};
 use crate::pcm::Pcm;
 use crate::ports::{
     Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, ScrubFeel, SessionStore,
     SettingsStore, ShelfStore, StoreError,
 };
+use crate::search::find as find_match;
 use crate::session::Session;
 use crate::settings::Settings;
 use crate::shelf::ShelfSet;
@@ -39,8 +44,25 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// `Library` over an in-memory tree. `list` emits `DirListed` immediately; an unknown directory
-/// yields `Err("no such directory")`.
+/// A listing, scan or search reply held by [`FakeLibrary::set_hold_replies`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingLibraryReply {
+    DirListed {
+        dir: PathBuf,
+        result: Result<Vec<DirEntry>, String>,
+    },
+    Scan {
+        root: PathBuf,
+        statuses: Vec<IndexStatus>,
+    },
+    Searched {
+        results: IndexSearchResults,
+    },
+}
+
+/// `Library` over an in-memory tree. Replies are immediate by default; an unknown directory yields
+/// `Err("no such directory")`. Holding replies lets tests release listings, scans and searches in
+/// any order. Unscripted searches answer from the in-memory tree with the shared matcher.
 #[derive(Clone)]
 pub struct FakeLibrary {
     sink: EventSink,
@@ -51,6 +73,15 @@ pub struct FakeLibrary {
 struct LibraryState {
     dirs: HashMap<PathBuf, Result<Vec<DirEntry>, String>>,
     requests: Vec<PathBuf>,
+    scan_requests: Vec<PathBuf>,
+    scan_scripts: HashMap<PathBuf, VecDeque<Vec<IndexStatus>>>,
+    generation: u64,
+    scan_disabled: bool,
+    search_requests: Vec<IndexSearchQuery>,
+    search_scripts: HashMap<PathBuf, VecDeque<IndexSearchResults>>,
+    search_disabled: bool,
+    hold_replies: bool,
+    pending: Vec<PendingLibraryReply>,
 }
 
 impl FakeLibrary {
@@ -102,6 +133,105 @@ impl FakeLibrary {
     pub fn requests(&self) -> Vec<PathBuf> {
         lock(&self.state).requests.clone()
     }
+
+    /// Every `scan` call, including calls rejected by [`FakeLibrary::set_scan_enabled`].
+    pub fn scan_requests(&self) -> Vec<PathBuf> {
+        lock(&self.state).scan_requests.clone()
+    }
+
+    /// Scripts the statuses emitted by the next scan of `root`. Scripts are consumed in order.
+    /// The fake overwrites every status's root and assigns one fresh generation per accepted scan,
+    /// shared by all statuses in that scan. An empty script leaves the scan ongoing without an
+    /// initial event, and a nonterminal last status likewise leaves it ongoing; tests can emit a
+    /// later terminal status through their own sink.
+    pub fn script_scan(
+        &self,
+        root: impl Into<PathBuf>,
+        statuses: impl IntoIterator<Item = IndexStatus>,
+    ) {
+        lock(&self.state)
+            .scan_scripts
+            .entry(root.into())
+            .or_default()
+            .push_back(statuses.into_iter().collect());
+    }
+
+    /// Controls whether `scan` accepts work. Disabled scans return `false` and emit nothing.
+    pub fn set_scan_enabled(&self, enabled: bool) {
+        lock(&self.state).scan_disabled = !enabled;
+    }
+
+    /// Every `search` call, including calls rejected by [`FakeLibrary::set_search_enabled`].
+    pub fn search_requests(&self) -> Vec<IndexSearchQuery> {
+        lock(&self.state).search_requests.clone()
+    }
+
+    /// Scripts the results emitted by the next search of `root`. Scripts are consumed in order
+    /// and emitted verbatim, so tests can script stale query ids or generations. Without a
+    /// script the fake answers from its in-memory tree (see [`Library::search`]).
+    pub fn script_search(&self, root: impl Into<PathBuf>, results: IndexSearchResults) {
+        lock(&self.state)
+            .search_scripts
+            .entry(root.into())
+            .or_default()
+            .push_back(results);
+    }
+
+    /// Controls whether `search` accepts work. Disabled searches return `false` and emit nothing.
+    pub fn set_search_enabled(&self, enabled: bool) {
+        lock(&self.state).search_disabled = !enabled;
+    }
+
+    /// Holds subsequent listing and scan replies instead of emitting them immediately.
+    pub fn set_hold_replies(&self, hold: bool) {
+        lock(&self.state).hold_replies = hold;
+    }
+
+    /// Replies currently held, in request order.
+    pub fn pending(&self) -> Vec<PendingLibraryReply> {
+        lock(&self.state).pending.clone()
+    }
+
+    /// Releases one held reply by its index in [`FakeLibrary::pending`].
+    pub fn release(&self, index: usize) {
+        let reply = {
+            let mut state = lock(&self.state);
+            assert!(
+                index < state.pending.len(),
+                "pending reply index {index} out of range"
+            );
+            state.pending.remove(index)
+        };
+        emit_pending(&self.sink, reply);
+    }
+
+    /// Releases every held reply in request order.
+    pub fn release_all(&self) {
+        loop {
+            let reply = {
+                let mut state = lock(&self.state);
+                if state.pending.is_empty() {
+                    None
+                } else {
+                    Some(state.pending.remove(0))
+                }
+            };
+            match reply {
+                Some(reply) => emit_pending(&self.sink, reply),
+                None => break,
+            }
+        }
+    }
+
+    fn emit(&self, reply: PendingLibraryReply) {
+        let mut state = lock(&self.state);
+        if state.hold_replies {
+            state.pending.push(reply);
+            return;
+        }
+        drop(state);
+        emit_pending(&self.sink, reply);
+    }
 }
 
 fn entry(path: &Path, kind: EntryKind) -> DirEntry {
@@ -115,21 +245,169 @@ fn entry(path: &Path, kind: EntryKind) -> DirEntry {
     }
 }
 
+fn emit_pending(sink: &EventSink, reply: PendingLibraryReply) {
+    match reply {
+        PendingLibraryReply::DirListed { dir, result } => {
+            sink.emit(AdapterEvent::DirListed { dir, result });
+        }
+        PendingLibraryReply::Scan { statuses, .. } => {
+            for status in statuses {
+                sink.emit(AdapterEvent::IndexStatusChanged { status });
+            }
+        }
+        PendingLibraryReply::Searched { results } => {
+            sink.emit(AdapterEvent::IndexSearched { results });
+        }
+    }
+}
+
 impl Library for FakeLibrary {
     fn list(&self, dir: &Path) {
-        let result = {
+        let reply = {
             let mut state = lock(&self.state);
             state.requests.push(dir.to_path_buf());
-            state
+            let result = state
                 .dirs
                 .get(dir)
                 .cloned()
-                .unwrap_or_else(|| Err("no such directory".into()))
+                .unwrap_or_else(|| Err("no such directory".into()));
+            PendingLibraryReply::DirListed {
+                dir: dir.to_path_buf(),
+                result,
+            }
         };
-        self.sink.emit(AdapterEvent::DirListed {
-            dir: dir.to_path_buf(),
-            result,
-        });
+        self.emit(reply);
+    }
+
+    fn scan(&self, root: &Path) -> bool {
+        let reply = {
+            let mut state = lock(&self.state);
+            state.scan_requests.push(root.to_path_buf());
+            if state.scan_disabled {
+                return false;
+            }
+            state.generation += 1;
+            let generation = state.generation;
+            let scripted = state
+                .scan_scripts
+                .get_mut(root)
+                .and_then(|scripts| scripts.pop_front());
+            let statuses = match scripted {
+                Some(statuses) => statuses
+                    .into_iter()
+                    .map(|mut status| {
+                        status.root = root.to_path_buf();
+                        status.generation = generation;
+                        status
+                    })
+                    .collect(),
+                None => {
+                    let mut directories = 0;
+                    let mut files = 0;
+                    let mut errors = u64::from(!state.dirs.contains_key(root));
+                    for (_, result) in state.dirs.iter().filter(|(dir, _)| dir.starts_with(root)) {
+                        directories += 1;
+                        match result {
+                            Ok(entries) => {
+                                files += entries
+                                    .iter()
+                                    .filter(|entry| entry.kind == EntryKind::File)
+                                    .count() as u64;
+                            }
+                            Err(_) => errors += 1,
+                        }
+                    }
+                    vec![IndexStatus {
+                        root: root.to_path_buf(),
+                        generation,
+                        coverage: if errors == 0 {
+                            ScanCoverage::Complete
+                        } else {
+                            ScanCoverage::Degraded
+                        },
+                        persistence: IndexPersistence::Volatile,
+                        directories,
+                        files,
+                        errors,
+                    }]
+                }
+            };
+            PendingLibraryReply::Scan {
+                root: root.to_path_buf(),
+                statuses,
+            }
+        };
+        self.emit(reply);
+        true
+    }
+
+    fn search(&self, query: IndexSearchQuery) -> bool {
+        let reply = {
+            let mut state = lock(&self.state);
+            state.search_requests.push(query.clone());
+            if state.search_disabled {
+                return false;
+            }
+            let scripted = state
+                .search_scripts
+                .get_mut(&query.root)
+                .and_then(|scripts| scripts.pop_front());
+            let results = match scripted {
+                Some(results) => results,
+                None => default_search_results(&state.dirs, &query),
+            };
+            PendingLibraryReply::Searched { results }
+        };
+        self.emit(reply);
+        true
+    }
+}
+
+/// Unscripted `FakeLibrary` search: matches entry names under `query.root` with the shared
+/// matcher, directories first then case-insensitive name and path (a total, deterministic
+/// order), bounded to `query.limit`. The root itself is never a hit, and an empty term matches
+/// nothing. Results carry the query's identity.
+fn default_search_results(
+    dirs: &HashMap<PathBuf, Result<Vec<DirEntry>, String>>,
+    query: &IndexSearchQuery,
+) -> IndexSearchResults {
+    let mut hits: Vec<IndexSearchHit> = Vec::new();
+    if !query.term.is_empty() {
+        for (dir, result) in dirs {
+            if !dir.starts_with(&query.root) {
+                continue;
+            }
+            let Ok(entries) = result else {
+                continue;
+            };
+            for entry in entries {
+                let Some(matched) = find_match(&entry.name, &query.term) else {
+                    continue;
+                };
+                hits.push(IndexSearchHit {
+                    path: entry.path.clone(),
+                    name: entry.name.clone(),
+                    kind: entry.kind,
+                    matched,
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| {
+        (a.kind != EntryKind::Dir)
+            .cmp(&(b.kind != EntryKind::Dir))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let truncated = hits.len() > query.limit.get();
+    hits.truncate(query.limit.get());
+    IndexSearchResults {
+        root: query.root.clone(),
+        generation: query.generation,
+        query_id: query.query_id,
+        hits,
+        truncated,
     }
 }
 

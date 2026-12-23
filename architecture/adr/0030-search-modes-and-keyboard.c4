@@ -1,0 +1,12 @@
+views {
+  view adr_0030 {
+    title 'ADR-0030: distinct search modes and hold key'
+    include user, sb.egui.keys, sb.app.keymap, sb.app.search, sb.library.indexer
+    exclude * -> *
+    include user -> sb.egui.keys
+    include sb.egui.keys -> sb.app.keymap
+    include sb.egui.keys -> sb.app.search
+    include sb.app.search -> sb.library.indexer
+    autoLayout LeftRight
+  }
+}

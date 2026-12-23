@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub enum Input {
     /// Resolved by the core's context-aware keymap.
     Key(KeyPress),
-    /// Typed text; the core only consumes it while a text-accepting modal (the shelf picker) is open.
+    /// Typed text; the core only consumes it while the shelf picker or a search prompt is open.
     Text(String),
     /// Bypasses the keymap: mouse and touchpad input, and frontend reports such as page size.
     Action(Action),
@@ -158,6 +158,8 @@ pub enum Action {
     FocusNext,
     /// Open the tree search prompt.
     OpenSearch,
+    /// Open the whole-library search prompt (ADR-0029, ADR-0030).
+    OpenLibrarySearch,
     /// Make the prompt's text the active search term and jump to the first match.
     SearchConfirm,
     /// Cursor to the next / previous row matching the active search term, wrapping.

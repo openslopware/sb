@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::analysis::{AudioProps, Peaks, Tempo};
+use crate::index::IndexStatus;
 use crate::input::{Input, Pane};
 use crate::pcm::Pcm;
 use crate::timeline::{Frame, Region};
@@ -36,6 +37,9 @@ pub struct ViewModel {
     /// `Some` while the help overlay is open: `(keys, description)` rows for the active context.
     pub help: Option<Vec<(String, String)>>,
     pub status: Option<Status>,
+    /// Background index progress and persistence health; `None` before a scan is accepted or when
+    /// the adapter does not support indexing. Independent of the transient [`Status`] above.
+    pub index_status: Option<IndexStatus>,
     pub autoplay: bool,
     pub looping: bool,
     pub play_next: bool,
@@ -161,8 +165,8 @@ pub struct TempoReading {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Modal {
-    /// The tree search prompt with the text typed so far.
-    Search { text: String },
+    /// The search prompt with the text typed so far and the search it drives (ADR-0030).
+    Search { text: String, kind: SearchKind },
     ShelfPicker {
         filter: String,
         items: Vec<PickerItem>,
@@ -174,6 +178,16 @@ pub enum Modal {
         yes: String,
         no: String,
     },
+}
+
+/// Which search a [`Modal::Search`] prompt drives (ADR-0030).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SearchKind {
+    /// Visible-row search: synchronous substring matching against the rows on screen.
+    Visible,
+    /// Whole-library search: an asynchronous, latest-wins index query when the current index
+    /// generation is `Complete`, else the visible browser state (ADR-0029).
+    Library,
 }
 
 #[derive(Clone, Debug, PartialEq)]

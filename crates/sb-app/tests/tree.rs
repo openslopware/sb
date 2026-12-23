@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use sb_core::{Action, AppHandle, Key, Level, Pane};
+use sb_core::{Action, AdapterEvent, AppHandle, IndexStatus, Key, Level, Pane, ScanCoverage};
 
 const LIBRARY: &[&str] = &[
     "drums/kicks/kick_01.wav",
@@ -131,7 +131,7 @@ fn collapsing_while_loading_hides_the_listing_when_it_arrives() {
 }
 
 #[test]
-fn h_collapses_an_expanded_directory_or_jumps_to_the_parent() {
+fn backspace_collapses_an_expanded_directory_or_jumps_to_the_parent() {
     let mut h = setup(LIBRARY).build();
     h.press(Key::Enter);
     h.tick();
@@ -140,21 +140,24 @@ fn h_collapses_an_expanded_directory_or_jumps_to_the_parent() {
     h.tick();
     h.press(Key::Down);
     assert_eq!(h.cursor_name(), "kick_01.wav");
-    h.ch('h');
+    h.press(Key::Backspace);
     assert_eq!(h.cursor_name(), "kicks", "file: jump to the parent");
     h.press(Key::Backspace);
     assert_eq!(h.cursor_name(), "kicks", "expanded dir: collapse in place");
     assert_eq!(h.tree().len(), 6);
-    h.ch('h');
+    h.press(Key::Backspace);
     assert_eq!(
         h.cursor_name(),
         "drums",
         "collapsed dir: jump to the parent"
     );
-    h.ch('h');
+    h.press(Key::Backspace);
     assert_eq!(h.tree(), ["drums/", "synths/", "loop.wav", "one.wav"]);
-    h.ch('h');
+    h.press(Key::Backspace);
     assert_eq!(h.cursor_name(), "drums", "top level: nothing above");
+    let before = h.tree();
+    h.ch('h');
+    assert_eq!(h.tree(), before, "h is reserved for the frontend hold key");
 }
 
 #[test]
@@ -261,4 +264,72 @@ fn tick_reports_whether_the_view_changed() {
     h.press(Key::Enter);
     assert!(h.tick(), "listing arrived");
     assert!(!h.app.should_quit());
+}
+
+#[test]
+fn startup_scans_before_listing_the_root() {
+    let h = setup(LIBRARY).build();
+    assert_eq!(
+        h.library_calls(),
+        [LibraryCall::Scan(path("")), LibraryCall::List(path("")),]
+    );
+    assert_eq!(h.library.scan_requests(), [path("")]);
+    let status = h.view().index_status.clone().expect("startup scan status");
+    assert_eq!(status.root, path(""));
+    assert_eq!(status.generation, 1);
+    assert_eq!(status.coverage, ScanCoverage::Complete);
+    assert_eq!(status.directories, 4);
+    assert_eq!(status.files, 6);
+    assert_eq!(status.errors, 0);
+}
+
+#[test]
+fn index_status_events_change_only_the_dedicated_view_field() {
+    let mut h = setup(LIBRARY).build();
+    let before = h.view().clone();
+    let status = IndexStatus {
+        generation: 2,
+        directories: 7,
+        ..scan_status(2, ScanCoverage::Building)
+    };
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: status.clone(),
+    });
+
+    assert!(h.tick());
+    let mut expected = before;
+    expected.index_status = Some(status);
+    assert_eq!(h.view(), &expected);
+}
+
+#[test]
+fn stale_index_statuses_and_other_roots_are_ignored() {
+    let mut h = setup(LIBRARY).build();
+    for status in [
+        scan_status(0, ScanCoverage::Building),
+        IndexStatus {
+            root: "/other".into(),
+            ..scan_status(2, ScanCoverage::Building)
+        },
+    ] {
+        let before = h.view().clone();
+        h.sink.emit(AdapterEvent::IndexStatusChanged { status });
+        assert!(!h.tick());
+        assert_eq!(h.view(), &before);
+    }
+
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: scan_status(2, ScanCoverage::Building),
+    });
+    assert!(h.tick());
+    assert_eq!(
+        h.view().index_status.as_ref().map(|s| s.generation),
+        Some(2)
+    );
+    let before = h.view().clone();
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: scan_status(1, ScanCoverage::Complete),
+    });
+    assert!(!h.tick());
+    assert_eq!(h.view(), &before);
 }

@@ -1,6 +1,8 @@
 //! Spec §11 performance targets, measured through the composed app with real adapters.
 //!
-//! `cargo test --release -p samplebrowser --test perf -- --ignored --nocapture`
+//! `cargo test --release -p samplebrowser --test perf -- --ignored --nocapture --test-threads=1`
+//! Run the index measurement alone so its process RSS baseline is not contaminated by another test:
+//! `cargo test --release -p samplebrowser --test perf index_scan_large_library -- --ignored --nocapture --test-threads=1`.
 
 mod common;
 
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use samplebrowser::Cli;
-use sb_core::{AppHandle, Key, NowPlaying};
+use sb_core::{AppHandle, Key, NowPlaying, ScanCoverage};
 
 const RUNS: usize = 10;
 
@@ -71,6 +73,24 @@ fn summary(label: &str, mut values: Vec<Duration>) {
         ms(values[values.len() - 1]),
         values.len()
     );
+}
+
+#[cfg(target_os = "linux")]
+fn rss_bytes() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rss_bytes() -> Option<u64> {
+    None
+}
+
+fn note_rss(peak: &mut Option<u64>) {
+    if let Some(current) = rss_bytes() {
+        *peak = Some(peak.map_or(current, |best| best.max(current)));
+    }
 }
 
 /// One warm-up file, then `RUNS` distinct files, so the analysis cache never hits.
@@ -159,4 +179,200 @@ fn spec_11_targets() {
     println!("10k-entry directory");
     summary("  Enter to 10 001 rows in view", listed);
     summary("  slowest single dispatch/tick", ticks);
+}
+
+#[test]
+#[ignore = "measurement; run in release with --ignored --nocapture"]
+fn index_scan_large_library() {
+    const BULK_FILES: usize = 50_000;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    fs::create_dir_all(lib.join("alpha/nested")).unwrap();
+    fs::create_dir_all(lib.join("z-bulk")).unwrap();
+    fs::write(lib.join("alpha/nested/kick.wav"), b"").unwrap();
+    for n in 0..BULK_FILES {
+        fs::write(lib.join(format!("z-bulk/s{n:05}.wav")), b"").unwrap();
+    }
+
+    let baseline_rss = rss_bytes();
+    let mut peak_rss = baseline_rss;
+    let started = Instant::now();
+    let mut d = Driver::start(
+        Cli {
+            root: Some(lib.clone()),
+            export_root: None,
+            config: None,
+        },
+        &locations(tmp.path()),
+    );
+    let startup = started.elapsed();
+    note_rss(&mut peak_rss);
+    let mut slowest = Duration::ZERO;
+
+    let root_started = Instant::now();
+    while d.view().tree.rows.len() != 2 || d.view().index_status.is_none() {
+        assert!(root_started.elapsed() < TIMEOUT, "root listing missing");
+        thread::sleep(Duration::from_micros(200));
+        let tick = Instant::now();
+        d.app.tick();
+        slowest = slowest.max(tick.elapsed());
+        note_rss(&mut peak_rss);
+    }
+    let root_listing = root_started.elapsed();
+    assert_eq!(
+        d.view().index_status.as_ref().unwrap().coverage,
+        ScanCoverage::Building,
+        "the large scan must still be running when the root appears"
+    );
+
+    let alpha_started = Instant::now();
+    let dispatch = Instant::now();
+    d.key(Key::Enter);
+    slowest = slowest.max(dispatch.elapsed());
+    while d.view().tree.rows.len() != 3 {
+        assert!(alpha_started.elapsed() < TIMEOUT, "alpha listing missing");
+        thread::sleep(Duration::from_micros(200));
+        let tick = Instant::now();
+        d.app.tick();
+        slowest = slowest.max(tick.elapsed());
+        note_rss(&mut peak_rss);
+    }
+    let alpha_listing = alpha_started.elapsed();
+    let alpha_coverage = d.view().index_status.as_ref().unwrap().coverage;
+    assert_eq!(
+        alpha_coverage,
+        ScanCoverage::Building,
+        "the urgent alpha listing waited for the background scan"
+    );
+
+    let nested_started = Instant::now();
+    let dispatch = Instant::now();
+    d.key(Key::Down);
+    slowest = slowest.max(dispatch.elapsed());
+    let dispatch = Instant::now();
+    d.key(Key::Enter);
+    slowest = slowest.max(dispatch.elapsed());
+    while d.view().tree.rows.len() != 4 {
+        assert!(nested_started.elapsed() < TIMEOUT, "nested listing missing");
+        thread::sleep(Duration::from_micros(200));
+        let tick = Instant::now();
+        d.app.tick();
+        slowest = slowest.max(tick.elapsed());
+        note_rss(&mut peak_rss);
+    }
+    let nested_listing = nested_started.elapsed();
+    let nested_coverage = d.view().index_status.as_ref().unwrap().coverage;
+    assert_eq!(
+        nested_coverage,
+        ScanCoverage::Building,
+        "the urgent nested listing waited for the background scan"
+    );
+
+    while d
+        .view()
+        .index_status
+        .as_ref()
+        .is_some_and(|status| status.coverage == ScanCoverage::Building)
+    {
+        assert!(started.elapsed() < TIMEOUT, "index scan did not finish");
+        thread::sleep(Duration::from_micros(200));
+        let tick = Instant::now();
+        d.app.tick();
+        slowest = slowest.max(tick.elapsed());
+        note_rss(&mut peak_rss);
+    }
+    note_rss(&mut peak_rss);
+    let terminal_rss = rss_bytes();
+    let scan = started.elapsed();
+    let status = d.view().index_status.clone().unwrap();
+    assert_eq!(status.coverage, ScanCoverage::Complete);
+    assert_eq!(
+        (status.directories, status.files, status.errors),
+        (4, BULK_FILES as u64 + 1, 0)
+    );
+    assert!(!lib.join(".samplebrowser").exists());
+
+    // RSS above describes startup through Complete. Measure searches separately so revealing a
+    // wide directory does not change the index-only scaling comparison.
+    d.ch('a');
+    assert!(!d.view().autoplay, "empty fixtures must not be auditioned");
+    let mut search_slowest = Duration::ZERO;
+    let visible_started = Instant::now();
+    d.ch('/');
+    d.text("kick");
+    let dispatch = Instant::now();
+    d.key(Key::Enter);
+    search_slowest = search_slowest.max(dispatch.elapsed());
+    while d
+        .view()
+        .tree
+        .cursor
+        .is_none_or(|cursor| d.view().tree.rows[cursor].name != "kick.wav")
+    {
+        assert!(
+            visible_started.elapsed() < TIMEOUT,
+            "visible index hit missing"
+        );
+        thread::sleep(Duration::from_micros(200));
+        let tick = Instant::now();
+        d.app.tick();
+        search_slowest = search_slowest.max(tick.elapsed());
+    }
+    let visible_hit_search = visible_started.elapsed();
+
+    let wide_started = Instant::now();
+    d.ch('/');
+    d.text("s49999");
+    let dispatch = Instant::now();
+    d.key(Key::Enter);
+    search_slowest = search_slowest.max(dispatch.elapsed());
+    while d
+        .view()
+        .tree
+        .cursor
+        .is_none_or(|cursor| d.view().tree.rows[cursor].name != "s49999.wav")
+    {
+        assert!(wide_started.elapsed() < TIMEOUT, "wide index hit missing");
+        thread::sleep(Duration::from_micros(200));
+        let tick = Instant::now();
+        d.app.tick();
+        search_slowest = search_slowest.max(tick.elapsed());
+    }
+    let wide_hit_search = wide_started.elapsed();
+    assert_eq!(d.view().tree.rows.len(), BULK_FILES + 4);
+
+    println!(
+        "{}-file library, real compose and filesystem adapters",
+        BULK_FILES + 1
+    );
+    println!("  coverage after alpha/nested opened: {alpha_coverage:?}/{nested_coverage:?}");
+    println!("  terminal status: {status:?}");
+    if let (Some(baseline), Some(terminal), Some(peak)) = (baseline_rss, terminal_rss, peak_rss) {
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "  process-wide RSS (harness + player + index): baseline {:.1} MiB, Complete {:.1} MiB, sampled peak {:.1} MiB, peak delta {:.1} MiB",
+            mib(baseline),
+            mib(terminal),
+            mib(peak),
+            mib(peak - baseline)
+        );
+    } else {
+        println!("  process RSS: unavailable on this platform");
+    }
+    summary("  Driver::start (player + compose)", vec![startup]);
+    summary("  root listing and initial status", vec![root_listing]);
+    summary("  alpha Enter to 3 rows", vec![alpha_listing]);
+    summary("  nested Enter to 4 rows", vec![nested_listing]);
+    summary("  startup through Complete", vec![scan]);
+    println!(
+        "  slowest single dispatch/tick through Complete: {:.3} ms",
+        slowest.as_secs_f64() * 1e3
+    );
+    summary("  / kick to visible indexed hit", vec![visible_hit_search]);
+    summary("  / s49999 to revealed wide hit", vec![wide_hit_search]);
+    println!(
+        "  slowest single search dispatch/tick: {:.3} ms",
+        search_slowest.as_secs_f64() * 1e3
+    );
 }

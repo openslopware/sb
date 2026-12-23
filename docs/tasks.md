@@ -292,11 +292,157 @@ the UI is checked manually through the demo. Verify on Wayland that a touchpad p
 
 ---
 
+## Library index implementation (ADR-0027…0029)
+
+The first vertical slice is T9–T13: a responsive, volatile filename index with status reporting.
+It excludes SQLite/root writes, global search UI, metadata extraction/analysis, filesystem watching,
+multi-writer merging, cross-restart resume, and directory-symlink behavior changes. T14–T16 are
+follow-on slices. File contract requests before each `sb-core` change; crate ownership rules apply.
+
+### T9: core scan/status contracts and fakes
+
+**Owns:** `crates/sb-core/**`, `docs/contract-requests.md` · **Depends:** none · **Blocking**
+
+- File the T9 contract requests, then add non-blocking `Library::scan(root)`, returning whether the
+  scan was accepted, and index progress events carrying root, generation, directory/file/error counts, and `Building`/`Complete`/`Degraded`
+  coverage. Document the approximately 4 Hz bound, no per-file/per-error events, and degraded summary
+  counts so the unbounded event queue cannot be flooded by a scan.
+- Add a dedicated `ViewModel` index-status field, separate from transient `Status`. Model the full
+  persistence-health enum now (`Volatile`, `RootLocal`, `XdgFallback`, `Locked`, `Unavailable`); the
+  first slice always reports `Volatile`.
+- Keep `DirListed` unchanged. Generations, revisions, and urgent observations are adapter-internal.
+  Every actual directory read produces an observation; deduplicated calls do not invent fresh ones.
+- Make `FakeLibrary` script list/scan gates, request logs, progress, generations, and degraded outcomes.
+  `DemoApp` must exhibit every scan/persistence state so T12 can proceed without T11.
+
+**Acceptance:** contract documentation is complete, all implementors/fakes compile, `make check` is
+green, and no filesystem/SQLite worker lives in `sb-core`.
+
+### T10: two-worker volatile filename index
+
+**Owns:** `crates/sb-library/**` · **Depends:** T9
+
+- Split the current FIFO into independent interactive and index workers. Share classification,
+  filtering, and natural sorting; use iterative BFS and an arena keyed by raw relative `OsStr`
+  components, with display/search names separate and a raw-name tie-break before `DirEntry` creation.
+- Assign scan generations and per-directory revisions when reads start. Forward actual urgent reads
+  to the index worker; duplicate startup reads are allowed and deduplication is best-effort only.
+- Keep working/publication storage adapter-private and volatile. Publish an active snapshot only
+  after zero directory/per-entry errors; `Degraded` retains previous active/working nodes in this
+  process. Process exit restart-from-zero is a documented first-slice limit, not a checkpoint claim.
+- Throttle progress to approximately 4 Hz, never emit per-file events, document and implement
+  cooperative drop/cancellation at directory/transaction boundaries, and throttle scanning during
+  urgent I/O.
+
+**Tests:** inject directory-reader gates and prove liveness in both directions (timeouts only detect
+deadlock); use `ManualClock` for event counts; script reverse-completion revisions; check filter/order
+parity including non-UTF-8 names, empty directories, symlinks, special files, and explicit index-path
+exclusion; test degraded summaries and drop/gate/join cancellation. No automated frame-time bound.
+
+### T11: startup and scan-state handling
+
+**Owns:** `crates/sb-app/**` · **Depends:** T9 · **Can run parallel with T10**
+
+- Call `scan(root)` once in `App::new`, then make the existing urgent root/restored-directory calls.
+- Handle index status independently of transient `Status`; ignore stale generations. Scan events must
+  not set tree `Loading` or alter expansion, cursor, restore, session, audition, or analysis.
+
+**Tests:** startup request count/order, restore with a scan in flight, user cursor movement winning,
+transient errors coexisting with scan status, and stale-event rejection.
+
+### T12: status-bar rendering
+
+**Owns:** `crates/sb-egui/**` · **Depends:** T9 · **Can run parallel with T10/T11**
+
+- Render scan coverage and persistence health without displacing flags or the search prompt. Show
+  counts rather than invented percentages and truncate long summaries.
+
+**Tests:** headless rendering for every state, long text, search-prompt precedence, and independence
+from transient messages.
+
+### T13: composition and first-slice acceptance
+
+**Owns:** `crates/samplebrowser/**`, workspace changes, `docs/acceptance.md` · **Depends:** T10–T12
+
+- Wire `FsLibrary` with its volatile index and resolve the T9 contract requests/workspace changes.
+- Keep deterministic blocked-worker proofs in T10/T11 rather than adding a production hook solely for
+  this task. Verify real wiring/status with a generated fixture and record release-mode large-library
+  responsiveness/memory in `docs/acceptance.md`.
+
+**Acceptance:** the real app starts, renders root, and opens nested directories during a scan; existing
+tree/restore/playback tests and `make check` remain green; no `.samplebrowser` or other root writes occur.
+
+### T14: whole-library filename search (ADR-0029)
+
+**Owns:** split into coordinator contract, `sb-library`, `sb-app`, and `sb-egui` tasks · **Depends:** T13
+
+- ADR-0030 fixes the binding: `h` is hold only, Backspace owns collapse/parent in both panes, `f`
+  inherits the current visible-row prompt/highlighting (true filtering is later), and new `/` opens
+  whole-library search. `n`/`N` follows the most recently confirmed kind; combining both is later.
+- Issue index queries on confirmation, not on every draft keystroke, so Escape preserves the previous
+  confirmed search. When current scan state is `Building` or `Degraded`, use the existing synchronous browser-state
+  search. Only `Complete` uses asynchronous, latest-wins index queries with bounded results, query id,
+  and completed generation. An older published Complete snapshot is not used during a non-Complete scan.
+- Starting a rescan switches to browser state immediately and invalidates in-flight index queries.
+  Index hits are revealed through urgent ancestor listings before moving the cursor; vanished hits do
+  not move to a nonexistent row. No partial-index coverage enum is needed.
+
+**Tests:** source switching in both directions, rescan invalidation, query storms, bounded results,
+ancestor reveal, vanished/stale hits, and Unicode matching/highlight ranges.
+
+**Acceptance:** the real-composition search/rescan test and all four end-to-end tests pass, the
+50,001-file release search measurement is recorded in `docs/acceptance.md`, independent review found
+no remaining blocking/medium issues in the final navigation fixes, and
+`CARGO_TARGET_DIR=target/t14 make check` passes.
+
+### T15: persistent snapshots and fallback
+
+**Owns:** coordinator scaffold, then `crates/sb-index/**`, then composition · **Depends:** T13 · **Can run parallel with T14**
+
+- Coordinator first adds the workspace member, stub crate, and exact SQLite dependency. File and land
+  the `IndexSnapshotStore` contract with memory fakes just in time. The binary injects `sb-core`
+  traits; no sibling dependencies are introduced.
+- Refactor T10's adapter-private storage onto that SPI and rewire composition. Provide root-local
+  relative-path SQLite as primary, XDG absolute-path fallback, and a production volatile store in
+  `sb-index` as last resort. Canonicalize roots without breaking existing session keys: migrate them or
+  retain the legacy session key while using the canonical root only for indexing.
+- Checkpoint nodes, remaining queue, and errors at bounded count/time intervals. Only zero-error scans
+  publish `Complete`; cancellation/`Degraded` remains resumable and never deletes old unscanned nodes
+  or facets. Handle raw same-OS paths, index-path exclusion/collisions, migrations, corrupt/newer
+  schemas, and live-copy backup/checkpoint rules.
+- Enforce one writer per canonical root with a lock outside the media root; subsequent processes use
+  XDG/memory and report why. SQLite busy disables root-local writes.
+
+**Tests:** this slice owns all cross-restart resume tests (counters, not wall time), plus crash/cancel
+recovery, degraded retry/no deletion, relocation/raw names, read-only/collision/corrupt/newer stores,
+second-writer behavior, version invalidation, backup consistency, and all T14 search tests against
+loaded snapshots.
+
+### T16: analysis enumeration, persistent facets, then BPM/tags/art
+
+**Owns:** coordinator `sb-core` contract, then `crates/sb-analysis/**`, then provider crates · **Depends:** T15
+
+- File the facet/analysis-injection contract request. Decide `FacetStore` mutability and the owner of
+  absolute-to-relative `FileStamp` conversion against the real engine; do not freeze those details in
+  T9. Make store injection public and generalize `FileStamp`/`FacetKey` in `sb-core`.
+- Enumerate only active `Complete` snapshots in the background planner, then schedule existing
+  per-path `Analysis` requests. Interactive work preempts background work; no active snapshot means no
+  background enumeration, not a fallback to a partial tree.
+- Persist facets by file stamp and provider version. Delete missing-file facets only after `Complete`
+  confirms absence; stat before/after extraction and discard/retry when a file changes.
+- Add typed tag/artwork facets and `Basis::Tag`, preserve raw and normalized tags, retain tag/name/
+  signal BPM provenance, and lazy-load artwork. Watcher and multi-writer merging remain separate decisions.
+
+**Tests:** no `Building`/`Degraded` enumeration, background preemption/cancellation, facet
+hit/miss/version/stamp invalidation, extraction-time changes, cleanup only after `Complete`, raw tag
+preservation, lazy artwork, and composition injecting the same concrete store as both traits.
+
+---
+
 ## Post-MVP backlog (not scheduled)
 
-`sb-tui` (ratatui) frontend · `/` fuzzy filter across the tree · drag a file from the tree to a DAW
-· ADR-0006 follow-ups: Background lane + library indexer (recursive walk in `sb-library`), SQLite
-metadata index, `sb-analyzer-key`, `sb-analyzer-class`, filter/sort by BPM and
+`sb-tui` (ratatui) frontend · `f` true visible-row filtering and combination with `/` library results · drag a file from the tree to a DAW
+· ADR-0006 follow-ups: `sb-analyzer-key`, `sb-analyzer-class`, filter/sort by BPM and
 key · ADR-0007 follow-ups: `sb-proc` + `sb-tool-*` CLI wrappers, key parsing in `sb-extract-filename`, tag
 extraction, `sb-decode-symphonia`, a smarter `SelectionPolicy` driven by earlier facets,
 `[analysis]` registry wiring in `config.toml`, a `samplebrowser analyze` subcommand emitting JSON

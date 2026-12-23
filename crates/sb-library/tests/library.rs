@@ -1,10 +1,14 @@
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use sb_core::{AdapterEvent, DirEntry, EntryKind, EventQueue, Library, event_channel};
+use sb_core::{
+    AdapterEvent, DirEntry, EntryKind, EventQueue, IndexPersistence, IndexSearchQuery,
+    IndexSearchResults, IndexStatus, Library, ScanCoverage, event_channel,
+};
 use sb_library::FsLibrary;
 use tempfile::TempDir;
 
@@ -40,6 +44,86 @@ fn list_once(dir: &Path) -> Result<Vec<DirEntry>, String> {
 
 fn names(entries: &[DirEntry]) -> Vec<(&str, EntryKind)> {
     entries.iter().map(|e| (e.name.as_str(), e.kind)).collect()
+}
+
+fn next_status(queue: &EventQueue) -> IndexStatus {
+    match queue.recv_timeout(TIMEOUT) {
+        Some(AdapterEvent::IndexStatusChanged { status }) => status,
+        other => panic!("expected IndexStatusChanged, got {other:?}"),
+    }
+}
+
+fn terminal_status(queue: &EventQueue) -> IndexStatus {
+    loop {
+        let status = next_status(queue);
+        if status.coverage != ScanCoverage::Building {
+            return status;
+        }
+    }
+}
+
+fn search_query(
+    root: &Path,
+    generation: u64,
+    query_id: u64,
+    term: &str,
+    limit: usize,
+) -> IndexSearchQuery {
+    IndexSearchQuery {
+        root: root.to_path_buf(),
+        generation,
+        query_id,
+        term: term.into(),
+        limit: NonZeroUsize::new(limit).unwrap(),
+    }
+}
+
+fn next_search(queue: &EventQueue) -> IndexSearchResults {
+    loop {
+        match queue.recv_timeout(TIMEOUT) {
+            Some(AdapterEvent::IndexSearched { results }) => return results,
+            Some(AdapterEvent::DirListed { .. })
+            | Some(AdapterEvent::IndexStatusChanged { .. }) => {}
+            other => panic!("expected IndexSearched, got {other:?}"),
+        }
+    }
+}
+
+/// Waits briefly and asserts that no search result arrives.
+fn assert_no_search(queue: &EventQueue) {
+    loop {
+        match queue.recv_timeout(Duration::from_millis(300)) {
+            Some(AdapterEvent::IndexSearched { results }) => {
+                panic!("unexpected search results: {results:?}")
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+}
+
+/// Scans `root` to a terminal status and returns the library, queue and terminal generation.
+fn scanned(root: &Path) -> (FsLibrary, EventQueue, u64) {
+    let (sink, queue, _wake) = event_channel();
+    let library = FsLibrary::new(sink);
+    assert!(library.scan(root));
+    let terminal = terminal_status(&queue);
+    (library, queue, terminal.generation)
+}
+
+fn scan_statuses(root: &Path) -> Vec<IndexStatus> {
+    let (sink, queue, _wake) = event_channel();
+    let library = FsLibrary::new(sink);
+    assert!(library.scan(root));
+    let mut statuses = Vec::new();
+    loop {
+        let status = next_status(&queue);
+        let terminal = status.coverage != ScanCoverage::Building;
+        statuses.push(status);
+        if terminal {
+            return statuses;
+        }
+    }
 }
 
 #[test]
@@ -257,4 +341,332 @@ fn the_same_directory_can_be_listed_again_after_its_listing_arrived() {
 
     let (_, result) = next_listing(&queue);
     assert_eq!(names(&result.unwrap()), [("later.wav", EntryKind::File)]);
+}
+
+#[test]
+fn scan_reports_a_complete_recursive_summary_without_writing_the_root() {
+    let tmp = TempDir::new().unwrap();
+    touch(tmp.path(), &["a.wav", "notes.txt"]);
+    mkdirs(tmp.path(), &["empty", "nested"]);
+    touch(&tmp.path().join("nested"), &["b.mp3", "c.txt"]);
+
+    let statuses = scan_statuses(tmp.path());
+
+    let first = statuses.first().unwrap();
+    assert_eq!(first.coverage, ScanCoverage::Building);
+    assert_eq!(first.generation, 1);
+    assert_eq!(first.root, tmp.path());
+    assert_eq!(first.directories, 0);
+    let terminal = statuses.last().unwrap();
+    assert_eq!(terminal.coverage, ScanCoverage::Complete);
+    assert_eq!(terminal.persistence, IndexPersistence::Volatile);
+    assert_eq!(terminal.directories, 3);
+    assert_eq!(terminal.files, 2);
+    assert_eq!(terminal.errors, 0);
+    assert!(!tmp.path().join(".samplebrowser").exists());
+}
+
+#[test]
+fn accepted_scans_increase_their_generation() {
+    let tmp = TempDir::new().unwrap();
+    let (sink, queue, _wake) = event_channel();
+    let library = FsLibrary::new(sink);
+
+    assert!(library.scan(tmp.path()));
+    assert_eq!(terminal_status(&queue).generation, 1);
+    assert!(library.scan(tmp.path()));
+    assert_eq!(terminal_status(&queue).generation, 2);
+}
+
+#[test]
+fn a_missing_scan_root_is_degraded() {
+    let tmp = TempDir::new().unwrap();
+    let statuses = scan_statuses(&tmp.path().join("missing"));
+    let terminal = statuses.last().unwrap();
+
+    assert_eq!(terminal.coverage, ScanCoverage::Degraded);
+    assert_eq!(terminal.directories, 1);
+    assert_eq!(terminal.files, 0);
+    assert_eq!(terminal.errors, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_symlink_is_a_per_entry_scan_error() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    symlink(
+        tmp.path().join("missing.wav"),
+        tmp.path().join("broken.wav"),
+    )
+    .unwrap();
+
+    let statuses = scan_statuses(tmp.path());
+    let terminal = statuses.last().unwrap();
+    assert_eq!(terminal.coverage, ScanCoverage::Degraded);
+    assert_eq!(terminal.directories, 1);
+    assert_eq!(terminal.files, 0);
+    assert_eq!(terminal.errors, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_excludes_the_index_directory_directory_symlinks_and_special_files() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    let tmp = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    mkdirs(tmp.path(), &["realdir", ".samplebrowser"]);
+    touch(tmp.path(), &["real.wav"]);
+    touch(&tmp.path().join("realdir"), &["inside.wav"]);
+    touch(&tmp.path().join(".samplebrowser"), &["hidden.wav"]);
+    touch(elsewhere.path(), &["external.wav"]);
+    symlink(
+        elsewhere.path().join("external.wav"),
+        tmp.path().join("linked.wav"),
+    )
+    .unwrap();
+    symlink(elsewhere.path(), tmp.path().join("linked-dir")).unwrap();
+    let _socket = UnixListener::bind(tmp.path().join("socket.wav")).unwrap();
+
+    let statuses = scan_statuses(tmp.path());
+    let terminal = statuses.last().unwrap();
+    assert_eq!(terminal.coverage, ScanCoverage::Complete);
+    assert_eq!(terminal.directories, 2);
+    assert_eq!(terminal.files, 3, "real, nested, and symlinked audio files");
+    assert_eq!(terminal.errors, 0);
+}
+
+#[test]
+fn deep_trees_are_traversed_iteratively() {
+    let tmp = TempDir::new().unwrap();
+    let mut deep = tmp.path().to_path_buf();
+    for n in 0..256 {
+        deep = deep.join(format!("d{n}"));
+        fs::create_dir(&deep).unwrap();
+    }
+    touch(&deep, &["end.wav"]);
+
+    let statuses = scan_statuses(tmp.path());
+    let terminal = statuses.last().unwrap();
+    assert_eq!(terminal.coverage, ScanCoverage::Complete);
+    assert_eq!(terminal.directories, 257);
+    assert_eq!(terminal.files, 1);
+    assert_eq!(terminal.errors, 0);
+}
+
+/// A library with one nested directory, one empty directory, and a non-audio file.
+fn search_fixture() -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    mkdirs(tmp.path(), &["kicks", "empty"]);
+    touch(tmp.path(), &["Kick_01.wav", "snare.wav", "notes.txt"]);
+    touch(&tmp.path().join("kicks"), &["kick_02.wav", "hat.wav"]);
+    tmp
+}
+
+#[test]
+fn search_reports_complete_library_hits() {
+    let tmp = search_fixture();
+    let (library, queue, generation) = scanned(tmp.path());
+    assert_eq!(generation, 1);
+
+    assert!(library.search(search_query(tmp.path(), 1, 7, "kick", 10)));
+    let results = next_search(&queue);
+    assert_eq!(results.root, tmp.path());
+    assert_eq!(results.generation, 1);
+    assert_eq!(results.query_id, 7);
+    assert!(!results.truncated);
+    let hits: Vec<_> = results
+        .hits
+        .iter()
+        .map(|hit| (hit.name.as_str(), hit.kind, hit.path.clone()))
+        .collect();
+    assert_eq!(
+        hits,
+        [
+            ("kicks", EntryKind::Dir, tmp.path().join("kicks")),
+            (
+                "Kick_01.wav",
+                EntryKind::File,
+                tmp.path().join("Kick_01.wav")
+            ),
+            (
+                "kick_02.wav",
+                EntryKind::File,
+                tmp.path().join("kicks").join("kick_02.wav")
+            ),
+        ],
+        "directories and audio files, best-first; the root itself is excluded"
+    );
+    for hit in &results.hits {
+        assert!(
+            hit.name[hit.matched.clone()].eq_ignore_ascii_case("kick"),
+            "matched slices the display name: {hit:?}"
+        );
+    }
+
+    assert!(library.search(search_query(tmp.path(), 1, 8, "empty", 10)));
+    let results = next_search(&queue);
+    assert_eq!(results.hits.len(), 1, "empty directories are searchable");
+    assert_eq!(results.hits[0].kind, EntryKind::Dir);
+
+    assert!(library.search(search_query(tmp.path(), 1, 9, "notes", 10)));
+    let results = next_search(&queue);
+    assert!(
+        results.hits.is_empty(),
+        "non-audio files are not in the index"
+    );
+}
+
+#[test]
+fn search_honours_the_limit_and_truncated() {
+    let tmp = search_fixture();
+    let (library, queue, _) = scanned(tmp.path());
+
+    assert!(library.search(search_query(tmp.path(), 1, 1, "kick", 1)));
+    let results = next_search(&queue);
+    assert_eq!(results.hits.len(), 1);
+    assert_eq!(results.hits[0].name, "kicks", "the best hit wins");
+    assert!(results.truncated, "two matches were omitted");
+
+    assert!(library.search(search_query(tmp.path(), 1, 2, "kick", 3)));
+    let results = next_search(&queue);
+    assert_eq!(results.hits.len(), 3);
+    assert!(!results.truncated);
+}
+
+#[test]
+fn search_rejects_stale_queries_and_answers_the_new_generation_after_a_rescan() {
+    let tmp = search_fixture();
+    let (library, queue, _) = scanned(tmp.path());
+
+    assert!(library.search(search_query(tmp.path(), 2, 1, "kick", 10)));
+    assert_no_search(&queue);
+    assert!(library.search(search_query(&tmp.path().join("other"), 1, 2, "kick", 10)));
+    assert_no_search(&queue);
+
+    touch(tmp.path(), &["later.wav"]);
+    assert!(library.scan(tmp.path()));
+    let terminal = terminal_status(&queue);
+    assert_eq!(terminal.coverage, ScanCoverage::Complete);
+    assert_eq!(terminal.generation, 2);
+
+    assert!(library.search(search_query(tmp.path(), 1, 3, "kick", 10)));
+    assert_no_search(&queue);
+    assert!(library.search(search_query(tmp.path(), 2, 4, "later", 10)));
+    let results = next_search(&queue);
+    assert_eq!(results.generation, 2);
+    assert_eq!(results.query_id, 4);
+    let names: Vec<_> = results.hits.iter().map(|hit| hit.name.as_str()).collect();
+    assert_eq!(names, ["later.wav"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn search_emits_nothing_while_the_current_scan_is_degraded() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    touch(tmp.path(), &["a.wav"]);
+    let (library, queue, _) = scanned(tmp.path());
+
+    // A broken symlink degrades the rescan; the older Complete snapshot stays published
+    // but must not answer queries.
+    symlink(
+        tmp.path().join("missing.wav"),
+        tmp.path().join("broken.wav"),
+    )
+    .unwrap();
+    assert!(library.scan(tmp.path()));
+    let terminal = terminal_status(&queue);
+    assert_eq!(terminal.coverage, ScanCoverage::Degraded);
+    assert_eq!(terminal.generation, 2);
+
+    assert!(library.search(search_query(tmp.path(), 1, 1, "a", 10)));
+    assert_no_search(&queue);
+    assert!(library.search(search_query(tmp.path(), 2, 2, "a", 10)));
+    assert_no_search(&queue);
+}
+
+#[test]
+fn search_is_latest_wins_under_a_query_storm() {
+    let tmp = search_fixture();
+    let (library, queue, _) = scanned(tmp.path());
+
+    for query_id in 1..=20 {
+        assert!(library.search(search_query(tmp.path(), 1, query_id, "kick", 10)));
+    }
+
+    let mut seen = Vec::new();
+    loop {
+        let results = next_search(&queue);
+        assert_eq!(results.generation, 1);
+        assert_eq!(results.root, tmp.path());
+        seen.push(results.query_id);
+        if results.query_id == 20 {
+            break;
+        }
+    }
+    assert_eq!(
+        seen.last(),
+        Some(&20),
+        "the newest query always answers eventually"
+    );
+    assert!(
+        seen.windows(2).all(|pair| pair[0] < pair[1]),
+        "emitted query ids strictly increase: {seen:?}"
+    );
+}
+
+#[test]
+fn search_matched_ranges_slice_unicode_names() {
+    let tmp = TempDir::new().unwrap();
+    touch(tmp.path(), &["ẞASS_Kick.wav", "İstanbul.wav"]);
+    let (library, queue, _) = scanned(tmp.path());
+
+    assert!(library.search(search_query(tmp.path(), 1, 1, "ßa", 10)));
+    let results = next_search(&queue);
+    assert_eq!(results.hits.len(), 1);
+    let hit = &results.hits[0];
+    assert_eq!(hit.name, "ẞASS_Kick.wav");
+    assert_eq!(&hit.name[hit.matched.clone()], "ẞA");
+
+    assert!(library.search(search_query(tmp.path(), 1, 2, "i\u{307}", 10)));
+    let results = next_search(&queue);
+    assert_eq!(results.hits.len(), 1);
+    let hit = &results.hits[0];
+    assert_eq!(hit.name, "İstanbul.wav");
+    assert_eq!(&hit.name[hit.matched.clone()], "İ");
+    assert!(hit.name.is_char_boundary(hit.matched.start));
+    assert!(hit.name.is_char_boundary(hit.matched.end));
+}
+
+#[cfg(unix)]
+#[test]
+fn search_reports_raw_non_utf8_paths_with_lossy_display_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new().unwrap();
+    let first = OsStr::from_bytes(b"a\xfe.wav");
+    let second = OsStr::from_bytes(b"a\xff.wav");
+    fs::write(tmp.path().join(second), b"").unwrap();
+    fs::write(tmp.path().join(first), b"").unwrap();
+    let (library, queue, _) = scanned(tmp.path());
+
+    assert!(library.search(search_query(tmp.path(), 1, 1, "a", 10)));
+    let results = next_search(&queue);
+    assert_eq!(results.hits.len(), 2);
+    assert_eq!(
+        results.hits[0].path.file_name(),
+        Some(first),
+        "raw bytes break the lossy display-name tie"
+    );
+    assert_eq!(results.hits[1].path.file_name(), Some(second));
+    for hit in &results.hits {
+        assert_eq!(hit.name, "a\u{fffd}.wav");
+        assert_eq!(&hit.name[hit.matched.clone()], "a");
+    }
 }

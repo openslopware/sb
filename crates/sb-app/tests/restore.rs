@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use common::*;
 use sb_core::fakes::MemSessionStore;
 use sb_core::{
-    Action, Key, Pane, Session, Settings, ShelfCursor, ShelfRow, ShelvesSession, StoreError,
-    TreeSession,
+    Action, AdapterEvent, IndexStatus, Key, Pane, ScanCoverage, Session, Settings, ShelfCursor,
+    ShelfRow, ShelvesSession, StoreError, TreeSession,
 };
 
 const LIBRARY: &[&str] = &[
@@ -162,6 +162,96 @@ fn nested_directories_restore_whatever_order_their_listings_arrive_in() {
             "order {order:?}"
         );
     }
+}
+
+#[test]
+fn startup_scan_precedes_root_and_restored_listings() {
+    let h = setup(LIBRARY)
+        .session(tree_session(
+            &["drums", "drums/kicks"],
+            Some("drums/kicks/kick_02.wav"),
+        ))
+        .hold_listings()
+        .build();
+
+    assert_eq!(
+        h.library_calls(),
+        [
+            LibraryCall::Scan(path("")),
+            LibraryCall::List(path("")),
+            LibraryCall::List(path("drums")),
+            LibraryCall::List(path("drums/kicks")),
+        ]
+    );
+    assert_eq!(h.held(), [path(""), path("drums"), path("drums/kicks")]);
+}
+
+#[test]
+fn index_events_do_not_settle_restore_or_trigger_audition() {
+    let mut h = setup(LIBRARY)
+        .settings(audition_restored())
+        .session(tree_session(
+            &["drums", "drums/kicks"],
+            Some("drums/kicks/kick_02.wav"),
+        ))
+        .hold_listings()
+        .scan_script([scan_status(1, ScanCoverage::Building)])
+        .build();
+    let before = h.view().tree.clone();
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: IndexStatus {
+            directories: 8,
+            files: 5,
+            ..scan_status(1, ScanCoverage::Complete)
+        },
+    });
+
+    assert!(h.tick());
+    assert_eq!(
+        h.view().tree,
+        before,
+        "restore and loading rows are untouched"
+    );
+    assert_eq!(h.view().index_status.as_ref().unwrap().directories, 8);
+    assert!(h.loads().is_empty());
+    assert!(h.analysis.requests().is_empty());
+
+    h.release("");
+    h.press(Key::Down);
+    let user_cursor = h.cursor_name();
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: scan_status(2, ScanCoverage::Building),
+    });
+    h.release("drums");
+    h.release("drums/kicks");
+    assert_eq!(h.cursor_name(), user_cursor, "the user's move still wins");
+    assert!(h.loads().is_empty());
+    assert!(h.analysis.requests().is_empty());
+}
+
+#[test]
+fn index_status_coexists_with_a_transient_startup_warning() {
+    let mut h = setup(LIBRARY)
+        .session_error(StoreError::Io(std::io::Error::other("denied")))
+        .scan_script([scan_status(1, ScanCoverage::Building)])
+        .build();
+    let warning = h.status_text();
+    let tree_before = h.view().tree.clone();
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: IndexStatus {
+            directories: 9,
+            files: 4,
+            ..scan_status(1, ScanCoverage::Complete)
+        },
+    });
+
+    assert!(h.tick());
+    assert_eq!(h.status_text(), warning);
+    assert_eq!(h.view().tree, tree_before);
+    let index = h.view().index_status.clone().unwrap();
+    assert_eq!(index.coverage, ScanCoverage::Complete);
+    assert_eq!(index.directories, 9);
+    assert_eq!(index.files, 4);
 }
 
 #[test]

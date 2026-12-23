@@ -1,31 +1,6 @@
 //! Tree search: case-insensitive substring matching on row names.
 
-use std::ops::Range;
-
-/// The first case-insensitive occurrence of `term` in `name`, as a byte range of `name`. An empty
-/// term matches nothing.
-///
-/// Lowercasing can change a character's byte length (`ẞ` → `ß`), so offsets into a lowercased
-/// copy would not slice the original. This walks `name` itself instead, comparing each
-/// character's lowercase expansion; a match must consume whole characters of `name`.
-pub(crate) fn find(name: &str, term: &str) -> Option<Range<usize>> {
-    let needle: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
-    if needle.is_empty() {
-        return None;
-    }
-    name.char_indices().find_map(|(start, _)| {
-        let mut want = needle.iter();
-        for (offset, c) in name[start..].char_indices() {
-            if !c.to_lowercase().all(|l| want.next() == Some(&l)) {
-                return None;
-            }
-            if want.as_slice().is_empty() {
-                return Some(start..start + offset + c.len_utf8());
-            }
-        }
-        None
-    })
-}
+pub(crate) use sb_core::find_match as find;
 
 #[cfg(test)]
 mod tests {

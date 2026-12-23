@@ -12,4 +12,5 @@ natord.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+sb-core = { workspace = true, features = ["fakes"] }
 tempfile.workspace = true

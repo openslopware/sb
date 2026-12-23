@@ -1,0 +1,9 @@
+views {
+  view adr_0029 {
+    title 'ADR-0029: search source follows scan state'
+    include sb.app, sb.app.search, sb.library.indexer
+    exclude * -> *
+    include sb.app.search -> sb.library.indexer
+    autoLayout LeftRight
+  }
+}

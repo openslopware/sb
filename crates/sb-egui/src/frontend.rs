@@ -6,8 +6,9 @@ use egui::{
     Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, TouchPhase, Ui, ViewportCommand, vec2,
 };
 use sb_core::{
-    Action, AppHandle, EntryKind, Input, Level, ListView, Modal, NowPlaying, Pane, Peaks,
-    PickerItem, PlayState, Region, ShelfRow, TreeRow, ViewModel,
+    Action, AppHandle, EntryKind, IndexPersistence, IndexStatus, Input, Level, ListView, Modal,
+    NowPlaying, Pane, Peaks, PickerItem, PlayState, Region, ScanCoverage, SearchKind, ShelfRow,
+    TreeRow, ViewModel,
 };
 
 use std::cell::Cell;
@@ -62,18 +63,19 @@ const MINIMAP_MIN_HEIGHT: f32 = *Layout::MINIMAP_HEIGHTS.start();
 const MINIMAP_GAP: f32 = 4.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
+const INDEX_STATUS_MAX_WIDTH: f32 = 520.0;
 /// Waveform keys the frontend handles itself, appended to the core's help rows.
 const WAVE_HELP: [(&str, &str); 7] = [
     ("+ / =", "zoom waveform in"),
     ("-", "zoom waveform out"),
     ("0", "show whole waveform"),
     ("v", "toggle spectrogram"),
-    ("f (hold)", "loop from the playhead"),
+    ("h (hold)", "loop from the playhead"),
     (
-        "f + Left/Right",
+        "h + Left/Right",
         "move the loop; with Shift, in finer steps",
     ),
-    ("f + Enter", "keep looping this range; L ends it"),
+    ("h + Enter", "keep looping this range; L ends it"),
 ];
 
 pub(crate) const WAVEFORM_ID: &str = "waveform";
@@ -400,13 +402,13 @@ impl Frontend {
         }
     }
 
-    /// Loops from the playhead while `f` is down. egui marks key repeats only after this hook, so
+    /// Loops from the playhead while `h` is down. egui marks key repeats only after this hook, so
     /// presses while it is down already are ignored here. Losing the window's focus lets go, as
-    /// the release may then never arrive.
+    /// the release may then never arrive. The app keymap leaves `h` unbound to avoid double dispatch.
     fn loop_key(&mut self, event: &Event) {
         let down = match event {
             Event::Key {
-                key: egui::Key::F,
+                key: egui::Key::H,
                 pressed,
                 modifiers,
                 ..
@@ -1060,7 +1062,8 @@ fn flag(ui: &mut Ui, name: &str, on: bool) {
 }
 
 fn status_bar(ui: &mut Ui, view: &ViewModel) {
-    // Flags first, so a long status message truncates instead of pushing them out.
+    // Flags first, so long index and transient messages truncate instead of pushing them out.
+    let searching = matches!(&view.modal, Some(Modal::Search { .. }));
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1068,6 +1071,9 @@ fn status_bar(ui: &mut Ui, view: &ViewModel) {
             flag(ui, "loop", view.looping);
             flag(ui, "play next", view.play_next);
             flag(ui, "play on select", view.autoplay);
+            if !searching {
+                index_status_line(ui, view);
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 status_line(ui, view)
             });
@@ -1075,9 +1081,100 @@ fn status_bar(ui: &mut Ui, view: &ViewModel) {
     });
 }
 
+fn index_status_line(ui: &mut Ui, view: &ViewModel) {
+    let Some(status) = &view.index_status else {
+        return;
+    };
+    let visuals = ui.visuals();
+    let color = if status.coverage == ScanCoverage::Degraded
+        || matches!(
+            status.persistence,
+            IndexPersistence::Locked | IndexPersistence::Unavailable
+        ) {
+        visuals.warn_fg_color
+    } else {
+        visuals.weak_text_color()
+    };
+    let width = INDEX_STATUS_MAX_WIDTH.min(ui.available_width().max(0.0));
+    let height = ui.text_style_height(&TextStyle::Body);
+    ui.allocate_ui_with_layout(
+        vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add(egui::Label::new(RichText::new(index_summary(status)).color(color)).truncate());
+        },
+    );
+}
+
+fn index_summary(status: &IndexStatus) -> String {
+    let coverage = match status.coverage {
+        ScanCoverage::Building => "indexing",
+        ScanCoverage::Complete => "index complete",
+        ScanCoverage::Degraded => "index degraded",
+    };
+    let persistence = match status.persistence {
+        IndexPersistence::Volatile => "memory",
+        IndexPersistence::RootLocal => "root-local",
+        IndexPersistence::XdgFallback => "XDG fallback",
+        IndexPersistence::Locked => "writer locked",
+        IndexPersistence::Unavailable => "persistence unavailable",
+    };
+    format!(
+        "{coverage} · {persistence} · {} dirs · {} files · {} errors",
+        status.directories, status.files, status.errors
+    )
+}
+
+fn fit_search_prompt(ui: &Ui, prefix: &str, text: &str, suffix: &str) -> String {
+    let font = FontId::monospace(TextStyle::Body.resolve(ui.style()).size);
+    let width = |value: &str| {
+        ui.painter()
+            .layout_no_wrap(value.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    let full = format!("{prefix}{text}{suffix}");
+    let available = ui.available_width();
+    if text.is_empty() || width(&full) <= available {
+        return full;
+    }
+
+    // Keep the prefix, typed tail, cursor, and source visible; elide the old draft from the front.
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let candidate = |at: usize| format!("{prefix}…{}{suffix}", &text[boundaries[at]..]);
+    let (mut low, mut high) = (0, boundaries.len() - 1);
+    while low < high {
+        let mid = (low + high) / 2;
+        if width(&candidate(mid)) <= available {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    candidate(low)
+}
+
 fn status_line(ui: &mut Ui, view: &ViewModel) {
-    if let Some(Modal::Search { text }) = &view.modal {
-        ui.monospace(format!("/{text}_"));
+    if let Some(Modal::Search { text, kind }) = &view.modal {
+        let (prefix, suffix) = match kind {
+            SearchKind::Visible => ("f", "_".to_owned()),
+            SearchKind::Library => {
+                let source = if view.index_status.as_ref().is_some_and(|status| {
+                    status.root == view.root && status.coverage == ScanCoverage::Complete
+                }) {
+                    "index"
+                } else {
+                    "browser"
+                };
+                ("/", format!("_ · {source}"))
+            }
+        };
+        let prompt = fit_search_prompt(ui, prefix, text, &suffix);
+        ui.add(egui::Label::new(RichText::new(prompt).monospace()).truncate());
         return;
     }
     let Some(status) = &view.status else {

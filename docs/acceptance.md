@@ -86,3 +86,139 @@ The user reported all of these as passing:
 - Failed analysis providers are not cached, so a provider that always fails runs again on every
   request before its fallback.
 - The shelf picker is keyboard-only.
+
+## Library index first slice — T13 (2026-12-23)
+
+This section covers the volatile filename-index slice (ADR-0027…0029), not the historical MVP
+measurements above. Persistent storage, whole-library search, metadata analysis, and watchers are
+outside this slice.
+
+### Functional acceptance
+
+The real-`compose` test
+`startup_scan_reports_status_and_nested_browsing_without_writing_to_the_media_root` passes. It
+starts the real filesystem library and player capture over a generated tree, renders the root,
+opens two nested levels, and reaches generation 1 as `Complete`, `Volatile`, with 5 directories,
+251 audio files, and 0 errors. Non-audio files are excluded from the count.
+
+A before/after snapshot of relative paths, entry kinds, lengths, and modification times is
+unchanged, and `.samplebrowser` is absent. This final-state snapshot does not detect a transient
+create-then-delete or access-time changes; no media-root write path was added, and the adapter
+tests separately cover index-path exclusion.
+
+### Scaling fix found by acceptance
+
+The first 50,001-file release run exceeded its 15 s timeout. The cause was quadratic behavior in
+`Arena::ensure_node`: every inserted file re-sorted all of its parent's children. Clean batch
+application now uses the reading's existing order instead of sorting per insertion; ancestor
+creation, dirty listings, and retained-subtree merges keep their ordering behavior.
+
+The deterministic regression `a_clean_wide_listing_is_not_resorted_per_entry` failed before the
+fix with 1,000 child sorts for 1,000 entries and now allows at most one sort for the whole listing.
+All 37 `sb-library` tests pass after the fix.
+
+### Release responsiveness and memory
+
+Final single-run command:
+
+```text
+CARGO_TARGET_DIR=target/t13 cargo test --release -p samplebrowser --test perf \
+  index_scan_large_library -- --ignored --nocapture --test-threads=1
+```
+
+Measured on Linux with the tempdir on tmpfs. The fixture has 50,001 empty WAV files: 50,000 in one
+wide directory and one below `alpha/nested`. It uses the real composition root, filesystem adapter,
+and capture player. Both nested listings are asserted to return while coverage is still `Building`.
+The terminal status is `Complete`, `Volatile`, 4 directories, 50,001 files, and 0 errors.
+
+| Measurement | Final run (n=1) |
+|---|---:|
+| `Driver::start` (player + compose) | 14.8 ms |
+| Root listing and initial status, after startup returns | 0.3 ms |
+| `alpha` Enter to 3 rows, while `Building` | 0.3 ms |
+| `nested` Enter to 4 rows, while `Building` | 0.3 ms |
+| Startup through `Complete` | 110.9 ms |
+| Slowest single core dispatch/tick | 0.005 ms |
+| Process RSS baseline after fixture creation | 8.6 MiB |
+| Process RSS at `Complete` | 71.7 MiB |
+| Sampled peak process RSS | 71.7 MiB |
+| Peak RSS delta from baseline | 63.1 MiB |
+
+RSS is process-wide, including the test harness, player, and index; it is not an index-only
+allocation measurement. Linux `VmRSS` is sampled around 0.2 ms polling intervals, so shorter
+transient peaks can be missed. These are single-run core measurements, not cross-machine
+benchmarks or egui frame-time measurements.
+
+### Workspace gate
+
+Final code passes `CARGO_TARGET_DIR=target/t13 make check`: formatting, workspace Clippy with
+`-D warnings` on all targets/features, and all workspace tests. This includes the existing tree,
+restore, playback, and real-composition end-to-end suites.
+
+## Whole-library filename search — T14 (2026-12-23)
+
+This slice implements ADR-0029 and ADR-0030; persistent snapshots and metadata facets remain T15
+and T16. `f` searches visible rows, `/` searches the whole library, Backspace collapses/moves to
+the parent, and the frontend owns `h` for hold loops. Index queries run only after confirmation.
+Only a current `Complete` root/generation uses the index; `Building`, `Degraded`, and missing index
+state use visible browser rows. Results are latest-wins, generation-checked, deterministic, and
+capped at 64 hits.
+
+### Functional acceptance
+
+The real-`compose` test
+`complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows` passes. Its fixture
+has the same term at `alpha/nested/deep-only.wav` and `z-deep-only.wav`. The Complete-index search
+reveals the collapsed ancestors and selects the nested hit with the summary `2 library matches`.
+It then collapses `alpha`, injects a newer `Building` generation through the test harness's event
+sink, and confirms the same term. Only the visible root hit is selected; the older snapshot does
+not re-expand `alpha/nested`. The before/after media-root snapshot is unchanged and
+`.samplebrowser` is absent. The event injection is test-only; no production hook was added.
+
+The sb-app suite covers source switching, query storms, rescan invalidation/reissue, bounded
+wrapping, urgent reveal/audition, vanished hits, Unicode ranges, and user cursor movement before
+results arrive, manual cursor movement rebases navigation, focus changes cancel auto-reveal, and
+removing a vanished hit does not skip the next result. All sb-app tests and all 157 sb-egui tests
+pass, including long Unicode prompts that retain the typed tail and source label. The independent sb-library
+verification passes 33 unit and 23 integration tests, including deterministic bounded ordering,
+duplicate-id rejection, and blocked-worker latest-wins proofs.
+
+### Release search responsiveness
+
+Final single-run command:
+
+```text
+CARGO_TARGET_DIR=target/t14-app cargo test --release -p samplebrowser --test perf \
+  index_scan_large_library -- --ignored --nocapture --test-threads=1
+```
+
+Measured on Linux with the tempdir on tmpfs, using the same 50,001-empty-WAV fixture and real
+composition as T13. Both nested opens again returned while `Building`.
+
+| Measurement | T14 run (n=1) |
+|---|---:|
+| `Driver::start` (player + compose) | 13.9 ms |
+| Root listing and initial status | 0.3 ms |
+| `alpha` Enter to 3 rows, while `Building` | 0.3 ms |
+| `nested` Enter to 4 rows, while `Building` | 0.3 ms |
+| Startup through `Complete` | 115.1 ms |
+| Slowest single dispatch/tick through `Complete` | 0.011 ms |
+| Process RSS baseline / at `Complete` | 8.6 / 71.5 MiB |
+| Sampled peak RSS through `Complete` / delta | 71.5 MiB / 63.0 MiB |
+| `/ kick` to an already-visible indexed hit | 5.6 ms |
+| `/ s49999` to a hit revealed in the 50,000-file directory | 61.1 ms |
+| Slowest single search dispatch/tick | 18.628 ms |
+
+RSS is process-wide and sampled before the searches, so revealing 50,004 core rows does not
+contaminate the startup/index comparison. The 61.1 ms wide-hit figure includes the index query,
+urgent wide-directory listing, cursor reveal, and core view derivation; it is not pure query
+latency. The 5.6 ms visible-hit figure isolates the query/result path much more closely. All
+figures are single-run core measurements, not cross-machine benchmarks or egui frame times.
+
+### Workspace gate
+
+Final code passes `CARGO_TARGET_DIR=target/t14 make check`: formatting, workspace Clippy with
+`-D warnings` on all targets/features, and all workspace tests, including the four real-composition
+end-to-end tests. `git diff --check` and LikeC4 validation are clean. Independent follow-up review
+found no remaining blocking or medium issues in the cursor-navigation, auto-reveal, duplicate-id,
+and prompt-elision fixes.

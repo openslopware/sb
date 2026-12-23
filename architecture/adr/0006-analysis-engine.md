@@ -3,6 +3,7 @@
 - Status: accepted; amended by ADR-0007 (decoding and property extraction moved behind
   `Decoder`/`FileAnalyzer` traits; GStreamer lives in `sb-decode-gst`; `source` replaced by
   `Provenance`)
+- Superseded by: ADR-0028 (index location and keying only; XDG is retained as the fallback)
 - Date: 2026-12-20
 - View: adr_0006 (`architecture/images/adr/adr_0006.png`)
 - Narrows: ADR-0003 (playback and analysis stay separate pipelines; the analysis side is

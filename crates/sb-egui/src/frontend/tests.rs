@@ -9,7 +9,10 @@ use egui::{
     RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
 };
 use sb_core::fakes::DemoApp;
-use sb_core::{Action, AppHandle, Input, Key, KeyPress, Mods, Pane, ViewModel};
+use sb_core::{
+    Action, AppHandle, IndexPersistence, IndexStatus, Input, Key, KeyPress, Mods, Pane,
+    ScanCoverage, ViewModel,
+};
 
 use super::*;
 
@@ -109,10 +112,14 @@ impl Harness {
 
     /// A frontend over an app whose view never changes; dispatched input is dropped.
     fn showing(view: ViewModel) -> Self {
+        Self::showing_with_size(view, vec2(1200.0, 800.0))
+    }
+
+    fn showing_with_size(view: ViewModel, size: egui::Vec2) -> Self {
         Self::run(
             Box::new(Fixed(view)),
             Rc::default(),
-            vec2(1200.0, 800.0),
+            size,
             Layout::default(),
             Waveform::default(),
         )
@@ -1011,6 +1018,7 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
         "⚠ hat_x.wav missing",
         "44.1 kHz · 24 bit · stereo · WAV",
         "demo mode: canned data",
+        "index complete · memory · 6 dirs · 4 files · 0 errors",
         "play on select on",
         "play next off",
         "loop off",
@@ -1068,6 +1076,185 @@ fn the_player_flags_sit_in_the_status_bar_below_the_waveform() {
     }
 }
 
+fn index_status(coverage: ScanCoverage, persistence: IndexPersistence) -> IndexStatus {
+    IndexStatus {
+        root: "/lib".into(),
+        generation: 1,
+        coverage,
+        persistence,
+        directories: 12,
+        files: 34,
+        errors: if coverage == ScanCoverage::Degraded {
+            2
+        } else {
+            0
+        },
+    }
+}
+
+#[test]
+fn index_status_renders_every_coverage_and_persistence_state() {
+    let coverages = [
+        (ScanCoverage::Building, "indexing"),
+        (ScanCoverage::Complete, "index complete"),
+        (ScanCoverage::Degraded, "index degraded"),
+    ];
+    let persistence_states = [
+        (IndexPersistence::Volatile, "memory"),
+        (IndexPersistence::RootLocal, "root-local"),
+        (IndexPersistence::XdgFallback, "XDG fallback"),
+        (IndexPersistence::Locked, "writer locked"),
+        (IndexPersistence::Unavailable, "persistence unavailable"),
+    ];
+    for (coverage, coverage_text) in coverages {
+        for (persistence, persistence_text) in persistence_states {
+            let status = index_status(coverage, persistence);
+            let expected = format!(
+                "{coverage_text} · {persistence_text} · 12 dirs · 34 files · {} errors",
+                status.errors
+            );
+            let mut h = Harness::showing(ViewModel {
+                index_status: Some(status),
+                ..ViewModel::default()
+            });
+            let shown = rendered_text(&h.frame(vec![]));
+            assert!(
+                shown.contains(&expected),
+                "missing {expected:?} in:\n{shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn index_and_transient_status_coexist_with_the_flags() {
+    let mut h = Harness::showing(ViewModel {
+        index_status: Some(index_status(
+            ScanCoverage::Degraded,
+            IndexPersistence::Locked,
+        )),
+        status: Some(sb_core::Status {
+            text: "transient warning".into(),
+            level: sb_core::Level::Warn,
+        }),
+        autoplay: true,
+        play_next: true,
+        looping: true,
+        ..ViewModel::default()
+    });
+    let shown = rendered_text(&h.frame(vec![]));
+    for expected in [
+        "index degraded · writer locked · 12 dirs · 34 files · 2 errors",
+        "transient warning",
+        "play on select on",
+        "play next on",
+        "loop on",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "missing {expected:?} in:\n{shown}"
+        );
+    }
+}
+
+#[test]
+fn both_search_prompts_take_precedence_over_index_and_transient_status() {
+    for (kind, expected) in [
+        (SearchKind::Visible, "fkick_"),
+        (SearchKind::Library, "/kick_ · browser"),
+    ] {
+        let mut h = Harness::showing(ViewModel {
+            modal: Some(Modal::Search {
+                text: "kick".into(),
+                kind,
+            }),
+            index_status: Some(index_status(
+                ScanCoverage::Building,
+                IndexPersistence::Volatile,
+            )),
+            status: Some(sb_core::Status {
+                text: "transient warning".into(),
+                level: sb_core::Level::Warn,
+            }),
+            ..ViewModel::default()
+        });
+        let shown = rendered_text(&h.frame(vec![]));
+        assert!(shown.contains(expected), "{shown}");
+        assert!(shown.contains("loop off"), "{shown}");
+        assert!(!shown.contains("indexing ·"), "{shown}");
+        assert!(!shown.contains("transient warning"), "{shown}");
+    }
+}
+
+#[test]
+fn a_long_index_summary_truncates_without_displacing_flags_or_transient_status() {
+    fn find_metrics(shape: &Shape, out: &mut Option<(Rect, f32)>) {
+        match shape {
+            Shape::Text(text) if text.galley.text().starts_with("indexing") => {
+                *out = Some((text.visual_bounding_rect(), text.galley.size().x));
+            }
+            Shape::Vec(shapes) => {
+                for shape in shapes {
+                    find_metrics(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn metrics(output: &FullOutput) -> (Rect, f32) {
+        let mut found = None;
+        for clipped in &output.shapes {
+            find_metrics(&clipped.shape, &mut found);
+        }
+        found.expect("index summary metrics")
+    }
+
+    let view = ViewModel {
+        index_status: Some(IndexStatus {
+            directories: u64::MAX,
+            files: u64::MAX,
+            errors: u64::MAX,
+            ..index_status(ScanCoverage::Building, IndexPersistence::XdgFallback)
+        }),
+        status: Some(sb_core::Status {
+            text: "transient-OK".into(),
+            level: sb_core::Level::Info,
+        }),
+        autoplay: true,
+        play_next: true,
+        looping: true,
+        ..ViewModel::default()
+    };
+    let mut wide = Harness::showing_with_size(view.clone(), vec2(1200.0, 300.0));
+    let mut narrow = Harness::showing_with_size(view, vec2(600.0, 300.0));
+    let wide_output = wide.frame(vec![]);
+    let narrow_output = narrow.frame(vec![]);
+    let (_, wide_width) = metrics(&wide_output);
+    let (bounds, narrow_width) = metrics(&narrow_output);
+    assert!(
+        narrow_width < wide_width,
+        "galley did not shrink: wide {wide_width}, narrow {narrow_width}"
+    );
+    assert!(
+        bounds.left() >= 0.0 && bounds.right() <= 600.0,
+        "index summary escaped the window: {bounds:?}"
+    );
+
+    let shown = rendered_text(&narrow_output);
+    assert!(shown.contains("indexing · XDG fallback"), "{shown}");
+    for expected in [
+        "play on select on",
+        "play next on",
+        "loop on",
+        "transient-OK",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "missing {expected:?} in:\n{shown}"
+        );
+    }
+}
+
 #[test]
 fn help_overlay_lists_rows() {
     let mut h = Harness::new();
@@ -1077,6 +1264,7 @@ fn help_overlay_lists_rows() {
     assert!(shown.contains("seek, large step"), "{shown}");
     assert!(shown.contains("zoom waveform in"), "{shown}");
     assert!(shown.contains("show whole waveform"), "{shown}");
+    assert!(shown.contains("h (hold)"), "{shown}");
 }
 
 #[test]
@@ -1179,7 +1367,7 @@ fn holding_still_on_a_zoomed_waveform_holds_once() {
     assert_eq!(releases(&log), 1, "{log:?}");
 }
 
-/// `DemoApp` with a search prompt: `/` opens it and text appends to it.
+/// `DemoApp` with kind-tagged search prompts: `f` and `/` open them and text appends.
 struct WithSearch {
     inner: Recorder,
     view: ViewModel,
@@ -1188,11 +1376,18 @@ struct WithSearch {
 impl AppHandle for WithSearch {
     fn dispatch(&mut self, input: Input) {
         match (&mut self.view.modal, &input) {
-            (Some(Modal::Search { text }), Input::Text(typed)) => text.push_str(typed),
+            (Some(Modal::Search { text, .. }), Input::Text(typed)) => text.push_str(typed),
+            (None, Input::Key(k)) if k.key == Key::Char('f') => {
+                self.view.modal = Some(Modal::Search {
+                    text: String::new(),
+                    kind: SearchKind::Visible,
+                });
+            }
             (None, Input::Key(k)) if k.key == Key::Char('/') => {
                 self.view.modal = Some(Modal::Search {
                     text: String::new(),
-                })
+                    kind: SearchKind::Library,
+                });
             }
             _ => {}
         }
@@ -1211,21 +1406,49 @@ impl AppHandle for WithSearch {
     fn close(&mut self) {}
 }
 
-#[test]
-fn slash_opens_the_search_prompt_and_zoom_keys_type_into_it() {
+fn search_harness() -> Harness {
+    search_harness_with_index(None)
+}
+
+fn search_harness_with_index(mut index_status: Option<IndexStatus>) -> Harness {
     let log = Rc::new(RefCell::new(Vec::new()));
     let inner = Recorder {
         inner: DemoApp::new(),
         log: log.clone(),
     };
-    let view = inner.view().clone();
-    let mut h = Harness::run(
+    let mut view = inner.view().clone();
+    if let Some(status) = &mut index_status {
+        status.root = view.root.clone();
+    }
+    view.index_status = index_status;
+    Harness::run(
         Box::new(WithSearch { inner, view }),
         log,
         vec2(1200.0, 800.0),
         Layout::default(),
         Waveform::default(),
+    )
+}
+
+#[test]
+fn f_opens_the_visible_prompt_and_zoom_keys_type_into_it() {
+    let mut h = search_harness();
+    h.take_log();
+    h.frame(vec![text("f"), text("0n-")]);
+    assert_eq!(
+        h.take_log(),
+        vec![
+            Input::Key(KeyPress::plain(Key::Char('f'))),
+            Input::Text("0n-".into()),
+        ]
     );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("f0n-_"), "prompt shown: {shown}");
+}
+
+#[test]
+fn slash_opens_the_library_prompt_with_its_source_and_accepts_zoom_keys() {
+    let mut h = search_harness();
     h.take_log();
     h.frame(vec![text("/"), text("0n-")]);
     assert_eq!(
@@ -1236,7 +1459,42 @@ fn slash_opens_the_search_prompt_and_zoom_keys_type_into_it() {
         ]
     );
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("/0n-_"), "prompt shown: {shown}");
+    assert!(shown.contains("/0n-_ · browser"), "prompt shown: {shown}");
+}
+
+#[test]
+fn library_prompt_shows_index_only_for_the_current_complete_root() {
+    let mut h = search_harness_with_index(Some(index_status(
+        ScanCoverage::Complete,
+        IndexPersistence::Volatile,
+    )));
+    h.frame(vec![text("/"), text("kick")]);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("/kick_ · index"), "{shown}");
+}
+
+#[test]
+fn long_search_prompts_keep_the_typed_tail_cursor_and_source_visible() {
+    for (kind, prefix, source) in [
+        (SearchKind::Visible, "f", ""),
+        (SearchKind::Library, "/", " · browser"),
+    ] {
+        let text = format!("{}tail-ß", "0123456789".repeat(40));
+        let mut h = Harness::showing_with_size(
+            ViewModel {
+                modal: Some(Modal::Search { text, kind }),
+                index_status: Some(index_status(
+                    ScanCoverage::Building,
+                    IndexPersistence::Volatile,
+                )),
+                ..ViewModel::default()
+            },
+            vec2(600.0, 800.0),
+        );
+        let shown = rendered_text(&h.frame(vec![]));
+        assert!(shown.contains(&format!("{prefix}…")), "{shown}");
+        assert!(shown.contains(&format!("tail-ß_{source}")), "{shown}");
+    }
 }
 
 #[test]
@@ -1520,7 +1778,7 @@ fn a_zoomed_waveform_shows_the_times_of_its_visible_range() {
 
 fn loop_key(pressed: bool) -> Event {
     Event::Key {
-        key: egui::Key::F,
+        key: egui::Key::H,
         physical_key: None,
         pressed,
         repeat: false,
@@ -1529,11 +1787,11 @@ fn loop_key(pressed: bool) -> Event {
 }
 
 #[test]
-fn holding_f_loops_once_until_it_is_let_go() {
+fn holding_h_loops_once_until_it_is_let_go() {
     let mut h = Harness::new();
     h.take_log();
     for _ in 0..3 {
-        h.frame(vec![loop_key(true), text("f")]);
+        h.frame(vec![loop_key(true), text("h")]);
     }
     assert_eq!(actions(&h.take_log()), [Action::HoldFromPlayhead]);
     h.frame(vec![loop_key(false)]);
@@ -1543,7 +1801,7 @@ fn holding_f_loops_once_until_it_is_let_go() {
 }
 
 #[test]
-fn losing_the_window_focus_lets_go_of_f() {
+fn losing_the_window_focus_lets_go_of_h() {
     let mut h = Harness::new();
     h.frame(vec![loop_key(true)]);
     h.take_log();
@@ -1553,19 +1811,19 @@ fn losing_the_window_focus_lets_go_of_f() {
 }
 
 #[test]
-fn f_types_into_the_shelf_picker_but_is_still_let_go_there() {
+fn h_types_into_the_shelf_picker_but_is_still_let_go_there() {
     let mut h = Harness::new();
     h.frame(vec![loop_key(true)]);
     h.frame(vec![text("s")]);
     h.take_log();
     h.frame(vec![loop_key(false)]);
     assert_eq!(actions(&h.take_log()), [Action::ScrubRelease]);
-    h.frame(vec![loop_key(true), text("f"), loop_key(false)]);
-    assert_eq!(h.take_log(), [Input::Text("f".into())]);
+    h.frame(vec![loop_key(true), text("h"), loop_key(false)]);
+    assert_eq!(h.take_log(), [Input::Text("h".into())]);
 }
 
 #[test]
-fn the_zoomed_view_stands_still_while_f_holds_a_loop() {
+fn the_zoomed_view_stands_still_while_h_holds_a_loop() {
     let mut view = DemoApp::new().view().clone();
     let np = view.now_playing.as_mut().expect("demo file");
     let (frames, rate) = (np.frames.unwrap(), np.sample_rate.unwrap());
@@ -1665,7 +1923,7 @@ fn arrows_nudge_the_held_loop_by_a_share_of_the_visible_range() {
 }
 
 #[test]
-fn arrows_seek_again_once_f_is_let_go() {
+fn arrows_seek_again_once_h_is_let_go() {
     let mut h = holding_a_loop("0");
     h.frame(vec![loop_key(true)]);
     h.frame(vec![loop_key(false)]);
@@ -1737,7 +1995,7 @@ fn the_zoomed_view_stands_still_while_loop_points_play_and_still_zooms() {
 }
 
 #[test]
-fn ctrl_arrows_reach_the_core_while_f_is_down() {
+fn ctrl_arrows_reach_the_core_while_h_is_down() {
     let mut h = holding_a_loop("0");
     h.frame(vec![loop_key(true)]);
     h.take_log();
@@ -1751,6 +2009,6 @@ fn ctrl_arrows_reach_the_core_while_f_is_down() {
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::new(Key::Up, Mods::CTRL))],
-        "and f stays down"
+        "and h stays down"
     );
 }

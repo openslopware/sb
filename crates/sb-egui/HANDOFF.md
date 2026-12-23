@@ -1,4 +1,4 @@
-# sb-egui handoff (T7)
+# sb-egui handoff (T7, T12, T14)
 
 egui/eframe frontend. It renders `sb_core::ViewModel` and translates keyboard, pointer and
 scroll input into `sb_core::Input`. It holds no application logic and computes no positions.
@@ -22,6 +22,31 @@ feature comes from the dev-dependency, no `--features` needed).
 - `waveform.rs` holds the min/max column reduction and the painter.
 - `format.rs` holds display strings (time, stream properties, badge abbreviation).
 - `frontend/tests.rs` holds headless UI tests: real egui passes over synthetic `RawInput`, no window, no GPU.
+
+## T12 index status
+
+- The status bar formats `coverage · persistence · N dirs · N files · N errors` for every
+  `ScanCoverage` and `IndexPersistence` state. Degraded coverage and locked/unavailable persistence
+  use the warning colour; other states use weak text.
+- Flags are allocated first. The index label gets a bounded child rectangle capped at 520 logical
+  pixels and no more than the remaining width, so long counts truncate instead of escaping the
+  window or displacing flags/transient text. This replaced a `set_max_width` approach that overflowed
+  right-to-left layout at 600 px.
+- The search prompt suppresses both index and transient summaries. Headless tests cover all 15
+  coverage/persistence combinations, flag/transient coexistence, search precedence, and measured
+  galley shrinkage and bounds at 1200 versus 600 px.
+
+## T14 search prompts and keys
+
+- `f` routes the existing visible-row search prompt; `/` routes the whole-library prompt. The
+  status line renders `f{text}_` or `/{text}_ · index|browser`, with the source derived from the
+  current index coverage. Either prompt suppresses index and transient summaries. Long drafts
+  elide from the front on UTF-8 boundaries, keeping the typed tail, cursor, and source visible.
+- `h` is handled by the frontend as the hold-loop key, including `h + Left/Right` and `h + Enter`;
+  it is not sent as an app collapse action. Backspace remains a named key and sb-app owns
+  collapse/parent in both panes. WAVE_HELP and the app keymap help show the revised bindings.
+- Headless tests cover both prompt kinds, text routing, source labels, prompt precedence, long
+  Unicode drafts at 600 px, and the `h` hold/help behavior.
 
 ## Layout (spec §3)
 
@@ -87,9 +112,8 @@ forward. `invert_scroll` in the core flips it.
 
 ## Verification
 
-`CARGO_TARGET_DIR=target/t7 cargo clippy -p sb-egui --all-targets --all-features -- -D warnings`
-is clean (this compiles the demo example), `cargo fmt -p sb-egui --check` is clean, and
-`cargo test -p sb-egui --all-features` passes 41 tests.
+`CARGO_TARGET_DIR=target/t14-egui cargo test -p sb-egui --all-features` passes 157 tests. The T12
+Clippy command was clean; the final T14 workspace gate runs Clippy again on all targets/features.
 
 Verified headlessly (real egui passes with synthetic input over `DemoApp`): key table and
 modifier handling, text vs key routing, text mode, keys removed from egui's input, Ctrl+q,
@@ -119,6 +143,10 @@ Not verified (needs a display; the sandbox has none):
 - Shelf-pane row clicks map the same way as tree rows; there is no mouse expand/collapse beyond
   double-click `Activate`.
 - Window title is fixed to `samplebrowser`; the root path is shown in the tree header instead.
+- The library prompt's `index`/`browser` tag derives from current scan coverage. An adapter that
+  reports `Complete` but rejects `Library::search` can therefore show `index` on a newly opened
+  prompt even after the app has fallen back to visible rows for the current confirmed term. The
+  composed filesystem adapter supports both operations, so this does not affect the real app.
 
 ## Deviations
 

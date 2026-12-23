@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::analysis::{AudioProps, Codec, PeakBucket, Peaks};
+use crate::index::{IndexPersistence, IndexStatus, ScanCoverage};
 use crate::input::{Action, Input, Key, KeyPress, Pane};
 use crate::ports::{Clock, SystemClock};
 use crate::timeline::Frame;
@@ -100,6 +101,11 @@ impl DemoApp {
     fn seek_by(&mut self, frames: i64) {
         let position = self.position() as i64;
         self.seek_to(position + frames);
+    }
+
+    /// Scripts the background index state shown by frontend tests.
+    pub fn set_index_status(&mut self, status: IndexStatus) {
+        self.view.index_status = Some(status);
     }
 
     fn status(&mut self, text: impl Into<String>) {
@@ -417,7 +423,7 @@ fn canned_view() -> ViewModel {
             loop_region: None,
             scrubbing: false,
         }),
-        root,
+        root: root.clone(),
         focus: Pane::Tree,
         tree: ListView {
             rows: tree,
@@ -432,6 +438,15 @@ fn canned_view() -> ViewModel {
         status: Some(Status {
             text: "demo mode: canned data".into(),
             level: Level::Info,
+        }),
+        index_status: Some(IndexStatus {
+            root: root.clone(),
+            generation: 1,
+            coverage: ScanCoverage::Complete,
+            persistence: IndexPersistence::Volatile,
+            directories: 6,
+            files: 4,
+            errors: 0,
         }),
         autoplay: true,
         looping: false,

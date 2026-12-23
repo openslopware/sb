@@ -245,16 +245,20 @@ fn shelves_pane_lists_shelves_and_expands_members() {
     );
     h.ch('j');
     h.ch('j');
-    h.ch('h');
+    h.press(Key::Backspace);
     assert_eq!(
         h.view().shelves.rows.len(),
         2,
-        "h on a member collapses its shelf"
+        "Backspace on a member collapses its shelf"
     );
     assert_eq!(h.view().shelves.cursor, Some(0));
     h.ch('l');
-    h.ch('h');
-    assert_eq!(h.view().shelves.rows.len(), 2, "h on a shelf collapses it");
+    h.press(Key::Backspace);
+    assert_eq!(
+        h.view().shelves.rows.len(),
+        2,
+        "Backspace on a shelf collapses it"
+    );
 }
 
 #[test]

@@ -11,8 +11,9 @@ use sb_core::fakes::{
     MemSettingsStore, MemShelfStore, PlayerCall,
 };
 use sb_core::{
-    Action, AppHandle, EventSink, Input, Key, KeyPress, Library, Mods, Session, SessionStore,
-    Settings, ShelfItem, ShelfName, ShelfSet, StoreError, ViewModel, event_channel,
+    Action, AdapterEvent, AppHandle, EventSink, IndexPersistence, IndexSearchQuery,
+    IndexSearchResults, IndexStatus, Input, Key, KeyPress, Library, Mods, ScanCoverage, Session,
+    SessionStore, Settings, ShelfItem, ShelfName, ShelfSet, StoreError, ViewModel, event_channel,
 };
 
 pub const ROOT: &str = "/lib";
@@ -23,6 +24,16 @@ pub const FRAMES: u64 = 441_000;
 
 pub fn path(rel: &str) -> PathBuf {
     Path::new(ROOT).join(rel)
+}
+
+pub fn scan_status(generation: u64, coverage: ScanCoverage) -> IndexStatus {
+    IndexStatus {
+        root: path(""),
+        generation,
+        coverage,
+        persistence: IndexPersistence::Volatile,
+        ..IndexStatus::default()
+    }
 }
 
 pub fn name(s: &str) -> ShelfName {
@@ -52,19 +63,67 @@ pub struct Setup {
     session_store: MemSessionStore,
     session_error: Option<StoreError>,
     hold_listings: bool,
+    hold_search: bool,
+    scan_script: Option<Vec<IndexStatus>>,
+    scan_enabled: bool,
 }
 
-/// A library that answers a `list` only when the test releases that directory, so listings can
-/// arrive in any order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryCall {
+    List(PathBuf),
+    Scan(PathBuf),
+    Search(IndexSearchQuery),
+}
+
+/// A library that logs call order and can hold listings so they arrive in any order.
 #[derive(Clone)]
 pub struct HeldLibrary {
     inner: FakeLibrary,
     pending: Arc<Mutex<Vec<PathBuf>>>,
+    pending_search: Arc<Mutex<Vec<IndexSearchQuery>>>,
+    calls: Arc<Mutex<Vec<LibraryCall>>>,
+    hold_listings: bool,
+    hold_search: bool,
+}
+
+impl HeldLibrary {
+    pub fn calls(&self) -> Vec<LibraryCall> {
+        self.calls.lock().unwrap().clone()
+    }
 }
 
 impl Library for HeldLibrary {
     fn list(&self, dir: &Path) {
-        self.pending.lock().unwrap().push(dir.to_path_buf());
+        self.calls
+            .lock()
+            .unwrap()
+            .push(LibraryCall::List(dir.to_path_buf()));
+        if self.hold_listings {
+            self.pending.lock().unwrap().push(dir.to_path_buf());
+        } else {
+            self.inner.list(dir);
+        }
+    }
+
+    fn scan(&self, root: &Path) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(LibraryCall::Scan(root.to_path_buf()));
+        self.inner.scan(root)
+    }
+
+    fn search(&self, query: IndexSearchQuery) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(LibraryCall::Search(query.clone()));
+        if self.hold_search {
+            self.pending_search.lock().unwrap().push(query);
+            true
+        } else {
+            self.inner.search(query)
+        }
     }
 }
 
@@ -82,6 +141,9 @@ pub fn setup(files: &[&'static str]) -> Setup {
         session_store: MemSessionStore::new(),
         session_error: None,
         hold_listings: false,
+        hold_search: false,
+        scan_script: None,
+        scan_enabled: true,
     }
 }
 
@@ -140,6 +202,23 @@ impl Setup {
         self
     }
 
+    /// Index queries wait for [`H::release_search`] and can be answered out of order.
+    pub fn hold_search(mut self) -> Self {
+        self.hold_search = true;
+        self
+    }
+
+    /// Scripts the startup scan; a nonterminal last status keeps it in flight.
+    pub fn scan_script(mut self, statuses: impl IntoIterator<Item = IndexStatus>) -> Self {
+        self.scan_script = Some(statuses.into_iter().collect());
+        self
+    }
+
+    pub fn disable_scan(mut self) -> Self {
+        self.scan_enabled = false;
+        self
+    }
+
     /// Paths the file probe reports as absent.
     pub fn missing(mut self, rel: &str) -> Self {
         self.missing.push(path(rel));
@@ -153,6 +232,10 @@ impl Setup {
         if let Some(message) = &self.root_error {
             library.insert_error(ROOT, message.clone());
         }
+        if let Some(statuses) = self.scan_script {
+            library.script_scan(ROOT, statuses);
+        }
+        library.set_scan_enabled(self.scan_enabled);
         let player = FakePlayer::new(sink.clone());
         player.set_load_reply(self.reply);
         let analysis = FakeAnalysis::new(sink.clone());
@@ -167,12 +250,12 @@ impl Setup {
         let held = HeldLibrary {
             inner: library.clone(),
             pending: Arc::default(),
+            pending_search: Arc::default(),
+            calls: Arc::default(),
+            hold_listings: self.hold_listings,
+            hold_search: self.hold_search,
         };
-        let library_port: Box<dyn Library> = if self.hold_listings {
-            Box::new(held.clone())
-        } else {
-            Box::new(library.clone())
-        };
+        let library_port: Box<dyn Library> = Box::new(held.clone());
         let session = match self.session_error {
             Some(error) => Err(error),
             None => self.session_store.load(Path::new(ROOT)),
@@ -246,6 +329,32 @@ impl H {
     /// Directories listed but not yet answered, with [`Setup::hold_listings`].
     pub fn held(&self) -> Vec<PathBuf> {
         self.held.pending.lock().unwrap().clone()
+    }
+
+    pub fn library_calls(&self) -> Vec<LibraryCall> {
+        self.held.calls()
+    }
+
+    pub fn emit_search_results(&mut self, results: IndexSearchResults) {
+        self.sink.emit(AdapterEvent::IndexSearched { results });
+        self.tick();
+    }
+
+    pub fn held_search(&self) -> Vec<IndexSearchQuery> {
+        self.held.pending_search.lock().unwrap().clone()
+    }
+
+    /// Answers one held query, forcing its root/id/generation to the request identity.
+    pub fn release_search(&mut self, index: usize, mut results: IndexSearchResults) {
+        let query = {
+            let mut pending = self.held.pending_search.lock().unwrap();
+            assert!(index < pending.len(), "held query index {index}");
+            pending.remove(index)
+        };
+        results.root = query.root;
+        results.generation = query.generation;
+        results.query_id = query.query_id;
+        self.emit_search_results(results);
     }
 
     /// Answers the held listing of `ROOT/rel` and ticks.

@@ -8,6 +8,7 @@
 //! - [`timeline`]: sample frames as the one timeline (ADR-0008).
 //! - [`event`]: the adapter → core event path (ADR-0005).
 //! - [`ports`]: what the core asks of the outside world, with each port's guarantees.
+//! - [`search`]: the case-insensitive substring matcher shared by app and adapters.
 //! - [`analysis`]: facets and the decoder / analyzer / file-analyzer roles (ADR-0006, ADR-0007).
 //! - [`shelf`], [`settings`] and [`session`]: pure domain logic and persisted shapes.
 //!
@@ -20,9 +21,11 @@
 
 pub mod analysis;
 pub mod event;
+pub mod index;
 pub mod input;
 pub mod pcm;
 pub mod ports;
+pub mod search;
 pub mod session;
 pub mod settings;
 pub mod shelf;
@@ -44,17 +47,22 @@ pub use analysis::{
     TempoSpan,
 };
 pub use event::{AdapterEvent, DirEntry, EventQueue, EventSink, WakeSlot, event_channel};
+pub use index::{
+    IndexPersistence, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus,
+    ScanCoverage,
+};
 pub use input::{Action, Input, Key, KeyPress, Mods, Pane};
 pub use pcm::Pcm;
 pub use ports::{
     Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, Player, ScrubFeel,
     SessionStore, SettingsStore, ShelfStore, StoreError, SystemClock,
 };
+pub use search::find as find_match;
 pub use session::{Session, ShelfCursor, ShelvesSession, TreeSession};
 pub use settings::{LoopUnit, SeekStep, SeekStepError, Settings};
 pub use shelf::{AddOutcome, Shelf, ShelfError, ShelfItem, ShelfName, ShelfSet};
 pub use timeline::{Frame, InvalidRegion, Region};
 pub use view::{
     AppHandle, EntryKind, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem, PlayState,
-    ShelfRow, Status, TempoReading, TreeRow, ViewModel,
+    SearchKind, ShelfRow, Status, TempoReading, TreeRow, ViewModel,
 };

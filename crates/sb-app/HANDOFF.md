@@ -1,24 +1,55 @@
-# sb-app handoff (T6)
+# sb-app handoff (T6, T11, T14)
 
 The application core: a synchronous state machine behind `sb_core::AppHandle`. It owns key
 resolution, seek arithmetic, the audition debounce, the shelf and export flows, and persistence
 calls. It derives the `ViewModel` from its own state. It depends on `sb-core` only, and every
 test runs against the `sb-core` fakes and `ManualClock`.
 
+## T11 index startup and status
+
+- `App::new` calls `scan(root)` once before the urgent root and restored-directory `list` calls.
+  An unsupported adapter's `false` return leaves `index_status` empty without affecting browsing.
+- The app owns `Option<IndexStatus>` separately from transient `Status`. Events for another root or
+  an older generation are ignored; equal/newer generations update only `ViewModel.index_status`.
+- Index events do not settle restore, change loading/expansion/cursor state, arm audition or
+  analysis, and do not overwrite transient warnings. The test wrapper records shared `Scan`/`List`
+  order and supports nonterminal startup scan scripts. Coverage includes restored-list order,
+  held restore with audition enabled, user cursor movement winning, stale roots/generations, and
+  coexistence with a startup warning.
+
+## T14 whole-library filename search
+
+- `f` opens visible-row search and `/` opens library search in one kind-tagged prompt. Queries are
+  issued only on Enter; Escape leaves the previous confirmed term and results intact. `n`/`N`
+  follows the most recently confirmed kind.
+- Only the current root/generation with `Complete` coverage uses `Library::search`. `Building`,
+  `Degraded`, and missing/unsupported index state use visible browser rows, including after a
+  rescan invalidates an in-flight query. Results are accepted only for the latest query id and
+  current generation, capped at 64 hits, and revealed through urgent ancestor listings.
+- The first result auto-reveals only if no user input occurred since confirmation (frontend page
+  size reports excepted); explicit `n`/`N` still reveals. Navigation derives the current hit from
+  the actual cursor path, so manual movement, cancelled reveals, and vanished hits cannot leave a
+  stale hit index that skips or revisits results. Reveal has its own state and never uses restore's
+  ancestor fallback, so a vanished hit cannot move the cursor to a nonexistent row or fallback ancestor.
+- Backspace owns collapse/parent in Tree and Shelves. `h` is deliberately unbound in sb-app; the
+  frontend owns the hold gesture (ADR-0030).
+
 ## Modules
 
 | File | Owns |
 |---|---|
-| `src/app.rs` | `App`, `Ports`, `Startup`, the mode machine, event handling, view derivation |
+| `src/app.rs` | `App`, `Ports`, `Startup`, the mode machine, confirmed search/query state, event handling, view derivation |
 | `src/keymap.rs` | The binding table `(Context, KeyPress) → Action`, key matching, help rows |
-| `src/tree.rs` | The lazily listed tree and its flattened visible rows |
+| `src/tree.rs` | The lazily listed tree, flattened visible rows, and cancellable index-hit reveal |
 | `src/shelves.rs` | Shelves-pane row identity, picker items and state |
 | `src/seek.rs` | Pure seek arithmetic in frames (spec §5) |
 
 ## Data shapes
 
-- **Mode** (what takes keyboard input): `Browse | Picker(Picker) | Confirm(ShelfName) | Help`.
-  Pane focus (`Pane::Tree | Pane::Shelves`) is a separate field and survives modals.
+- **Mode** (what takes keyboard input): `Browse | Picker(Picker) | Search { draft, kind } |
+  Confirm(ShelfName) | Help`. Pane focus (`Pane::Tree | Pane::Shelves`) is a separate field and
+  survives modals. Confirmed search state is independent of the prompt, so canceling a draft does
+  not discard the previous term.
 - **Tree**: `HashMap<PathBuf, Dir { expanded, listing: Unlisted | Loading | Listed(entries) }>`
   plus the visible `rows`, rebuilt from that map after every change. The cursor is an index,
   remapped by path on rebuild, so it stays on its entry when rows are inserted above it.
@@ -43,8 +74,8 @@ Browse --d on a shelf row--> Confirm --y / Enter (deletes) | n | Esc--> Browse
 Browse --?--> Help --? | Esc--> Browse
 ```
 
-A modal context takes all keys. Unbound keys are swallowed. `Input::Text` only feeds the picker
-filter. Direct `Input::Action`s for pointer seeks, `SetPageSize` and `Quit` work in every mode.
+A modal context takes all keys. Unbound keys are swallowed. `Input::Text` feeds the picker filter
+or search draft. Direct `Input::Action`s for pointer seeks, `SetPageSize` and `Quit` work in every mode.
 Every other action goes to the current mode, which ignores actions that do not apply to it.
 
 ## Keymap (spec §4, from `Keymap::default`)
@@ -52,8 +83,9 @@ Every other action goes to the current mode, which ignores actions that do not a
 | Context | Keys → Action |
 |---|---|
 | Global | `Space` TogglePlay · `Right`/`Left` small step · `Shift+Right`/`Shift+Left` large step · `0` Restart · `Esc` Cancel (stop) · `L` ToggleLoop · `a` ToggleAutoplay · `Tab` FocusNext · `?` ToggleHelp · `q`, `Ctrl+q` Quit |
-| Tree | `Down`/`j`, `Up`/`k` · `PageDown`, `PageUp` · `Home`/`g`, `End`/`G` · `Enter`/`l` Activate · `h`/`Backspace` CollapseOrParent · `s` OpenShelfPicker · `S` AddToLastShelf |
-| Shelves | `Down`/`j`, `Up`/`k` · `Enter`/`l` Activate · `h` CollapseOrParent · `d`/`Delete` Delete · `E` ExportShelf |
+| Tree | `Down`/`j`, `Up`/`k` · `PageDown`, `PageUp` · `Home`/`g`, `End`/`G` · `Enter`/`l` Activate · `Backspace` CollapseOrParent · `s` OpenShelfPicker · `S` AddToLastShelf · `f` visible search · `/` library search · `n`/`N` next/previous match |
+| Shelves | `Down`/`j`, `Up`/`k` · `Enter`/`l` Activate · `Backspace` CollapseOrParent · `d`/`Delete` Delete · `E` ExportShelf |
+| Search | `Enter` SearchConfirm · `Backspace` Delete (removes the last draft character) · `Esc` Cancel |
 | Picker | `Up`/`Down` · `Enter` PickerConfirm · `Backspace` Delete (removes the last filter character) · `Ctrl+1…9` PickerQuickPick(n) · `Esc` Cancel |
 | Confirm | `y`/`Enter` ConfirmYes · `n` ConfirmNo · `Esc` Cancel |
 | Help | `?` ToggleHelp · `Esc` Cancel |
@@ -102,8 +134,7 @@ sb_egui::run(Box::new(app), wake)
 
 ## Tests
 
-74 tests: 3 unit tests (keymap) and 71 behaviour tests under `tests/`, driven through
-`dispatch`, `tick` and `view` and the fakes' recorded calls:
+The suite is driven through `dispatch`, `tick` and `view` and the fakes' recorded calls:
 
 - `tree.rs`: lazy expand, the loading row, cursor stability, parent jump, paging, and failed
   listings.
@@ -117,6 +148,13 @@ sb_egui::run(Box::new(app), wake)
   unreadable store.
 - `session.rs`: export jobs and status, corrupt stores at startup, settings saves, help, and
   quit.
+- `library_search.rs`: distinct prompts, Complete versus Building/Degraded sources, urgent
+  ancestor reveal and audition, query storms, rescan invalidation/reissue, the 64-hit cap and
+  wrapping, vanished-hit navigation without skips, user input before results, manual cursor
+  rebasing, focus changes, kind following, and Unicode match ranges. `tree.rs` separately covers
+  reveal cancellation and refuses restore-style fallback.
+
+T14 verification: `CARGO_TARGET_DIR=target/t14-app cargo test -p sb-app` passes.
 
 ## Spec deviations and decisions
 
@@ -148,6 +186,13 @@ sb_egui::run(Box::new(app), wake)
 - If neither `Loaded.frames` nor `Properties.frames` is known, seeking and looping are
   unavailable for that file.
 - Facet failures go to the status line only; the waveform area has no failed state of its own.
+- Cancelling a reveal or finding its hit vanished does not roll back ancestors already expanded by
+  that reveal; their urgent listings and session expansion remain. The cursor still never falls
+  back to an ancestor for a vanished hit.
+- A pending index query has no independent timeout. The current filesystem adapter answers or is
+  superseded by a newer query/rescan; another adapter must preserve that behavior. Rapid `n` while
+  an ancestor listing is pending re-targets the same next hit relative to the visible cursor rather
+  than queuing several jumps.
 
 ## Contract requests
 

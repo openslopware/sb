@@ -28,8 +28,8 @@ Architecture: `architecture/` (LikeC4; `npx -y likec4 start architecture`), deci
 
 ### Not in the MVP (backlog)
 
-TUI frontend (the architecture allows it, see ADR-0002), name filter or fuzzy search, drag and drop
-to a DAW, tags, BPM, key and class detection, a background library indexer with a persistent
+TUI frontend (the architecture allows it, see ADR-0002), true visible-row filtering on `f` and
+combining it with `/` library results, drag and drop to a DAW, tags, BPM, key and class detection, a background library indexer with a persistent
 metadata index, filtering or sorting by BPM or key (all prepared by ADR-0006), multiple roots, format
 conversion on export, rebindable keys (the keymap is a table in code, already structured for it),
 renaming shelves, and following symlinked directories.
@@ -67,8 +67,8 @@ renaming shelves, and following symlinked directories.
 - Two focusable panes, **Tree** and **Shelves**; `Tab` switches between them. The focused pane
   is highlighted.
 - Tree rows show the names of the shelves a file sits on (abbreviated).
-- Modals: the shelf picker, a delete confirmation, and the help overlay. While a modal is open
-  it takes all keyboard input.
+- Modals: the shelf picker, search prompt, delete confirmation, and help overlay. While a modal is
+  open it takes all keyboard input.
 
 ## 4. Key bindings (defaults)
 
@@ -84,6 +84,7 @@ Letters are case-sensitive; `S` means Shift+s.
 | `r` | restart from the beginning |
 | `Esc` | close the modal; otherwise stop playback |
 | `L` | toggle loop |
+| `h` (hold) | loop from the playhead; arrows nudge, Enter keeps the region (handled by the frontend) |
 | `a` | toggle play on select (TOML key `autoplay`) |
 | `A` | toggle play next: when a file ends, play the next file of its folder (tree focused) or of the shelf under the cursor (shelves focused); stops at the end; loop wins |
 | `+`/`=`, `-`, `0` | zoom the waveform in, out, whole (handled by the frontend) |
@@ -99,18 +100,19 @@ Letters are case-sensitive; `S` means Shift+s.
 | `PageDown`, `PageUp` | move by one page (the page size comes from the frontend, in the ViewModel) |
 | `Home`/`g`, `End`/`G` | first / last row |
 | `Enter`/`l` | directory: expand/collapse; file: play from the start |
-| `h`/`Backspace` | collapse the directory, or jump to the parent directory row |
+| `Backspace` | collapse the directory, or jump to the parent directory row |
 | `s` | add the file to a shelf (opens the picker) |
 | `S` | add the file to the last-used shelf, with no picker |
-| `/` | search the visible rows (opens the search prompt) |
-| `n`, `N` | next / previous match, wrapping |
+| `f` | search the visible rows (opens the search prompt; true row filtering is a later feature) |
+| `/` | search the whole library (uses the current Complete index, or visible rows while building/degraded) |
+| `n`, `N` | next / previous match for the most recently confirmed search kind, wrapping |
 
 ### Shelves pane
 
 | Key | Action |
 |---|---|
 | `Down`/`j`, `Up`/`k` | move cursor over shelves and the members of expanded shelves (auditions members) |
-| `Enter`/`l`, `h` | expand / collapse a shelf |
+| `Enter`/`l`, `Backspace` | expand / collapse a shelf |
 | `d`/`Delete` | on a member: remove it from the shelf; on a shelf: delete it (confirmation required) |
 | `E` | export the shelf under the cursor |
 
@@ -128,8 +130,8 @@ Letters are case-sensitive; `S` means Shift+s.
 
 | Key | Action |
 |---|---|
-| typing | edits the term; case-insensitive substring of visible row names, highlighted live |
-| `Enter` | confirm and jump to the first match at or after the cursor; empty clears the term |
+| typing | edits the term; case-insensitive substring, highlighted live; the prompt shows `f` or `/` and the library source |
+| `Enter` | confirm and jump/reveal the first match; `f` searches visible rows, `/` uses the current Complete index or visible-row fallback; empty clears the term |
 | `Backspace` | delete the last character |
 | `Esc` | close, keeping the previous term |
 

@@ -1,0 +1,18 @@
+views {
+  view adr_0028 {
+    title 'ADR-0028: root-local index with XDG fallback'
+    include sb.library.indexer, sb.indexStore, sb.portableDb, sb.metaDb, sb.analysis.cache, sb.analysis.background, fs
+    exclude * -> *
+    include sb.library.indexer -> fs
+    include sb.library.indexer -> sb.indexStore
+    include sb.indexStore -> sb.portableDb
+    include sb.indexStore -> sb.metaDb
+    include sb.analysis.cache -> sb.indexStore
+    include sb.analysis.background -> sb.indexStore
+    style element.tag = #planned {
+      color slate
+      border dotted
+    }
+    autoLayout LeftRight
+  }
+}

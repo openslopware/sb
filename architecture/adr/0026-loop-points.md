@@ -4,6 +4,7 @@
 - Date: 2026-12-22
 - View: adr_0026
 - Builds on: ADR-0008 (regions on the frame timeline), ADR-0025 (holding `f` loops from the playhead)
+- Superseded by: ADR-0030 for the hold keyboard binding only (`f` → `h`); loop-point decisions remain accepted
 
 ## Context
 

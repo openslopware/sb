@@ -1,37 +1,172 @@
-//! Filesystem [`Library`] adapter (spec §2).
+//! Filesystem [`Library`] adapter (spec §2, ADR-0027…0029).
 
+mod arena;
+mod index;
 mod listing;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use sb_core::{AdapterEvent, EventSink, Library};
+use sb_core::{AdapterEvent, EventSink, IndexSearchQuery, Library, SystemClock};
 
-/// Lists directories on one worker thread and reports each listing as `DirListed`.
+use crate::index::{ClockHandle, IndexState, Observation, ObservationOrigin};
+use crate::listing::Reading;
+
+const URGENT_RETRY: Duration = Duration::from_millis(10);
+
+type Reader = Arc<dyn Fn(&Path) -> Result<Reading, String> + Send + Sync>;
+
+#[derive(Debug)]
+enum InteractiveRequest {
+    List(PathBuf),
+    Shutdown,
+}
+
+#[derive(Debug)]
+enum IndexRequest {
+    Scan { root: PathBuf, generation: u64 },
+    Search { query: IndexSearchQuery },
+    Observe(Observation),
+    Shutdown,
+}
+
+#[derive(Default)]
+struct Shared {
+    generation: AtomicU64,
+    revision: AtomicU64,
+    scan_lock: Mutex<()>,
+    urgent: AtomicUsize,
+    cancel: AtomicBool,
+    #[cfg(test)]
+    urgent_wait: Mutex<Option<Sender<()>>>,
+    #[cfg(test)]
+    finish_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    #[cfg(test)]
+    search_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+}
+
+impl Shared {
+    fn next_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn read_generation(&self) -> u64 {
+        let _guard = lock(&self.scan_lock);
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn notify_urgent_wait(&self) {
+        if let Some(sender) = lock(&self.urgent_wait).take() {
+            let _ = sender.send(());
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_at_finish_check(&self) {
+        if let Some((entered, release)) = lock(&self.finish_gate).take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_at_search_check(&self) {
+        if let Some((entered, release)) = lock(&self.search_gate).take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }
+}
+
+/// Independent interactive and background-index workers with adapter-private volatile storage.
 ///
-/// A directory counts as pending from `list` until the worker starts reading it. A request
-/// made while the directory is being read is served again, so it sees the newer contents.
-/// Requests are matched by the path as given, without canonicalisation.
-///
-/// Dropping the `FsLibrary` stops the worker once it finishes the directories already queued.
+/// Requests are matched by the path as given, without canonicalisation. Dropping the adapter
+/// signals both workers to abandon queued work at their next directory boundary; it does not join
+/// them, so frontend shutdown never waits for the remaining scan or for kernel-hung I/O.
 pub struct FsLibrary {
-    requests: Sender<PathBuf>,
+    interactive: Sender<InteractiveRequest>,
+    index: Sender<IndexRequest>,
     pending: Arc<Mutex<HashSet<PathBuf>>>,
+    shared: Arc<Shared>,
+}
+
+struct Workers {
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Workers {
+    fn detach(self) {
+        drop(self.handles);
+    }
+
+    #[cfg(test)]
+    fn join(self) {
+        for handle in self.handles {
+            handle.join().expect("library worker panicked");
+        }
+    }
 }
 
 impl FsLibrary {
     pub fn new(sink: EventSink) -> Self {
-        let (requests, queue) = mpsc::channel();
+        let reader: Reader = Arc::new(listing::read_listing);
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let (library, workers) = Self::with_dependencies(sink, clock, reader);
+        workers.detach();
+        library
+    }
+
+    fn with_dependencies(sink: EventSink, clock: ClockHandle, reader: Reader) -> (Self, Workers) {
+        let (interactive, interactive_queue) = mpsc::channel();
+        let (index, index_queue) = mpsc::channel();
         let pending = Arc::new(Mutex::new(HashSet::new()));
-        let worker_pending = pending.clone();
-        thread::Builder::new()
-            .name("sb-library".into())
-            .spawn(move || run_worker(&queue, &worker_pending, &sink))
-            .expect("spawning the library worker thread");
-        Self { requests, pending }
+        let shared = Arc::new(Shared::default());
+
+        let interactive_worker = {
+            let pending = pending.clone();
+            let shared = shared.clone();
+            let index = index.clone();
+            let reader = reader.clone();
+            let sink = sink.clone();
+            thread::Builder::new()
+                .name("sb-library-interactive".into())
+                .spawn(move || {
+                    run_interactive(
+                        &interactive_queue,
+                        &pending,
+                        &index,
+                        &sink,
+                        &reader,
+                        &shared,
+                    );
+                })
+                .expect("spawning the interactive library worker")
+        };
+        let index_worker = {
+            let shared = shared.clone();
+            thread::Builder::new()
+                .name("sb-library-index".into())
+                .spawn(move || run_index(&index_queue, sink, clock, &reader, &shared))
+                .expect("spawning the index library worker")
+        };
+
+        (
+            Self {
+                interactive,
+                index,
+                pending,
+                shared,
+            },
+            Workers {
+                handles: vec![interactive_worker, index_worker],
+            },
+        )
     }
 }
 
@@ -40,23 +175,261 @@ impl Library for FsLibrary {
         if !lock(&self.pending).insert(dir.to_path_buf()) {
             return;
         }
-        if self.requests.send(dir.to_path_buf()).is_err() {
+        if self
+            .interactive
+            .send(InteractiveRequest::List(dir.to_path_buf()))
+            .is_err()
+        {
+            lock(&self.pending).remove(dir);
             log::error!(
-                "library worker is gone; dropping request for {}",
+                "interactive library worker is gone; dropping request for {}",
                 dir.display()
             );
         }
     }
+
+    fn scan(&self, root: &Path) -> bool {
+        let _guard = lock(&self.shared.scan_lock);
+        if self.shared.cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        let generation = self.shared.generation.load(Ordering::SeqCst) + 1;
+        if self
+            .index
+            .send(IndexRequest::Scan {
+                root: root.to_path_buf(),
+                generation,
+            })
+            .is_err()
+        {
+            log::error!("index worker is gone; dropping scan for {}", root.display());
+            return false;
+        }
+        self.shared.generation.store(generation, Ordering::SeqCst);
+        true
+    }
+
+    fn search(&self, query: IndexSearchQuery) -> bool {
+        let _guard = lock(&self.shared.scan_lock);
+        if self.shared.cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.index.send(IndexRequest::Search { query }).is_err() {
+            log::error!("index worker is gone; dropping library search");
+            return false;
+        }
+        true
+    }
 }
 
-fn run_worker(queue: &Receiver<PathBuf>, pending: &Mutex<HashSet<PathBuf>>, sink: &EventSink) {
-    for dir in queue {
-        lock(pending).remove(&dir);
-        let result = listing::read_listing(&dir);
-        sink.emit(AdapterEvent::DirListed { dir, result });
+impl Drop for FsLibrary {
+    fn drop(&mut self) {
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        let _ = self.interactive.send(InteractiveRequest::Shutdown);
+        let _ = self.index.send(IndexRequest::Shutdown);
     }
+}
+
+struct UrgentGuard<'a>(&'a AtomicUsize);
+
+impl<'a> UrgentGuard<'a> {
+    fn begin(urgent: &'a AtomicUsize) -> Self {
+        urgent.fetch_add(1, Ordering::SeqCst);
+        Self(urgent)
+    }
+}
+
+impl Drop for UrgentGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn run_interactive(
+    queue: &Receiver<InteractiveRequest>,
+    pending: &Mutex<HashSet<PathBuf>>,
+    index: &Sender<IndexRequest>,
+    sink: &EventSink,
+    reader: &Reader,
+    shared: &Shared,
+) {
+    while let Ok(request) = queue.recv() {
+        if shared.cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let InteractiveRequest::List(dir) = request else {
+            break;
+        };
+        lock(pending).remove(&dir);
+        let generation = shared.read_generation();
+        let revision = shared.next_revision();
+        let urgent = UrgentGuard::begin(&shared.urgent);
+        let result = reader(&dir);
+        let event_result = match &result {
+            Ok(reading) => Ok(reading.dir_entries()),
+            Err(error) => Err(error.clone()),
+        };
+        if !shared.cancel.load(Ordering::SeqCst)
+            && index
+                .send(IndexRequest::Observe(Observation {
+                    dir: dir.clone(),
+                    generation,
+                    revision,
+                    origin: ObservationOrigin::Urgent,
+                    result,
+                }))
+                .is_err()
+        {
+            log::debug!("index worker stopped before an urgent observation was delivered");
+        }
+        drop(urgent);
+        if !shared.cancel.load(Ordering::SeqCst) {
+            sink.emit(AdapterEvent::DirListed {
+                dir,
+                result: event_result,
+            });
+        }
+    }
+}
+
+fn run_index(
+    queue: &Receiver<IndexRequest>,
+    sink: EventSink,
+    clock: ClockHandle,
+    reader: &Reader,
+    shared: &Shared,
+) {
+    let mut state = IndexState::new(sink, clock);
+    loop {
+        if shared.cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        match queue.try_recv() {
+            Ok(request) => {
+                if !handle_index_request(&mut state, request) {
+                    break;
+                }
+                continue;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => break,
+        }
+
+        if state.search_ready() {
+            // Analogous to scan publication: emit only when no newer request is already
+            // queued. A drained request may supersede the search (newer query, rescan) or
+            // leave it untouched (observation), in which case the next pass emits.
+            #[cfg(test)]
+            shared.wait_at_search_check();
+            match queue.try_recv() {
+                Ok(request) => {
+                    if !handle_index_request(&mut state, request) {
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => state.emit_search(),
+                Err(TryRecvError::Disconnected) => break,
+            }
+            continue;
+        }
+
+        if state.has_search() {
+            state.search_chunk();
+            continue;
+        }
+
+        if !state.has_traversal() {
+            match queue.recv() {
+                Ok(request) => {
+                    if !handle_index_request(&mut state, request) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+            continue;
+        }
+
+        if shared.urgent.load(Ordering::SeqCst) > 0 {
+            #[cfg(test)]
+            shared.notify_urgent_wait();
+            match queue.recv_timeout(URGENT_RETRY) {
+                Ok(request) => {
+                    if !handle_index_request(&mut state, request) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
+        }
+
+        let Some(dir) = state.next_dir() else {
+            if shared.urgent.load(Ordering::SeqCst) == 0 {
+                #[cfg(test)]
+                shared.wait_at_finish_check();
+                match queue.try_recv() {
+                    Ok(request) => {
+                        if !handle_index_request(&mut state, request) {
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => state.finish_scan(),
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            }
+            continue;
+        };
+        let generation = state.generation();
+        let revision = shared.next_revision();
+        let result = reader(&dir);
+        if shared.cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let observation = Observation {
+            dir,
+            generation,
+            revision,
+            origin: ObservationOrigin::Scan,
+            result,
+        };
+        loop {
+            match queue.try_recv() {
+                Ok(request) => {
+                    if !handle_index_request(&mut state, request) {
+                        return;
+                    }
+                    if state.generation() != generation {
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        if shared.cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        if state.generation() == generation && state.has_traversal() {
+            state.observe(observation);
+        }
+    }
+}
+
+fn handle_index_request(state: &mut IndexState, request: IndexRequest) -> bool {
+    match request {
+        IndexRequest::Scan { root, generation } => state.start_scan(&root, generation),
+        IndexRequest::Search { query } => state.start_search(query),
+        IndexRequest::Observe(observation) => state.observe(observation),
+        IndexRequest::Shutdown => return false,
+    }
+    true
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests;

@@ -53,6 +53,23 @@ model {
       link ./adr/0001-hexagonal-core.md 'ADR-0001'
       link ./adr/0005-sync-core-async-adapters.md 'ADR-0005'
       metadata { adr 'ADR-0001, ADR-0005' }
+
+      keymap = component 'Browser keymap' {
+        #accepted
+        description 'Backspace owns collapse/parent in Tree and Shelves; h stays unbound here so the frontend hold key cannot double-dispatch'
+        technology 'sb-app Keymap'
+        link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
+        metadata { adr 'ADR-0030' }
+      }
+
+      search = component 'Search source selector' {
+        #accepted
+        description 'Two confirmed kinds: f searches visible rows; / uses browser state while Building/Degraded and async current-Complete index queries otherwise; n/N follows the latest kind'
+        technology 'sb-app search'
+        link ./adr/0029-complete-index-search-source.md 'ADR-0029'
+        link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
+        metadata { adr 'ADR-0029, ADR-0030' }
+      }
     }
 
     egui = container 'sb-egui' {
@@ -61,6 +78,14 @@ model {
       technology 'Rust, egui/eframe'
       link ./adr/0002-egui-frontend.md 'ADR-0002'
       metadata { adr 'ADR-0002' }
+
+      keys = component 'Hold and search key routing' {
+        #accepted
+        description 'Physical h press/release exclusively owns hold; text f and / reach the app keymap as distinct search kinds; kind-tagged prompts preserve status precedence'
+        technology 'egui input + sb-app keymap'
+        link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
+        metadata { adr 'ADR-0030' }
+      }
     }
 
     tui = container 'sb-tui (post-MVP)' {
@@ -75,6 +100,30 @@ model {
       #accepted
       description 'Lazy directory listing on a worker thread: audio-extension filter, natural sort, dirs first; emits DirListed events'
       technology 'Rust, std::fs'
+
+      interactive = component 'Interactive listing worker' {
+        #accepted
+        description 'Existing on-demand directory reads stay independent of cache loading and recursive scans, so opening an unvisited path never waits for the full index'
+        technology 'Rust, worker thread'
+        link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
+        metadata { adr 'ADR-0027' }
+      }
+      indexer = component 'Background index worker' {
+        #accepted
+        description 'Owns the complete in-memory filename tree, persistent cache reconciliation, iterative traversal and scan progress'
+        technology 'Rust, worker thread'
+        link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
+        link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+        metadata { adr 'ADR-0027, ADR-0028' }
+      }
+    }
+
+    indexStore = container 'sb-index (support crate)' {
+      #accepted
+      description 'Shared persistent index implementation behind sb-core ports; keeps SQLite and path encoding out of the app and allows the analysis engine to reuse the same store next iteration'
+      technology 'Rust, SQLite'
+      link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+      metadata { adr 'ADR-0028' }
     }
 
     audio = container 'sb-audio' {
@@ -112,6 +161,14 @@ model {
         #accepted
         description 'Keyed by path + size + mtime + provider id + provider version. MVP: in-memory LRU; post-MVP: backed by the metadata index.'
         technology 'lru'
+      }
+      background = component 'Background library planner' {
+        #accepted
+        #planned
+        description 'Enumerates the active immutable snapshot and schedules per-file facet analysis at idle priority'
+        technology 'Rust, worker thread'
+        link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+        metadata { adr 'ADR-0028' }
       }
     }
 
@@ -179,12 +236,20 @@ model {
       link ./adr/0006-analysis-engine.md 'ADR-0006'
       metadata { adr 'ADR-0006' }
     }
-    metaDb = database 'Metadata index (post-MVP)' {
-      #planned
-      description 'Persistent facets for the whole library; enables filter/sort by BPM, key, class. $XDG_CACHE_HOME/samplebrowser/index.sqlite'
-      technology 'SQLite'
+    metaDb = database 'XDG metadata cache (fallback)' {
+      #accepted
+      description 'Fallback when the root-local index is read-only, locked or has a path collision; absolute-path keying is not portable with the library'
+      technology 'SQLite, absolute paths'
       link ./adr/0006-analysis-engine.md 'ADR-0006'
-      metadata { adr 'ADR-0006' }
+      link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+      metadata { adr 'ADR-0006, ADR-0028' }
+    }
+    portableDb = database 'Portable library index' {
+      #accepted
+      description 'Primary app-owned hidden SQLite index inside the media root; relative paths and file stamps let a copied library reuse filenames, tags, BPM and artwork metadata'
+      technology 'SQLite, relative paths'
+      link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+      metadata { adr 'ADR-0028' }
     }
 
     shelves = container 'sb-shelves' {
@@ -229,6 +294,24 @@ model {
   // Runtime interactions
   user -> sb.egui 'navigates, auditions, seeks, shelves' {
     technology 'keyboard, touchpad, mouse'
+  }
+  user -> sb.egui.keys 'hold: h; visible search: f; library search: /' {
+    #accepted
+    technology 'keyboard'
+    link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
+    metadata { adr 'ADR-0030' }
+  }
+  sb.egui.keys -> sb.app.keymap 'Backspace collapse/parent' {
+    #accepted
+    technology 'Input::Key'
+    link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
+    metadata { adr 'ADR-0030' }
+  }
+  sb.egui.keys -> sb.app.search 'kind-tagged f and / prompts' {
+    #accepted
+    technology 'Input::Key, Modal::Search'
+    link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
+    metadata { adr 'ADR-0030' }
   }
   user -> sb.tui 'same, in a terminal'
   sb.bin -> sb.app 'constructs with adapters'
@@ -351,8 +434,93 @@ model {
   }
 
   sb.library -> fs 'read_dir, metadata'
+  sb.app -> sb.library.interactive 'lists on demand' {
+    #accepted
+    technology 'Library::list'
+    link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
+    metadata { adr 'ADR-0027' }
+  }
+  sb.library.interactive -> fs 'reads on demand' {
+    #accepted
+    technology 'read_dir, metadata'
+    link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
+    metadata { adr 'ADR-0027' }
+  }
+  sb.library.indexer -> fs 'scans and revalidates' {
+    #accepted
+    technology 'read_dir, metadata'
+    link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0027, ADR-0028' }
+  }
+  sb.library.interactive -[async]-> sb.app 'reports DirListed' {
+    #accepted
+    technology 'EventSink'
+    link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
+    metadata { adr 'ADR-0027' }
+  }
+  sb.app -> sb.library.indexer 'scans root' {
+    #accepted
+    technology 'Library::scan'
+    link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
+    metadata { adr 'ADR-0027' }
+  }
+  sb.library.indexer -[async]-> sb.app 'reports scan progress' {
+    #accepted
+    technology 'EventSink'
+    link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
+    metadata { adr 'ADR-0027' }
+  }
+  sb.app.search -> sb.library.indexer 'searches only when Complete' {
+    #accepted
+    technology 'Library::search'
+    link ./adr/0029-complete-index-search-source.md 'ADR-0029'
+    metadata { adr 'ADR-0029' }
+  }
+  sb.library.indexer -[async]-> sb.app.search 'reports Complete-index results' {
+    #accepted
+    technology 'EventSink, bounded results'
+    link ./adr/0029-complete-index-search-source.md 'ADR-0029'
+    metadata { adr 'ADR-0029' }
+  }
+  sb.library.indexer -> sb.indexStore 'loads / saves the index' {
+    #accepted
+    technology 'IndexSnapshotStore port'
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0028' }
+  }
+  sb.indexStore -> sb.portableDb 'stores relative paths' {
+    #accepted
+    technology 'SQLite transactions'
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0028' }
+  }
+  sb.indexStore -> sb.metaDb 'falls back to XDG' {
+    #accepted
+    technology 'SQLite transactions'
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0028' }
+  }
   sb.audio -> gst 'decodes into memory, feeds output'
   sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
+  sb.analysis.cache -> sb.indexStore 'persists facets later' {
+    #accepted
+    technology 'FacetStore port'
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0028' }
+  }
+  sb.analysis.background -> sb.indexStore 'reads active snapshot' {
+    #accepted
+    technology 'IndexSnapshotStore::active'
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0028' }
+  }
+  sb.analysis.background -> sb.analysis.engine 'requests file facets' {
+    #accepted
+    technology 'Analysis::request'
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0028' }
+  }
   sb.analysis.engine -> sb.analysis.policy 'select(kind, candidates, known) per stage' {
     technology 'SelectionPolicy'
   }
@@ -392,11 +560,12 @@ model {
   sb.analysis.engine -> sb.keyDet 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }
-  user -> sb.egui 'holds / drags on the waveform; holds f to loop from the playhead, arrows nudge; b toggles ms / beats' {
+  user -> sb.egui 'holds / drags on the waveform; holds h to loop from the playhead, arrows nudge; b toggles ms / beats' {
     #accepted
     technology 'mouse, touchpad press, keyboard'
     link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
-    metadata { adr 'ADR-0025' }
+    link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
+    metadata { adr 'ADR-0025, ADR-0030' }
   }
   sb.egui -> sb.app 'ScrubHold at the pointer / HoldFromPlayhead / NudgeHold / ScrubRelease' {
     #accepted
@@ -416,11 +585,12 @@ model {
     link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
     metadata { adr 'ADR-0025' }
   }
-  user -> sb.egui 'presses Enter while holding f to keep the loop' {
+  user -> sb.egui 'presses Enter while holding h to keep the loop' {
     #accepted
     technology 'keyboard'
     link ./adr/0026-loop-points.md 'ADR-0026'
-    metadata { adr 'ADR-0026' }
+    link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
+    metadata { adr 'ADR-0026, ADR-0030' }
   }
   sb.egui -> sb.app 'LoopHeld' {
     #accepted
@@ -485,7 +655,6 @@ model {
   sb.analysis.engine -> sb.classify 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }
-  sb.analysis.cache -> sb.metaDb 'persists facets (post-MVP)'
   gst -> sink 'plays audio'
   gst -> fs 'reads audio files'
   sb.shelves -> sb.shelfDb 'load / atomic save'
@@ -498,6 +667,11 @@ model {
   sb.egui -[depends]-> sb.core 'renders ViewModel, emits Input'
   sb.tui -[depends]-> sb.core 'renders ViewModel, emits Input'
   sb.library -[depends]-> sb.core 'implements Library'
+  sb.indexStore -[depends]-> sb.core 'implements storage ports' {
+    #accepted
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0028' }
+  }
   sb.audio -[depends]-> sb.core 'implements Player'
   sb.analysis -[depends]-> sb.core 'implements Analysis'
   sb.decodeGst -[depends]-> sb.core 'implements Decoder, FileAnalyzer'
@@ -515,6 +689,11 @@ model {
   sb.bin -[depends]-> sb.app 'wires'
   sb.bin -[depends]-> sb.egui 'wires'
   sb.bin -[depends]-> sb.library 'wires'
+  sb.bin -[depends]-> sb.indexStore 'wires the shared store' {
+    #accepted
+    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
+    metadata { adr 'ADR-0028' }
+  }
   sb.bin -[depends]-> sb.audio 'wires'
   sb.bin -[depends]-> sb.analysis 'wires'
   sb.bin -[depends]-> sb.peaks 'registers analyzer'

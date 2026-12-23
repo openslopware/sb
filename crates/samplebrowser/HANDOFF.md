@@ -1,4 +1,4 @@
-# samplebrowser handoff (T8)
+# samplebrowser handoff (T8, T13, T14)
 
 The binary is the real app: `cargo run --release -p samplebrowser -- <sample folder>`.
 
@@ -36,8 +36,43 @@ Root: `ROOT`, else `last_root` if it is still a directory, else `$HOME`. Export 
   inline, adds with `S`, adds to a second shelf, removes a member in the shelves pane, exports
   both shelves and compares the flat copies byte for byte (`kick.wav`, `kick-2.wav`), toggles
   autoplay, quits, restarts without `ROOT` and checks root, settings, shelves and last-used.
-  A second test covers a vanished `last_root` and a corrupt shelves file. Stable over 5 runs.
-- `tests/perf.rs` (ignored): spec §11 measurements, below.
+  A startup-index test checks real scan status, two nested opens, exact terminal counts, and an
+  unchanged media-root snapshot. The T14 search test proves a Complete-index hit reveals collapsed
+  ancestors, then injects a newer Building generation and proves the same term uses only visible
+  rows rather than the older snapshot; the media root remains unchanged. Another test covers a
+  vanished `last_root` and a corrupt shelves file. The original end-to-end scenario was stable over
+  5 runs.
+- `tests/perf.rs` (ignored): spec §11 measurements and the large-library index/search measurement.
+
+## T13 library-index acceptance
+
+`compose` already constructs `FsLibrary`, so no additional production wiring was needed. The real
+end-to-end test passes with `Complete`/`Volatile`, exact counts, and no final media-root changes.
+The ignored release measurement opens two nested levels while the 50,001-file scan is asserted to
+remain `Building`; its final single-run timings and process-wide RSS are recorded in
+`docs/acceptance.md`.
+
+That measurement exposed quadratic per-entry child sorting in `sb-library::Arena`. The clean batch
+path now preserves the reading's order instead of re-sorting every insertion, with a deterministic
+sort-count regression in `sb-library`. No production test hook or media-root persistence was added.
+Final `CARGO_TARGET_DIR=target/t13 make check` passes.
+
+## T14 library-search acceptance
+
+The real-`compose` test `complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows`
+passes. It distinguishes the two sources by collapsing the indexed path before the rescan: the
+Complete query reveals `alpha/nested/deep-only.wav`, while the newer Building generation selects
+only the visible root `z-deep-only.wav`. No production test hook or media-root write was added;
+the test harness retains an `EventSink` solely to inject the deterministic rescan transition.
+
+The ignored 50,001-file release measurement also passes with
+`CARGO_TARGET_DIR=target/t14-app cargo test --release -p samplebrowser --test perf
+index_scan_large_library -- --ignored --nocapture --test-threads=1`. On Linux/tmpfs, a visible
+indexed hit took 5.6 ms. Revealing `s49999.wav` inside the 50,000-file wide directory took 61.1 ms
+end to end, including the urgent listing and derivation of 50,004 core rows; the slowest single
+search dispatch/tick was 18.628 ms. These are single-run core measurements, not pure query latency
+or egui frame times. The same run reached Complete in 115.1 ms; RSS figures and full details are
+in `docs/acceptance.md`. Final `CARGO_TARGET_DIR=target/t14 make check` passes.
 
 ## Spec §11 performance (measured)
 

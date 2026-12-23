@@ -7,6 +7,7 @@ mod app;
 mod hold;
 mod keymap;
 mod rubber;
+#[cfg(test)]
 mod search;
 mod seek;
 mod shelves;

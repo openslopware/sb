@@ -6,6 +6,7 @@
 - Supersedes: ADR-0022 (hold-to-loop scrubbing)
 - Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0012 and
   ADR-0017 (tempo and tempo map), ADR-0014 (waveform gestures)
+- Superseded by: ADR-0030 for the hold keyboard binding only (`f` → `h`); gesture and audio decisions remain accepted
 
 ## Context
 

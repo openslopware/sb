@@ -8,20 +8,53 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::analysis::{FacetKind, Priority};
+use crate::index::IndexSearchQuery;
 use crate::pcm::Pcm;
 use crate::session::Session;
 use crate::settings::Settings;
 use crate::shelf::{ShelfItem, ShelfName, ShelfSet};
 use crate::timeline::{Frame, Region};
 
-/// Directory listings.
+/// Directory listings and background indexing.
 ///
 /// `list` returns at once; the adapter later emits `DirListed { dir, .. }` with the filtered,
 /// sorted entries (spec §2): directories first, then audio files, natural case-insensitive
 /// order, hidden entries and symlinked directories excluded. A request for a directory that is
 /// already pending is not listed twice.
+///
+/// `scan` also returns at once. It returns `true` when a scan was accepted, or `false` when this
+/// adapter does not support indexing; unsupported adapters emit no scan events. Each accepted scan
+/// increments its generation and reports [`IndexStatus`](crate::IndexStatus) through
+/// [`AdapterEvent::IndexStatusChanged`](crate::AdapterEvent::IndexStatusChanged), throttled to
+/// roughly four events per second while running plus a terminal notification when traversal
+/// finishes. A newer scan supersedes older work, and dropping the adapter cancels it, at directory
+/// or transaction boundaries. Superseded or cancelled scans emit no later events and require no
+/// terminal notification; consumers discard them by generation. Counts describe work observed so
+/// far, not library totals; a terminal `Degraded` status carries the final summary counts. No
+/// per-file or per-error events are emitted. Directory observations and their revisions stay inside
+/// the adapter: deduplicated `list` calls do not create fresh observations. Urgent observations
+/// refresh working state but do not advance scan counts or coverage.
+///
+/// `search` answers whole-library filename queries (ADR-0029). It returns at once and reports
+/// `true` when the query was accepted, or `false` when this adapter does not support search or
+/// is dead; unsupported adapters emit no search events. An accepted query emits at most one
+/// [`AdapterEvent::IndexSearched`](crate::AdapterEvent::IndexSearched), carrying bounded,
+/// deterministically ordered hits (display order, then raw relative path) of at most
+/// `query.limit` entries, with `truncated` set when any match was omitted. Only a current
+/// `Complete` index generation answers queries: while the scan is `Building` or `Degraded`, or
+/// for a root or generation that is not current, the adapter emits nothing and the caller
+/// searches its own browser state instead. Latest wins by `query_id`: a newer query supersedes
+/// older queued or in-progress work, and superseded or stale queries may emit nothing. Starting
+/// a scan invalidates in-progress queries, and dropping the adapter cancels them. Hits cover
+/// directories and supported audio files under `root`, excluding `root` itself.
 pub trait Library {
     fn list(&self, dir: &Path);
+
+    /// Starts a full scan of `root`, returning whether the scan was accepted.
+    fn scan(&self, root: &Path) -> bool;
+
+    /// Issues a whole-library filename search, returning whether the query was accepted.
+    fn search(&self, query: IndexSearchQuery) -> bool;
 }
 
 /// Playback of one file at a time. Whatever the backend, an implementation guarantees

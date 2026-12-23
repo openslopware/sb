@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use sb_core::{Key, Modal};
+use sb_core::{Key, Modal, SearchKind};
 
 const LIBRARY: &[&str] = &[
     "drums/kick_01.wav",
@@ -14,7 +14,7 @@ const LIBRARY: &[&str] = &[
 
 /// Opens the prompt, types `term` and confirms it.
 fn search(h: &mut H, term: &str) {
-    h.ch('/');
+    h.ch('f');
     h.text(term);
     h.press(Key::Enter);
 }
@@ -42,9 +42,15 @@ fn typing_highlights_visible_rows_live_and_enter_jumps_to_the_first_match() {
             "sub_kick.wav"
         ]
     );
-    h.ch('/');
+    h.ch('f');
     h.text("ki");
-    assert_eq!(h.view().modal, Some(Modal::Search { text: "ki".into() }));
+    assert_eq!(
+        h.view().modal,
+        Some(Modal::Search {
+            text: "ki".into(),
+            kind: SearchKind::Visible,
+        })
+    );
     assert_eq!(
         highlighted(&h),
         ["KI", "ki"],
@@ -100,7 +106,7 @@ fn enter_starts_at_the_cursor_row_when_it_matches() {
 fn escape_closes_the_prompt_and_keeps_the_previous_term() {
     let mut h = setup(LIBRARY).build();
     search(&mut h, "kick");
-    h.ch('/');
+    h.ch('f');
     h.text("loop");
     assert_eq!(
         highlighted(&h),
@@ -117,13 +123,14 @@ fn escape_closes_the_prompt_and_keeps_the_previous_term() {
 #[test]
 fn backspace_deletes_the_last_character_of_the_draft() {
     let mut h = setup(LIBRARY).build();
-    h.ch('/');
+    h.ch('f');
     h.text("kickx");
     h.press(Key::Backspace);
     assert_eq!(
         h.view().modal,
         Some(Modal::Search {
-            text: "kick".into()
+            text: "kick".into(),
+            kind: SearchKind::Visible,
         })
     );
 }

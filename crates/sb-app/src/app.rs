@@ -1,23 +1,25 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
-    EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, Input, Level,
-    Library, ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
-    ScrubFeel, Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow,
+    EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, IndexSearchHit,
+    IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level, Library, ListView, Modal,
+    NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
+    SearchKind, Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow,
     ShelfSet, ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
+    find_match as find,
 };
 
 use crate::hold::{self, Anchor};
 use crate::keymap::{Context, Keymap};
 use crate::rubber::Hand;
-use crate::search::find;
 use crate::seek;
 use crate::shelves::{Picker, ShelfPane, ShelfRowId, next_member_after, picker_items};
-use crate::tree::Tree;
+use crate::tree::{RevealSettle, RevealStart, Tree};
 
 /// Everything the core talks to. The composition root builds one adapter per port.
 pub struct Ports {
@@ -52,16 +54,33 @@ pub struct Startup {
 }
 
 const DEFAULT_PAGE_SIZE: usize = 10;
+const LIBRARY_SEARCH_LIMIT: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// What takes keyboard input. Pane focus is separate and survives modals.
 enum Mode {
     Browse,
     Picker(Picker),
-    /// The tree search prompt with its draft term.
-    Search(String),
+    /// A search prompt with its draft term and requested scope.
+    Search {
+        draft: String,
+        kind: SearchKind,
+    },
     /// Deleting this shelf awaits confirmation.
     Confirm(ShelfName),
     Help,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct QueryIdentity {
+    id: u64,
+    generation: u64,
+}
+
+struct ActiveSearch {
+    kind: SearchKind,
+    term: String,
+    query: Option<QueryIdentity>,
+    results: Option<IndexSearchResults>,
 }
 
 struct Audition {
@@ -164,19 +183,24 @@ pub struct App {
     loop_points: HashMap<PathBuf, Region>,
     focus: Pane,
     mode: Mode,
-    /// The confirmed tree search term, for `n`/`N` and highlighting outside the prompt.
-    search: Option<String>,
+    /// The most recent confirmed search and its optional in-flight/bounded index results.
+    search: Option<ActiveSearch>,
+    next_query_id: u64,
+    /// Whether the first index hit may still reveal itself. User input since confirmation clears
+    /// this; frontend page-size notifications do not.
+    awaiting_first_hit: bool,
     page_size: usize,
     audition: Option<Audition>,
     current: Option<Current>,
     status: Option<Status>,
+    index_status: Option<IndexStatus>,
     quit: bool,
     view: ViewModel,
 }
 
 impl App {
-    /// Lists the root, restores the root's session, and saves the settings if the root differs
-    /// from `last_root`.
+    /// Starts the index scan, lists the root, restores the root's session, and saves the settings
+    /// if the root differs from `last_root`. The scan is requested before every urgent listing.
     pub fn new(ports: Ports, startup: Startup, queue: EventQueue) -> Self {
         let mut warnings = Vec::new();
         let (settings, settings_writable) = loaded(startup.settings, "settings", &mut warnings);
@@ -210,16 +234,21 @@ impl App {
             focus: session.focus,
             mode: Mode::Browse,
             search: None,
+            next_query_id: 1,
+            awaiting_first_hit: false,
             page_size: DEFAULT_PAGE_SIZE,
             audition: None,
             current: None,
             status: None,
+            index_status: None,
             quit: false,
             view: ViewModel::default(),
         };
         if !warnings.is_empty() {
             app.say(Level::Warn, warnings.join("; "));
         }
+        app.clear_index_results();
+        app.ports.library.scan(&startup.root);
         app.ports.library.list(&startup.root);
         for dir in &restored_dirs {
             app.ports.library.list(dir);
@@ -239,7 +268,7 @@ impl App {
     fn contexts(&self) -> &'static [Context] {
         match (&self.mode, self.focus) {
             (Mode::Picker(_), _) => &[Context::Picker],
-            (Mode::Search(_), _) => &[Context::Search],
+            (Mode::Search { .. }, _) => &[Context::Search],
             (Mode::Confirm(_), _) => &[Context::Confirm],
             (Mode::Help, _) => &[Context::Help],
             (Mode::Browse, Pane::Tree) => &[Context::Tree, Context::Global],
@@ -286,7 +315,7 @@ impl App {
             _ => match self.mode {
                 Mode::Browse => self.browse(action),
                 Mode::Picker(_) => self.picker(action),
-                Mode::Search(_) => self.search_prompt(action),
+                Mode::Search { .. } => self.search_prompt(action),
                 Mode::Confirm(_) => self.confirm(action),
                 Mode::Help => {
                     if matches!(action, Action::ToggleHelp | Action::Cancel) {
@@ -351,9 +380,20 @@ impl App {
             Action::Delete => self.delete_in_shelves(),
             Action::ExportShelf => self.export_selected_shelf(),
             Action::ToggleHelp => self.mode = Mode::Help,
-            Action::OpenSearch => self.mode = Mode::Search(String::new()),
-            Action::SearchNext => self.jump(1, true),
-            Action::SearchPrev => self.jump(1, false),
+            Action::OpenSearch => {
+                self.mode = Mode::Search {
+                    draft: String::new(),
+                    kind: SearchKind::Visible,
+                };
+            }
+            Action::OpenLibrarySearch => {
+                self.mode = Mode::Search {
+                    draft: String::new(),
+                    kind: SearchKind::Library,
+                };
+            }
+            Action::SearchNext => self.step_search(true),
+            Action::SearchPrev => self.step_search(false),
             Action::PickerConfirm
             | Action::PickerQuickPick(_)
             | Action::ConfirmYes
@@ -390,6 +430,7 @@ impl App {
     }
 
     fn select(&mut self, index: usize) {
+        self.awaiting_first_hit = false;
         let moved = match self.focus {
             Pane::Tree => self.tree.set_cursor(index),
             Pane::Shelves => self.shelf_pane.set_cursor(&self.shelves, index),
@@ -435,6 +476,7 @@ impl App {
     }
 
     fn activate(&mut self) {
+        self.awaiting_first_hit = false;
         if let Some((file, origin)) = self.selected_source() {
             return self.play_from_start(file, origin);
         }
@@ -456,6 +498,7 @@ impl App {
     }
 
     fn collapse_or_parent(&mut self) {
+        self.awaiting_first_hit = false;
         let moved = match self.focus {
             Pane::Tree => self.tree.collapse_or_parent(),
             Pane::Shelves => {
@@ -968,9 +1011,10 @@ impl App {
     }
 
     fn search_prompt(&mut self, action: Action) {
-        let Mode::Search(draft) = &mut self.mode else {
+        let Mode::Search { draft, kind } = &mut self.mode else {
             return;
         };
+        let kind = *kind;
         match action {
             Action::Delete => {
                 draft.pop();
@@ -978,21 +1022,158 @@ impl App {
             Action::SearchConfirm => {
                 let term = std::mem::take(draft);
                 self.mode = Mode::Browse;
-                self.search = (!term.is_empty()).then_some(term);
-                if self.search.is_some() {
-                    self.jump(0, true);
-                }
+                self.confirm_search(kind, term);
             }
             Action::Cancel => self.mode = Mode::Browse,
             _ => {}
         }
     }
 
-    /// Moves the tree cursor to the nearest row matching the active term, at least `skip` rows
-    /// away in the given direction, wrapping. `skip` 0 accepts the cursor's own row.
-    fn jump(&mut self, skip: usize, forward: bool) {
-        let Some(term) = &self.search else {
-            return self.say(Level::Info, "no search term; press / to search");
+    fn confirm_search(&mut self, kind: SearchKind, term: String) {
+        self.clear_index_results();
+        self.search = (!term.is_empty()).then_some(ActiveSearch {
+            kind,
+            term,
+            query: None,
+            results: None,
+        });
+        self.awaiting_first_hit = self.search.is_some();
+        if self.search.is_none() {
+            return;
+        }
+        match kind {
+            SearchKind::Visible => self.jump_visible(0, true),
+            SearchKind::Library => self.sync_library_search(true),
+        }
+    }
+
+    fn clear_index_results(&mut self) {
+        self.tree.cancel_reveal();
+        if let Some(search) = &mut self.search {
+            search.query = None;
+            search.results = None;
+        }
+    }
+
+    fn complete_generation(&self) -> Option<u64> {
+        self.index_status
+            .as_ref()
+            .filter(|status| {
+                status.root.as_path() == self.tree.root()
+                    && status.coverage == ScanCoverage::Complete
+            })
+            .map(|status| status.generation)
+    }
+
+    /// Reconciles a confirmed library term with the current scan state. Browser fallback keeps the
+    /// term and uses visible rows; each Complete generation gets at most one query and result set.
+    fn sync_library_search(&mut self, jump_browser: bool) {
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
+        if search.kind != SearchKind::Library {
+            return;
+        }
+        let term = search.term.clone();
+        let query_generation = search.query.map(|query| query.generation);
+        let results_generation = search.results.as_ref().map(|results| results.generation);
+        let Some(generation) = self.complete_generation() else {
+            self.clear_index_results();
+            if jump_browser {
+                self.jump_visible(0, true);
+            }
+            return;
+        };
+        if query_generation == Some(generation) || results_generation == Some(generation) {
+            return;
+        }
+
+        let id = self.next_query_id;
+        self.next_query_id = self.next_query_id.wrapping_add(1);
+        let identity = QueryIdentity { id, generation };
+        let query = IndexSearchQuery {
+            root: self.tree.root().to_path_buf(),
+            generation,
+            query_id: id,
+            term,
+            limit: LIBRARY_SEARCH_LIMIT,
+        };
+        if let Some(search) = &mut self.search {
+            search.query = Some(identity);
+            search.results = None;
+        }
+        self.tree.cancel_reveal();
+        if self.ports.library.search(query) {
+            self.say(Level::Info, "searching the library…");
+            return;
+        }
+
+        self.clear_index_results();
+        if let Some(search) = &mut self.search {
+            search.kind = SearchKind::Visible;
+        }
+        self.say(
+            Level::Warn,
+            "index search is unavailable; using visible rows",
+        );
+        if jump_browser {
+            self.jump_visible(0, true);
+        }
+    }
+
+    /// `n`/`N` follows the latest confirmed kind. A library term uses visible rows whenever its
+    /// current source is not Complete, and bounded index hits otherwise.
+    fn step_search(&mut self, forward: bool) {
+        let Some((kind, term, pending, results)) = self.search.as_ref().map(|search| {
+            (
+                search.kind,
+                search.term.clone(),
+                search.query.is_some(),
+                search.results.clone(),
+            )
+        }) else {
+            return self.say(
+                Level::Info,
+                "no search term; press f for visible rows or / for the library",
+            );
+        };
+        if kind == SearchKind::Visible || self.complete_generation().is_none() {
+            return self.jump_visible(1, forward);
+        }
+        if pending {
+            return self.say(Level::Info, "searching the library…");
+        }
+        let Some(results) = results else {
+            return self.sync_library_search(false);
+        };
+        if results.hits.is_empty() {
+            return self.say(Level::Info, format!("no match for \"{term}\""));
+        }
+        // Navigate from the row the user actually sees, not a cached hit index. A cancelled
+        // reveal, manual cursor movement, or a removed hit therefore cannot skip or revisit hits.
+        let current = self.tree.selected().and_then(|row| {
+            results
+                .hits
+                .iter()
+                .position(|hit| hit.path == row.entry.path)
+        });
+        let next = match current {
+            Some(current) if forward => (current + 1) % results.hits.len(),
+            Some(current) => (current + results.hits.len() - 1) % results.hits.len(),
+            None if forward => 0,
+            None => results.hits.len() - 1,
+        };
+        self.reveal_hit(results.hits[next].clone());
+    }
+
+    /// Moves the tree cursor to the nearest visible row matching the confirmed term, at least
+    /// `skip` rows away in the given direction, wrapping. `skip` 0 accepts the cursor's own row.
+    fn jump_visible(&mut self, skip: usize, forward: bool) {
+        let Some(term) = self.search.as_ref().map(|search| search.term.clone()) else {
+            return self.say(
+                Level::Info,
+                "no search term; press f for visible rows or / for the library",
+            );
         };
         let rows = self.tree.rows();
         let count = rows.len();
@@ -1005,13 +1186,127 @@ impl App {
                     (cursor + count * 2 - k) % count
                 }
             })
-            .find(|&i| find(&rows[i].entry.name, term).is_some());
+            .find(|&i| find(&rows[i].entry.name, &term).is_some());
         match hit {
             Some(index) => {
                 self.focus = Pane::Tree;
                 self.select(index);
             }
             None => self.say(Level::Info, format!("no match for \"{term}\"")),
+        }
+    }
+
+    fn reveal_hit(&mut self, hit: IndexSearchHit) {
+        match self.tree.reveal(&hit.path) {
+            RevealStart::Landed(index) => self.land_reveal(index),
+            RevealStart::Waiting(dirs) => {
+                for dir in dirs {
+                    self.ports.library.list(&dir);
+                }
+                self.say(Level::Info, format!("revealing {}…", hit.name));
+            }
+            RevealStart::Vanished(path) => {
+                self.remove_vanished_hit(&path);
+                self.say(Level::Warn, format!("library hit vanished: {}", hit.name));
+            }
+            RevealStart::Rejected(path) => {
+                self.say(
+                    Level::Warn,
+                    format!("library hit is outside the root: {}", path.display()),
+                );
+            }
+        }
+    }
+
+    fn settle_reveal(&mut self, dir: &Path) {
+        match self.tree.settle_reveal(dir) {
+            Some(RevealSettle::Landed(index)) => self.land_reveal(index),
+            Some(RevealSettle::Vanished(path)) => {
+                self.remove_vanished_hit(&path);
+                self.say(
+                    Level::Warn,
+                    format!("library hit vanished: {}", display_name(&path)),
+                );
+            }
+            None => {}
+        }
+    }
+
+    fn land_reveal(&mut self, index: usize) {
+        self.focus = Pane::Tree;
+        self.select(index);
+        self.library_hit_summary();
+    }
+
+    fn library_hit_summary(&mut self) {
+        let Some((count, truncated, term)) = self.search.as_ref().and_then(|search| {
+            search
+                .results
+                .as_ref()
+                .map(|results| (results.hits.len(), results.truncated, search.term.clone()))
+        }) else {
+            return;
+        };
+        let suffix = if truncated { "+" } else { "" };
+        self.say(
+            Level::Info,
+            format!("{count}{suffix} library matches for \"{term}\""),
+        );
+    }
+
+    fn remove_vanished_hit(&mut self, path: &Path) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let Some(results) = &mut search.results else {
+            return;
+        };
+        let Some(index) = results.hits.iter().position(|hit| hit.path == path) else {
+            return;
+        };
+        results.hits.remove(index);
+    }
+
+    fn search_results(&mut self, mut results: IndexSearchResults) {
+        let Some(generation) = self.complete_generation() else {
+            return;
+        };
+        if results.root.as_path() != self.tree.root() || results.generation != generation {
+            return;
+        }
+        let identity = QueryIdentity {
+            id: results.query_id,
+            generation: results.generation,
+        };
+        let overflow = results.hits.len() > LIBRARY_SEARCH_LIMIT.get();
+        results.hits.truncate(LIBRARY_SEARCH_LIMIT.get());
+        results.truncated |= overflow;
+        let (hit, term) = {
+            let Some(search) = &mut self.search else {
+                return;
+            };
+            if search.kind != SearchKind::Library || search.query != Some(identity) {
+                return;
+            }
+            search.query = None;
+            search.results = Some(results);
+            (
+                search
+                    .results
+                    .as_ref()
+                    .and_then(|results| results.hits.first().cloned()),
+                search.term.clone(),
+            )
+        };
+        if let Some(hit) = hit {
+            if self.awaiting_first_hit {
+                self.reveal_hit(hit);
+            } else {
+                self.library_hit_summary();
+            }
+        } else {
+            self.awaiting_first_hit = false;
+            self.say(Level::Info, format!("no match for \"{term}\""));
         }
     }
 
@@ -1169,7 +1464,9 @@ impl App {
                 if self.tree.settle_restore() {
                     self.restored(Pane::Tree);
                 }
+                self.settle_reveal(&dir);
             }
+            AdapterEvent::IndexSearched { results } => self.search_results(results),
             AdapterEvent::Loaded {
                 path,
                 frames,
@@ -1256,6 +1553,18 @@ impl App {
                 };
                 self.say(level, export_summary(&shelf, &report));
             }
+            AdapterEvent::IndexStatusChanged { status } => {
+                if status.root.as_path() != self.tree.root()
+                    || self
+                        .index_status
+                        .as_ref()
+                        .is_some_and(|current| status.generation < current.generation)
+                {
+                    return;
+                }
+                self.index_status = Some(status);
+                self.sync_library_search(false);
+            }
             AdapterEvent::QuitRequested => self.apply(Action::Quit),
         }
     }
@@ -1273,8 +1582,8 @@ impl App {
             }
         }
         let term = match &self.mode {
-            Mode::Search(draft) => Some(draft.as_str()),
-            _ => self.search.as_deref(),
+            Mode::Search { draft, .. } => Some(draft.as_str()),
+            _ => self.search.as_ref().map(|search| search.term.as_str()),
         };
         let tree = ListView {
             rows: self
@@ -1324,7 +1633,10 @@ impl App {
                 items: picker_items(&self.shelves, &p.filter),
                 selected: p.selected,
             }),
-            Mode::Search(text) => Some(Modal::Search { text: text.clone() }),
+            Mode::Search { draft, kind } => Some(Modal::Search {
+                text: draft.clone(),
+                kind: *kind,
+            }),
             Mode::Confirm(name) => {
                 let count = self.shelves.get(name).map_or(0, |s| s.items().len());
                 Some(Modal::Confirm {
@@ -1368,6 +1680,7 @@ impl App {
             modal,
             help,
             status: self.status.clone(),
+            index_status: self.index_status.clone(),
             autoplay: self.settings.autoplay,
             looping: self.settings.looping,
             play_next: self.settings.play_next,
@@ -1390,6 +1703,9 @@ impl App {
 
 impl AppHandle for App {
     fn dispatch(&mut self, input: Input) {
+        if !matches!(&input, Input::Action(Action::SetPageSize(_))) {
+            self.awaiting_first_hit = false;
+        }
         match input {
             Input::Key(key) => {
                 if let Some(action) = self.keymap.resolve(self.contexts(), key) {
@@ -1401,7 +1717,7 @@ impl AppHandle for App {
                     picker.filter.push_str(&text);
                     picker.reselect(&self.shelves);
                 }
-                Mode::Search(draft) => draft.push_str(&text),
+                Mode::Search { draft, .. } => draft.push_str(&text),
                 _ => {}
             },
             Input::Action(action) => self.apply(action),

@@ -4,11 +4,15 @@
 mod common;
 
 use std::fs;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use common::*;
 use samplebrowser::Cli;
-use sb_core::{AppHandle, Codec, Frame, Key, Modal, Pane, PlayState, ShelfRow, ViewModel};
+use sb_core::{
+    AdapterEvent, AppHandle, Codec, Frame, IndexPersistence, Key, Modal, Pane, PlayState,
+    ScanCoverage, ShelfRow, ViewModel,
+};
 
 fn playing(name: &str) -> impl Fn(&ViewModel) -> bool + '_ {
     move |v| {
@@ -52,6 +56,31 @@ fn add_via_picker(d: &mut Driver, shelf: &str) {
     d.text(shelf);
     d.key(Key::Enter);
     assert_eq!(d.view().modal, None, "picker closes after adding");
+}
+
+fn media_snapshot(root: &Path) -> Vec<(PathBuf, bool, u64, Option<SystemTime>)> {
+    fn visit(dir: &Path, root: &Path, entries: &mut Vec<(PathBuf, bool, u64, Option<SystemTime>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let file_type = entry.file_type().unwrap();
+            let metadata = entry.metadata().unwrap();
+            entries.push((
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                file_type.is_dir(),
+                metadata.len(),
+                metadata.modified().ok(),
+            ));
+            if file_type.is_dir() {
+                visit(&path, root, entries);
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
 }
 
 #[test]
@@ -227,6 +256,146 @@ fn browse_audition_shelve_export_and_restore() {
         "shelves and the last-used shelf restored"
     );
     d.wait("root listing after restart", |v| v.tree.rows.len() == 2);
+}
+
+#[test]
+fn startup_scan_reports_status_and_nested_browsing_without_writing_to_the_media_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    fs::create_dir_all(lib.join("alpha/nested")).unwrap();
+    fs::create_dir_all(lib.join("bulk")).unwrap();
+    fs::create_dir_all(lib.join("empty")).unwrap();
+    fs::write(lib.join("alpha/nested/kick.wav"), b"").unwrap();
+    fs::write(lib.join("alpha/nested/notes.txt"), b"not audio").unwrap();
+    fs::write(lib.join("cover.jpg"), b"not audio").unwrap();
+    for n in 0..250 {
+        fs::write(lib.join(format!("bulk/sample-{n:03}.wav")), b"").unwrap();
+    }
+    let before = media_snapshot(&lib);
+    let locations = locations(tmp.path());
+
+    let mut d = Driver::start(
+        Cli {
+            root: Some(lib.clone()),
+            export_root: None,
+            config: None,
+        },
+        &locations,
+    );
+    d.wait("root listing and initial index status", |v| {
+        v.tree.rows.len() == 3 && v.index_status.is_some()
+    });
+    assert_eq!(tree(&d), ["alpha/", "bulk/", "empty/"]);
+
+    d.key(Key::Enter);
+    d.wait("alpha listing", |v| v.tree.rows.len() == 4);
+    d.tree_cursor_to(1, "nested");
+    d.key(Key::Enter);
+    d.wait("nested listing", |v| v.tree.rows.len() == 5);
+    assert_eq!(
+        tree(&d),
+        ["alpha/", "  nested/", "    kick.wav", "bulk/", "empty/"]
+    );
+
+    d.wait("completed index", |v| {
+        v.index_status
+            .as_ref()
+            .is_some_and(|status| status.coverage != ScanCoverage::Building)
+    });
+    let status = d.view().index_status.clone().unwrap();
+    assert_eq!(status.root, lib);
+    assert_eq!(status.generation, 1);
+    assert_eq!(status.coverage, ScanCoverage::Complete);
+    assert_eq!(status.persistence, IndexPersistence::Volatile);
+    assert_eq!(
+        (status.directories, status.files, status.errors),
+        (5, 251, 0)
+    );
+    assert_eq!(media_snapshot(&lib), before, "the media root is untouched");
+    assert!(!lib.join(".samplebrowser").exists());
+}
+
+#[test]
+fn complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    fs::create_dir_all(lib.join("alpha/nested")).unwrap();
+    fs::write(lib.join("alpha/nested/deep-only.wav"), b"").unwrap();
+    fs::write(lib.join("z-deep-only.wav"), b"").unwrap();
+    let before = media_snapshot(&lib);
+    let locations = locations(tmp.path());
+    let mut d = Driver::start(
+        Cli {
+            root: Some(lib.clone()),
+            export_root: None,
+            config: None,
+        },
+        &locations,
+    );
+    d.wait("complete index", |v| {
+        v.index_status
+            .as_ref()
+            .is_some_and(|status| status.coverage == ScanCoverage::Complete)
+            && v.tree.rows.len() == 2
+    });
+    d.ch('a');
+    assert!(!d.view().autoplay, "empty fixtures must not be auditioned");
+
+    d.ch('/');
+    assert_eq!(
+        d.view().modal,
+        Some(Modal::Search {
+            text: String::new(),
+            kind: sb_core::SearchKind::Library,
+        })
+    );
+    d.text("deep-only");
+    d.key(Key::Enter);
+    d.wait("nested index hit and its ancestors", |v| {
+        v.tree.rows.len() == 4
+            && v.tree.cursor.is_some_and(|cursor| {
+                v.tree.rows[cursor].depth == 2 && v.tree.rows[cursor].name == "deep-only.wav"
+            })
+    });
+    assert_eq!(
+        tree(&d),
+        [
+            "alpha/",
+            "  nested/",
+            "    deep-only.wav",
+            "z-deep-only.wav"
+        ]
+    );
+    assert_eq!(
+        d.view().status.as_ref().unwrap().text,
+        "2 library matches for \"deep-only\""
+    );
+
+    // Collapse the indexed hit's ancestors. A browser search can now reach only the root hit;
+    // incorrectly searching the older Complete snapshot would reveal alpha/nested again.
+    d.ch('g');
+    d.key(Key::Backspace);
+    assert_eq!(tree(&d), ["alpha/", "z-deep-only.wav"]);
+    let mut rescan = d.view().index_status.clone().unwrap();
+    rescan.generation += 1;
+    rescan.coverage = ScanCoverage::Building;
+    d.sink
+        .emit(AdapterEvent::IndexStatusChanged { status: rescan });
+    d.app.tick();
+    d.ch('/');
+    d.text("deep-only");
+    d.key(Key::Enter);
+    assert_eq!(tree(&d), ["alpha/", "z-deep-only.wav"]);
+    assert_eq!(
+        d.view()
+            .tree
+            .cursor
+            .map(|cursor| d.view().tree.rows[cursor].name.as_str()),
+        Some("z-deep-only.wav"),
+        "the current Building generation searches visible rows, not the older snapshot"
+    );
+    assert_eq!(media_snapshot(&lib), before, "the media root is untouched");
+    assert!(!lib.join(".samplebrowser").exists());
 }
 
 #[test]

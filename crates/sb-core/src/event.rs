@@ -11,6 +11,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::analysis::{FacetKind, FacetValue, Provenance};
+use crate::index::{IndexSearchResults, IndexStatus};
 use crate::ports::ExportReport;
 use crate::shelf::ShelfName;
 use crate::view::EntryKind;
@@ -22,6 +23,18 @@ pub enum AdapterEvent {
     DirListed {
         dir: PathBuf,
         result: Result<Vec<DirEntry>, String>,
+    },
+    /// Background index progress or a terminal scan state. Adapters throttle running updates to
+    /// roughly four per second and emit one terminal `Complete` or `Degraded` status when traversal
+    /// finishes. Superseded or cancelled scans emit no later events and require no terminal status.
+    /// Individual file and error events are not emitted; terminal statuses carry summary counts.
+    IndexStatusChanged {
+        status: IndexStatus,
+    },
+    /// Answer to `Library::search`: the bounded hits of one accepted query against a current
+    /// `Complete` index generation. Superseded, stale, or non-`Complete` queries emit nothing.
+    IndexSearched {
+        results: IndexSearchResults,
     },
     /// The player opened `path`. `frames` is `None` when the length is unknown.
     Loaded {

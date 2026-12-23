@@ -214,7 +214,7 @@ impl Default for Keymap {
         );
         bind(
             Tree,
-            &[ch('h'), plain(Key::Backspace)],
+            &[plain(Key::Backspace)],
             CollapseOrParent,
             "collapse, or go to the parent",
         );
@@ -225,7 +225,13 @@ impl Default for Keymap {
             AddToLastShelf,
             "add to the last-used shelf",
         );
-        bind(Tree, &[ch('/')], OpenSearch, "search visible rows");
+        bind(Tree, &[ch('f')], OpenSearch, "search visible rows");
+        bind(
+            Tree,
+            &[ch('/')],
+            OpenLibrarySearch,
+            "search the whole library",
+        );
         bind(Tree, &[ch('n')], SearchNext, "next match");
         bind(Tree, &[ch('N')], SearchPrev, "previous match");
 
@@ -235,7 +241,12 @@ impl Default for Keymap {
             Activate,
             "expand / collapse",
         );
-        bind(Shelves, &[ch('h')], CollapseOrParent, "collapse");
+        bind(
+            Shelves,
+            &[plain(Key::Backspace)],
+            CollapseOrParent,
+            "collapse",
+        );
         bind(
             Shelves,
             &[ch('d'), plain(Key::Delete)],
@@ -335,6 +346,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hold_is_frontend_only_and_search_keys_are_distinct() {
+        let map = Keymap::default();
+        for context in [Context::Global, Context::Tree, Context::Shelves] {
+            assert_eq!(map.resolve(&[context], ch('h')), None, "{context:?}");
+        }
+        for context in [Context::Tree, Context::Shelves] {
+            assert_eq!(
+                map.resolve(&[context], plain(Key::Backspace)),
+                Some(Action::CollapseOrParent),
+                "{context:?}"
+            );
+        }
+        assert_eq!(
+            map.resolve(&[Context::Tree], ch('f')),
+            Some(Action::OpenSearch)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Tree], ch('/')),
+            Some(Action::OpenLibrarySearch)
+        );
+        let rows = map.help(&[Context::Tree]);
+        assert!(rows.contains(&("f".into(), "search visible rows".into())));
+        assert!(rows.contains(&("/".into(), "search the whole library".into())));
+        assert!(rows.contains(&("Backspace".into(), "collapse, or go to the parent".into())));
     }
 
     #[test]
