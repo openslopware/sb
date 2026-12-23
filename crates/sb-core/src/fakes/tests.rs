@@ -1,6 +1,7 @@
 use super::*;
 use crate::analysis::{AudioSpec, Basis, Codec, FacetValue, Tempo};
 use crate::event::{EventQueue, event_channel};
+use crate::index::{FileStamp, IndexNode};
 use crate::input::{Action, Input, Key, KeyPress, Pane};
 use crate::shelf::{ShelfItem, ShelfName};
 use crate::signals;
@@ -853,4 +854,161 @@ fn demo_help_toggles_and_q_quits() {
     assert!(app.view().help.is_none());
     app.dispatch(key('q'));
     assert!(app.should_quit());
+}
+
+fn checkpoint(generation: u64) -> ScanCheckpoint {
+    ScanCheckpoint {
+        generation,
+        coverage: ScanCoverage::Building,
+        working: vec![IndexNode::new(
+            "drums/kick.wav".into(),
+            EntryKind::File,
+            FileStamp::default(),
+        )],
+        retained: Vec::new(),
+        remaining: vec!["drums".into()],
+        visited: vec![PathBuf::new()],
+        authoritative: vec![PathBuf::new()],
+        directories: 1,
+        files: 1,
+        errors: 0,
+    }
+}
+
+#[test]
+fn fake_snapshot_store_round_trips_resume_and_publish_state() {
+    let store = FakeIndexSnapshotStore::default();
+    let checkpoint = checkpoint(7);
+    store.save_checkpoint(&checkpoint).unwrap();
+    assert_eq!(store.generation(), 7);
+    assert_eq!(store.resume_generation(), Some(7));
+    assert_eq!(store.stored().checkpoint, Some(checkpoint.clone()));
+    assert_eq!(store.checkpoints(), [checkpoint]);
+
+    let snapshot = LibrarySnapshot {
+        generation: 8,
+        nodes: vec![IndexNode::new(
+            "drums/kick.wav".into(),
+            EntryKind::File,
+            FileStamp::default(),
+        )],
+    };
+    store.publish(&snapshot).unwrap();
+    assert_eq!(store.generation(), 8);
+    assert_eq!(store.resume_generation(), None);
+    assert_eq!(store.stored().active, Some(snapshot.clone()));
+    assert_eq!(store.stored().checkpoint, None);
+    assert_eq!(store.publications(), [snapshot]);
+}
+
+#[test]
+fn fake_snapshot_store_ignores_stale_replacement_state() {
+    let store = FakeIndexSnapshotStore::default();
+    let current = LibrarySnapshot {
+        generation: 5,
+        nodes: Vec::new(),
+    };
+    store.publish(&current).unwrap();
+    store.save_checkpoint(&checkpoint(3)).unwrap();
+    assert!(store.stored().checkpoint.is_none());
+    store
+        .publish(&LibrarySnapshot {
+            generation: 4,
+            nodes: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(store.stored().active, Some(current));
+    assert_eq!(store.generation(), 5);
+}
+
+#[test]
+fn fake_snapshot_store_allows_resume_but_not_late_equal_generation_writes() {
+    let store = FakeIndexSnapshotStore::default();
+    store
+        .publish(&LibrarySnapshot {
+            generation: 1,
+            nodes: Vec::new(),
+        })
+        .unwrap();
+    store.save_checkpoint(&checkpoint(2)).unwrap();
+    store.save_checkpoint(&checkpoint(2)).unwrap();
+    assert_eq!(store.resume_generation(), Some(2));
+    store
+        .publish(&LibrarySnapshot {
+            generation: 2,
+            nodes: vec![IndexNode::new(
+                "drums/kick.wav".into(),
+                EntryKind::File,
+                FileStamp::default(),
+            )],
+        })
+        .unwrap();
+    let published = store.stored().active.unwrap();
+
+    store.save_checkpoint(&checkpoint(2)).unwrap();
+    assert_eq!(store.resume_generation(), None);
+    store
+        .publish(&LibrarySnapshot {
+            generation: 2,
+            nodes: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(store.stored().active, Some(published));
+    assert!(store.stored().checkpoint.is_none());
+}
+
+#[test]
+fn fake_snapshot_store_rejects_late_writes_after_degraded_checkpoint() {
+    let store = FakeIndexSnapshotStore::default();
+    store
+        .publish(&LibrarySnapshot {
+            generation: 1,
+            nodes: Vec::new(),
+        })
+        .unwrap();
+    let mut degraded = checkpoint(2);
+    degraded.coverage = ScanCoverage::Degraded;
+    store.save_checkpoint(&degraded).unwrap();
+    store.save_checkpoint(&checkpoint(2)).unwrap();
+    assert_eq!(store.stored().checkpoint, Some(degraded.clone()));
+    store
+        .publish(&LibrarySnapshot {
+            generation: 2,
+            nodes: Vec::new(),
+        })
+        .unwrap();
+    let stored = store.stored();
+    assert_eq!(stored.active.unwrap().generation, 1);
+    assert_eq!(stored.checkpoint, Some(degraded));
+    assert_eq!(store.resume_generation(), None);
+
+    store.save_checkpoint(&checkpoint(3)).unwrap();
+    assert_eq!(store.resume_generation(), Some(3));
+}
+
+#[test]
+fn fake_snapshot_store_scripts_failures_and_rejects_invalid_paths() {
+    let store = FakeIndexSnapshotStore::default();
+    store.set_persistence(IndexPersistence::XdgFallback);
+    store.set_failures(true, true);
+    assert!(store.load().is_err());
+    assert!(store.save_checkpoint(&checkpoint(1)).is_err());
+    assert!(
+        store
+            .publish(&LibrarySnapshot {
+                generation: 1,
+                nodes: Vec::new(),
+            })
+            .is_err()
+    );
+    assert_eq!(store.persistence(), IndexPersistence::XdgFallback);
+
+    store.set_failures(false, false);
+    let mut invalid = checkpoint(2);
+    invalid.working[0].path = "../escape.wav".into();
+    assert!(matches!(
+        store.save_checkpoint(&invalid),
+        Err(IndexStoreError::Corrupt(_))
+    ));
+    assert!(store.checkpoints().is_empty());
 }

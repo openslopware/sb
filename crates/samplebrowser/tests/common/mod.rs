@@ -145,6 +145,8 @@ pub fn locations(dir: &Path) -> Locations {
         config: dir.join("config/config.toml"),
         shelves: dir.join("data/shelves.json"),
         state: dir.join("state/state.toml"),
+        index: Some(dir.join("cache/index")),
+        locks: Some(dir.join("state/locks")),
         home: dir.to_path_buf(),
         default_export_root: dir.join("export"),
     }

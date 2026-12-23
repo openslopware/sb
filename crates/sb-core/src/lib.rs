@@ -48,8 +48,9 @@ pub use analysis::{
 };
 pub use event::{AdapterEvent, DirEntry, EventQueue, EventSink, WakeSlot, event_channel};
 pub use index::{
-    IndexPersistence, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus,
-    ScanCoverage,
+    FileStamp, IndexNode, IndexPersistence, IndexSearchHit, IndexSearchQuery, IndexSearchResults,
+    IndexSnapshotStore, IndexStatus, IndexStoreError, LibrarySnapshot, ScanCheckpoint,
+    ScanCoverage, StoredIndex, validate_relative,
 };
 pub use input::{Action, Input, Key, KeyPress, Mods, Pane};
 pub use pcm::Pcm;

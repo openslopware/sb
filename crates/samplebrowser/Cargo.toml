@@ -11,6 +11,7 @@ sb-core.workspace = true
 sb-app.workspace = true
 sb-egui.workspace = true
 sb-library.workspace = true
+sb-index.workspace = true
 sb-audio.workspace = true
 sb-analysis.workspace = true
 sb-decode-gst.workspace = true

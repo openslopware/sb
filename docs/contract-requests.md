@@ -9,6 +9,15 @@ Format: `- [ ] <crate>: <what> — <why>`
 
 ## Resolved
 
+- [x] T15, sb-library, sb-index: root-bound `IndexSnapshotStore` with relative nodes/stamps,
+  consistent active+checkpoint loads, working+retained checkpoint state, cheap generation/resume
+  metadata, and nonfatal health reporting — persistent resume must not block the frontend or lose
+  unscanned subtrees.
+- [x] T15, sb-core fakes: scriptable in-memory snapshot state, load/write failures, and
+  checkpoint/publication logs — deterministic restart, retention, and fallback tests.
+- [x] T15, samplebrowser, sb-library: inject a canonical-root-keyed store while preserving the
+  exact browse-root echo and legacy session/settings keys — symlinked and relative aliases must
+  not break restore, status filtering, or search reveal.
 - [x] T14, sb-library, sb-app: non-blocking latest-wins `Library::search` with app-issued query
   ids, current-Complete generation checks, deterministic bounded hits, and `IndexSearched` results
   — whole-library filename search must not use partial/older snapshots or flood the UI thread.

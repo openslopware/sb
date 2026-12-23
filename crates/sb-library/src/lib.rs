@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use sb_core::{AdapterEvent, EventSink, IndexSearchQuery, Library, SystemClock};
+use sb_core::{
+    AdapterEvent, EventSink, IndexSearchQuery, IndexSnapshotStore, Library, SystemClock,
+};
 
 use crate::index::{ClockHandle, IndexState, Observation, ObservationOrigin};
 use crate::listing::Reading;
@@ -36,10 +38,17 @@ enum IndexRequest {
 }
 
 #[derive(Default)]
+struct ScanState {
+    root: Option<PathBuf>,
+    started: bool,
+    resume: Option<u64>,
+}
+
+#[derive(Default)]
 struct Shared {
     generation: AtomicU64,
     revision: AtomicU64,
-    scan_lock: Mutex<()>,
+    scan_lock: Mutex<ScanState>,
     urgent: AtomicUsize,
     cancel: AtomicBool,
     #[cfg(test)]
@@ -84,11 +93,12 @@ impl Shared {
     }
 }
 
-/// Independent interactive and background-index workers with adapter-private volatile storage.
+/// Independent interactive and background-index workers over a root-bound snapshot store.
 ///
-/// Requests are matched by the path as given, without canonicalisation. Dropping the adapter
-/// signals both workers to abandon queued work at their next directory boundary; it does not join
-/// them, so frontend shutdown never waits for the remaining scan or for kernel-hung I/O.
+/// Requests are matched by the path as given, without canonicalisation; the composition root keys
+/// persistence separately by canonical root. One adapter serves one browse root. Dropping the
+/// adapter signals both workers to checkpoint and abandon queued work at their next directory
+/// boundary; it does not join them, so frontend shutdown never waits for kernel-hung I/O.
 pub struct FsLibrary {
     interactive: Sender<InteractiveRequest>,
     index: Sender<IndexRequest>,
@@ -114,19 +124,31 @@ impl Workers {
 }
 
 impl FsLibrary {
-    pub fn new(sink: EventSink) -> Self {
+    pub fn new(sink: EventSink, store: Arc<dyn IndexSnapshotStore>) -> Self {
         let reader: Reader = Arc::new(listing::read_listing);
         let clock: ClockHandle = Arc::new(SystemClock);
-        let (library, workers) = Self::with_dependencies(sink, clock, reader);
+        let (library, workers) = Self::with_dependencies(sink, clock, reader, store);
         workers.detach();
         library
     }
 
-    fn with_dependencies(sink: EventSink, clock: ClockHandle, reader: Reader) -> (Self, Workers) {
+    fn with_dependencies(
+        sink: EventSink,
+        clock: ClockHandle,
+        reader: Reader,
+        store: Arc<dyn IndexSnapshotStore>,
+    ) -> (Self, Workers) {
         let (interactive, interactive_queue) = mpsc::channel();
         let (index, index_queue) = mpsc::channel();
         let pending = Arc::new(Mutex::new(HashSet::new()));
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            generation: AtomicU64::new(store.generation()),
+            scan_lock: Mutex::new(ScanState {
+                resume: store.resume_generation(),
+                ..ScanState::default()
+            }),
+            ..Shared::default()
+        });
 
         let interactive_worker = {
             let pending = pending.clone();
@@ -152,7 +174,7 @@ impl FsLibrary {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("sb-library-index".into())
-                .spawn(move || run_index(&index_queue, sink, clock, &reader, &shared))
+                .spawn(move || run_index(&index_queue, sink, clock, &reader, &shared, store))
                 .expect("spawning the index library worker")
         };
 
@@ -189,11 +211,23 @@ impl Library for FsLibrary {
     }
 
     fn scan(&self, root: &Path) -> bool {
-        let _guard = lock(&self.shared.scan_lock);
+        let mut scan = lock(&self.shared.scan_lock);
         if self.shared.cancel.load(Ordering::SeqCst) {
             return false;
         }
-        let generation = self.shared.generation.load(Ordering::SeqCst) + 1;
+        if scan.root.as_deref().is_some_and(|bound| bound != root) {
+            log::error!(
+                "one FsLibrary serves one root; rejecting {}",
+                root.display()
+            );
+            return false;
+        }
+        let next = self.shared.generation.load(Ordering::SeqCst) + 1;
+        let generation = if scan.started {
+            next
+        } else {
+            scan.resume.unwrap_or(next)
+        };
         if self
             .index
             .send(IndexRequest::Scan {
@@ -204,6 +238,11 @@ impl Library for FsLibrary {
         {
             log::error!("index worker is gone; dropping scan for {}", root.display());
             return false;
+        }
+        if !scan.started {
+            scan.started = true;
+            scan.root = Some(root.to_path_buf());
+            scan.resume = None;
         }
         self.shared.generation.store(generation, Ordering::SeqCst);
         true
@@ -298,8 +337,9 @@ fn run_index(
     clock: ClockHandle,
     reader: &Reader,
     shared: &Shared,
+    store: Arc<dyn IndexSnapshotStore>,
 ) {
-    let mut state = IndexState::new(sink, clock);
+    let mut state = IndexState::new(sink, clock, store);
     loop {
         if shared.cancel.load(Ordering::SeqCst) {
             break;

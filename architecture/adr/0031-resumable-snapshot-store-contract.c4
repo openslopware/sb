@@ -1,0 +1,12 @@
+views {
+  view adr_0031 {
+    title 'ADR-0031: resumable snapshots and persistence fallback'
+    include sb.library.indexer, sb.indexStore, sb.core, sb.portableDb, sb.metaDb
+    exclude * -> *
+    include sb.library.indexer -> sb.indexStore
+    include sb.indexStore -> sb.core
+    include sb.indexStore -> sb.portableDb
+    include sb.indexStore -> sb.metaDb
+    autoLayout LeftRight
+  }
+}

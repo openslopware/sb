@@ -1,6 +1,7 @@
 //! Composition root: wires every adapter to `sb-app`. The binary and the end-to-end tests share
 //! [`compose`], so the tests run the same wiring the user does.
 
+use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +57,10 @@ pub struct Locations {
     pub shelves: PathBuf,
     /// The app-written session state (ADR-0016).
     pub state: PathBuf,
+    /// XDG fallback index directory; `None` simulates unavailable persistent fallback storage.
+    pub index: Option<PathBuf>,
+    /// Interprocess writer locks outside the media root; `None` uses the system temp directory.
+    pub locks: Option<PathBuf>,
     pub home: PathBuf,
     pub default_export_root: PathBuf,
 }
@@ -68,10 +73,16 @@ impl Locations {
         let music = user
             .audio_dir()
             .map_or_else(|| home.join("Music"), Path::to_path_buf);
+        let state = TomlSessionStore::default_path()?;
+        let locks = state.parent().map(|dir| dir.join("locks"));
+        let index =
+            directories::BaseDirs::new().map(|base| base.cache_dir().join("samplebrowser/index"));
         Some(Self {
             config: TomlSettingsStore::default_path()?,
             shelves: JsonShelfStore::default_path()?,
-            state: TomlSessionStore::default_path()?,
+            state,
+            index,
+            locks,
             default_export_root: music.join("samplebrowser-export"),
             home,
         })
@@ -128,13 +139,22 @@ pub fn compose(
         root.display(),
         export_root.display()
     );
+    let index_root = canonical_root(&root);
+    let selected = sb_index::open_stores(
+        &index_root,
+        locations.index.as_deref(),
+        locations.locks.as_deref(),
+    );
+    if let Some(warning) = selected.warning {
+        log::warn!("index persistence: {warning}");
+    }
     let session_store = TomlSessionStore::new(&locations.state);
     let session = session_store.load(&root);
     log_load("session", &locations.state, &session);
 
     App::new(
         Ports {
-            library: Box::new(FsLibrary::new(sink.clone())),
+            library: Box::new(FsLibrary::new(sink.clone(), selected.store)),
             player,
             analysis: Box::new(analysis(sink.clone())),
             exporter: Box::new(FsExporter::new(sink)),
@@ -214,6 +234,22 @@ fn read_table<T: DeserializeOwned + Default>(path: &Path, name: &str) -> Result<
     match file.remove(name) {
         None => Ok(T::default()),
         Some(value) => value.try_into().map_err(|e: toml::de::Error| e.to_string()),
+    }
+}
+
+fn canonical_root(root: &Path) -> PathBuf {
+    match fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(error) => {
+            log::warn!("cannot canonicalize index root {}: {error}", root.display());
+            if root.is_absolute() {
+                root.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(root)
+            }
+        }
     }
 }
 

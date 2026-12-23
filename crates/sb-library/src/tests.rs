@@ -1,11 +1,11 @@
 use super::*;
 use crate::arena::{Arena, RelPath};
-use crate::index::{PROGRESS_INTERVAL, SEARCH_CHUNK};
+use crate::index::{CHECKPOINT_INTERVAL, CHECKPOINT_READS, PROGRESS_INTERVAL, SEARCH_CHUNK};
 use crate::listing::VisibleEntry;
-use sb_core::fakes::ManualClock;
+use sb_core::fakes::{FakeIndexSnapshotStore, ManualClock};
 use sb_core::{
-    DirEntry, EntryKind, EventQueue, IndexSearchQuery, IndexSearchResults, IndexStatus,
-    ScanCoverage, event_channel,
+    DirEntry, EntryKind, EventQueue, FileStamp, IndexNode, IndexSearchQuery, IndexSearchResults,
+    IndexStatus, LibrarySnapshot, ScanCheckpoint, ScanCoverage, StoredIndex, event_channel,
 };
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -17,10 +17,16 @@ use tempfile::TempDir;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-fn index_state() -> (IndexState, ManualClock, EventQueue) {
+fn index_state_with_store() -> (IndexState, ManualClock, EventQueue, FakeIndexSnapshotStore) {
     let (sink, queue, _wake) = event_channel();
     let clock = ManualClock::new();
-    let state = IndexState::new(sink, Arc::new(clock.clone()));
+    let store = FakeIndexSnapshotStore::default();
+    let state = IndexState::new(sink, Arc::new(clock.clone()), Arc::new(store.clone()));
+    (state, clock, queue, store)
+}
+
+fn index_state() -> (IndexState, ManualClock, EventQueue) {
+    let (state, clock, queue, _) = index_state_with_store();
     (state, clock, queue)
 }
 
@@ -89,6 +95,10 @@ fn file(path: &Path) -> VisibleEntry {
 
 fn directory(path: &Path) -> VisibleEntry {
     VisibleEntry::new(path.to_path_buf(), EntryKind::Dir)
+}
+
+fn node(path: &str, kind: EntryKind) -> IndexNode {
+    IndexNode::new(path.into(), kind, FileStamp::default())
 }
 
 fn reading(entries: Vec<VisibleEntry>) -> Result<Reading, String> {
@@ -633,7 +643,12 @@ fn urgent_listing_finishes_while_the_index_read_is_blocked() {
     fs::write(unvisited.join("open.wav"), b"").unwrap();
     let (reader, entered, release) = gate_once(tmp.path());
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let (library, workers) = FsLibrary::with_dependencies(
+        sink,
+        Arc::new(SystemClock),
+        reader,
+        Arc::new(FakeIndexSnapshotStore::default()),
+    );
 
     assert!(library.scan(tmp.path()));
     entered.recv_timeout(TIMEOUT).expect("index read started");
@@ -655,7 +670,12 @@ fn index_waits_at_the_urgent_boundary_then_finishes() {
     fs::write(urgent_root.path().join("urgent.wav"), b"").unwrap();
     let (reader, entered, release) = gate_once(urgent_root.path());
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let (library, workers) = FsLibrary::with_dependencies(
+        sink,
+        Arc::new(SystemClock),
+        reader,
+        Arc::new(FakeIndexSnapshotStore::default()),
+    );
     let (wait_tx, wait_rx) = mpsc::channel();
     *lock(&library.shared.urgent_wait) = Some(wait_tx);
 
@@ -685,7 +705,12 @@ fn urgent_content_wins_without_healing_the_older_scan_error() {
         scripted_read(reading(vec![file(&root.join("new.wav"))]));
     let reader = scripted_reader(vec![scan_script, urgent_script]);
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let (library, workers) = FsLibrary::with_dependencies(
+        sink,
+        Arc::new(SystemClock),
+        reader,
+        Arc::new(FakeIndexSnapshotStore::default()),
+    );
 
     assert!(library.scan(root));
     scan_entered
@@ -725,7 +750,12 @@ fn an_urgent_vanished_directory_does_not_degrade_a_clean_scan() {
         scripted_read(Err("directory vanished".into()));
     let reader = scripted_reader(vec![root_script, missing_script]);
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let (library, workers) = FsLibrary::with_dependencies(
+        sink,
+        Arc::new(SystemClock),
+        reader,
+        Arc::new(FakeIndexSnapshotStore::default()),
+    );
 
     assert!(library.scan(root));
     root_entered
@@ -758,7 +788,12 @@ fn a_rescan_supersedes_a_blocked_generation_before_its_result_is_applied() {
         scripted_read(reading(vec![file(&root.join("new.wav"))]));
     let reader = scripted_reader(vec![first_script, second_script]);
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let (library, workers) = FsLibrary::with_dependencies(
+        sink,
+        Arc::new(SystemClock),
+        reader,
+        Arc::new(FakeIndexSnapshotStore::default()),
+    );
 
     assert!(library.scan(root));
     first_entered
@@ -791,7 +826,12 @@ fn publication_drains_an_observation_arriving_at_the_finish_boundary() {
         scripted_read(reading(vec![file(&child.join("inside.wav"))]));
     let reader = scripted_reader(vec![root_script, child_script]);
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let (library, workers) = FsLibrary::with_dependencies(
+        sink,
+        Arc::new(SystemClock),
+        reader,
+        Arc::new(FakeIndexSnapshotStore::default()),
+    );
     let (finish_entered_tx, finish_entered_rx) = mpsc::channel();
     let (finish_release_tx, finish_release_rx) = mpsc::channel();
     *lock(&library.shared.finish_gate) = Some((finish_entered_tx, finish_release_rx));
@@ -857,7 +897,9 @@ fn drop_cancels_a_blocked_scan_and_workers_join_after_the_gate_opens() {
     fs::write(tmp.path().join("a.wav"), b"").unwrap();
     let (reader, entered, release) = gate_once(tmp.path());
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let store = Arc::new(FakeIndexSnapshotStore::default());
+    let (library, workers) =
+        FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader, store.clone());
 
     assert!(library.scan(tmp.path()));
     entered.recv_timeout(TIMEOUT).expect("index read started");
@@ -874,6 +916,29 @@ fn drop_cancels_a_blocked_scan_and_workers_join_after_the_gate_opens() {
         .recv_timeout(TIMEOUT)
         .expect("workers did not join after cancellation");
     assert_eq!(queue.drain().count(), 0, "no event follows cancellation");
+    let checkpoint = store.checkpoints().last().cloned().unwrap();
+    assert_eq!(checkpoint.remaining, [PathBuf::new()]);
+    assert_eq!(
+        (checkpoint.directories, checkpoint.files, checkpoint.errors),
+        (0, 0, 0),
+        "the cancelled read has no result or counters"
+    );
+
+    // The public allocation path resumes the same generation and rereads the in-flight root.
+    let (sink, queue, _wake) = event_channel();
+    let reader: Reader = Arc::new(listing::read_listing);
+    let (restarted, workers) =
+        FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader, store);
+    assert!(restarted.scan(tmp.path()));
+    let terminal = terminal_status(&queue);
+    assert_eq!(terminal.coverage, ScanCoverage::Complete);
+    assert_eq!(terminal.generation, 1);
+    assert_eq!(
+        (terminal.directories, terminal.files, terminal.errors),
+        (1, 1, 0)
+    );
+    drop(restarted);
+    workers.join();
 }
 
 #[test]
@@ -1272,7 +1337,12 @@ fn search_emission_boundary_drains_a_newer_query() {
     fs::write(tmp.path().join("beta.wav"), b"").unwrap();
     let reader: Reader = Arc::new(listing::read_listing);
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let (library, workers) = FsLibrary::with_dependencies(
+        sink,
+        Arc::new(SystemClock),
+        reader,
+        Arc::new(FakeIndexSnapshotStore::default()),
+    );
 
     assert!(library.scan(tmp.path()));
     assert_eq!(terminal_status(&queue).coverage, ScanCoverage::Complete);
@@ -1310,7 +1380,12 @@ fn drop_cancels_a_search_staged_at_the_emission_boundary() {
     fs::write(tmp.path().join("a.wav"), b"").unwrap();
     let reader: Reader = Arc::new(listing::read_listing);
     let (sink, queue, _wake) = event_channel();
-    let (library, workers) = FsLibrary::with_dependencies(sink, Arc::new(SystemClock), reader);
+    let (library, workers) = FsLibrary::with_dependencies(
+        sink,
+        Arc::new(SystemClock),
+        reader,
+        Arc::new(FakeIndexSnapshotStore::default()),
+    );
 
     assert!(library.scan(tmp.path()));
     assert_eq!(terminal_status(&queue).coverage, ScanCoverage::Complete);
@@ -1340,4 +1415,390 @@ fn drop_cancels_a_search_staged_at_the_emission_boundary() {
             .all(|event| !matches!(event, AdapterEvent::IndexSearched { .. })),
         "no search result follows cancellation"
     );
+}
+
+#[test]
+fn building_checkpoint_resumes_counters_queue_and_search() {
+    let root = Path::new("/lib");
+    let (mut state, _clock, _queue, store) = index_state_with_store();
+    state.start_scan(root, 1);
+    scan_read(
+        &mut state,
+        root,
+        1,
+        reading(vec![
+            directory(&root.join("a")),
+            directory(&root.join("b")),
+            file(&root.join("root.wav")),
+        ]),
+    );
+    assert_eq!(state.next_dir(), Some(root.join("a")), "a is in flight");
+    drop(state);
+
+    let checkpoint = store.checkpoints().last().cloned().unwrap();
+    assert_eq!(checkpoint.generation, 1);
+    assert_eq!(checkpoint.coverage, ScanCoverage::Building);
+    assert_eq!(
+        checkpoint.remaining,
+        [PathBuf::from("a"), PathBuf::from("b")]
+    );
+    assert_eq!(
+        (checkpoint.directories, checkpoint.files, checkpoint.errors),
+        (1, 1, 0)
+    );
+
+    let (sink, queue, _wake) = event_channel();
+    let clock = ManualClock::new();
+    let mut resumed = IndexState::new(sink, Arc::new(clock), Arc::new(store.clone()));
+    resumed.start_scan(root, 1);
+    let building = drain_statuses(&queue).last().cloned().unwrap();
+    assert_eq!(building.coverage, ScanCoverage::Building);
+    assert_eq!(
+        (building.directories, building.files, building.errors),
+        (1, 1, 0)
+    );
+
+    scan_read(
+        &mut resumed,
+        &root.join("a"),
+        2,
+        reading(vec![file(&root.join("a/a.wav"))]),
+    );
+    scan_read(
+        &mut resumed,
+        &root.join("b"),
+        3,
+        reading(vec![file(&root.join("b/b.wav"))]),
+    );
+    assert!(resumed.next_dir().is_none());
+    resumed.finish_scan();
+    let complete = drain_statuses(&queue).last().cloned().unwrap();
+    assert_eq!(complete.coverage, ScanCoverage::Complete);
+    assert_eq!(
+        (complete.directories, complete.files, complete.errors),
+        (3, 3, 0)
+    );
+
+    resumed.start_search(query(root, 1, 1, "a.wav", 10));
+    let results = run_search(&mut resumed, &queue);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].hits[0].path, root.join("a/a.wav"));
+    assert_eq!(store.publications().len(), 1);
+}
+
+#[test]
+fn building_resume_merges_retained_nodes_before_complete_publication() {
+    let root = Path::new("/lib");
+    let old_nodes = vec![
+        node("old", EntryKind::Dir),
+        node("old/keep.wav", EntryKind::File),
+    ];
+    let (mut state, _clock, queue, store) = index_state_with_store();
+    store.seed(StoredIndex {
+        active: Some(LibrarySnapshot {
+            generation: 1,
+            nodes: old_nodes.clone(),
+        }),
+        checkpoint: Some(ScanCheckpoint {
+            generation: 2,
+            coverage: ScanCoverage::Building,
+            working: vec![node("new.wav", EntryKind::File)],
+            retained: old_nodes,
+            remaining: Vec::new(),
+            visited: vec![PathBuf::new()],
+            authoritative: Vec::new(),
+            directories: 1,
+            files: 1,
+            errors: 0,
+        }),
+    });
+
+    state.start_scan(root, 2);
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+    assert_eq!(
+        drain_statuses(&queue).last().unwrap().coverage,
+        ScanCoverage::Complete
+    );
+
+    let published = store.publications().last().unwrap().clone();
+    assert!(
+        published
+            .nodes
+            .iter()
+            .any(|node| node.path == Path::new("new.wav"))
+    );
+    assert!(
+        published
+            .nodes
+            .iter()
+            .any(|node| node.path == Path::new("old/keep.wav")),
+        "a non-authoritative retained subtree survives the resumed Complete scan"
+    );
+    state.start_search(query(root, 2, 1, "keep", 10));
+    let results = run_search(&mut state, &queue);
+    assert_eq!(results[0].hits[0].path, root.join("old/keep.wav"));
+}
+
+#[test]
+fn loaded_snapshot_preserves_bounded_latest_wins_and_unicode_search() {
+    let root = Path::new("/lib");
+    let mut old_nodes = vec![
+        node("alpha", EntryKind::Dir),
+        node("alpha/nested", EntryKind::Dir),
+        node("alpha/nested/ẞASS_Kick.wav", EntryKind::File),
+        node("z.wav", EntryKind::File),
+    ];
+    for n in 0..SEARCH_CHUNK + 20 {
+        old_nodes.push(node(&format!("bulk/s{n:04}.wav"), EntryKind::File));
+    }
+    let (mut state, _clock, queue, store) = index_state_with_store();
+    store.seed(StoredIndex {
+        active: Some(LibrarySnapshot {
+            generation: 1,
+            nodes: old_nodes.clone(),
+        }),
+        checkpoint: Some(ScanCheckpoint {
+            generation: 2,
+            coverage: ScanCoverage::Building,
+            working: Vec::new(),
+            retained: old_nodes,
+            remaining: Vec::new(),
+            visited: vec![PathBuf::new()],
+            authoritative: Vec::new(),
+            directories: 1,
+            files: (SEARCH_CHUNK + 22) as u64,
+            errors: 0,
+        }),
+    });
+    state.start_scan(root, 2);
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+    assert_eq!(
+        drain_statuses(&queue).last().unwrap().coverage,
+        ScanCoverage::Complete
+    );
+
+    for query_id in 1..10 {
+        state.start_search(query(root, 2, query_id, "s0", 10));
+    }
+    let results = run_search(&mut state, &queue);
+    assert_eq!(results.len(), 1, "only the newest query answers");
+    assert_eq!(results[0].query_id, 9);
+    assert_eq!(results[0].hits.len(), 10);
+    assert!(results[0].truncated);
+    let first_hits = results[0].hits.clone();
+
+    state.start_search(query(root, 2, 10, "s0", 10));
+    let repeated = run_search(&mut state, &queue);
+    assert_eq!(
+        repeated[0].hits, first_hits,
+        "restored ordering is deterministic"
+    );
+    state.start_search(query(root, 2, 9, "s0", 10));
+    assert!(
+        run_search(&mut state, &queue).is_empty(),
+        "a duplicate/older id is stale"
+    );
+
+    state.start_search(query(root, 2, 11, "ßa", 10));
+    let unicode = run_search(&mut state, &queue);
+    assert_eq!(unicode[0].hits.len(), 1);
+    let hit = &unicode[0].hits[0];
+    assert_eq!(hit.name, "ẞASS_Kick.wav");
+    assert_eq!(&hit.name[hit.matched.clone()], "ẞA");
+    assert!(hit.name.is_char_boundary(hit.matched.start));
+    assert!(hit.name.is_char_boundary(hit.matched.end));
+
+    state.start_search(query(root, 1, 12, "s0", 10));
+    assert!(run_search(&mut state, &queue).is_empty());
+    state.start_search(query(Path::new("/other"), 2, 13, "s0", 10));
+    assert!(run_search(&mut state, &queue).is_empty());
+}
+
+#[test]
+fn urgent_overlay_preserves_retained_subtrees_on_complete_resume() {
+    let root = Path::new("/lib");
+    let old_nodes = vec![
+        node("failed", EntryKind::Dir),
+        node("failed/old.wav", EntryKind::File),
+        node("keep", EntryKind::Dir),
+        node("keep/keep.wav", EntryKind::File),
+    ];
+    let (mut state, _clock, queue, store) = index_state_with_store();
+    store.seed(StoredIndex {
+        active: Some(LibrarySnapshot {
+            generation: 1,
+            nodes: old_nodes.clone(),
+        }),
+        checkpoint: Some(ScanCheckpoint {
+            generation: 2,
+            coverage: ScanCoverage::Building,
+            working: Vec::new(),
+            retained: old_nodes,
+            remaining: Vec::new(),
+            visited: vec![PathBuf::new()],
+            authoritative: Vec::new(),
+            directories: 1,
+            files: 0,
+            errors: 0,
+        }),
+    });
+    state.start_scan(root, 2);
+    observe_urgent(
+        &mut state,
+        &root.join("failed"),
+        1,
+        Ok(Reading {
+            entries: Vec::new(),
+            entry_errors: 1,
+        }),
+    );
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+
+    let terminal = drain_statuses(&queue).last().unwrap().clone();
+    assert_eq!(terminal.coverage, ScanCoverage::Complete);
+    assert_eq!(
+        terminal.errors, 0,
+        "urgent errors do not change scan coverage"
+    );
+    assert_eq!(
+        state.active().unwrap().arena.relative_files(),
+        [
+            PathBuf::from("failed/old.wav"),
+            PathBuf::from("keep/keep.wav")
+        ]
+    );
+}
+
+#[test]
+fn publish_failure_keeps_the_complete_snapshot_searchable() {
+    let root = Path::new("/lib");
+    let (mut state, _clock, queue, store) = index_state_with_store();
+    store.set_failures(false, true);
+    state.start_scan(root, 1);
+    scan_read(
+        &mut state,
+        root,
+        1,
+        reading(vec![file(&root.join("a.wav"))]),
+    );
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+
+    assert_eq!(
+        drain_statuses(&queue).last().unwrap().coverage,
+        ScanCoverage::Complete
+    );
+    assert!(store.publications().is_empty());
+    assert_eq!(state.active().unwrap().generation, 1);
+    state.start_search(query(root, 1, 1, "a.wav", 10));
+    let results = run_search(&mut state, &queue);
+    assert_eq!(results[0].hits[0].path, root.join("a.wav"));
+}
+
+#[test]
+fn degraded_checkpoint_retries_in_a_new_generation_without_deleting_retained_files() {
+    let root = Path::new("/lib");
+    let old_nodes = vec![
+        node("old", EntryKind::Dir),
+        node("old/keep.wav", EntryKind::File),
+        node("old/unscanned.wav", EntryKind::File),
+    ];
+    let (mut state, _clock, _queue, store) = index_state_with_store();
+    store.seed(StoredIndex {
+        active: Some(LibrarySnapshot {
+            generation: 1,
+            nodes: old_nodes.clone(),
+        }),
+        checkpoint: Some(ScanCheckpoint {
+            generation: 2,
+            coverage: ScanCoverage::Degraded,
+            working: vec![node("new.wav", EntryKind::File)],
+            retained: old_nodes,
+            remaining: Vec::new(),
+            visited: vec![PathBuf::new()],
+            authoritative: vec![PathBuf::new()],
+            directories: 1,
+            files: 1,
+            errors: 1,
+        }),
+    });
+
+    state.start_scan(root, 3);
+    scan_read(&mut state, root, 1, Err("root failed".into()));
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+    let degraded = store.checkpoints().last().cloned().unwrap();
+    assert_eq!(degraded.coverage, ScanCoverage::Degraded);
+    assert!(
+        degraded
+            .working
+            .iter()
+            .any(|node| node.path == Path::new("old/unscanned.wav"))
+    );
+    assert_eq!(store.stored().active.unwrap().generation, 1);
+    assert_eq!(store.resume_generation(), None);
+    drop(state);
+
+    let (sink, queue, _wake) = event_channel();
+    let clock = ManualClock::new();
+    let mut retry = IndexState::new(sink, Arc::new(clock), Arc::new(store.clone()));
+    retry.start_scan(root, 4);
+    scan_read(
+        &mut retry,
+        root,
+        1,
+        reading(vec![directory(&root.join("old"))]),
+    );
+    scan_read(
+        &mut retry,
+        &root.join("old"),
+        2,
+        reading(vec![
+            file(&root.join("old/keep.wav")),
+            file(&root.join("old/unscanned.wav")),
+        ]),
+    );
+    assert!(retry.next_dir().is_none());
+    retry.finish_scan();
+    assert_eq!(
+        drain_statuses(&queue).last().unwrap().coverage,
+        ScanCoverage::Complete
+    );
+    let publications = store.publications();
+    let published = publications.last().unwrap();
+    assert_eq!(published.generation, 4);
+    assert!(
+        published
+            .nodes
+            .iter()
+            .any(|node| node.path == Path::new("old/unscanned.wav"))
+    );
+    assert!(
+        !published
+            .nodes
+            .iter()
+            .any(|node| node.path == Path::new("new.wav"))
+    );
+}
+
+#[test]
+fn checkpoints_use_bounded_reads_and_time_without_counting_urgent_reads() {
+    let root = Path::new("/lib");
+    let (mut state, clock, _queue, store) = index_state_with_store();
+    state.start_scan(root, 1);
+    scan_read(&mut state, root, 1, reading(Vec::new()));
+    assert!(store.checkpoints().is_empty());
+
+    clock.advance(CHECKPOINT_INTERVAL);
+    observe_urgent(&mut state, root, 2, reading(Vec::new()));
+    assert_eq!(store.checkpoints().len(), 1);
+    assert_eq!(store.checkpoints()[0].directories, 1);
+
+    for revision in 3..3 + CHECKPOINT_READS {
+        observe(&mut state, root, revision as u64, reading(Vec::new()));
+    }
+    assert_eq!(store.checkpoints().len(), 2);
 }

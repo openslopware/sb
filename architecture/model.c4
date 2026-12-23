@@ -114,16 +114,18 @@ model {
         technology 'Rust, worker thread'
         link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
         link ./adr/0028-portable-root-local-index.md 'ADR-0028'
-        metadata { adr 'ADR-0027, ADR-0028' }
+        link ./adr/0031-resumable-snapshot-store-contract.md 'ADR-0031'
+        metadata { adr 'ADR-0027, ADR-0028, ADR-0031' }
       }
     }
 
     indexStore = container 'sb-index (support crate)' {
       #accepted
-      description 'Shared persistent index implementation behind sb-core ports; keeps SQLite and path encoding out of the app and allows the analysis engine to reuse the same store next iteration'
+      description 'Root-bound SQLite snapshots, raw relative path/time encoding, migrations, writer locks, and dynamic root-local/XDG/volatile fallback behind sb-core ports'
       technology 'Rust, SQLite'
       link ./adr/0028-portable-root-local-index.md 'ADR-0028'
-      metadata { adr 'ADR-0028' }
+      link ./adr/0031-resumable-snapshot-store-contract.md 'ADR-0031'
+      metadata { adr 'ADR-0028, ADR-0031' }
     }
 
     audio = container 'sb-audio' {
@@ -236,17 +238,17 @@ model {
       link ./adr/0006-analysis-engine.md 'ADR-0006'
       metadata { adr 'ADR-0006' }
     }
-    metaDb = database 'XDG metadata cache (fallback)' {
+    metaDb = database 'XDG snapshot cache (fallback)' {
       #accepted
-      description 'Fallback when the root-local index is read-only, locked or has a path collision; absolute-path keying is not portable with the library'
-      technology 'SQLite, absolute paths'
+      description 'Fallback when the root-local index is read-only, locked or has a path collision; keyed by canonical root with relative node paths, so it is not portable with the library'
+      technology 'SQLite, root key plus relative paths'
       link ./adr/0006-analysis-engine.md 'ADR-0006'
       link ./adr/0028-portable-root-local-index.md 'ADR-0028'
       metadata { adr 'ADR-0006, ADR-0028' }
     }
     portableDb = database 'Portable library index' {
       #accepted
-      description 'Primary app-owned hidden SQLite index inside the media root; relative paths and file stamps let a copied library reuse filenames, tags, BPM and artwork metadata'
+      description 'Primary app-owned hidden SQLite index inside the media root; relative paths and file stamps let a copied library reuse filename snapshots now and facets, tags, BPM and artwork in T16'
       technology 'SQLite, relative paths'
       link ./adr/0028-portable-root-local-index.md 'ADR-0028'
       metadata { adr 'ADR-0028' }
@@ -483,11 +485,12 @@ model {
     link ./adr/0029-complete-index-search-source.md 'ADR-0029'
     metadata { adr 'ADR-0029' }
   }
-  sb.library.indexer -> sb.indexStore 'loads / saves the index' {
+  sb.library.indexer -> sb.indexStore 'loads, checkpoints, and publishes relative snapshots' {
     #accepted
     technology 'IndexSnapshotStore port'
     link ./adr/0028-portable-root-local-index.md 'ADR-0028'
-    metadata { adr 'ADR-0028' }
+    link ./adr/0031-resumable-snapshot-store-contract.md 'ADR-0031'
+    metadata { adr 'ADR-0028, ADR-0031' }
   }
   sb.indexStore -> sb.portableDb 'stores relative paths' {
     #accepted
@@ -504,14 +507,14 @@ model {
   sb.audio -> gst 'decodes into memory, feeds output'
   sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
   sb.analysis.cache -> sb.indexStore 'persists facets later' {
-    #accepted
+    #planned
     technology 'FacetStore port'
     link ./adr/0028-portable-root-local-index.md 'ADR-0028'
     metadata { adr 'ADR-0028' }
   }
   sb.analysis.background -> sb.indexStore 'reads active snapshot' {
-    #accepted
-    technology 'IndexSnapshotStore::active'
+    #planned
+    technology 'IndexSnapshotStore::load'
     link ./adr/0028-portable-root-local-index.md 'ADR-0028'
     metadata { adr 'ADR-0028' }
   }

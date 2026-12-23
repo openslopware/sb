@@ -1,12 +1,14 @@
-# samplebrowser handoff (T8, T13, T14)
+# samplebrowser handoff (T8, T13, T14, T15)
 
 The binary is the real app: `cargo run --release -p samplebrowser -- <sample folder>`.
 
 ## Layout
 
-- `src/lib.rs` holds `Cli` (clap, spec §9), `Locations` (store paths, `$HOME`, default export
-  root), `analysis(sink)` (the registry: `Properties: [gst-probe]`, `Peaks: [peaks]`, 4096
-  buckets, `FirstListed`) and `compose(cli, locations, player, sink, queue) -> App`.
+- `src/lib.rs` holds `Cli` (clap, spec §9), `Locations` (store paths, index/lock paths, `$HOME`,
+  default export root), `analysis(sink)` (the registry: `Properties: [gst-probe]`, `Peaks: [peaks]`,
+  4096 buckets, `FirstListed`) and `compose(cli, locations, player, sink, queue) -> App`. T15 selects
+  an `sb-index` store using a canonical persistence root but preserves the original browse root for
+  app state, settings, sessions, status events, and search reveal.
 - `src/main.rs` sets up `env_logger` (`samplebrowser=info,sb_=info`), makes `ROOT` absolute
   (it is stored as `last_root`) and rejects a non-directory, calls `gst::init`, builds
   `GstPlayer::new` (an error exits 1 with the message), composes and calls `sb_egui::run`
@@ -43,6 +45,11 @@ Root: `ROOT`, else `last_root` if it is still a directory, else `$HOME`. Export 
   vanished `last_root` and a corrupt shelves file. The original end-to-end scenario was stable over
   5 runs.
 - `tests/perf.rs` (ignored): spec §11 measurements and the large-library index/search measurement.
+- `tests/persistence.rs`: real subprocess restart and second-writer locking, real SQLite
+  Building/Degraded resume with exact counters, retained-node search, process-restart ancestor reveal,
+  relative/`.` and symlink root aliases with settings/session restoration, and user-path collision
+  fallback. Checkpoint/cancel boundaries are deterministic; store crash tests kill a helper only after
+  a transaction/journal readiness handshake, never at an arbitrary timing.
 
 ## T13 library-index acceptance
 
@@ -55,7 +62,8 @@ remain `Building`; its final single-run timings and process-wide RSS are recorde
 That measurement exposed quadratic per-entry child sorting in `sb-library::Arena`. The clean batch
 path now preserves the reading's order instead of re-sorting every insertion, with a deterministic
 sort-count regression in `sb-library`. No production test hook or media-root persistence was added.
-Final `CARGO_TARGET_DIR=target/t13 make check` passes.
+Final `CARGO_TARGET_DIR=target/t13 make check` passes. T15 subsequently superseded the temporary
+no-root-writes rule; that statement is historical.
 
 ## T14 library-search acceptance
 
@@ -72,7 +80,27 @@ indexed hit took 5.6 ms. Revealing `s49999.wav` inside the 50,000-file wide dire
 end to end, including the urgent listing and derivation of 50,004 core rows; the slowest single
 search dispatch/tick was 18.628 ms. These are single-run core measurements, not pure query latency
 or egui frame times. The same run reached Complete in 115.1 ms; RSS figures and full details are
-in `docs/acceptance.md`. Final `CARGO_TARGET_DIR=target/t14 make check` passes.
+in `docs/acceptance.md`. Final `CARGO_TARGET_DIR=target/t14 make check` passes. Its no-media-root-write
+assertion is likewise historical; T15 adds only the app-owned index directory.
+
+## T15 persistent snapshot acceptance
+
+`compose` calls `sb_index::open_stores` with the canonical root, configured XDG cache directory, and
+state-local lock directory, then injects the selected store into `FsLibrary`. Root-local storage is
+`.samplebrowser/index.sqlite`; XDG and locks remain outside the media root. The exact CLI/saved root
+is retained everywhere else. Generation numbers are monotonic per selected store, not distributed
+across root-local and XDG.
+
+The nine persistence tests pass, including real process restart, second-writer fallback, real SQLite
+Building resume at the same generation, Degraded retry at a fresh generation, retained subtrees and
+resume search, ancestor reveal after restart, and raw relative/symlink alias restoration. The broader
+loaded-search bounds/latest-wins/Unicode/stale-identity matrix remains an `sb-library` fake-store state
+test; these real SQLite tests are resume/restart smoke coverage, not the full T14 frontend matrix.
+Store tests additionally cover read-only probes, crash-left WAL/SHM and verified hot-journal fallback
+with byte/name preservation, symlink collisions, missing/malformed generation metadata, stale and
+terminal-generation write suppression,
+runtime health failover, and lock pairing. Final release measurements and the workspace gate are
+recorded in `docs/acceptance.md`.
 
 ## Spec §11 performance (measured)
 
@@ -98,6 +126,9 @@ device), and the UI frame time with 10k rows (the 0.7 ms is the core side only).
 
 ## Dependency changes
 
+- T15 adds the `sb-index` support crate and exact workspace dependencies `rusqlite = "=0.44.0"`
+  (bundled), `fs2 = "=0.4.3"`, and `sha2 = "=0.11.3"`; only `samplebrowser` composes the sibling
+  support crate.
 - `egui`'s `monochrome_emoji_fonts` feature moved from sb-egui into `[workspace.dependencies]`.
 - Removed unused deps, each confirmed by `cargo check --workspace --all-targets --all-features`:
   sb-analysis `crossbeam-channel`, sb-app `log`, sb-decode-gst `log`, sb-audio dev

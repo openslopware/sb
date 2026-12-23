@@ -1,10 +1,11 @@
-# sb-library handoff (T10, search added in T14)
+# sb-library handoff (T10, search added in T14, persistence added in T15)
 
 ## Done
 
-`FsLibrary::new(sink: EventSink)` implements `sb_core::Library` with independent interactive and
-index workers. `list(dir)` remains urgent and unchanged at the event boundary. `scan(root)` starts
-a volatile, iterative-BFS filename index and returns immediately.
+`FsLibrary::new(sink: EventSink, store: Arc<dyn IndexSnapshotStore>)` implements `sb_core::Library`
+with independent interactive and index workers. `list(dir)` remains urgent and unchanged at the event
+boundary. `scan(root)` starts or resumes an iterative-BFS filename index and returns immediately;
+full snapshot loads and checkpoint writes stay on the index worker.
 
 - `src/lib.rs` owns the request channels, read-start generations/revisions, urgent-I/O counter,
   cooperative cancellation, and worker loops. Production drop signals cancellation and detaches;
@@ -16,9 +17,9 @@ a volatile, iterative-BFS filename index and returns immediately.
   display and lowercase search names are derived metadata. Tombstones keep live ids stable. Clean
   batch listings keep the reading's order instead of re-sorting the parent per inserted entry; a
   test-only sort counter guards against that quadratic regression.
-- `src/index.rs` owns scan generations, BFS state, throttled status, working retention, and active
-  snapshot publication. Only a drained background traversal with zero directory/per-entry errors
-  publishes `Complete`.
+- `src/index.rs` owns scan generations, BFS state, throttled status, working+retained checkpoint
+  state, and active snapshot publication. Only a drained background traversal with zero
+  directory/per-entry errors publishes `Complete`; retained nodes are merged before either outcome.
 - `src/tests.rs` injects reader gates and `ManualClock` through a private constructor. It covers
   both worker directions, urgent-I/O waiting, threaded reverse completion and rescan, the
   publication boundary, dirty-listing retention, degraded active/working snapshots, stale
@@ -43,9 +44,9 @@ a volatile, iterative-BFS filename index and returns immediately.
 | Older reads cannot overwrite newer ones | The index worker single-owns the arena and gates contents/metadata by revision. After each scan read it drains observations that arrived during the read before applying its own result. |
 | Urgent I/O throttles scanning | The index waits between directory reads while the urgent counter is nonzero. The counter is released before `DirListed` wakes the frontend. |
 | Bounded event volume | Initial `Building`, running updates at 250 ms using the injected clock, and an unthrottled terminal status. No per-file or per-error events. |
-| Complete publication | BFS is drained, urgent I/O is zero, and a final channel check is empty. Only then does a zero-error background summary clone working into the active snapshot. |
+| Complete publication | BFS is drained, urgent I/O is zero, and a final channel check is empty. Retained nodes are merged using authoritative directory state, then a zero-error background summary is published through the store and retained in memory even if publishing fails. |
 | Degraded retention | The previous active snapshot is untouched. Working memory retains old subtrees except where the latest clean listing proves removal; dirty and failed listings do not prove deletion. |
-| Cooperative drop | Drop sets cancellation and wakes both channels. Workers abandon queued work at the next directory boundary and emit nothing after cancellation. Production does not join. |
+| Cooperative drop | Drop sets cancellation and wakes both channels. Workers abandon queued work at the next directory boundary and emit nothing after cancellation. Production does not join. A best-effort checkpoint puts the in-flight directory at the front of `remaining` and excludes its unread result. |
 
 Revisions decide working-tree freshness for both urgent and scan readings. Only `Scan` observations
 advance `directories`/`files`/`errors`, visited coverage, and progress events. Urgent observations
@@ -55,11 +56,11 @@ not rewrite the active snapshot.
 
 ## Known gaps
 
-- Storage is adapter-private and volatile. Process exit restarts from zero; there are no
-  checkpoints, SQLite writes, root-relative persistence, or cross-restart resume. Whole-library
-  search queries exist since T14 (below).
+- T10's adapter-private volatile storage was replaced by the injected store in T15; the original
+  volatile-only limit is historical, not a current gap. Persistent checkpoints can hold working and
+  retained trees simultaneously, increasing memory and write volume during a rescan.
 - Changing roots drops the previous active/retention state. Multiple simultaneous roots remain
-  future work.
+  future work. Metadata facets, tags, BPM, artwork, and watchers remain T16/later work.
 - Continuous urgent I/O can starve the background scan; urgent responsiveness is deliberately
   prioritized. Independent threads do not remove kernel or shared-disk contention.
 - Production drop detaches rather than joins. A worker finishes its current OS read before exiting;
@@ -136,3 +137,27 @@ guards and queues `IndexRequest::Search` on the index worker. Accepted queries e
 T14 verification used `CARGO_TARGET_DIR=target/t14-library`: 56 crate tests pass (33 unit + 23
 integration), `cargo fmt -p sb-core -p sb-library` is clean, and Clippy over both crates with
 `--all-targets --all-features -D warnings` passes.
+
+## T15: resumable persistent snapshots (ADR-0031)
+
+- `EntryMeta` carries `FileStamp`; filesystem stat remains in `sb-library::listing`, keeping `sb-core`
+  contracts-only. `Arena::to_nodes` persists live raw relative nodes only, while `from_nodes` rebuilds
+  display ordering and excludes tombstones, arena ids, and revision clocks.
+- The first scan uses a stored `Building` resume generation when present, otherwise the next store
+  floor. `Building` resumes counters, queue, visited/authoritative sets, working nodes, and retained
+  nodes in the same generation. `Degraded` offers no resume generation and retries fresh. Retained
+  nodes are merged before Complete as well as Degraded, covering urgent overlays and non-authoritative
+  directories.
+- Checkpoints run after 256 scan reads or 1 second, on degradation, and best-effort on drop. Urgent
+  reads do not advance checkpoint read counters. Drop tracks `in_flight` and prepends it to `remaining`;
+  removing that tracking would lose a popped-but-unread directory.
+- Publish failure leaves the current Complete snapshot searchable in memory. Store health is reported
+  from the injected store rather than hardcoded `Volatile`. Generations are monotonic per selected
+  store; root-local and XDG histories are intentionally independent.
+- Tests cover public-worker cancellation and resume, exact in-flight queue/counters, same-generation
+  Building resume, fresh-generation Degraded retry, retained urgent overlays, and publish failure.
+  The loaded-snapshot latest-wins/bounded/Unicode/stale-identity matrix uses this crate's fake store;
+  real SQLite evidence is Building/Degraded resume search and process-restart ancestor reveal through
+  `samplebrowser`, not a rerun of the full T14 frontend matrix. The current targeted suite is 40 unit
+  + 23 integration tests; final workspace verification and release measurements are recorded in
+  `docs/acceptance.md`.

@@ -1,0 +1,18 @@
+[package]
+name = "sb-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sb-core.workspace = true
+rusqlite.workspace = true
+fs2.workspace = true
+sha2.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+sb-core = { workspace = true, features = ["fakes"] }
+tempfile.workspace = true

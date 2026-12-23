@@ -291,7 +291,7 @@ fn index_scan_large_library() {
         (status.directories, status.files, status.errors),
         (4, BULK_FILES as u64 + 1, 0)
     );
-    assert!(!lib.join(".samplebrowser").exists());
+    assert!(lib.join(".samplebrowser/index.sqlite").is_file());
 
     // RSS above describes startup through Complete. Measure searches separately so revealing a
     // wide directory does not change the index-only scaling comparison.

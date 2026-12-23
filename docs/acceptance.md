@@ -222,3 +222,106 @@ Final code passes `CARGO_TARGET_DIR=target/t14 make check`: formatting, workspac
 end-to-end tests. `git diff --check` and LikeC4 validation are clean. Independent follow-up review
 found no remaining blocking or medium issues in the cursor-navigation, auto-reveal, duplicate-id,
 and prompt-elision fixes.
+
+## Persistent filename snapshots — T15 (2026-12-23)
+
+T15 adds root-relative SQLite snapshots while preserving T14's current-`Complete` search rule. The
+primary is `.samplebrowser/index.sqlite`; XDG fallback is canonical-root-keyed with relative nodes,
+and writer locks remain outside the media root. The original browse-root bytes are retained in app
+state, settings, sessions, status events, and search reveal. Generations are monotonic per selected
+store, not distributed across root-local and XDG. Metadata facets remain T16.
+
+### Functional acceptance
+
+The real-composition startup test now expects `RootLocal` and an actual database; media comparisons
+exclude only the exact app-owned `.samplebrowser` directory. The nine tests in
+`crates/samplebrowser/tests/persistence.rs` (including the subprocess helper) pass and cover:
+
+- generation 1 → 2 across a real process restart, and a second writer reporting `Locked` before the
+  root-local lock is released;
+- a real SQLite `Building` checkpoint resuming generation 2 with exact `(directories, files, errors)
+  = (1, 1, 0)`, retained nodes, and restored search;
+- a real `Degraded` checkpoint retrying as generation 3 with fresh `(2, 2, 0)` counters and no retained
+  subtree deletion;
+- ancestor reveal and `2 library matches` from the restored generation-2 tree after process restart;
+- relative/`.` and symlink root aliases, including exact raw root bytes, settings/session save and
+  restore, and search reveal;
+- user-owned index-directory collision fallback without overwriting user data.
+
+The targeted suites pass 97 `sb-core`, 54 `sb-index`, and 40 `sb-library` unit + 23 integration tests,
+plus 20 real-application tests with two performance measurements ignored. They cover public-worker
+cancellation with the in-flight root at the checkpoint queue front and exact resume counters, urgent
+overlays with retained subtrees, publish failure with in-memory Complete search, raw non-UTF-8 paths
+and stamps, relocation, WAL/SHM crash-state bypass without side effects, symlinked DB/marker/sidecar collisions,
+missing/malformed generation metadata, v1 migration, stale-write suppression, runtime health failover,
+live backup consistency, and root/XDG lock pairing.
+
+The loaded-snapshot latest-wins/bounded deterministic/Unicode/stale-identity matrix is an sb-library
+state test using the fake store. Real SQLite search evidence is the Building and Degraded resume tests
+and process-restart ancestor reveal above; the full T14 frontend/source-switching matrix is not rerun
+against SQLite. Equal-generation replacement is now restricted to a matching unpublished `Building`
+checkpoint, so late writes cannot turn terminal `Degraded` state back into a resumable generation.
+
+Deterministic crash fixtures cover a crash-left WAL whose newer schema exists only in the WAL with no
+SHM, and a genuine hot rollback journal verified by SQLite magic and a nonzero record count. The
+rollback helper forces cache spill and is killed only after an uncommitted-write readiness handshake;
+arbitrary kill timing is not used. Both cases preserve the root DB and sidecar bytes and names, create
+no SHM, and remain writable through XDG fallback. Missing-main creation also preserves orphaned WAL
+and hot-journal artifacts. Automatic root-local recovery from WAL/SHM or a hot
+journal is intentionally not attempted. A corrupt main DB with a hot journal is likewise left
+untouched; corrupt stores that can be classified without recovery are quarantined with their sidecars.
+
+Acceptance testing and the first independent review found a retained-tree publication bug and
+persistence edge cases. The retained merge now runs before both Complete and Degraded outcomes. Follow-up fixes cover read-only
+probing, `NOFOLLOW` path handling, generation-floor reconciliation and runtime health, stale writes,
+raw-path aliases, checked Windows UTF-16LE, and XDG lock-health priority. Known limits are documented
+in `crates/sb-index/HANDOFF.md`: independent per-store generation histories, runtime memory-only
+failover, preserved crash-left WAL/SHM/hot journals requiring external recovery before root-local
+reuse, cooperative rather than joined lock release, no watcher/facets yet, and no guarantee against
+hostile parent-directory races or hard-linked DB files.
+
+### Release responsiveness and memory
+
+Final single-run command:
+
+```text
+CARGO_TARGET_DIR=target/t15-release cargo test --release -p samplebrowser --test perf \
+  index_scan_large_library -- --ignored --nocapture --test-threads=1
+```
+
+Measured on Linux with the tempdir on tmpfs, using the same 50,001-empty-WAV fixture and real
+composition as T14, now with root-local SQLite enabled. Both nested opens returned while `Building`.
+Terminal status was generation 1, `Complete`, `RootLocal`, 4 directories, 50,001 files, and 0 errors.
+
+| Measurement | Final T15 run (n=1) |
+|---|---:|
+| `Driver::start` (player + compose) | 14.6 ms |
+| Root listing and initial status | 0.3 ms |
+| `alpha` Enter to 3 rows, while `Building` | 0.3 ms |
+| `nested` Enter to 4 rows, while `Building` | 0.3 ms |
+| Startup through `Complete` | 282.1 ms |
+| Slowest single dispatch/tick through `Complete` | 0.015 ms |
+| Process RSS baseline / at `Complete` | 9.0 / 84.0 MiB |
+| Sampled peak RSS through `Complete` / delta | 84.0 MiB / 74.9 MiB |
+| `/ kick` to an already-visible indexed hit | 6.3 ms |
+| `/ s49999` to a hit revealed in the 50,000-file directory | 116.2 ms |
+| Slowest single search dispatch/tick | 17.168 ms |
+
+RSS is process-wide and sampled before the searches, so revealing 50,004 core rows does not
+contaminate the startup/index comparison. The wide-hit figure includes the index query, urgent
+wide-directory listing, cursor reveal, and core view derivation; it is not pure query latency. These
+are single-run core measurements, not cross-machine benchmarks or egui frame times. Sampling uses
+approximately 0.2 ms polling and can miss shorter transient peaks.
+
+### Workspace gate and independent review
+
+Final code passes `CARGO_TARGET_DIR=target/t15 make check` with exit code 0: formatting, workspace
+Clippy with `-D warnings` on all targets/features, and all workspace tests. The focused acceptance run
+passes 234 tests with two performance measurements ignored: 97 `sb-core`, 54 `sb-index`, 40 `sb-library`
+unit + 23 integration, and 20 real-application tests. `git diff --check` is clean and LikeC4 reports
+`Valid (31 files)`.
+
+The final independent review reports no blocking or medium issues. It verified the terminal-`Degraded`
+write rule, narrowed search evidence, newer crash-left WAL without SHM, genuine hot-journal fallback,
+and missing-main orphaned WAL/journal preservation. T15 is accepted within the documented limits; T16
+has not been started.

@@ -24,8 +24,8 @@ use crate::analysis::{
 };
 use crate::event::{AdapterEvent, DirEntry, EventSink};
 use crate::index::{
-    IndexPersistence, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus,
-    ScanCoverage,
+    IndexPersistence, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexSnapshotStore,
+    IndexStatus, IndexStoreError, LibrarySnapshot, ScanCheckpoint, ScanCoverage, StoredIndex,
 };
 use crate::pcm::Pcm;
 use crate::ports::{
@@ -42,6 +42,158 @@ use crate::view::EntryKind;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Scriptable in-memory [`IndexSnapshotStore`] for adapter and restart tests.
+#[derive(Clone, Default)]
+pub struct FakeIndexSnapshotStore {
+    state: Arc<Mutex<FakeIndexState>>,
+}
+
+#[derive(Default)]
+struct FakeIndexState {
+    stored: StoredIndex,
+    generation: u64,
+    persistence: IndexPersistence,
+    fail_load: bool,
+    fail_writes: bool,
+    checkpoints: Vec<ScanCheckpoint>,
+    publications: Vec<LibrarySnapshot>,
+}
+
+fn active_generation(state: &FakeIndexState) -> u64 {
+    state
+        .stored
+        .active
+        .as_ref()
+        .map_or(0, |active| active.generation)
+}
+
+fn checkpoint_generation(state: &FakeIndexState) -> u64 {
+    state
+        .stored
+        .checkpoint
+        .as_ref()
+        .map_or(0, |checkpoint| checkpoint.generation)
+}
+
+fn replacement_is_stale(state: &FakeIndexState, generation: u64) -> bool {
+    let active = active_generation(state);
+    let checkpoint = checkpoint_generation(state);
+    let floor = state.generation.max(active).max(checkpoint);
+    let matching_building = state.stored.checkpoint.as_ref().is_some_and(|checkpoint| {
+        checkpoint.generation == generation && checkpoint.coverage == ScanCoverage::Building
+    });
+    let matching_terminal = state
+        .stored
+        .checkpoint
+        .as_ref()
+        .is_some_and(|checkpoint| checkpoint.generation == generation)
+        && !matching_building;
+    generation < floor
+        || generation <= active
+        || matching_terminal
+        || (generation == state.generation && !matching_building)
+}
+
+impl FakeIndexSnapshotStore {
+    pub fn seed(&self, stored: StoredIndex) {
+        let mut state = lock(&self.state);
+        state.generation = stored
+            .active
+            .as_ref()
+            .map(|value| value.generation)
+            .into_iter()
+            .chain(stored.checkpoint.as_ref().map(|value| value.generation))
+            .max()
+            .unwrap_or(0);
+        state.stored = stored;
+    }
+
+    pub fn stored(&self) -> StoredIndex {
+        lock(&self.state).stored.clone()
+    }
+
+    pub fn checkpoints(&self) -> Vec<ScanCheckpoint> {
+        lock(&self.state).checkpoints.clone()
+    }
+
+    pub fn publications(&self) -> Vec<LibrarySnapshot> {
+        lock(&self.state).publications.clone()
+    }
+
+    pub fn set_persistence(&self, persistence: IndexPersistence) {
+        lock(&self.state).persistence = persistence;
+    }
+
+    pub fn set_failures(&self, load: bool, writes: bool) {
+        let mut state = lock(&self.state);
+        state.fail_load = load;
+        state.fail_writes = writes;
+    }
+}
+
+impl IndexSnapshotStore for FakeIndexSnapshotStore {
+    fn generation(&self) -> u64 {
+        lock(&self.state).generation
+    }
+
+    fn resume_generation(&self) -> Option<u64> {
+        let state = lock(&self.state);
+        state.stored.checkpoint.as_ref().and_then(|checkpoint| {
+            (checkpoint.coverage == ScanCoverage::Building
+                && checkpoint.generation == state.generation
+                && checkpoint.generation > active_generation(&state))
+            .then_some(checkpoint.generation)
+        })
+    }
+
+    fn persistence(&self) -> IndexPersistence {
+        lock(&self.state).persistence
+    }
+
+    fn load(&self) -> Result<StoredIndex, IndexStoreError> {
+        let state = lock(&self.state);
+        if state.fail_load {
+            return Err(IndexStoreError::Unavailable("scripted load failure".into()));
+        }
+        Ok(state.stored.clone())
+    }
+
+    fn save_checkpoint(&self, value: &ScanCheckpoint) -> Result<(), IndexStoreError> {
+        value.validate()?;
+        let mut state = lock(&self.state);
+        if state.fail_writes {
+            return Err(IndexStoreError::Unavailable(
+                "scripted write failure".into(),
+            ));
+        }
+        if replacement_is_stale(&state, value.generation) {
+            return Ok(());
+        }
+        state.generation = state.generation.max(value.generation);
+        state.stored.checkpoint = Some(value.clone());
+        state.checkpoints.push(value.clone());
+        Ok(())
+    }
+
+    fn publish(&self, value: &LibrarySnapshot) -> Result<(), IndexStoreError> {
+        value.validate()?;
+        let mut state = lock(&self.state);
+        if state.fail_writes {
+            return Err(IndexStoreError::Unavailable(
+                "scripted write failure".into(),
+            ));
+        }
+        if replacement_is_stale(&state, value.generation) {
+            return Ok(());
+        }
+        state.generation = state.generation.max(value.generation);
+        state.stored.active = Some(value.clone());
+        state.stored.checkpoint = None;
+        state.publications.push(value.clone());
+        Ok(())
+    }
 }
 
 /// A listing, scan or search reply held by [`FakeLibrary::set_hold_replies`].

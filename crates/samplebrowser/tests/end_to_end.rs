@@ -63,10 +63,14 @@ fn media_snapshot(root: &Path) -> Vec<(PathBuf, bool, u64, Option<SystemTime>)> 
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap();
+            if relative == Path::new(".samplebrowser") {
+                continue;
+            }
             let file_type = entry.file_type().unwrap();
             let metadata = entry.metadata().unwrap();
             entries.push((
-                path.strip_prefix(root).unwrap().to_path_buf(),
+                relative.to_path_buf(),
                 file_type.is_dir(),
                 metadata.len(),
                 metadata.modified().ok(),
@@ -259,7 +263,7 @@ fn browse_audition_shelve_export_and_restore() {
 }
 
 #[test]
-fn startup_scan_reports_status_and_nested_browsing_without_writing_to_the_media_root() {
+fn startup_scan_reports_status_and_nested_browsing_with_a_persistent_index() {
     let tmp = tempfile::tempdir().unwrap();
     let lib = tmp.path().join("library");
     fs::create_dir_all(lib.join("alpha/nested")).unwrap();
@@ -306,13 +310,17 @@ fn startup_scan_reports_status_and_nested_browsing_without_writing_to_the_media_
     assert_eq!(status.root, lib);
     assert_eq!(status.generation, 1);
     assert_eq!(status.coverage, ScanCoverage::Complete);
-    assert_eq!(status.persistence, IndexPersistence::Volatile);
+    assert_eq!(status.persistence, IndexPersistence::RootLocal);
     assert_eq!(
         (status.directories, status.files, status.errors),
         (5, 251, 0)
     );
-    assert_eq!(media_snapshot(&lib), before, "the media root is untouched");
-    assert!(!lib.join(".samplebrowser").exists());
+    assert_eq!(
+        media_snapshot(&lib),
+        before,
+        "media files are untouched; only the app-owned index is added"
+    );
+    assert!(lib.join(".samplebrowser/index.sqlite").is_file());
 }
 
 #[test]
@@ -394,8 +402,12 @@ fn complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows
         Some("z-deep-only.wav"),
         "the current Building generation searches visible rows, not the older snapshot"
     );
-    assert_eq!(media_snapshot(&lib), before, "the media root is untouched");
-    assert!(!lib.join(".samplebrowser").exists());
+    assert_eq!(
+        media_snapshot(&lib),
+        before,
+        "media files are untouched; only the app-owned index is added"
+    );
+    assert!(lib.join(".samplebrowser/index.sqlite").is_file());
 }
 
 #[test]

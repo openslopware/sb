@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sb_core::{
-    AdapterEvent, Clock, EntryKind, EventSink, IndexPersistence, IndexSearchHit, IndexSearchQuery,
-    IndexSearchResults, IndexStatus, ScanCoverage, find_match,
+    AdapterEvent, Clock, EntryKind, EventSink, IndexSearchHit, IndexSearchQuery,
+    IndexSearchResults, IndexSnapshotStore, IndexStatus, LibrarySnapshot, ScanCheckpoint,
+    ScanCoverage, StoredIndex, find_match,
 };
 
 use crate::arena::{Arena, RelPath};
@@ -15,6 +16,8 @@ use crate::listing::{EntryMeta, Reading, display_order};
 
 pub(crate) type ClockHandle = Arc<dyn Clock + Send + Sync>;
 pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const CHECKPOINT_READS: usize = 256;
 /// Arena nodes examined per search chunk; the worker drains its queue between chunks so newer
 /// queries, observations and rescans are never blocked behind a search.
 pub(crate) const SEARCH_CHUNK: usize = 512;
@@ -118,6 +121,21 @@ impl Traversal {
             queued,
         }
     }
+
+    fn resume(root: &Path, remaining: &[PathBuf], visited: &HashSet<RelPath>) -> Self {
+        let mut queued = visited.clone();
+        let queue: Vec<PathBuf> = remaining
+            .iter()
+            .map(|relative| {
+                queued.insert(RelPath::from_path(relative));
+                root.join(relative)
+            })
+            .collect();
+        Self {
+            queue: VecDeque::from(queue),
+            queued,
+        }
+    }
 }
 
 /// Single-owner index-worker state. Revisions own working-tree freshness; only background scan
@@ -125,6 +143,8 @@ impl Traversal {
 pub(crate) struct IndexState {
     sink: EventSink,
     clock: ClockHandle,
+    store: Arc<dyn IndexSnapshotStore>,
+    initialized: bool,
     root: Option<PathBuf>,
     generation: u64,
     coverage: ScanCoverage,
@@ -135,16 +155,25 @@ pub(crate) struct IndexState {
     authoritative: HashSet<RelPath>,
     progress: Progress,
     traversal: Option<Traversal>,
+    in_flight: Option<PathBuf>,
     last_progress: Option<Instant>,
+    last_checkpoint: Option<Instant>,
+    checkpoint_reads: usize,
     search: Option<SearchState>,
     latest_query_id: Option<u64>,
 }
 
 impl IndexState {
-    pub(crate) fn new(sink: EventSink, clock: ClockHandle) -> Self {
+    pub(crate) fn new(
+        sink: EventSink,
+        clock: ClockHandle,
+        store: Arc<dyn IndexSnapshotStore>,
+    ) -> Self {
         Self {
             sink,
             clock,
+            store,
+            initialized: false,
             root: None,
             generation: 0,
             coverage: ScanCoverage::Building,
@@ -155,7 +184,10 @@ impl IndexState {
             authoritative: HashSet::new(),
             progress: Progress::default(),
             traversal: None,
+            in_flight: None,
             last_progress: None,
+            last_checkpoint: None,
+            checkpoint_reads: 0,
             search: None,
             latest_query_id: None,
         }
@@ -167,6 +199,13 @@ impl IndexState {
         }
         if self.search.take().is_some() {
             log::debug!("index generation {generation} invalidates the in-progress search");
+        }
+        let checkpoint = self.initialize(root);
+        if let Some(checkpoint) = checkpoint.filter(|checkpoint| {
+            checkpoint.generation == generation && checkpoint.coverage == ScanCoverage::Building
+        }) {
+            self.resume_checkpoint(root, generation, &checkpoint);
+            return;
         }
         if self.traversal.is_some() {
             self.merge_retained();
@@ -189,7 +228,107 @@ impl IndexState {
         self.authoritative.clear();
         self.progress = Progress::default();
         self.traversal = Some(Traversal::new(root));
+        self.in_flight = None;
         self.last_progress = Some(self.clock.now());
+        self.last_checkpoint = Some(self.clock.now());
+        self.checkpoint_reads = 0;
+        self.emit_status();
+    }
+
+    /// Loads full trees only on the index worker. The returned checkpoint is resumed only when its
+    /// generation matches the scan allocated from the store's cheap metadata.
+    fn initialize(&mut self, root: &Path) -> Option<ScanCheckpoint> {
+        if self.initialized {
+            return None;
+        }
+        self.initialized = true;
+        let stored = match self.store.load() {
+            Ok(stored) => stored,
+            Err(error) => {
+                log::warn!("index load failed; starting from memory: {error}");
+                StoredIndex::default()
+            }
+        };
+        let StoredIndex { active, checkpoint } = stored;
+        self.root = Some(root.to_path_buf());
+        if let Some(value) = active {
+            self.active = Self::restore_snapshot(root, &value).map(Arc::new);
+            if checkpoint.is_none()
+                && let Some(active) = &self.active
+            {
+                self.working = active.arena.clone();
+            }
+        }
+        if let Some(checkpoint) = &checkpoint {
+            // Working nodes win on duplicate paths; retained nodes fill old, unscanned subtrees.
+            let mut nodes = checkpoint.working.clone();
+            nodes.extend(checkpoint.retained.iter().cloned());
+            match Arena::from_nodes(&nodes) {
+                Ok(arena) => self.working = arena,
+                Err(error) => log::warn!("ignoring corrupt index checkpoint: {error}"),
+            }
+        }
+        checkpoint
+    }
+
+    fn restore_snapshot(root: &Path, value: &LibrarySnapshot) -> Option<Snapshot> {
+        match Arena::from_nodes(&value.nodes) {
+            Ok(arena) => Some(Snapshot {
+                root: root.to_path_buf(),
+                generation: value.generation,
+                arena,
+            }),
+            Err(error) => {
+                log::warn!("ignoring corrupt active index snapshot: {error}");
+                None
+            }
+        }
+    }
+
+    fn resume_checkpoint(&mut self, root: &Path, generation: u64, value: &ScanCheckpoint) {
+        match Arena::from_nodes(&value.working) {
+            Ok(arena) => self.working = arena,
+            Err(error) => log::warn!("ignoring corrupt working checkpoint: {error}"),
+        }
+        self.retained = if value.retained.is_empty() {
+            None
+        } else {
+            match Arena::from_nodes(&value.retained) {
+                Ok(arena) => Some(arena),
+                Err(error) => {
+                    log::warn!("ignoring corrupt retained checkpoint: {error}");
+                    None
+                }
+            }
+        };
+        self.visited = value
+            .visited
+            .iter()
+            .map(|path| RelPath::from_path(path))
+            .collect();
+        self.authoritative = value
+            .authoritative
+            .iter()
+            .map(|path| RelPath::from_path(path))
+            .collect();
+        self.progress = Progress {
+            directories: value.directories,
+            files: value.files,
+            errors: value.errors,
+        };
+        self.traversal = Some(Traversal::resume(root, &value.remaining, &self.visited));
+        self.in_flight = None;
+        self.root = Some(root.to_path_buf());
+        self.generation = generation;
+        self.coverage = ScanCoverage::Building;
+        self.last_progress = Some(self.clock.now());
+        self.last_checkpoint = Some(self.clock.now());
+        self.checkpoint_reads = 0;
+        log::debug!(
+            "resumed index generation {generation} for {} with {} remaining directories",
+            root.display(),
+            value.remaining.len()
+        );
         self.emit_status();
     }
 
@@ -204,6 +343,11 @@ impl IndexState {
             return;
         };
         let relative = RelPath::from_path(relative);
+        if observation.origin == ObservationOrigin::Scan
+            && self.in_flight.as_deref() == Some(observation.dir.as_path())
+        {
+            self.in_flight = None;
+        }
         let in_scan = self.traversal.is_some();
         let applied = self
             .working
@@ -214,6 +358,7 @@ impl IndexState {
 
         if observation.origin == ObservationOrigin::Scan {
             self.progress.observe(&observation.result);
+            self.checkpoint_reads += 1;
         }
         match &observation.result {
             Ok(reading) => {
@@ -240,6 +385,7 @@ impl IndexState {
         if observation.origin == ObservationOrigin::Scan {
             self.emit_progress_if_due();
         }
+        self.persist_checkpoint(false, true);
     }
 
     pub(crate) fn has_traversal(&self) -> bool {
@@ -252,6 +398,9 @@ impl IndexState {
 
     pub(crate) fn next_dir(&mut self) -> Option<PathBuf> {
         let root = self.root.clone()?;
+        if let Some(dir) = &self.in_flight {
+            return Some(dir.clone());
+        }
         loop {
             let dir = self.traversal.as_mut()?.queue.pop_front()?;
             let Ok(relative) = dir.strip_prefix(&root) else {
@@ -260,6 +409,7 @@ impl IndexState {
             if self.visited.contains(&RelPath::from_path(relative)) {
                 continue;
             }
+            self.in_flight = Some(dir.clone());
             return Some(dir);
         }
     }
@@ -275,12 +425,20 @@ impl IndexState {
         };
         match self.coverage {
             ScanCoverage::Complete => {
+                self.merge_retained();
                 let root = self.root.clone().unwrap_or_default();
                 let snapshot = Snapshot {
                     root: root.clone(),
                     generation: self.generation,
                     arena: self.working.clone(),
                 };
+                let value = LibrarySnapshot {
+                    generation: self.generation,
+                    nodes: self.working.to_nodes(),
+                };
+                if let Err(error) = self.store.publish(&value) {
+                    log::warn!("index publish failed; keeping the snapshot in memory: {error}");
+                }
                 let files = snapshot.arena.relative_files().len();
                 let root_entries = snapshot
                     .arena
@@ -295,9 +453,12 @@ impl IndexState {
                     root_entries
                 );
                 self.active = Some(Arc::new(snapshot));
+                self.retained = None;
             }
             ScanCoverage::Degraded => {
                 self.merge_retained();
+                self.retained = None;
+                self.persist_checkpoint(true, true);
                 log::debug!(
                     "index generation {} degraded; retaining the previous active snapshot",
                     self.generation
@@ -305,8 +466,8 @@ impl IndexState {
             }
             ScanCoverage::Building => unreachable!("terminal coverage assigned above"),
         }
-        self.retained = None;
         self.traversal = None;
+        self.in_flight = None;
         self.last_progress = Some(self.clock.now());
         self.emit_status();
     }
@@ -500,6 +661,69 @@ impl IndexState {
         }
     }
 
+    fn checkpoint_value(&self) -> Option<ScanCheckpoint> {
+        let root = self.root.clone()?;
+        let traversal = self.traversal.as_ref()?;
+        let mut remaining: Vec<PathBuf> = traversal
+            .queue
+            .iter()
+            .filter_map(|dir| dir.strip_prefix(&root).ok().map(Path::to_path_buf))
+            .collect();
+        if let Some(dir) = &self.in_flight
+            && let Ok(relative) = dir.strip_prefix(&root)
+        {
+            remaining.insert(0, relative.to_path_buf());
+        }
+        Some(ScanCheckpoint {
+            generation: self.generation,
+            coverage: self.coverage,
+            working: self.working.to_nodes(),
+            retained: self
+                .retained
+                .as_ref()
+                .map_or_else(Vec::new, Arena::to_nodes),
+            remaining,
+            visited: self.visited.iter().map(|path| path.as_path()).collect(),
+            authoritative: self
+                .authoritative
+                .iter()
+                .map(|path| path.as_path())
+                .collect(),
+            directories: self.progress.directories,
+            files: self.progress.files,
+            errors: self.progress.errors,
+        })
+    }
+
+    pub(crate) fn persist_checkpoint(&mut self, force: bool, report_health: bool) {
+        if self.traversal.is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let due = force
+            || self.checkpoint_reads >= CHECKPOINT_READS
+            || self
+                .last_checkpoint
+                .is_none_or(|last| now.saturating_duration_since(last) >= CHECKPOINT_INTERVAL);
+        if !due {
+            return;
+        }
+        let Some(value) = self.checkpoint_value() else {
+            return;
+        };
+        let before = self.store.persistence();
+        match self.store.save_checkpoint(&value) {
+            Ok(()) => {
+                self.last_checkpoint = Some(now);
+                self.checkpoint_reads = 0;
+            }
+            Err(error) => log::warn!("index checkpoint failed: {error}"),
+        }
+        if report_health && before != self.store.persistence() {
+            self.emit_status();
+        }
+    }
+
     fn emit_progress_if_due(&mut self) {
         let Some(last) = self.last_progress else {
             return;
@@ -518,11 +742,19 @@ impl IndexState {
                 root: self.root.clone().unwrap_or_default(),
                 generation: self.generation,
                 coverage: self.coverage,
-                persistence: IndexPersistence::Volatile,
+                persistence: self.store.persistence(),
                 directories: self.progress.directories,
                 files: self.progress.files,
                 errors: self.progress.errors,
             },
         });
+    }
+}
+
+impl Drop for IndexState {
+    fn drop(&mut self) {
+        if self.traversal.is_some() && self.coverage == ScanCoverage::Building {
+            self.persist_checkpoint(true, false);
+        }
     }
 }

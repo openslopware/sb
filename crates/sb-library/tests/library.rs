@@ -1,10 +1,11 @@
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sb_core::fakes::FakeIndexSnapshotStore;
 use sb_core::{
     AdapterEvent, DirEntry, EntryKind, EventQueue, IndexPersistence, IndexSearchQuery,
     IndexSearchResults, IndexStatus, Library, ScanCoverage, event_channel,
@@ -35,7 +36,7 @@ fn next_listing(queue: &EventQueue) -> (PathBuf, Result<Vec<DirEntry>, String>) 
 
 fn list_once(dir: &Path) -> Result<Vec<DirEntry>, String> {
     let (sink, queue, _wake) = event_channel();
-    let library = FsLibrary::new(sink);
+    let library = FsLibrary::new(sink, Arc::new(FakeIndexSnapshotStore::default()));
     library.list(dir);
     let (listed, result) = next_listing(&queue);
     assert_eq!(listed, dir, "DirListed names the requested dir");
@@ -105,7 +106,7 @@ fn assert_no_search(queue: &EventQueue) {
 /// Scans `root` to a terminal status and returns the library, queue and terminal generation.
 fn scanned(root: &Path) -> (FsLibrary, EventQueue, u64) {
     let (sink, queue, _wake) = event_channel();
-    let library = FsLibrary::new(sink);
+    let library = FsLibrary::new(sink, Arc::new(FakeIndexSnapshotStore::default()));
     assert!(library.scan(root));
     let terminal = terminal_status(&queue);
     (library, queue, terminal.generation)
@@ -113,7 +114,7 @@ fn scanned(root: &Path) -> (FsLibrary, EventQueue, u64) {
 
 fn scan_statuses(root: &Path) -> Vec<IndexStatus> {
     let (sink, queue, _wake) = event_channel();
-    let library = FsLibrary::new(sink);
+    let library = FsLibrary::new(sink, Arc::new(FakeIndexSnapshotStore::default()));
     assert!(library.scan(root));
     let mut statuses = Vec::new();
     loop {
@@ -255,7 +256,7 @@ fn lists_ten_thousand_entries_promptly() {
         fs::write(tmp.path().join(format!("s{n}.wav")), b"").unwrap();
     }
     let (sink, queue, _wake) = event_channel();
-    let library = FsLibrary::new(sink);
+    let library = FsLibrary::new(sink, Arc::new(FakeIndexSnapshotStore::default()));
 
     let start = Instant::now();
     library.list(tmp.path());
@@ -297,7 +298,7 @@ fn blocked_worker(first: &Path) -> BlockedWorker {
             release.recv().ok();
         }
     });
-    let library = FsLibrary::new(sink);
+    let library = FsLibrary::new(sink, Arc::new(FakeIndexSnapshotStore::default()));
     library.list(first);
     entered_rx.recv_timeout(TIMEOUT).expect("worker emitted");
     BlockedWorker {
@@ -332,7 +333,7 @@ fn a_directory_already_queued_is_listed_once() {
 fn the_same_directory_can_be_listed_again_after_its_listing_arrived() {
     let tmp = TempDir::new().unwrap();
     let (sink, queue, _wake) = event_channel();
-    let library = FsLibrary::new(sink);
+    let library = FsLibrary::new(sink, Arc::new(FakeIndexSnapshotStore::default()));
 
     library.list(tmp.path());
     assert_eq!(next_listing(&queue).1, Ok(vec![]));
@@ -370,7 +371,7 @@ fn scan_reports_a_complete_recursive_summary_without_writing_the_root() {
 fn accepted_scans_increase_their_generation() {
     let tmp = TempDir::new().unwrap();
     let (sink, queue, _wake) = event_channel();
-    let library = FsLibrary::new(sink);
+    let library = FsLibrary::new(sink, Arc::new(FakeIndexSnapshotStore::default()));
 
     assert!(library.scan(tmp.path()));
     assert_eq!(terminal_status(&queue).generation, 1);

@@ -29,10 +29,11 @@ Architecture: `architecture/` (LikeC4; `npx -y likec4 start architecture`), deci
 ### Not in the MVP (backlog)
 
 TUI frontend (the architecture allows it, see ADR-0002), true visible-row filtering on `f` and
-combining it with `/` library results, drag and drop to a DAW, tags, BPM, key and class detection, a background library indexer with a persistent
-metadata index, filtering or sorting by BPM or key (all prepared by ADR-0006), multiple roots, format
-conversion on export, rebindable keys (the keymap is a table in code, already structured for it),
-renaming shelves, and following symlinked directories.
+combining it with `/` library results, drag and drop to a DAW, tags, BPM, key and class detection,
+background metadata analysis and a persistent facet index (T16), filtering or sorting by BPM or key
+(all prepared by ADR-0006), multiple roots, format conversion on export, rebindable keys (the keymap
+is a table in code, already structured for it), renaming shelves, and following symlinked directories.
+T15's post-MVP persistent filename snapshot is described in §8; it does not include metadata facets.
 
 ## 2. Supported files
 
@@ -203,8 +204,10 @@ index, rounded to nearest and clamped to `[0, N]`.
 |---|---|---|
 | Shelves, last-used shelf | `$XDG_DATA_HOME/samplebrowser/shelves.json` | JSON, `{"version":1,…}` |
 | Settings, last root, theme, pane layout | `--config PATH`, else `$XDG_CONFIG_HOME/samplebrowser/config.toml` | TOML, edited by the user and the app (ADR-0010) |
+| Filename index snapshots (post-MVP T15) | `<root>/.samplebrowser/index.sqlite`, with XDG cache fallback | SQLite, root-relative nodes and file stamps (ADR-0028/0031) |
 
-- Writes are atomic: write a temp file in the same dir, fsync, rename.
+- JSON/TOML writes are atomic: write a temp file in the same dir, fsync, rename. SQLite uses short
+  transactions, WAL, and `VACUUM INTO` for consistent live backups.
 - Shelves are saved after every mutation. Settings are saved on change and on quit.
 - An unreadable or corrupt `shelves.json` is renamed to `*.corrupt-<timestamp>`, an empty store is
   used, and the status line warns. The app still starts.
@@ -217,6 +220,20 @@ index, rounded to nearest and clamped to `[0, N]`.
 
 Settings keys: `export_root`, `seek_small`, `seek_large`, `scroll_sensitivity`,
 `invert_scroll`, `autoplay`, `loop`, `play_next`, `audition_debounce_ms`, `last_root`.
+
+### Post-MVP filename index persistence (T15)
+
+- The root-local database travels with a copied library and uses validated relative paths plus size
+  and exact mtime stamps. XDG fallback is keyed by canonical root and is not portable. Interprocess
+  writer locks live outside the media root. Unknown, symlinked, corrupt, or newer stores follow the
+  quarantine/bypass rules in ADR-0031 rather than overwriting user data.
+- Full trees load on the index worker, never the frontend. A `Building` checkpoint resumes its generation
+  and counters; `Degraded` retries in a fresh generation without deleting retained subtrees. Status
+  reports scan coverage and persistence health independently. Only current `Complete` generations use
+  index search; `Building` and `Degraded` keep the T14 visible-browser fallback.
+- The browse-root string is not canonicalized in settings, sessions, status, or search reveal. Unix
+  paths use raw OS bytes; Windows uses checked UTF-16LE. Metadata facets, tags, BPM, and artwork remain
+  T16 and are not claimed by this filename snapshot.
 
 ## 9. Startup and CLI
 
@@ -242,6 +259,7 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `sb-app` | application core / state machine, keymap, seek math, debounce | `sb-core` |
 | `sb-egui` | GUI frontend | `sb-core` |
 | `sb-library` | `Library` adapter (fs) | `sb-core` |
+| `sb-index` | root-local/XDG/volatile snapshot stores, SQLite, locks and migrations (T15) | `sb-core` |
 | `sb-audio` | `Player` adapter (in-memory decode, ADR-0009) | `sb-core` |
 | `sb-analysis` | `Analysis` adapter, pure Rust: registry, staged planner, `FirstListed` policy, facet cache, fan-out | `sb-core` |
 | `sb-decode-gst` | `GstDecoder` (one decode, tee + appsink per `AudioSpec`) and `GstProbe` (Discoverer → `Properties`) | `sb-core` |
@@ -251,7 +269,7 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `samplebrowser` | binary, composition root | all |
 
 Rule: **no crate other than `samplebrowser` depends on more than `sb-core`**, except on designated
-*support crates* that themselves depend only on `sb-core` (none in the MVP; `sb-proc` later, see
+*support crates* that themselves depend only on `sb-core` (`sb-index` from T15; `sb-proc` later, see
 ADR-0007). Dev-dependencies are excepted. This is what lets each crate be one agent's task and
 keeps the UI and the GStreamer backend swappable.
 

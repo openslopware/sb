@@ -297,7 +297,9 @@ the UI is checked manually through the demo. Verify on Wayland that a touchpad p
 The first vertical slice is T9–T13: a responsive, volatile filename index with status reporting.
 It excludes SQLite/root writes, global search UI, metadata extraction/analysis, filesystem watching,
 multi-writer merging, cross-restart resume, and directory-symlink behavior changes. T14–T16 are
-follow-on slices. File contract requests before each `sb-core` change; crate ownership rules apply.
+follow-on slices. **T15 supersedes T13/T14's temporary no-root-writes and volatile-only limits for
+filename snapshots**; those sections remain below as historical acceptance records. Metadata
+facets remain T16. File contract requests before each `sb-core` change; crate ownership rules apply.
 
 ### T9: core scan/status contracts and fakes
 
@@ -372,6 +374,10 @@ from transient messages.
 **Acceptance:** the real app starts, renders root, and opens nested directories during a scan; existing
 tree/restore/playback tests and `make check` remain green; no `.samplebrowser` or other root writes occur.
 
+> **T15 supersession:** the no-root-writes rule was deliberate for T13 only. T15 adds the app-owned
+> `.samplebrowser/index.sqlite` and its sidecars; current tests exclude that exact directory from media
+> snapshots and verify collision safety rather than asserting its absence.
+
 ### T14: whole-library filename search (ADR-0029)
 
 **Owns:** split into coordinator contract, `sb-library`, `sb-app`, and `sb-egui` tasks · **Depends:** T13
@@ -395,6 +401,10 @@ ancestor reveal, vanished/stale hits, and Unicode matching/highlight ranges.
 no remaining blocking/medium issues in the final navigation fixes, and
 `CARGO_TARGET_DIR=target/t14 make check` passes.
 
+> **T15 supersession:** T14's unchanged-media-root assertion predates persistent snapshots. The current
+> composition expects the root-local database and preserves the original browse-root alias for search;
+> only the app-owned `.samplebrowser` directory is excluded from media comparisons.
+
 ### T15: persistent snapshots and fallback
 
 **Owns:** coordinator scaffold, then `crates/sb-index/**`, then composition · **Depends:** T13 · **Can run parallel with T14**
@@ -403,8 +413,8 @@ no remaining blocking/medium issues in the final navigation fixes, and
   the `IndexSnapshotStore` contract with memory fakes just in time. The binary injects `sb-core`
   traits; no sibling dependencies are introduced.
 - Refactor T10's adapter-private storage onto that SPI and rewire composition. Provide root-local
-  relative-path SQLite as primary, XDG absolute-path fallback, and a production volatile store in
-  `sb-index` as last resort. Canonicalize roots without breaking existing session keys: migrate them or
+  relative-path SQLite as primary, canonical-root-keyed XDG fallback with relative nodes, and a
+  production volatile store in `sb-index` as last resort. Canonicalize roots without breaking existing session keys: migrate them or
   retain the legacy session key while using the canonical root only for indexing.
 - Checkpoint nodes, remaining queue, and errors at bounded count/time intervals. Only zero-error scans
   publish `Complete`; cancellation/`Degraded` remains resumable and never deletes old unscanned nodes
@@ -415,8 +425,40 @@ no remaining blocking/medium issues in the final navigation fixes, and
 
 **Tests:** this slice owns all cross-restart resume tests (counters, not wall time), plus crash/cancel
 recovery, degraded retry/no deletion, relocation/raw names, read-only/collision/corrupt/newer stores,
-second-writer behavior, version invalidation, backup consistency, and all T14 search tests against
-loaded snapshots.
+second-writer behavior, version invalidation, and backup consistency. Loaded-search coverage is the
+sb-library fake-store state matrix for latest-wins/bounds/Unicode/stale identities, plus real SQLite
+Building/Degraded resume searches and process-restart ancestor reveal; the full T14 frontend and
+source-switching matrix is not rerun against SQLite.
+
+**Implementation notes:**
+
+- The primary is `<root>/.samplebrowser/index.sqlite`; XDG fallback lives below
+  `<cache>/samplebrowser/index/samplebrowser-index/<root-hash>.sqlite`. Writer locks are outside the
+  media root, normally below the state directory. The original browse-root bytes remain in app state,
+  settings, sessions, status events, and search paths; only persistence identity is canonicalized.
+- `Building` checkpoints resume the same generation with working+retained trees, queue/set state, and
+  counters. `Degraded` checkpoints retry in a fresh generation. Retained nodes are merged before both
+  outcomes using authoritative directory state. Checkpoints are bounded to 256 reads or 1 second and
+  are best-effort on cooperative cancellation, including the in-flight directory at the queue front.
+- Generation floors are monotonic per selected store, not distributed across root-local and XDG.
+  Missing/older floors are reconciled from active/checkpoint state; stale replacement writes are
+  no-ops. Equal-generation replacement is allowed only for a matching unpublished `Building`
+  checkpoint, never after `Complete` or terminal `Degraded` state. Runtime store corruption reports
+  `Unavailable` and fails over without losing the in-memory Complete snapshot.
+- Existing DBs without WAL/SHM recovery state are probed read-only before write/migration/WAL setup.
+  Any WAL/SHM sidecar is bypassed before probing because SQLite can create/update SHM even for a
+  read-only WAL open; hot-journal probe failure likewise falls back without write recovery. Symlinked
+  index paths and sidecars are bypassed with `NOFOLLOW` opens; unknown/newer stores are not overwritten.
+  Raw path aliases are rejected. Unix uses raw OS bytes; Windows uses checked, versioned UTF-16LE.
+- Deterministic tests cover public-worker cancel/resume, real SQLite Building/Degraded restart,
+  retained urgent overlays, process restart and ancestor reveal, crash-left WAL/SHM and verified
+  hot-journal fallback with byte/name preservation, including missing-main orphaned artifacts,
+  symlink and raw-name round trips,
+  migration/corruption/newer WAL stores, lock pairing,
+  runtime failover, and relative/symlink root aliases with settings/session restore. The loaded-search
+  latest-wins/bounds/Unicode/stale-identity matrix uses the fake store; real SQLite covers resume and
+  restart search smoke tests, not the full T14 frontend matrix. Crash tests kill a helper only after
+  a transaction/journal readiness handshake, never at an arbitrary timing.
 
 ### T16: analysis enumeration, persistent facets, then BPM/tags/art
 

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use sb_core::{DirEntry, EntryKind};
+use sb_core::{DirEntry, EntryKind, IndexNode, IndexStoreError};
 
 use crate::listing::{EntryMeta, Reading, display_order};
 
@@ -139,6 +139,42 @@ impl Arena {
             .collect();
         files.sort();
         files
+    }
+
+    /// Flat live nodes for persistence. Tombstones, stable ids, and logical revision clocks are
+    /// process-local and deliberately excluded.
+    pub(crate) fn to_nodes(&self) -> Vec<IndexNode> {
+        let mut nodes: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|node| node.alive && node.parent.is_some())
+            .map(|node| {
+                IndexNode::new(
+                    node.relative.as_path(),
+                    node.meta.kind,
+                    node.meta.stamp.clone(),
+                )
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.path.cmp(&b.path));
+        nodes
+    }
+
+    /// Rebuilds a fresh arena from validated relative nodes. Children are sorted by the same
+    /// display order as live listings, so search results do not depend on storage order or old ids.
+    pub(crate) fn from_nodes(nodes: &[IndexNode]) -> Result<Self, IndexStoreError> {
+        let mut arena = Self::new();
+        for node in nodes {
+            node.validate()?;
+            let relative = RelPath::from_path(&node.path);
+            let raw_name = relative
+                .file_name()
+                .expect("a validated node has a final component")
+                .to_os_string();
+            let meta = EntryMeta::with_stamp(raw_name, node.kind, node.stamp.clone());
+            arena.ensure_node(&relative, meta, true);
+        }
+        Ok(arena)
     }
 
     /// Applies one actual directory read. Older reads cannot replace newer directory contents.

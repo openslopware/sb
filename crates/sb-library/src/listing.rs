@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sb_core::{DirEntry, EntryKind};
+use sb_core::{DirEntry, EntryKind, FileStamp};
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "oga", "opus", "m4a",
@@ -17,10 +17,15 @@ pub(crate) struct EntryMeta {
     pub(crate) display_name: String,
     pub(crate) search_name: String,
     pub(crate) kind: EntryKind,
+    pub(crate) stamp: FileStamp,
 }
 
 impl EntryMeta {
     pub(crate) fn new(raw_name: OsString, kind: EntryKind) -> Self {
+        Self::with_stamp(raw_name, kind, FileStamp::default())
+    }
+
+    pub(crate) fn with_stamp(raw_name: OsString, kind: EntryKind, stamp: FileStamp) -> Self {
         let display_name = raw_name.to_string_lossy().into_owned();
         let search_name = display_name.to_lowercase();
         Self {
@@ -28,6 +33,7 @@ impl EntryMeta {
             display_name,
             search_name,
             kind,
+            stamp,
         }
     }
 }
@@ -118,9 +124,10 @@ fn visible_entry(entry: &fs::DirEntry) -> std::io::Result<Option<VisibleEntry>> 
     if kind == EntryKind::File && !is_audio(&path) {
         return Ok(None);
     }
+    let stamp = read_stamp(&path)?;
     Ok(Some(VisibleEntry {
         path,
-        meta: EntryMeta::new(raw_name, kind),
+        meta: EntryMeta::with_stamp(raw_name, kind, stamp),
     }))
 }
 
@@ -136,6 +143,14 @@ fn classify(entry: &fs::DirEntry, path: &Path) -> std::io::Result<Option<EntryKi
         file_type
     };
     Ok(file_type.is_file().then_some(EntryKind::File))
+}
+
+fn read_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    let metadata = fs::metadata(path)?;
+    Ok(FileStamp {
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
 }
 
 fn is_audio(path: &Path) -> bool {

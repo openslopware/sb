@@ -14,6 +14,7 @@ sb-core = { path = "crates/sb-core" }
 sb-app = { path = "crates/sb-app" }
 sb-egui = { path = "crates/sb-egui" }
 sb-library = { path = "crates/sb-library" }
+sb-index = { path = "crates/sb-index" }
 sb-audio = { path = "crates/sb-audio" }
 sb-analysis = { path = "crates/sb-analysis" }
 sb-decode-gst = { path = "crates/sb-decode-gst" }
@@ -47,6 +48,9 @@ natord = "1.0.9"
 hound = "3.5.1"
 tempfile = "3.27.0"
 rustfft = "6.4.1"
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+fs2 = "=0.4.3"
+sha2 = "=0.11.3"
 
 # The spectrogram (ADR-0021) is computed and drawn in sb-egui; unoptimised, `make run` would spend
 # seconds per file on the transform and 25 ms per frame on the picture.
