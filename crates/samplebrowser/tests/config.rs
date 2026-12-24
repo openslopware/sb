@@ -7,9 +7,10 @@ use std::fs;
 
 use clap::Parser;
 use common::*;
-use samplebrowser::{Cli, load_layout, load_theme, save_layout};
-use sb_core::{Action, Level};
-use sb_egui::{ColorName, Layout, Theme};
+use samplebrowser::{Cli, load_theme};
+use sb_core::{Action, Level, StateKey, StateStore, StateStoreExt};
+use sb_egui::{ColorName, Layout, Theme, WaveMode, Waveform};
+use sb_shelves::TomlStateStore;
 
 const CONFIG: &str = r#"# my samplebrowser setup
 autoplay = false
@@ -80,6 +81,10 @@ fn config_flag_feeds_settings_and_theme_and_saves_keep_the_theme() {
             "[theme]\naccent = \"teal\" # easier on the eyes\nfont_size = 15.0\npill_font = \"JetBrains Mono\"\npill_font_size = 9.0\n"
         ),
         "{saved}"
+    );
+    assert!(
+        !saved.contains("[layout]"),
+        "the app no longer writes UI state into the config file (ADR-0036): {saved}"
     );
     assert!(
         !locations.config.exists(),
@@ -166,31 +171,69 @@ fn a_bad_theme_falls_back_without_losing_the_settings() {
 }
 
 #[test]
-fn the_layout_round_trips_beside_the_theme_and_settings() {
+fn ui_state_lives_in_the_state_file_through_the_shared_store() {
+    // ADR-0036: [layout] and [waveform] are StateStore slices in state.toml, written through
+    // the shared store; the config file is not involved.
     let tmp = tempfile::tempdir().unwrap();
-    let config = tmp.path().join("sb.toml");
-    fs::write(&config, CONFIG).unwrap();
-    assert_eq!(load_layout(&config), Layout::default());
+    let locations = locations(tmp.path());
+    fs::create_dir_all(locations.config.parent().unwrap()).unwrap();
+    fs::write(&locations.config, CONFIG).unwrap();
 
-    let tall = Layout {
+    let store = TomlStateStore::new(&locations.state);
+    let layout = Layout {
         waveform_pane_height: 333.0,
         minimap_height: 96.0,
     };
-    save_layout(&config, &tall);
+    let waveform = Waveform {
+        zoom_seconds: Some(2.5),
+        mode: WaveMode::Spectrogram,
+    };
+    store.save_slice(&StateKey::Layout, &layout).unwrap();
+    store.save_slice(&StateKey::Waveform, &waveform).unwrap();
+    store.flush().unwrap();
 
-    assert_eq!(load_layout(&config), tall);
-    let saved = fs::read_to_string(&config).unwrap();
-    assert!(saved.starts_with(CONFIG), "{saved}");
-    assert_eq!(load_theme(&config).accent, ColorName::Teal);
+    let state = fs::read_to_string(&locations.state).unwrap();
+    assert!(state.contains("[layout]"), "{state}");
+    assert!(state.contains("[waveform]"), "{state}");
+    assert_eq!(
+        store.load_slice::<Layout>(&StateKey::Layout).unwrap(),
+        layout
+    );
+    assert_eq!(
+        store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
+        waveform
+    );
+    assert_eq!(
+        fs::read_to_string(&locations.config).unwrap(),
+        CONFIG,
+        "the config file is untouched"
+    );
 }
 
 #[test]
-fn a_layout_is_not_saved_into_a_config_that_does_not_parse() {
+fn an_old_layout_table_in_the_config_is_ignored_and_preserved() {
+    // ADR-0036: no migration. An existing [layout] table in config.toml is never read again;
+    // settings saves leave it untouched as dead weight.
     let tmp = tempfile::tempdir().unwrap();
-    let config = tmp.path().join("sb.toml");
-    let invalid = "autoplay = = true\n";
-    fs::write(&config, invalid).unwrap();
-    save_layout(&config, &Layout::default());
-    assert_eq!(fs::read_to_string(&config).unwrap(), invalid);
-    assert_eq!(load_layout(&config), Layout::default());
+    let lib = tmp.path().join("library");
+    noise_wav(&lib.join("a.wav"), 0.2, 1);
+    let locations = locations(tmp.path());
+    let old = format!("{CONFIG}\n[layout]\nwaveform_pane_height = 333.0\nminimap_height = 96.0\n");
+    fs::create_dir_all(locations.config.parent().unwrap()).unwrap();
+    fs::write(&locations.config, &old).unwrap();
+
+    let mut d = Driver::start(
+        Cli {
+            root: Some(lib),
+            ..Cli::default()
+        },
+        &locations,
+    );
+    d.ch('a');
+    d.act(Action::Quit);
+
+    let saved = fs::read_to_string(&locations.config).unwrap();
+    assert!(saved.contains("[layout]"), "{saved}");
+    assert!(saved.contains("waveform_pane_height = 333.0"), "{saved}");
+    assert!(saved.contains("minimap_height = 96.0"), "{saved}");
 }

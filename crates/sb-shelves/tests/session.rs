@@ -22,6 +22,13 @@ struct Waveform {
     zoom_seconds: Option<f64>,
 }
 
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Layout {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shelves_width: Option<f64>,
+}
+
 fn session(root: &str) -> Session {
     let keepers = ShelfName::new("Keepers").unwrap();
     Session {
@@ -91,11 +98,46 @@ fn the_file_has_one_roots_entry_per_root_with_its_path() {
 }
 
 #[test]
+fn layout_and_waveform_slices_round_trip_through_their_tables() {
+    let tmp = TempDir::new().unwrap();
+    let store = store(&tmp);
+    let layout = Layout {
+        shelves_width: Some(0.25),
+    };
+    let waveform = Waveform {
+        zoom_seconds: Some(1.5),
+    };
+    store.save_slice(&StateKey::Layout, &layout).unwrap();
+    store.save_slice(&StateKey::Waveform, &waveform).unwrap();
+    store.flush().unwrap();
+    let text = fs::read_to_string(store.path()).unwrap();
+    assert!(text.contains("[layout]"), "{text}");
+    assert!(text.contains("[waveform]"), "{text}");
+    assert_eq!(
+        store.load_slice::<Layout>(&StateKey::Layout).unwrap(),
+        layout
+    );
+    assert_eq!(
+        store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
+        waveform
+    );
+    assert_eq!(
+        store
+            .load_slice::<ShelvesState>(&StateKey::Shelves)
+            .unwrap(),
+        ShelvesState::default(),
+        "other keys are untouched"
+    );
+}
+
+#[test]
 fn a_missing_file_or_slice_loads_defaults_and_creates_nothing() {
     let tmp = TempDir::new().unwrap();
     let store = store(&tmp);
     assert_eq!(store.load_value(&root_key("/s")).unwrap(), None);
     assert_eq!(store.load_value(&StateKey::Shelves).unwrap(), None);
+    assert_eq!(store.load_value(&StateKey::Layout).unwrap(), None);
+    assert_eq!(store.load_value(&StateKey::Waveform).unwrap(), None);
     assert_eq!(
         store.load_slice::<Session>(&root_key("/s")).unwrap(),
         Session::default()
@@ -107,7 +149,11 @@ fn a_missing_file_or_slice_loads_defaults_and_creates_nothing() {
         ShelvesState::default()
     );
     assert_eq!(
-        store.load_table::<Waveform>("waveform").unwrap(),
+        store.load_slice::<Layout>(&StateKey::Layout).unwrap(),
+        Layout::default()
+    );
+    assert_eq!(
+        store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
         Waveform::default()
     );
     assert!(!store.path().exists());
@@ -168,21 +214,29 @@ fn only_the_fifty_most_recent_roots_are_kept() {
 }
 
 #[test]
-fn roots_waveform_and_shelves_survive_each_others_saves() {
+fn roots_layout_waveform_and_shelves_survive_each_others_saves() {
     let tmp = TempDir::new().unwrap();
     let store = store(&tmp);
+    let wide = Layout {
+        shelves_width: Some(0.25),
+    };
     let zoomed = Waveform {
         zoom_seconds: Some(1.5),
     };
     let shelves = ShelvesState {
         last_used: Some(ShelfName::new("Keepers").unwrap()),
     };
-    store.save_table("waveform", &zoomed).unwrap();
+    store.save_slice(&StateKey::Layout, &wide).unwrap();
+    store.save_slice(&StateKey::Waveform, &zoomed).unwrap();
     store.save_slice(&StateKey::Shelves, &shelves).unwrap();
     store.save_slice(&root_key("/a"), &session("/a")).unwrap();
     store.save_slice(&root_key("/b"), &session("/b")).unwrap();
     store.flush().unwrap();
-    assert_eq!(store.load_table::<Waveform>("waveform").unwrap(), zoomed);
+    assert_eq!(store.load_slice::<Layout>(&StateKey::Layout).unwrap(), wide);
+    assert_eq!(
+        store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
+        zoomed
+    );
     assert_eq!(
         store
             .load_slice::<ShelvesState>(&StateKey::Shelves)
@@ -193,11 +247,15 @@ fn roots_waveform_and_shelves_survive_each_others_saves() {
     // A roots save keeps the other tables, and a table save keeps the roots.
     store.save_slice(&root_key("/a"), &session("/a")).unwrap();
     store.flush().unwrap();
-    store.save_table("waveform", &Waveform::default()).unwrap();
+    store
+        .save_slice(&StateKey::Waveform, &Waveform::default())
+        .unwrap();
+    store.flush().unwrap();
     assert_eq!(
-        store.load_table::<Waveform>("waveform").unwrap(),
+        store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
         Waveform::default()
     );
+    assert_eq!(store.load_slice::<Layout>(&StateKey::Layout).unwrap(), wide);
     assert_eq!(
         store
             .load_slice::<ShelvesState>(&StateKey::Shelves)
@@ -206,7 +264,7 @@ fn roots_waveform_and_shelves_survive_each_others_saves() {
     );
     assert_eq!(saved_roots(&store), ["/a", "/b"].map(PathBuf::from));
 
-    // And a shelves save keeps the roots and the waveform table.
+    // And a shelves save keeps the roots and the layout and waveform tables.
     store
         .save_slice(&StateKey::Shelves, &ShelvesState::default())
         .unwrap();
@@ -218,9 +276,27 @@ fn roots_waveform_and_shelves_survive_each_others_saves() {
         ShelvesState::default()
     );
     assert_eq!(saved_roots(&store), ["/a", "/b"].map(PathBuf::from));
+    assert_eq!(store.load_slice::<Layout>(&StateKey::Layout).unwrap(), wide);
     assert_eq!(
-        store.load_table::<Waveform>("waveform").unwrap(),
+        store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
         Waveform::default()
+    );
+
+    // A layout save keeps the roots, the shelves slice and the waveform table.
+    store
+        .save_slice(&StateKey::Layout, &Layout::default())
+        .unwrap();
+    store.flush().unwrap();
+    let text = fs::read_to_string(store.path()).unwrap();
+    assert!(text.contains("[waveform]"), "{text}");
+    assert!(text.contains("[shelves]"), "{text}");
+    assert!(text.contains("[[roots]]"), "{text}");
+    assert_eq!(saved_roots(&store), ["/a", "/b"].map(PathBuf::from));
+    assert_eq!(
+        store
+            .load_slice::<ShelvesState>(&StateKey::Shelves)
+            .unwrap(),
+        ShelvesState::default()
     );
 }
 
@@ -274,6 +350,20 @@ fn an_entry_or_table_of_the_wrong_shape_quarantines_the_file() {
     );
     assert!(!store.path().exists());
 
+    // A layout or waveform key that is not a table.
+    for (text, key) in [
+        ("layout = 3\n", StateKey::Layout),
+        ("waveform = 3\n", StateKey::Waveform),
+    ] {
+        fs::write(store.path(), text).unwrap();
+        let result = store.load_value(&key);
+        assert!(
+            matches!(result, Err(StoreError::Corrupt { .. })),
+            "{result:?}"
+        );
+        assert!(!store.path().exists());
+    }
+
     // A save over a wrong-shaped file quarantines it and reports the error at flush.
     fs::write(store.path(), "[[roots]]\nfocus = \"tree\"\n").unwrap();
     store.save_slice(&root_key("/s"), &session("/s")).unwrap();
@@ -315,6 +405,38 @@ fn a_save_is_debounced_and_written_without_a_flush() {
     assert_eq!(
         store.load_slice::<Session>(&root_key("/s")).unwrap(),
         session("/s")
+    );
+}
+
+#[test]
+fn layout_and_waveform_saves_are_debounced() {
+    let tmp = TempDir::new().unwrap();
+    let interval = Duration::from_millis(100);
+    let store = TomlStateStore::with_flush_interval(tmp.path().join("state/state.toml"), interval);
+    let wide = Layout {
+        shelves_width: Some(0.25),
+    };
+    let zoomed = Waveform {
+        zoom_seconds: Some(1.5),
+    };
+    store.save_slice(&StateKey::Layout, &wide).unwrap();
+    store.save_slice(&StateKey::Waveform, &zoomed).unwrap();
+    assert!(
+        !store.path().exists(),
+        "the write waits for the quiet interval"
+    );
+    thread::sleep(interval * 5);
+    assert!(
+        store.path().exists(),
+        "the background thread wrote without a flush"
+    );
+    let text = fs::read_to_string(store.path()).unwrap();
+    assert!(text.contains("[layout]"), "{text}");
+    assert!(text.contains("[waveform]"), "{text}");
+    assert_eq!(store.load_slice::<Layout>(&StateKey::Layout).unwrap(), wide);
+    assert_eq!(
+        store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
+        zoomed
     );
 }
 

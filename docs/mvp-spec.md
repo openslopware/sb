@@ -202,20 +202,24 @@ index, rounded to nearest and clamped to `[0, N]`.
 
 | What | Where | Format |
 |---|---|---|
-| Shelves, last-used shelf | `$XDG_DATA_HOME/samplebrowser/shelves.json` | JSON, `{"version":1,…}` |
-| Settings, last root, theme, pane layout | `--config PATH`, else `$XDG_CONFIG_HOME/samplebrowser/config.toml` | TOML, edited by the user and the app (ADR-0010) |
+| Shelves | `$XDG_DATA_HOME/samplebrowser/shelves.json` | JSON, `{"version":2,…}` (ADR-0035) |
+| Settings, last root, theme | `--config PATH`, else `$XDG_CONFIG_HOME/samplebrowser/config.toml` | TOML, edited by the user and the app (ADR-0010) |
+| Session, last-used shelf, pane layout, waveform zoom/mode | `$XDG_STATE_HOME/samplebrowser/state.toml` | TOML, written only by the app (ADR-0016/0035/0036) |
 | Filename index snapshots (post-MVP T15) | `<root>/.samplebrowser/index.sqlite`, with XDG cache fallback | SQLite, root-relative nodes and file stamps (ADR-0028/0031) |
 
 - JSON/TOML writes are atomic: write a temp file in the same dir, fsync, rename. SQLite uses short
   transactions, WAL, and `VACUUM INTO` for consistent live backups.
 - Shelves are saved after every mutation. Settings are saved on change and on quit.
+- App and UI state slices (session, last-used shelf, pane layout, waveform) are saved on change
+  through the `StateStore` port; the adapter flushes them debounced (about a second of quiet),
+  and a clean quit flushes everything (ADR-0035/0036).
 - An unreadable or corrupt `shelves.json` is renamed to `*.corrupt-<timestamp>`, an empty store is
   used, and the status line warns. The app still starts.
 - A config file that does not parse is left in place: the app starts with default settings, warns,
   and does not save settings that session. Saves update only the settings keys, in place, so the
   `[theme]` table and comments survive (ADR-0010).
-- The `[layout]` table (pane sizes) belongs to the frontend. It is written on exit when it
-  changed, with the same in-place merge and the same invalid-file rule (ADR-0011).
+- The `[layout]` and `[waveform]` tables belong to the frontend and live in the state file as
+  slices saved on change (ADR-0036); an old `[layout]` table in the config file is ignored.
 - Unknown fields in TOML are ignored; missing fields fall back to defaults.
 
 Settings keys: `export_root`, `seek_small`, `seek_large`, `scroll_sensitivity`,

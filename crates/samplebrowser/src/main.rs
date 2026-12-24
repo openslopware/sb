@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
-use samplebrowser::{
-    Cli, Locations, compose, load_layout, load_theme, load_waveform, save_layout, save_waveform,
-};
+use samplebrowser::{Cli, Locations, compose, load_theme};
 use sb_audio::GstPlayer;
 use sb_core::{AdapterEvent, EventSink};
+use sb_shelves::TomlStateStore;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -34,15 +34,23 @@ fn run(mut cli: Cli) -> Result<(), String> {
     let locations = Locations::platform().ok_or("no home directory is known")?;
     let config = cli.config_path(&locations);
     let theme = load_theme(&config);
-    let layout = load_layout(&config);
-    let waveform = load_waveform(&locations.state);
+    // ADR-0036: one state store shared between the app and the frontend; the frontend loads
+    // and saves its UI slices through it, and the adapter debounces the disk writes.
+    let state = Arc::new(TomlStateStore::new(&locations.state));
 
     gstreamer::init().map_err(|e| format!("GStreamer is not available: {e}"))?;
     let (sink, queue, wake) = sb_core::event_channel();
     let player =
         GstPlayer::new(sink.clone()).map_err(|e| format!("cannot open the audio output: {e}"))?;
     quit_on_signals(sink.clone())?;
-    let app = compose(cli, &locations, Box::new(player), sink, queue);
+    let app = compose(
+        cli,
+        &locations,
+        state.clone(),
+        Box::new(player),
+        sink,
+        queue,
+    );
 
     let mut native = sb_egui::NativeOptions::default();
     native.viewport = native
@@ -51,25 +59,14 @@ fn run(mut cli: Cli) -> Result<(), String> {
         .with_app_id("samplebrowser")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([640.0, 400.0]);
-    let options = sb_egui::Options {
-        native,
-        theme,
-        layout,
-        waveform,
-    };
-    let (left, zoom) =
-        sb_egui::run(Box::new(app), wake, options).map_err(|e| format!("window: {e}"))?;
-    if left != layout {
-        save_layout(&config, &left);
-    }
-    if zoom != waveform {
-        save_waveform(&locations.state, &zoom);
-    }
+    let options = sb_egui::Options { native, theme };
+    sb_egui::run(Box::new(app), wake, options, state).map_err(|e| format!("window: {e}"))?;
     Ok(())
 }
 
-/// SIGINT, SIGTERM and SIGHUP quit the way `q` does, so the session, layout and zoom are saved.
-/// A second signal exits at once, in case the clean quit never gets a frame to run in.
+/// SIGINT, SIGTERM and SIGHUP quit the way `q` does, so the clean quit flushes the session and
+/// the UI state. A second signal exits at once, in case the clean quit never gets a frame to run
+/// in.
 fn quit_on_signals(sink: EventSink) -> Result<(), String> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])
         .map_err(|e| format!("cannot install signal handlers: {e}"))?;

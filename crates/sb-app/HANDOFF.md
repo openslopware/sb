@@ -289,3 +289,14 @@ T14 verification: `CARGO_TARGET_DIR=target/t14-app cargo test -p sb-app` passes.
   `Setup::shelves_state`/`shelves_state_result` builders. New coverage: slice saves on cursor
   move / expand / focus change, no save on session-irrelevant actions, `flush()` on close,
   last-used slice saves on add and clearing on delete, picker preselect from the slice.
+
+## ADR-0036 unit 3 (wire)
+
+- `Ports.state_store` is now `Arc<dyn StateStore>` (was `Box<dyn StateStore>`) so the
+  composition root can share one adapter with the frontend; `App::close`'s flush therefore also
+  writes the frontend's pending UI slices. No behaviour change inside the core: it still saves
+  only the `RootSession` and `Shelves` slices.
+- `tests/common` wires `Arc::new(MemStateStore::…)`; `tests/restore.rs`'s
+  `closing_leaves_other_roots_untouched` match gained the `Layout`/`Waveform` arms (the core
+  never saves them — that is the frontend's job, ADR-0036).
+- No new dependencies.

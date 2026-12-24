@@ -21,7 +21,9 @@ use crate::seek;
 use crate::shelves::{Picker, ShelfPane, ShelfRowId, next_member_after, picker_items};
 use crate::tree::{RevealSettle, RevealStart, Tree};
 
-/// Everything the core talks to. The composition root builds one adapter per port.
+/// Everything the core talks to. The composition root builds one adapter per port; the state
+/// store is shared as an `Arc` with the frontend (ADR-0036), which loads and saves its own
+/// slices through the same adapter.
 pub struct Ports {
     pub library: Box<dyn Library>,
     pub player: Box<dyn Player>,
@@ -29,7 +31,7 @@ pub struct Ports {
     pub exporter: Box<dyn Exporter>,
     pub shelf_store: Box<dyn ShelfStore>,
     pub settings_store: Box<dyn SettingsStore>,
-    pub state_store: Box<dyn StateStore>,
+    pub state_store: Arc<dyn StateStore>,
     pub clock: Box<dyn Clock>,
     /// Whether a path exists: once per member when a shelf is expanded, for the missing marker,
     /// and once per saved expanded directory at startup. `|p| p.exists()` in production.
@@ -2040,7 +2042,8 @@ impl AppHandle for App {
     }
 
     /// Saves the session and shelves slices, then flushes the store. Failures go to the status
-    /// line, which the frontend still shows while the window closes.
+    /// line, which the frontend still shows while the window closes. The store is shared with
+    /// the frontend (ADR-0036), so the flush writes its pending UI slices too.
     fn close(&mut self) {
         if self.session_writable {
             let key = StateKey::RootSession(self.tree.root().to_path_buf());

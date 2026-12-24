@@ -8,13 +8,11 @@ use egui::{
 use sb_core::{
     Action, AppHandle, Basis, EntryKind, FolderTempo, IndexPersistence, IndexStatus, Input, Level,
     ListView, Modal, NowPlaying, Pane, Peaks, PickerItem, PlayState, Region, ScanCoverage,
-    SearchKind, ShelfRow, TreeRow, ViewModel,
+    SearchKind, ShelfRow, StateKey, StateStore, StateStoreExt, TreeRow, ViewModel,
 };
 
-use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -150,10 +148,13 @@ pub(crate) fn follow_offset(
 pub(crate) struct Frontend {
     pub(crate) app: Box<dyn AppHandle>,
     theme: Theme,
-    /// Shared with `run`, which hands the final value to the caller after the window closes.
-    pub(crate) layout: Rc<Cell<Layout>>,
-    /// Shared with `run` like `layout`.
-    pub(crate) zoom: Rc<Cell<Waveform>>,
+    /// The pane sizes as the user left them; every change is saved to the state store.
+    pub(crate) layout: Layout,
+    /// The waveform zoom and mode as the user left them; saved like `layout`.
+    pub(crate) zoom: Waveform,
+    /// The shared state store the `layout` and `zoom` slices persist through (ADR-0036); the
+    /// adapter debounces the disk writes.
+    state: Arc<dyn StateStore>,
     modifiers: Modifiers,
     pub(crate) tree: ListScroll,
     shelves: ListScroll,
@@ -310,27 +311,40 @@ fn whole(total: NonZeroU64) -> Visible {
 }
 
 impl Frontend {
-    pub(crate) fn new(
-        app: Box<dyn AppHandle>,
-        layout: Rc<Cell<Layout>>,
-        zoom: Rc<Cell<Waveform>>,
-        theme: Theme,
-    ) -> Self {
-        let minimap_height = layout.get().minimap_height;
+    /// Loads the layout and waveform slices from the shared state store (ADR-0036); a missing or
+    /// unreadable slice falls back to the default with a warning.
+    pub(crate) fn new(app: Box<dyn AppHandle>, theme: Theme, state: Arc<dyn StateStore>) -> Self {
+        let (layout, zoom) = crate::initial_state(&state);
+        let minimap_height = layout.minimap_height;
         Self {
             app,
             theme,
             layout,
-            waveform: WaveformPane {
-                view: WaveView::new(zoom.get()),
-                minimap_height,
-                ..WaveformPane::default()
-            },
             zoom,
+            state,
             modifiers: Modifiers::NONE,
             tree: ListScroll::default(),
             shelves: ListScroll::default(),
             page_size: None,
+            waveform: WaveformPane {
+                view: WaveView::new(zoom),
+                minimap_height,
+                ..WaveformPane::default()
+            },
+        }
+    }
+
+    /// Saves the layout slice on change; the adapter debounces the disk write (ADR-0036).
+    fn save_layout(&self) {
+        if let Err(e) = self.state.save_slice(&StateKey::Layout, &self.layout) {
+            log::warn!("cannot save the pane layout: {e}");
+        }
+    }
+
+    /// Saves the waveform slice on change, like [`Frontend::save_layout`].
+    fn save_waveform(&self) {
+        if let Err(e) = self.state.save_slice(&StateKey::Waveform, &self.zoom) {
+            log::warn!("cannot save the waveform zoom: {e}");
         }
     }
 
@@ -458,17 +472,25 @@ impl Frontend {
         let transport_height = Panel::bottom("transport")
             .frame(egui::Frame::central_panel(ui.style()))
             .resizable(true)
-            .default_size(self.layout.get().waveform_pane_height)
+            .default_size(self.layout.waveform_pane_height)
             .size_range(Layout::WAVEFORM_PANE_HEIGHTS)
             .show(ui, |ui| transport(ui, view, &mut self.waveform, &mut out))
             .response
             .rect
             .height();
-        self.layout.set(Layout {
+        let layout = Layout {
             waveform_pane_height: transport_height.round(),
             minimap_height: self.waveform.minimap_height.round(),
-        });
-        self.zoom.set(self.waveform.view.saved());
+        };
+        if layout != self.layout {
+            self.layout = layout;
+            self.save_layout();
+        }
+        let zoom = self.waveform.view.saved();
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            self.save_waveform();
+        }
         Panel::right("shelves")
             .frame(egui::Frame::central_panel(ui.style()))
             .default_size(300.0)

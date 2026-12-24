@@ -13,10 +13,11 @@ use sb_analyzer_tempo::TempoAnalyzerFactory;
 use sb_app::{App, Ports, Startup};
 use sb_core::{
     EventQueue, EventSink, FacetKind, FacetStore, Player, SelectionPolicy, Session, Settings,
-    SettingsStore, ShelfStore, ShelvesState, StateKey, StateStoreExt, StoreError, SystemClock,
+    SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, StoreError,
+    SystemClock,
 };
 use sb_decode_gst::{GstDecoder, GstProbe};
-use sb_egui::{Layout, Theme, Waveform};
+use sb_egui::Theme;
 use sb_export::FsExporter;
 use sb_extract_filename::FileNameTempo;
 use sb_library::{FsLibrary, FsLibraryOptions};
@@ -35,7 +36,7 @@ pub struct Cli {
     /// Where shelves are exported, for this run only.
     #[arg(long, value_name = "DIR")]
     pub export_root: Option<PathBuf>,
-    /// The config file: settings, [theme] and [layout]. Defaults to
+    /// The config file: settings and [theme]. Defaults to
     /// $XDG_CONFIG_HOME/samplebrowser/config.toml.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
@@ -59,7 +60,8 @@ pub struct Locations {
     pub config: PathBuf,
     pub shelves: PathBuf,
     /// The app-written state file: per-root sessions and the global `[shelves]` table
-    /// (ADR-0016 layout, ADR-0035 store), plus frontend tables such as `[waveform]`.
+    /// (ADR-0016, ADR-0035), plus the frontend's `[layout]` and `[waveform]` slices
+    /// (ADR-0036).
     pub state: PathBuf,
     /// XDG fallback index directory; `None` simulates unavailable persistent fallback storage.
     pub index: Option<PathBuf>,
@@ -131,10 +133,13 @@ fn persistent_analysis(sink: EventSink, root: &Path, store: Arc<dyn FacetStore>)
 
 /// Builds the app from real adapters. Each store is loaded exactly once per slice: after a
 /// corrupt file the store has already moved it aside, so a second load of the same slice would
-/// hide the warning.
+/// hide the warning. `state` is the shared state store (ADR-0036): the caller constructs it,
+/// hands a clone to the frontend, and this function puts it in `Ports.state_store` after
+/// loading the startup slices.
 pub fn compose(
     cli: Cli,
     locations: &Locations,
+    state: Arc<dyn StateStore>,
     player: Box<dyn Player>,
     sink: EventSink,
     queue: EventQueue,
@@ -171,15 +176,14 @@ pub fn compose(
     }
     let analysis = persistent_analysis(sink.clone(), &root, selected.store.clone());
     let library_analysis = analysis.clone();
-    // ADR-0035: one consolidated state store behind the `StateStore` port. The composition root
-    // loads both slices and hands them to the app through `Startup`; the adapter debounces the
-    // disk writes and `App::close` forces the final flush.
-    let state_store = TomlStateStore::new(&locations.state);
+    // ADR-0035/ADR-0036: one consolidated state store behind the `StateStore` port, shared with
+    // the frontend. The composition root loads both app slices and hands them to the app
+    // through `Startup`; the adapter debounces the disk writes and `App::close` forces the
+    // final flush, the frontend's pending UI slices included.
     let session: Result<Option<Session>, StoreError> =
-        state_store.load_slice(&StateKey::RootSession(root.clone()));
+        state.load_slice(&StateKey::RootSession(root.clone()));
     log_load("session", &locations.state, &session);
-    let shelves_state: Result<ShelvesState, StoreError> =
-        state_store.load_slice(&StateKey::Shelves);
+    let shelves_state: Result<ShelvesState, StoreError> = state.load_slice(&StateKey::Shelves);
     log_load("shelves state", &locations.state, &shelves_state);
 
     App::new(
@@ -197,7 +201,7 @@ pub fn compose(
             exporter: Box::new(FsExporter::new(sink)),
             shelf_store: Box::new(shelf_store),
             settings_store: Box::new(settings_store),
-            state_store: Box::new(state_store),
+            state_store: state,
             clock: Box::new(SystemClock),
             file_exists: Box::new(|p: &Path| p.exists()),
         },
@@ -218,38 +222,6 @@ pub fn compose(
 /// so the app always starts.
 pub fn load_theme(path: &Path) -> Theme {
     load_table(path, "theme")
-}
-
-/// The `[layout]` table of the config file at `path`, with the same fallbacks as [`load_theme`].
-pub fn load_layout(path: &Path) -> Layout {
-    load_table(path, "layout")
-}
-
-/// Writes `layout` as the `[layout]` table, leaving the rest of the file as it is. A file that
-/// does not parse is left alone and the failure only logged, so a typo never costs the user
-/// their config.
-pub fn save_layout(path: &Path, layout: &Layout) {
-    match TomlSettingsStore::new(path).save_table("layout", layout) {
-        Ok(()) => log::debug!("saved layout to {}", path.display()),
-        Err(e) => log::warn!("layout not saved to {}: {e}", path.display()),
-    }
-}
-
-/// The `[waveform]` table of the state file at `path`; the whole-file zoom when it is missing or
-/// unreadable.
-pub fn load_waveform(path: &Path) -> Waveform {
-    TomlStateStore::new(path)
-        .load_table("waveform")
-        .unwrap_or_else(|e| {
-            log::warn!("waveform zoom at {}: {e}", path.display());
-            Waveform::default()
-        })
-}
-
-pub fn save_waveform(path: &Path, waveform: &Waveform) {
-    if let Err(e) = TomlStateStore::new(path).save_table("waveform", waveform) {
-        log::warn!("waveform zoom not saved to {}: {e}", path.display());
-    }
 }
 
 fn load_table<T: DeserializeOwned + Default>(path: &Path, name: &str) -> T {

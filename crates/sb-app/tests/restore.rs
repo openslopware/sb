@@ -539,6 +539,8 @@ fn closing_leaves_other_roots_untouched() {
         h.state_store.saves().iter().all(|(key, _)| match key {
             StateKey::RootSession(_) => *key == session_key(),
             StateKey::Shelves => true,
+            // The frontend's slices, not the core's (ADR-0036).
+            StateKey::Layout | StateKey::Waveform => false,
         }),
         "only the test root's session slice is saved"
     );

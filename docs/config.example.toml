@@ -1,7 +1,11 @@
 # samplebrowser config: $XDG_CONFIG_HOME/samplebrowser/config.toml, or pass --config FILE.
-# The app rewrites only the top-level settings keys and the [layout] table when it saves.
+# The app rewrites only the top-level settings keys when it saves.
 # Comments, [theme] and unknown keys are kept. If this file does not parse, the app starts with defaults,
 # shows a warning, and does not write to it until the next start.
+#
+# Pane sizes and the waveform zoom are NOT stored here: since ADR-0036 they live in the
+# app-written state file ($XDG_STATE_HOME/samplebrowser/state.toml) as [layout] and [waveform]
+# tables. An old [layout] table in this file is ignored and left untouched.
 
 # Settings (spec §8). Missing keys take these defaults.
 seek_small = "2%"            # Left/Right step: "N%" of the file or "Ns" seconds
@@ -38,7 +42,3 @@ pill_font_size = 10.0        # pill text in points; fixed and not scaled by font
 [theme.colors]
 # base = "#11111b"
 # blue = "#89b4fa"
-
-# Pane sizes, written by the app when it exits after you drag a pane edge.
-[layout]
-waveform_pane_height = 120.0 # logical pixels, 80 to 640

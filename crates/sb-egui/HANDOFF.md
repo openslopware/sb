@@ -1,4 +1,4 @@
-# sb-egui handoff (T7, T12, T14, T16, T17)
+# sb-egui handoff (T7, T12, T14, T16, T17, ADR-0036 unit 2)
 
 egui/eframe frontend. It renders `sb_core::ViewModel` and translates keyboard, pointer and
 scroll input into `sb_core::Input`. It holds no application logic and computes no positions.
@@ -6,14 +6,40 @@ scroll input into `sb_core::Input`. It holds no application logic and computes n
 ## Entry point
 
 ```rust
-pub fn run(app: Box<dyn AppHandle>, wake: WakeSlot, options: sb_egui::NativeOptions) -> sb_egui::Result
+pub fn run(
+    app: Box<dyn AppHandle>,
+    wake: WakeSlot,
+    options: Options,
+    state: Arc<dyn StateStore>,
+) -> sb_egui::Result
 ```
 
 `NativeOptions` and `Result` are re-exports of `eframe`'s, so T8 needs no direct eframe dependency.
 `run` installs `wake.set(|| ctx.request_repaint())` from the eframe creation context.
 
 Demo: `cargo run -p sb-egui --example demo` runs the UI on `sb_core::fakes::DemoApp` (the `fakes`
-feature comes from the dev-dependency, no `--features` needed).
+feature comes from the dev-dependency, no `--features` needed), with a `MemStateStore` as the
+state store.
+
+## ADR-0036 unit 2 (ui): UI state behind the shared state store
+
+- `Options` lost its `layout` and `waveform` fields; `run` gained the fourth parameter
+  `state: Arc<dyn StateStore>` and returns `Result<()>` instead of `Result<(Layout, Waveform)>`.
+- `Frontend::new` loads both slices at startup through `StateStoreExt` (`initial_state` in
+  lib.rs): `StateKey::Layout` and `StateKey::Waveform`, each `.clamped()`. A missing slice or a
+  load error falls back to `Default` with a `log::warn!`.
+- `Frontend::show` saves on every change of the cells: a changed pane layout (pane/minimap drags)
+  goes to `save_slice(StateKey::Layout, ..)`, a changed zoom or mode (zoom keys, `v`, gestures) to
+  `save_slice(StateKey::Waveform, ..)`. Save errors are logged with `log::warn!`. The adapter
+  debounces the disk writes; `AppHandle::close()` (called on window close) flushes through the
+  shared adapter, so sb-egui never calls `flush()` itself.
+- The payload types `Layout`, `Waveform`, `WaveMode` are unchanged; the `Rc<Cell<..>>` cells
+  shared with `run`'s old return value became plain fields.
+- Tests: the headless `Harness` now builds on `sb_core::fakes::MemStateStore` (in an `Arc`,
+  clone-shared with the harness) instead of passing initial cells directly; new tests cover the
+  zoom-change and mode-toggle `Waveform` saves, the pane-drag `Layout` save, a missing slice
+  loading `Default`, and a load error falling back to `Default`.
+- No new dependencies (`log`, `serde` and dev-dependency `toml` were already present).
 
 ## Modules
 

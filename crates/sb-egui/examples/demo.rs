@@ -1,7 +1,9 @@
 //! Runs the UI on sb-core's canned `DemoApp`: `cargo run -p sb-egui --example demo`.
 
+use std::sync::Arc;
+
 use sb_core::event_channel;
-use sb_core::fakes::DemoApp;
+use sb_core::fakes::{DemoApp, MemStateStore};
 
 fn main() -> sb_egui::Result {
     let (_sink, _queue, wake) = event_channel();
@@ -12,5 +14,10 @@ fn main() -> sb_egui::Result {
         },
         ..Default::default()
     };
-    sb_egui::run(Box::new(DemoApp::new()), wake, options).map(drop)
+    sb_egui::run(
+        Box::new(DemoApp::new()),
+        wake,
+        options,
+        Arc::new(MemStateStore::new()),
+    )
 }

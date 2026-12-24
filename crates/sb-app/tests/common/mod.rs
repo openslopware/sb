@@ -335,7 +335,7 @@ impl Setup {
             exporter: Box::new(exporter.clone()),
             shelf_store: Box::new(shelf_store.clone()),
             settings_store: Box::new(settings_store.clone()),
-            state_store: Box::new(self.state_store.clone()),
+            state_store: Arc::new(self.state_store.clone()),
             clock: Box::new(clock.clone()),
             file_exists: Box::new(move |p: &Path| !probe.lock().unwrap().contains(p)),
         };

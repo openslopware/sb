@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use sb_core::{
     Action, AppHandle, EntryKind, EventSink, Input, Key, KeyPress, Mods, ShelfRow, ShelvesState,
     TreeRow, ViewModel,
 };
+use sb_shelves::TomlStateStore;
 
 pub const RATE: u32 = 44_100;
 pub const TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,7 +31,10 @@ impl Driver {
     pub fn start(cli: Cli, locations: &Locations) -> Self {
         let (sink, queue, _wake) = sb_core::event_channel();
         let (player, capture) = GstPlayer::with_capture(sink.clone()).expect("player");
-        let app = compose(cli, locations, Box::new(player), sink.clone(), queue);
+        // The same shared store main constructs (ADR-0036); no frontend runs here, so only the
+        // app's slices ever reach it.
+        let state = Arc::new(TomlStateStore::new(&locations.state));
+        let app = compose(cli, locations, state, Box::new(player), sink.clone(), queue);
         Self { app, capture, sink }
     }
 

@@ -21,6 +21,10 @@ pub enum StateKey {
     RootSession(PathBuf),
     /// Global shelves-pane state, stored as the top-level `[shelves]` table.
     Shelves,
+    /// The frontend's pane sizes, stored as the top-level [layout] table.
+    Layout,
+    /// The frontend's zoom and mode, stored as the top-level [waveform] table.
+    Waveform,
 }
 
 /// Object-safe core of the port: values cross the boundary as `toml::Value`, so

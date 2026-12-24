@@ -13,10 +13,10 @@ mod theme;
 mod wave_view;
 mod waveform;
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::Arc;
 
-use sb_core::{AppHandle, WakeSlot};
+use sb_core::{AppHandle, StateKey, StateStore, StateStoreExt, WakeSlot};
+use serde::de::DeserializeOwned;
 
 pub use eframe::{NativeOptions, Result};
 pub use layout::{Layout, WaveMode, Waveform};
@@ -27,13 +27,13 @@ pub use theme::{ColorName, Flavour, FontSize, Hex, Palette, Theme};
 pub struct Options {
     pub native: NativeOptions,
     pub theme: Theme,
-    pub layout: Layout,
-    pub waveform: Waveform,
 }
 
-/// Opens the main window and runs until it closes or the app asks to quit, then returns the
-/// layout and the waveform zoom as the user left them. Closing the window calls
-/// [`AppHandle::close`].
+/// Opens the main window and runs until it closes or the app asks to quit. Closing the window
+/// calls [`AppHandle::close`], which flushes the shared state store.
+///
+/// The pane layout and the waveform zoom are loaded from `state` at startup and saved back on
+/// every change (ADR-0036); the adapter debounces the disk writes.
 ///
 /// Installs a wake function into `wake` that requests a repaint, so adapter events reach the UI
 /// without polling. Each frame calls `tick` and renders `view()`; while `view().animating` the
@@ -42,16 +42,9 @@ pub fn run(
     app: Box<dyn AppHandle>,
     wake: WakeSlot,
     options: Options,
-) -> Result<(Layout, Waveform)> {
-    let Options {
-        native,
-        theme,
-        layout,
-        waveform,
-    } = options;
-    let layout = Rc::new(Cell::new(layout.clamped()));
-    let zoom = Rc::new(Cell::new(waveform.clamped()));
-    let (shared_layout, shared_zoom) = (layout.clone(), zoom.clone());
+    state: Arc<dyn StateStore>,
+) -> Result<()> {
+    let Options { native, theme } = options;
     eframe::run_native(
         "samplebrowser",
         native,
@@ -59,15 +52,41 @@ pub fn run(
             install(&cc.egui_ctx, &theme);
             let ctx = cc.egui_ctx.clone();
             wake.set(move || ctx.request_repaint());
-            Ok(Box::new(frontend::Frontend::new(
-                app,
-                shared_layout,
-                shared_zoom,
-                theme,
-            )))
+            Ok(Box::new(frontend::Frontend::new(app, theme, state)))
         }),
-    )?;
-    Ok((layout.get(), zoom.get()))
+    )
+}
+
+/// The frontend's starting cells: the layout and waveform slices loaded from the shared state
+/// store and clamped into range (ADR-0036).
+pub(crate) fn initial_state(state: &Arc<dyn StateStore>) -> (Layout, Waveform) {
+    (
+        load_slice_or::<Layout>(state, &StateKey::Layout, "pane layout").clamped(),
+        load_slice_or::<Waveform>(state, &StateKey::Waveform, "waveform zoom").clamped(),
+    )
+}
+
+/// Loads one slice through the store, falling back to `T::default()` with a warning when the
+/// slice is missing or cannot be read.
+fn load_slice_or<T: DeserializeOwned + Default>(
+    state: &Arc<dyn StateStore>,
+    key: &StateKey,
+    what: &str,
+) -> T {
+    match state.load_value(key) {
+        Ok(Some(_)) => state.load_slice::<T>(key).unwrap_or_else(|e| {
+            log::warn!("cannot load the saved {what}: {e}; starting from defaults");
+            T::default()
+        }),
+        Ok(None) => {
+            log::warn!("no saved {what} yet; starting from defaults");
+            T::default()
+        }
+        Err(e) => {
+            log::warn!("cannot load the saved {what}: {e}; starting from defaults");
+            T::default()
+        }
+    }
 }
 
 /// Writes the theme into both of egui's light and dark styles, so the desktop's light/dark

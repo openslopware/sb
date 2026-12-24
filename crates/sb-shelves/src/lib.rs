@@ -26,7 +26,6 @@ use std::time::Duration;
 use directories::ProjectDirs;
 use sb_core::{Settings, SettingsStore, ShelfSet, ShelfStore, StateKey, StateStore, StoreError};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 fn project_dirs() -> Option<ProjectDirs> {
@@ -150,11 +149,11 @@ impl TomlSettingsStore {
     }
 }
 
-/// App-owned state as `[[roots]]` entries (most recent first) and a top-level `[shelves]`
-/// table, next to frontend tables such as `[waveform]`. Each save marks a slice dirty; a
-/// background thread writes the file once the state has been quiet for the flush interval,
-/// and `flush` writes immediately. Every write re-reads the file and replaces only the items
-/// the dirty slices own, so `[waveform]` and unknown tables survive every flush.
+/// App-owned state as `[[roots]]` entries (most recent first) and the top-level `[shelves]`,
+/// `[layout]` and `[waveform]` tables. Each save marks a slice dirty; a background thread writes
+/// the file once the state has been quiet for the flush interval, and `flush` writes immediately.
+/// Every write re-reads the file and replaces only the items the dirty slices own, so unknown
+/// tables and comments survive every flush.
 pub struct TomlStateStore {
     path: PathBuf,
     shared: Arc<Shared>,
@@ -162,7 +161,7 @@ pub struct TomlStateStore {
 }
 
 struct Shared {
-    /// Guards the dirty map and every file access, including `save_table` and quarantines.
+    /// Guards the dirty map and every file access, including flushes and quarantines.
     state: Mutex<State>,
     condvar: Condvar,
     flush_interval: Duration,
@@ -220,25 +219,6 @@ impl TomlStateStore {
         &self.path
     }
 
-    /// The table `name`, or `T::default()` when the file or the table is missing.
-    pub fn load_table<T: DeserializeOwned + Default>(&self, name: &str) -> Result<T, StoreError> {
-        let _guard = lock(&self.shared.state);
-        self.parse(|text| {
-            let mut doc: toml::Table = toml::from_str(text).map_err(|e| de_error(text, &e))?;
-            doc.remove(name).map_or(Ok(T::default()), |value| {
-                value.try_into().map_err(|e| de_error(text, &e))
-            })
-        })
-    }
-
-    /// Replaces the table `name` and keeps everything else in the file. Writes immediately,
-    /// serialized with every other write through the store's lock.
-    pub fn save_table(&self, name: &str, value: &impl Serialize) -> Result<(), StoreError> {
-        let _guard = lock(&self.shared.state);
-        let doc = self.parse(parse_document)?;
-        write_fresh(&self.path, doc, &BTreeMap::from([(name, value)]))
-    }
-
     /// Quarantines a file `parse` rejects; a missing file parses as `T::default()`.
     fn parse<T: Default>(
         &self,
@@ -270,6 +250,8 @@ impl StateStore for TomlStateStore {
                     }))
             }
             StateKey::Shelves => Ok(parsed.shelves),
+            StateKey::Layout => Ok(parsed.layout),
+            StateKey::Waveform => Ok(parsed.waveform),
         }
     }
 
@@ -357,8 +339,8 @@ fn write_pending(path: &Path, state: &mut State) -> Result<(), StoreError> {
 
 /// Applies the dirty slices to the file, replacing only the items they own: the `[[roots]]`
 /// array for `RootSession` keys (replace the same path, most recent first, capped at
-/// `MAX_ROOTS`) and the top-level `[shelves]` table for `Shelves`. Everything else —
-/// `[waveform]`, unknown tables, comments — survives.
+/// `MAX_ROOTS`) and the top-level `[shelves]`, `[layout]` and `[waveform]` tables for
+/// `Shelves`, `Layout` and `Waveform`. Everything else — unknown tables, comments — survives.
 fn write_dirty(path: &Path, dirty: &[(StateKey, toml::Value)]) -> Result<(), StoreError> {
     let (doc, mut roots) = file::load_or_quarantine(path, |bytes| {
         let text = utf8(bytes)?;
@@ -384,6 +366,12 @@ fn write_dirty(path: &Path, dirty: &[(StateKey, toml::Value)]) -> Result<(), Sto
             StateKey::Shelves => {
                 fresh.insert("shelves", value.clone());
             }
+            StateKey::Layout => {
+                fresh.insert("layout", value.clone());
+            }
+            StateKey::Waveform => {
+                fresh.insert("waveform", value.clone());
+            }
         }
     }
     if roots_dirty {
@@ -394,15 +382,19 @@ fn write_dirty(path: &Path, dirty: &[(StateKey, toml::Value)]) -> Result<(), Sto
 }
 
 /// The state file's owned items: the `[[roots]]` entries as opaque tables (most recent
-/// first) and the top-level `[shelves]` table. Everything else is left to the document merge.
+/// first) and the top-level `[shelves]`, `[layout]` and `[waveform]` tables. Everything else
+/// is left to the document merge.
 #[derive(Default)]
 struct ParsedState {
     roots: Vec<toml::Value>,
     shelves: Option<toml::Value>,
+    layout: Option<toml::Value>,
+    waveform: Option<toml::Value>,
 }
 
 /// Parses the state file's owned items. A `roots` key that is not an array of tables with
-/// string `path` keys, or a `shelves` key that is not a table, is corrupt.
+/// string `path` keys, or a `shelves`, `layout` or `waveform` key that is not a table, is
+/// corrupt.
 fn parse_state(text: &str) -> Result<ParsedState, String> {
     let value: toml::Value = toml::from_str(text).map_err(|e| de_error(text, &e))?;
     let Some(table) = value.as_table() else {
@@ -419,12 +411,25 @@ fn parse_state(text: &str) -> Result<ParsedState, String> {
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("`roots` is not an array of tables".to_owned()),
     };
-    let shelves = match table.get("shelves") {
-        None => None,
-        Some(value @ toml::Value::Table(_)) => Some(value.clone()),
-        Some(_) => return Err("`shelves` is not a table".to_owned()),
-    };
-    Ok(ParsedState { roots, shelves })
+    Ok(ParsedState {
+        roots,
+        shelves: owned_table(table, "shelves")?,
+        layout: owned_table(table, "layout")?,
+        waveform: owned_table(table, "waveform")?,
+    })
+}
+
+/// The top-level table `name` as an opaque value, or `None` when missing. A key of any other
+/// shape is corrupt.
+fn owned_table(
+    table: &toml::map::Map<String, toml::Value>,
+    name: &str,
+) -> Result<Option<toml::Value>, String> {
+    match table.get(name) {
+        None => Ok(None),
+        Some(value @ toml::Value::Table(_)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("`{name}` is not a table")),
+    }
 }
 
 /// Writes `doc` with each top-level item of `fresh` replacing the item of the same name.

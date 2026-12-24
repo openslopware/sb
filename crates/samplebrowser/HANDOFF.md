@@ -191,3 +191,23 @@ renders, that sound comes out of `autoaudiosink`, that a loop toggle sounds gapl
 scrubbing, key repeat while holding Down, and that closing the window saves settings (the code
 path is tested, the real winit close event is not). Likewise Ctrl+C or `kill -TERM` saving the
 session, layout and zoom, including with the window minimised.
+
+## ADR-0036 unit 3 (wire)
+
+- `main` constructs the shared store (`Arc::new(TomlStateStore::new(&locations.state))`), passes
+  a clone into `compose` and the store itself to `sb_egui::run` as the new fourth argument;
+  `Options` no longer carries `layout`/`waveform` and the post-run save block is gone.
+- `compose` takes `state: Arc<dyn StateStore>`, loads the `RootSession`/`Shelves` startup slices
+  from it as before and puts it in `Ports.state_store`. The e2e `Driver` builds the same store.
+- `lib.rs` loses `load_layout`/`save_layout`/`load_waveform`/`save_waveform`; `load_theme` and
+  its `load_table`/`read_table` helpers stay. No migration: old `[layout]` tables in
+  `config.toml` are never read again.
+- `tests/config.rs`: the layout round-trip tests moved to the shared store —
+  `ui_state_lives_in_the_state_file_through_the_shared_store` round-trips `[layout]`/`[waveform]`
+  through `TomlStateStore` at `locations.state` and proves the config file is untouched;
+  `an_old_layout_table_in_the_config_is_ignored_and_preserved` covers the no-migration policy;
+  the settings-save test now asserts no `[layout]` table appears in `config.toml`.
+- `docs/config.example.toml` no longer documents an app-written `[layout]` table; the README
+  states where pane sizes and zoom live now.
+- No new dependencies. Coordinator-owned docs still describing the old policy:
+  `docs/mvp-spec.md` §206/§217 and `docs/tasks.md` mention `[layout]` in `config.toml`.

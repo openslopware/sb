@@ -10,11 +10,11 @@ use egui::{
     Color32, Context, Event, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
     PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
 };
-use sb_core::fakes::DemoApp;
+use sb_core::fakes::{DemoApp, MemStateStore};
 use sb_core::{
     Action, AppHandle, Basis, EntryKind, FolderTempo, IndexPersistence, IndexStatus, Input, Key,
-    KeyPress, ListView, Mods, Pane, ScanCoverage, Tempo, TempoMap, TempoReading, TempoSpan,
-    TreeRow, ViewModel,
+    KeyPress, ListView, Mods, Pane, ScanCoverage, StateKey, Tempo, TempoMap, TempoReading,
+    TempoSpan, TreeRow, ViewModel,
 };
 
 use super::*;
@@ -66,9 +66,19 @@ struct Harness {
     ctx: Context,
     frontend: Frontend,
     log: Rc<RefCell<Vec<Input>>>,
+    /// The store the frontend loaded its starting cells from and saves changes to; a clone
+    /// shares the same underlying state.
+    state: MemStateStore,
     time: f64,
     size: egui::Vec2,
     pointer: Pos2,
+}
+
+/// A store holding the given slices, as a returning user's state file would.
+fn store_with(layout: Layout, waveform: Waveform) -> MemStateStore {
+    MemStateStore::new()
+        .with(StateKey::Layout, toml::Value::try_from(layout).unwrap())
+        .with(StateKey::Waveform, toml::Value::try_from(waveform).unwrap())
 }
 
 impl Harness {
@@ -77,18 +87,21 @@ impl Harness {
     }
 
     fn with_size(size: egui::Vec2) -> Self {
+        Self::with_state_and_size(MemStateStore::new(), size)
+    }
+
+    /// A harness whose frontend loads its starting cells from `state`.
+    fn with_state(state: MemStateStore) -> Self {
+        Self::with_state_and_size(state, vec2(1200.0, 800.0))
+    }
+
+    fn with_state_and_size(state: MemStateStore, size: egui::Vec2) -> Self {
         let log = Rc::new(RefCell::new(Vec::new()));
         let app = Recorder {
             inner: DemoApp::new(),
             log: log.clone(),
         };
-        Self::run(
-            Box::new(app),
-            log,
-            size,
-            Layout::default(),
-            Waveform::default(),
-        )
+        Self::run(Box::new(app), log, size, state)
     }
 
     fn with_layout(layout: Layout) -> Self {
@@ -100,17 +113,16 @@ impl Harness {
             Box::new(app),
             Rc::default(),
             vec2(1200.0, 800.0),
-            layout,
-            Waveform::default(),
+            store_with(layout, Waveform::default()),
         )
     }
 
     fn layout(&self) -> Layout {
-        self.frontend.layout.get()
+        self.frontend.layout
     }
 
     fn zoom(&self) -> Option<f64> {
-        self.frontend.zoom.get().zoom_seconds
+        self.frontend.zoom.zoom_seconds
     }
 
     /// A frontend over an app whose view never changes; dispatched input is dropped.
@@ -123,8 +135,7 @@ impl Harness {
             Box::new(Fixed(view)),
             Rc::default(),
             size,
-            Layout::default(),
-            Waveform::default(),
+            MemStateStore::new(),
         )
     }
 
@@ -140,19 +151,14 @@ impl Harness {
         app: Box<dyn AppHandle>,
         log: Rc<RefCell<Vec<Input>>>,
         size: egui::Vec2,
-        layout: Layout,
-        zoom: Waveform,
+        state: MemStateStore,
     ) -> Self {
         let theme = crate::Theme::default();
         let mut h = Self {
             ctx: Context::default(),
-            frontend: Frontend::new(
-                app,
-                Rc::new(Cell::new(layout)),
-                Rc::new(Cell::new(zoom)),
-                theme.clone(),
-            ),
+            frontend: Frontend::new(app, theme.clone(), Arc::new(state.clone())),
             log,
+            state,
             time: 0.0,
             size,
             pointer: Pos2::ZERO,
@@ -266,6 +272,22 @@ impl Harness {
             modifiers,
         }]);
     }
+}
+
+#[test]
+fn a_missing_slice_loads_the_default() {
+    let h = Harness::with_state(MemStateStore::new());
+    assert_eq!(h.layout(), Layout::default());
+    assert_eq!(h.frontend.zoom, Waveform::default());
+}
+
+#[test]
+fn a_load_error_falls_back_to_the_default() {
+    let state = MemStateStore::new();
+    state.set_corrupt("state.toml.corrupt");
+    let h = Harness::with_state(state);
+    assert_eq!(h.layout(), Layout::default());
+    assert_eq!(h.frontend.zoom, Waveform::default());
 }
 
 fn key(key: egui::Key) -> Event {
@@ -715,8 +737,7 @@ fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
         Box::new(WithAudio::new(log.clone())),
         log,
         vec2(1200.0, 800.0),
-        Layout::default(),
-        Waveform::default(),
+        MemStateStore::new(),
     );
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     h.take_log();
@@ -751,11 +772,11 @@ fn textured_mesh_in(output: &FullOutput, rect: Rect) -> bool {
 fn v_toggles_the_saved_mode() {
     let mut h = Harness::new();
     h.take_log();
-    assert_eq!(h.frontend.zoom.get().mode, WaveMode::Waveform);
+    assert_eq!(h.frontend.zoom.mode, WaveMode::Waveform);
     h.frame(vec![text("v")]);
-    assert_eq!(h.frontend.zoom.get().mode, WaveMode::Spectrogram);
+    assert_eq!(h.frontend.zoom.mode, WaveMode::Spectrogram);
     h.frame(vec![text("v")]);
-    assert_eq!(h.frontend.zoom.get().mode, WaveMode::Waveform);
+    assert_eq!(h.frontend.zoom.mode, WaveMode::Waveform);
     assert_eq!(actions(&h.take_log()), vec![], "v never reaches the core");
 }
 
@@ -766,11 +787,13 @@ fn the_spectrogram_mode_draws_a_texture_once_the_transform_is_done() {
         Box::new(WithAudio::new(log.clone())),
         log,
         vec2(1200.0, 800.0),
-        Layout::default(),
-        Waveform {
-            mode: WaveMode::Spectrogram,
-            ..Waveform::default()
-        },
+        store_with(
+            Layout::default(),
+            Waveform {
+                mode: WaveMode::Spectrogram,
+                ..Waveform::default()
+            },
+        ),
     );
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -815,6 +838,36 @@ fn zoom_keys_update_the_saved_zoom_and_zero_clears_it() {
 }
 
 #[test]
+fn a_zoom_change_saves_the_waveform_slice() {
+    let mut h = Harness::new();
+    h.frame(vec![text("++")]);
+    let saved: Waveform = h
+        .state
+        .stored(&StateKey::Waveform)
+        .expect("the zoom change saves the waveform slice")
+        .try_into()
+        .unwrap();
+    assert_eq!(saved, h.frontend.zoom);
+    assert!(saved.zoom_seconds.is_some(), "zoomed in");
+    assert!(
+        h.state
+            .saves()
+            .iter()
+            .any(|(key, _)| *key == StateKey::Waveform),
+        "the save went to the waveform key"
+    );
+
+    h.frame(vec![text("v")]);
+    let saved: Waveform = h
+        .state
+        .stored(&StateKey::Waveform)
+        .expect("the mode toggle saves the waveform slice")
+        .try_into()
+        .unwrap();
+    assert_eq!(saved.mode, WaveMode::Spectrogram);
+}
+
+#[test]
 fn a_saved_zoom_opens_zoomed() {
     let np = DemoApp::new()
         .view()
@@ -831,11 +884,13 @@ fn a_saved_zoom_opens_zoomed() {
         Box::new(app),
         log,
         vec2(1200.0, 800.0),
-        Layout::default(),
-        Waveform {
-            zoom_seconds: Some(seconds / 4.0),
-            ..Waveform::default()
-        },
+        store_with(
+            Layout::default(),
+            Waveform {
+                zoom_seconds: Some(seconds / 4.0),
+                ..Waveform::default()
+            },
+        ),
     );
     pause_at_start(&mut h);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
@@ -877,8 +932,7 @@ fn exiting_closes_the_app_once() {
         Box::new(app),
         Rc::default(),
         vec2(1200.0, 800.0),
-        Layout::default(),
-        Waveform::default(),
+        MemStateStore::new(),
     );
     h.frame(vec![]);
     assert_eq!(closed.get(), 0);
@@ -1989,6 +2043,38 @@ fn dragging_the_pane_edge_stores_the_new_height() {
 }
 
 #[test]
+fn a_pane_drag_saves_the_layout_slice() {
+    let mut h = Harness::new();
+    let before = h.layout().waveform_pane_height;
+    let strip = minimap(&h).expect("minimap");
+    let edge = pos2(strip.center().x, strip.bottom() + 8.0 - before);
+    h.move_to(edge);
+    h.press(edge);
+    h.move_to(edge - vec2(0.0, 100.0));
+    h.release();
+    h.settle();
+    let saved: Layout = h
+        .state
+        .stored(&StateKey::Layout)
+        .expect("the drag saves the layout slice")
+        .try_into()
+        .unwrap();
+    assert_eq!(saved, h.layout(), "the stored slice is the cell's value");
+    assert!(
+        (saved.waveform_pane_height - before - 100.0).abs() < 2.0,
+        "{before} -> {}",
+        saved.waveform_pane_height
+    );
+    assert!(
+        h.state
+            .saves()
+            .iter()
+            .any(|(key, _)| *key == StateKey::Layout),
+        "the save went to the layout key"
+    );
+}
+
+#[test]
 fn holding_still_on_a_zoomed_waveform_holds_once() {
     let mut h = Harness::new();
     h.frame(vec![text("++")]);
@@ -2063,8 +2149,7 @@ fn search_harness_with_index(mut index_status: Option<IndexStatus>) -> Harness {
         Box::new(WithSearch { inner, view }),
         log,
         vec2(1200.0, 800.0),
-        Layout::default(),
-        Waveform::default(),
+        MemStateStore::new(),
     )
 }
 
@@ -2507,13 +2592,7 @@ fn holding_a_loop(zoom: &str) -> Harness {
         view,
     };
     let size = vec2(1200.0, 800.0);
-    let mut h = Harness::run(
-        Box::new(app),
-        log,
-        size,
-        Layout::default(),
-        Waveform::default(),
-    );
+    let mut h = Harness::run(Box::new(app), log, size, MemStateStore::new());
     h.frame(vec![text(zoom)]);
     h
 }

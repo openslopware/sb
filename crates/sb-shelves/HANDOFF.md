@@ -1,5 +1,24 @@
 # sb-shelves handoff (T4)
 
+## ADR-0036 update (uistore unit)
+
+- `StateKey` (sb-core) gains `Layout` and `Waveform`; `TomlStateStore` maps them to the
+  top-level `[layout]` and `[waveform]` tables exactly like the `Shelves` arm: `load_value`
+  reads them from the parsed file, `save_value` marks them dirty, and `write_dirty` replaces
+  only those top-level items on flush, so every other table survives. `parse_state` now also
+  treats a `layout` or `waveform` key that is not a table as corrupt (quarantine), via a shared
+  `owned_table` helper used for `shelves`/`layout`/`waveform`.
+- Tests: round-trip for both new keys, `[layout]`/`[waveform]` survive other slices' saves and
+  vice versa, debounce applies to them, wrong-shaped `layout`/`waveform` keys quarantine. The
+  session tests that used the inherent `load_table`/`save_table` now go through the `StateStore`
+  impl (`StateKey::Waveform`).
+- **Left in place:** the inherent `TomlStateStore::load_table`/`save_table` methods are still
+  referenced by `crates/samplebrowser/src/lib.rs` (`load_waveform`/`save_waveform`), which unit
+  3 (wire) is rewiring concurrently. Once unit 3 lands and nothing references them, they can be
+  removed (no tests use them anymore). `TomlSettingsStore::save_table` is a different method and
+  stays.
+- No new dependencies.
+
 ## ADR-0035 update (state store unit)
 
 - `TomlSessionStore` is renamed to `TomlStateStore` and implements `sb_core::StateStore` over

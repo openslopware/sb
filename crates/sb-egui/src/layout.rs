@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
-/// Pane sizes the user set by dragging; the config file's `[layout]` table.
+/// Pane sizes the user set by dragging; the state store's `[layout]` slice (ADR-0036).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Layout {
@@ -51,7 +51,7 @@ impl Default for Layout {
     }
 }
 
-/// The waveform zoom and mode, one value for every file; the state file's `[waveform]` table.
+/// The waveform zoom and mode, one value for every file; the state store's `[waveform]` slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Waveform {

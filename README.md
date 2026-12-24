@@ -73,4 +73,4 @@ Press `?` in the app for the full list.
 
 `~/.config/samplebrowser/config.toml`. Every key is in [`docs/config.example.toml`](docs/config.example.toml). Full behaviour: [`docs/mvp-spec.md`](docs/mvp-spec.md).
 
-Open folders, cursors, focus and the waveform zoom are restored per root folder from `~/.local/state/samplebrowser/state.toml`, which only the app writes.
+Open folders, cursors and focus are restored per root folder, and the pane sizes and waveform zoom globally, from `~/.local/state/samplebrowser/state.toml`, which only the app writes. UI state is saved as it changes, so a crash loses at most a second of it.
