@@ -1,9 +1,11 @@
+> **SUPERSEDED by ADR-0036.** The `[layout]` table moved from the config file to the state file,
+> and UI state now persists through the shared `StateStore` port on change instead of on exit;
+> [ADR-0036](0036-ui-state-shared-store.md) is the current guidance. The `Layout` payload type
+> and its clamping live on as the slice payload. Body kept unchanged for history.
+
 # ADR-0011: The frontend's pane layout is saved in the config file
 
-- Status: accepted; amended 2026-12-21: `[layout]` also holds `minimap_height`, the height of the
-  whole-file strip under the waveform, in logical pixels, clamped to 28 to 320 (default 28).
-  The user sets it by dragging the gap between the waveform and the strip; the strip takes its
-  room from the waveform, which keeps at least 28 px, so the pane height does not change.
+- Status: superseded by ADR-0036; originally accepted 2026-12-20, amended 2026-12-21 (`minimap_height` added)
 - Date: 2026-12-20
 - View: adr_0011 (`architecture/images/adr/adr_0011.png`)
 - Extends: ADR-0010

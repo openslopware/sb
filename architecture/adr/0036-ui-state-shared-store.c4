@@ -1,0 +1,8 @@
+views {
+  view adr_0036 {
+    title 'ADR-0036: UI state behind the shared state store'
+    include sb.bin, sb.egui, sb.app, sb.shelves, sb.stateFile
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0036'
+  }
+}

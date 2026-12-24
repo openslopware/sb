@@ -285,7 +285,7 @@ model {
 
     stateFile = database 'Session state' {
       #accepted
-      description '$XDG_STATE_HOME/samplebrowser/state.toml, written only by the app: one [[roots]] entry per root (expanded dirs, cursors, focus), 50 most recent; [waveform] zoom_seconds'
+      description '$XDG_STATE_HOME/samplebrowser/state.toml, written only by the app: one [[roots]] entry per root (expanded dirs, cursors, focus), 50 most recent; [waveform] zoom_seconds and mode; [layout] pane sizes; [shelves] last_used'
       technology 'TOML file'
       link ./adr/0016-session-state-file.md 'ADR-0016'
       metadata { adr 'ADR-0016' }
@@ -328,17 +328,17 @@ model {
     link ./adr/0032-background-tempo-facets.md 'ADR-0032'
     metadata { adr 'ADR-0032' }
   }
-  sb.bin -> sb.egui 'launches with AppHandle, Theme, Layout'
-  sb.bin -> sb.configFile 'reads [theme], [layout] at startup'
+  sb.bin -> sb.egui 'launches with AppHandle, Theme'
+  sb.bin -> sb.configFile 'reads [theme] at startup'
   sb.bin -> sb.shelves 'saves [layout] on exit' {
-    #accepted
+    #deprecated
     technology 'TomlSettingsStore::save_table'
     link ./adr/0011-frontend-layout-in-config.md 'ADR-0011'
     metadata { adr 'ADR-0011' }
   }
 
   sb.bin -> sb.shelves 'loads the root session, saves [waveform] zoom on exit' {
-    #accepted
+    #deprecated
     technology 'SessionStore'
     link ./adr/0016-session-state-file.md 'ADR-0016'
     metadata { adr 'ADR-0016' }
@@ -496,6 +496,24 @@ model {
     technology 'JSON, version 2'
     link ./adr/0035-consolidated-state-store.md 'ADR-0035'
     metadata { adr 'ADR-0035' }
+  }
+  sb.egui -> sb.shelves 'loads and saves UI slices on change' {
+    #accepted
+    technology 'StateStore port'
+    link ./adr/0036-ui-state-shared-store.md 'ADR-0036'
+    metadata { adr 'ADR-0036' }
+  }
+  sb.bin -> sb.egui 'shares the state store handle' {
+    #accepted
+    technology 'Arc<dyn StateStore>'
+    link ./adr/0036-ui-state-shared-store.md 'ADR-0036'
+    metadata { adr 'ADR-0036' }
+  }
+  sb.shelves -> sb.stateFile '[layout] and [waveform] slices' {
+    #accepted
+    technology 'toml_edit, atomic write'
+    link ./adr/0036-ui-state-shared-store.md 'ADR-0036'
+    metadata { adr 'ADR-0036' }
   }
   sb.app -> sb.export 'starts shelf export' {
     technology 'Exporter port'
