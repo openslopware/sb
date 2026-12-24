@@ -64,6 +64,31 @@ self-contained on that distro. The Ubuntu 22.04 build was verified this way on
 Debian 12 (glibc 2.36, pass) and Ubuntu 20.04 (glibc 2.31, fails at `GLIBC_2.35`
 as expected).
 
+## CI
+
+Two workflows in `.github/workflows/` build AppImages on GitHub Actions, both via
+`make appimage-docker`, so CI and local builds are the same code path and every
+build is smoke-tested inside the image build:
+
+- `nightly-appimage.yml` — daily at 03:23 UTC plus manual dispatch. Builds all
+  three baselines in parallel and attaches the AppImages to the workflow run as
+  artifacts (14 days retention; download from the Actions tab). Scheduled runs
+  use the default branch.
+- `release-appimage.yml` — on pushing a tag matching `v*`, or manually with an
+  existing tag name. Builds all baselines, then creates the GitHub release if it
+  does not exist (with generated notes) and uploads the AppImages as release
+  assets, so users can download them from the release page:
+
+  ```sh
+  git tag v0.2.0 && git push origin v0.2.0
+  ```
+
+  Re-running the workflow on the same tag overwrites the assets (`--clobber`).
+  The release job needs `contents: write`, which the workflow grants only to that
+  job. To publish nightlies to users as well, point the nightly workflow at a
+  rolling pre-release (e.g. tag `nightly`) the same way — that publishes
+  unreviewed code automatically, so it is deliberately not enabled.
+
 ## What goes in
 
 - `usr/bin/samplebrowser` — the release binary, debug info stripped, rpath `$ORIGIN/../lib`.

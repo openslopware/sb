@@ -1,0 +1,67 @@
+# Build AppImages for a release and attach them to the GitHub release.
+#
+# Triggered by pushing a tag matching v* (e.g. `git tag v0.2.0 && git push origin
+# v0.2.0`), or manually from the Actions tab by naming an existing tag. Each
+# baseline is built with `make appimage-docker` (which smoke-tests the bundle
+# inside the image build), then the release job creates the release if it does not
+# exist yet and uploads the AppImages as downloadable release assets.
+name: release-appimage
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and release (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  appimage:
+    name: ubuntu${{ matrix.ubuntu }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['22.04', '24.04', '26.04']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Build, pack and smoke-test the AppImage
+        run: make appimage-docker UBUNTU=${{ matrix.ubuntu }}
+
+      - name: Upload the AppImage for the release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: samplebrowser-ubuntu${{ matrix.ubuntu }}
+          path: target/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Attach AppImages to the release
+    needs: appimage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all AppImages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the release if needed and upload the AppImages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" dist/*.AppImage --clobber

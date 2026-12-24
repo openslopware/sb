@@ -1,0 +1,45 @@
+# Nightly AppImage builds for every supported Ubuntu baseline.
+#
+# Runs on a schedule and on manual dispatch. Each job uses `make appimage-docker`,
+# the same path as a local build: the image build compiles Rust and GStreamer on
+# the chosen Ubuntu baseline, packs the AppImage and smoke-tests it under Xvfb, so
+# a broken bundle fails the job. The AppImages are attached to the workflow run as
+# artifacts (14 days retention) — download them from the Actions tab.
+#
+# To publish nightlies to users instead, see the note in
+# packaging/appimage/README.md about a rolling pre-release.
+name: nightly-appimage
+
+on:
+  schedule:
+    - cron: '23 3 * * *' # 03:23 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-appimage
+  cancel-in-progress: false
+
+jobs:
+  appimage:
+    name: ubuntu${{ matrix.ubuntu }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['22.04', '24.04', '26.04']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, pack and smoke-test the AppImage
+        run: make appimage-docker UBUNTU=${{ matrix.ubuntu }}
+
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: samplebrowser-ubuntu${{ matrix.ubuntu }}
+          path: target/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
