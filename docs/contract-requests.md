@@ -7,6 +7,15 @@ Format: `- [ ] <crate>: <what> — <why>`
 
 ## Resolved
 
+- [x] BPM progress follow-up, sb-core, sb-analysis, sb-library, sb-egui: `Analysis::background_pending()`
+  and `IndexStatus.tempo_total`/`tempo_completed` — the status bar reports settled/total tempo requests
+  through the existing 250 ms throttle; failures count as settled, Interactive work is excluded, and
+  superseded attempts are not double-counted.
+- [x] T16 low-confidence follow-up, sb-analyzer-tempo, sb-analysis, sb-index, sb-app, sb-egui,
+  sb-core: completed estimates below confidence 0.1 use the existing `Ok(Facet)` + `Facet.confidence`
+  and `FacetStore` path — no `sb-core` shape or SQLite schema change is needed; `TreeRow.tempo`'s doc
+  now records its displayable-reading/Name-fallback selection. Unchanged files hit the persistent
+  cache, genuine errors remain retryable, and existing UI/hold confidence floors still suppress them.
 - [x] T16 follow-up, sb-library, sb-analysis, sb-app, sb-egui: generation-scoped
   `IndexStatus.tempo_running` and `Analysis::background_idle()` — the status bar distinguishes a
   Complete filename snapshot from BPM analysis still running or queued, without disabling search or

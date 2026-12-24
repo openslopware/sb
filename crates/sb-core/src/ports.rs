@@ -165,10 +165,16 @@ pub struct ScrubFeel {
 pub trait Analysis {
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority);
     fn cancel_background(&self);
-    /// Whether no `Background` request is running or queued. Interactive requests do not count.
-    /// This is a point-in-time observation for index adapters reporting facet warm-up separately
-    /// from filename traversal; callers must check again after submitting more work.
+    /// Whether no `Background` request is running or queued, including a cancellation-requested
+    /// request until the worker settles it. Interactive requests do not count. This is a
+    /// point-in-time observation for index adapters reporting facet warm-up separately from
+    /// filename traversal; callers must check again after submitting more work.
     fn background_idle(&self) -> bool;
+    /// Number of `Background` requests queued or running without cancellation requested. Interactive
+    /// requests and superseded attempts do not count, so requeueing cannot move progress backward.
+    /// A submitter can subtract this from its own submitted count to report settled work; both
+    /// successes and failures count as settled.
+    fn background_pending(&self) -> u64;
 }
 
 /// Shelf export (spec §7). `export` returns at once; the adapter emits throttled

@@ -472,6 +472,8 @@ impl IndexState {
         if submitted && analysis.background_idle() {
             self.tempo = None;
             self.emit_status();
+        } else {
+            self.emit_progress_if_due();
         }
     }
 
@@ -832,7 +834,20 @@ impl IndexState {
         self.emit_status();
     }
 
+    fn tempo_progress(&self) -> (u64, u64) {
+        let Some(tempo) = &self.tempo else {
+            return (0, 0);
+        };
+        let submitted = tempo.cursor as u64;
+        let pending = self
+            .analysis
+            .as_ref()
+            .map_or(0, |analysis| analysis.background_pending());
+        (tempo.files.len() as u64, submitted.saturating_sub(pending))
+    }
+
     fn emit_status(&self) {
+        let (tempo_total, tempo_completed) = self.tempo_progress();
         self.sink.emit(AdapterEvent::IndexStatusChanged {
             status: IndexStatus {
                 root: self.root.clone().unwrap_or_default(),
@@ -843,6 +858,8 @@ impl IndexState {
                 files: self.progress.files,
                 errors: self.progress.errors + u64::from(self.reindex_clear_failed),
                 tempo_running: self.tempo.is_some(),
+                tempo_total,
+                tempo_completed,
             },
         });
     }

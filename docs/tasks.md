@@ -486,8 +486,18 @@ and composition · **Depends:** T15
   changing sort/selection; static rows show file BPM only, never a playhead-map suffix. The app drains
   at most 512 adapter events per tick and keeps animating until the queue is empty.
   `IndexStatus.tempo_running` independently stays true until `Analysis::background_idle()` confirms
-  the engine drained, so the status bar shows `BPM indexing` after filename Complete without disabling
-  index search or counting Interactive audition work.
+  the engine drained. After filename Complete, the status bar replaces filetree progress and
+  persistence details with only `BPM indexing <completed>/<total>`, using
+  `submitted - Analysis::background_pending()` through the existing 250 ms throttle, without disabling
+  index search or counting Interactive audition work. A newer traversal replaces older tempo cleanup;
+  a healthy drained index leaves no label. Failures count as settled and superseded attempts are not
+  double-counted.
+- ADR-0033 returns completed low-confidence estimates as `Ok(Facet)` under tempo provider version 4,
+  so the existing successful-facet store caches them instead of retrying them on every scan. Genuine
+  errors remain retryable; stamp/provider invalidation, UI suppression, and hold-loop confidence
+  floors are unchanged. Static rows prefer a displayable reading, preserving confident Signal
+  priority and falling back to Name when Signal is hidden. No contract shape or SQLite schema change
+  is needed.
 
 **Tests:** no `Building`/`Degraded` enumeration, O(1) deduplicated submission and cancellation,
 existing interactive preemption, facet hit/miss/version/stamp invalidation, changes during provider
@@ -495,8 +505,11 @@ and cache reads, bounded restarts for a continuously changing file, cleanup only
 real SQLite migration (including compatible v3)/reindex/clear failover and failed-clear reopen
 fencing, restart and root relocation, real-composition signal/name BPM rows
 without auditioning those files, and tempo status remaining running after submission until the real
-engine drains. Tags, artwork, watchers, and multi-writer facet merging remain later
-decisions.
+engine drains. ADR-0033 adds a fresh-engine zero-provider-call regression for an unchanged
+low-confidence facet, genuine-error analyzer regressions, and two real-composition runs proving the
+same sub-0.1 facet persists with its map. App tests pin confident Signal priority and Name fallback
+in both arrival orders; existing egui/hold tests prove unreliable BPM stays hidden and unused. Tags,
+artwork, watchers, and multi-writer facet merging remain later decisions.
 
 **Acceptance:** the real 50,001-file release measurement remains responsive during tempo warm-up,
 `CARGO_TARGET_DIR=target/t16 make check` and `git diff --check` pass, LikeC4 validates and exports the

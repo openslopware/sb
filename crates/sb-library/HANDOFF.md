@@ -174,13 +174,16 @@ integration), `cargo fmt -p sb-core -p sb-library` is clean, and Clippy over bot
   the remaining enumeration. Requests use `Priority::Background`, preserving interactive preemption.
   `IndexStatus.tempo_running` stays true after the last submission until `Analysis::background_idle()`
   confirms the engine drained; the worker polls with `PROGRESS_INTERVAL` rather than spinning, and a
-  newer scan clears the previous generation's flag. Empty Complete snapshots start no tempo work.
+  newer scan clears the previous generation's flag. `tempo_total` is the enumeration's file count and
+  `tempo_completed` is `submitted - Analysis::background_pending()`, emitted through the same 250 ms
+  throttle. Failures count as settled; Interactive work and superseded attempts do not move progress
+  backward. Empty Complete snapshots start no tempo work.
 - `--reindex` allocates a fresh generation, suppresses checkpoint resume, and clears facets on the
   index worker before traversal. Clear failure forces `Degraded` and reports one terminal error through
   separate state, not `progress.errors`, so checkpoints cannot poison a later resumed session. The
   store's generation fence invalidates old reads even when deletion fails; failover cannot hide an
   uncleared primary.
-- Six focused state tests cover bounded submission/cancellation, Complete-only retention,
-  Building/Degraded silence, successful reindex clear, clear-failure degradation, and status remaining
-  running after failed submissions until background idle. The targeted suite passes 46 unit + 23
-  integration tests; final evidence is in `docs/acceptance.md`.
+- Seven focused state tests cover bounded submission/cancellation, Complete-only retention,
+  Building/Degraded silence, successful reindex clear, clear-failure degradation, status remaining
+  running after failed submissions until background idle, and throttled settled/total progress. The
+  targeted suite passes 47 unit + 23 integration tests; final evidence is in `docs/acceptance.md`.

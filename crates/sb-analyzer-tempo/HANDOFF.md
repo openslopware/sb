@@ -3,18 +3,19 @@
 ## Done
 
 - `TempoAnalyzerFactory { pub snap_loops: bool }` implements `AnalyzerFactory`. `Default` has
-  `snap_loops: true`. Provider id `tempo`, version `3`, `Cost::Moderate`, produces
+  `snap_loops: true`. Provider id `tempo`, version `4`, `Cost::Moderate`, produces
   `[FacetKind::Tempo]`.
 - `TempoAnalyzer` takes `AudioSpec { rate: Some(44_100), channels: Channels::Mono }`. `process`
   streams the PCM into the onset detection function and keeps nothing else: one `f32` per
   512 frames, plus a 1024-sample frame buffer and the last two spectra's magnitudes and phases.
   Every value depends only on the samples, so any block split gives the identical facet.
-- `finish` returns `Facet { value: FacetValue::Tempo(Tempo { bpm, basis: Basis::Signal }),
-  confidence: Some(c) }` with `c` in `0.0..=1.0`, or an error:
+- `finish` returns `Facet { value: FacetValue::Tempo(Tempo { bpm, basis: Basis::Signal, map }),
+  confidence: Some(c) }` with `c` in `0.0..=1.0` for every completed estimate, including `c < 0.1`
+  (ADR-0033). These successful facets are cached; frontends still hide unreliable values. Genuine
+  failures remain errors and retryable:
   - `too short to detect a tempo: 1.50 s, needs 2.00 s (two beats at 60 BPM)`;
   - `no onsets to detect a tempo from: the audio is silent or steady`;
-  - `no tempo: onsets never repeat at a beat period`;
-  - `no steady beat: tempo confidence 0.07 is below 0.10`.
+  - `no tempo: onsets never repeat at a beat period`.
 - Loop snap (when `snap_loops`): duration is counted frames / 44100. When it is within a quarter
   beat of `N` beats at the detected tempo, `N` a multiple of 4 and at least 4, the BPM becomes
   `N * 60 / duration`.
@@ -64,8 +65,10 @@ Implemented from these descriptions only. No implementation's source was read.
    period, within 2 %) follow; windows never decide this on their own, since a single window's
    comb tips either way by a few percent. The comb favours whole-sample lags, so tests use beats
    of whole detection samples (161.5 and 172.3 BPM).
-7. Readings below confidence 0.10 fail unless 8 consecutive map windows read the same tempo
-   within 2 % at confidence 0.10 or more (ADR-0017 amendment); then the loop snap applies.
+7. Every completed estimate returns `Ok(Facet)` with its confidence, including below 0.10
+   (ADR-0033). Loop snap applies to the overall BPM as above; confidence does not turn a completed
+   estimate into an error. The existing engine/persistent store caches the facet, while frontend and
+   hold-loop confidence floors keep unreliable values hidden and unused.
 8. Tempo map (ADR-0017). The window likelihoods are decoded a second time with the transition
    floored at `SWITCH_COST` (-7), so a jump between tempos costs a constant instead of growing
    with its size; uncapped, a 90 → 140 BPM change reads as a glide through tempos never played.
@@ -95,7 +98,6 @@ Implemented from these descriptions only. No implementation's source was read.
 | `REFINE_STEP` | 1/256 sample | Finer than the resolution of the at most 93 multiples. |
 | `MIN_ONSETS` | 172 (2.0 s) | Two beats at the slowest candidate tempo. |
 | `SNAP_TOLERANCE_BEATS`, bar | 0.25 beat, 4 beats | ADR-0012 said 2 %; a relative tolerance let 30 s at 174 BPM (87 beats) snap to 176. Counted in beats, long files only snap when the reading is already on the bar grid. |
-| `MIN_CONFIDENCE` | 0.10 | Fewer than half the windows agreeing on a period whose multiples correlate at 0.2 is not a beat. On the corpus, every drone and 6 wrong stems fall below; 2 correct stems do too (see results). |
 
 ## Deviations from the papers
 
@@ -121,12 +123,12 @@ Each change below came from evidence, not from a single file.
 
 ## Tests
 
-- `tests/tempo.rs`, 10 tests through the trait with `sb_core::signals`: factory info and input
-  spec; 30 s click tracks at 70, 90, 120, 128, 140 and 174 BPM, clean and with ±0.25 uniform
-  noise, snapping off and on, within ±0.5 BPM; block sizes 1, 333 and 4096 give the identical
-  facet; 16 beats at 125 BPM snap to exactly 125.0; 20.3 s at 123.4 BPM stays unsnapped; 1.5 s
-  fails as too short; silence fails; a steady 440 Hz tone fails; clicks outscore white noise
-  (noise fails at confidence 0.00).
+- `tests/tempo.rs`, 17 tests through the trait with `sb_core::signals`: factory version 4 and input
+  spec; clean/noisy click tracks, block-size independence, loop snap, map timing/source frames and
+  duple handling; genuine too-short, silence and steady-tone errors; clicks outscore white noise.
+  Mixed-tempo noise and pure noise without a steady section complete below confidence 0.1 and return
+  a finite BPM plus a nonempty map instead of failing (ADR-0033). The targeted suite passes 17
+  integration tests plus the 12 unit tests below.
 - Unit tests, 12, over the pure stages: detection-function framing, silence, click placement,
   steady tones; threshold, windows, comb peak at the pulse period, prior mode, fractional
   refinement; Viterbi path choice.
@@ -135,7 +137,10 @@ Each change below came from evidence, not from a single file.
 ## Corpus results
 
 `CARGO_TARGET_DIR=target/u3a cargo run --release -p sb-analyzer-tempo --example corpus --
-target/tempo-corpus/truth.tsv`, 76 files, snapping on for whole files only.
+target/tempo-corpus/truth.tsv`, 76 files, snapping on for whole files only. This table and the
+iteration log below are historical provider v3 results collected with the former low-confidence
+error gate; they were not rerun for v4. Under ADR-0033, completed low-confidence readings now return
+`Ok(Facet)` and are cached, while the genuine errors listed above remain failures.
 
 | Set | Files | match | double | 3/2 | other | failed |
 | --- | --- | --- | --- | --- | --- | --- |

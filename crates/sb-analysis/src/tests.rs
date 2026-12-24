@@ -733,6 +733,7 @@ fn background_idle_ignores_interactive_requests() {
     let a = Path::new("/a.wav");
     let (rig, decoder) = gated_rig(&[a]);
     assert!(rig.engine.background_idle());
+    assert_eq!(rig.engine.background_pending(), 0);
 
     rig.request(a, &[PEAKS]);
     eventually("A's interactive decode to start", || {
@@ -742,6 +743,7 @@ fn background_idle_ignores_interactive_requests() {
         rig.engine.background_idle(),
         "audition work must not hold the background index status open"
     );
+    assert_eq!(rig.engine.background_pending(), 0);
 
     decoder.open();
     assert_eq!(rig.take(1), [ready(a, PEAKS, "peaks")]);
@@ -754,14 +756,17 @@ fn background_idle_tracks_running_and_queued_requests() {
     let b = Path::new("/b.wav");
     let (rig, decoder) = gated_rig(&[a, b]);
     assert!(rig.engine.background_idle());
+    assert_eq!(rig.engine.background_pending(), 0);
 
     rig.engine.request(a, &[PEAKS], Priority::Background);
     eventually("A's background decode to start", || {
         !decoder.started().is_empty()
     });
     assert!(!rig.engine.background_idle());
+    assert_eq!(rig.engine.background_pending(), 1);
     rig.engine.request(b, &[PEAKS], Priority::Background);
     assert!(!rig.engine.background_idle(), "B is still queued");
+    assert_eq!(rig.engine.background_pending(), 2);
 
     decoder.open();
     assert_eq!(
@@ -769,6 +774,7 @@ fn background_idle_tracks_running_and_queued_requests() {
         [ready(a, PEAKS, "peaks"), ready(b, PEAKS, "peaks")]
     );
     eventually("background queue to drain", || rig.engine.background_idle());
+    assert_eq!(rig.engine.background_pending(), 0);
 }
 
 #[test]
@@ -779,8 +785,19 @@ fn an_interactive_request_preempts_running_background_work() {
 
     rig.engine.request(b, &[PEAKS], Priority::Background);
     eventually("B's decode to start", || !decoder.started().is_empty());
+    assert_eq!(rig.engine.background_pending(), 1);
     rig.request(a, &[PEAKS]);
+    assert_eq!(
+        rig.engine.background_pending(),
+        1,
+        "the cancelled attempt and its requeue are not double-counted"
+    );
     eventually("A's decode to start", || decoder.started().len() == 2);
+    assert_eq!(
+        rig.engine.background_pending(),
+        1,
+        "the preempted background request is requeued, not settled"
+    );
     decoder.open();
 
     assert_eq!(
@@ -789,6 +806,38 @@ fn an_interactive_request_preempts_running_background_work() {
         "B resumes after A"
     );
     assert_eq!(decoder.started(), [b, a, b]);
+    eventually("preempted background cleanup", || {
+        rig.engine.background_pending() == 0
+    });
+}
+
+#[test]
+fn background_pending_drops_when_analysis_fails() {
+    let a = Path::new("/a.wav");
+    let decoder = GatedDecoder::new(decoder_for(&[a]));
+    decoder
+        .inner
+        .insert(a, DecodeScript::Fail(DecodeError::Failed("broken".into())));
+    let registry = Registry::builder()
+        .decoder(Arc::new(decoder.clone()))
+        .analyzer(Arc::new(peaks_analyzer("peaks", Ok(peaks()))))
+        .providers(PEAKS, ["peaks"])
+        .build()
+        .unwrap();
+    let rig = rig(registry, Arc::new(FirstListed));
+
+    rig.engine.request(a, &[PEAKS], Priority::Background);
+    eventually("failing background decode to start", || {
+        !decoder.started().is_empty()
+    });
+    assert_eq!(rig.engine.background_pending(), 1);
+    decoder.open();
+
+    let events = rig.take(1);
+    assert!(matches!(&events[0], Seen::Failed(_, PEAKS, _)));
+    eventually("failed background cleanup", || {
+        rig.engine.background_pending() == 0
+    });
 }
 
 #[test]
@@ -1030,6 +1079,44 @@ fn a_provider_version_bump_misses_the_cache() {
 }
 
 #[test]
+fn a_low_confidence_tempo_store_hit_avoids_reanalysis() {
+    let file = TempFile::new("low-confidence");
+    let store = SharedStore(Arc::new(Mutex::new(LruFacetStore::new(
+        NonZeroUsize::new(4).unwrap(),
+    ))));
+    let analyse = || {
+        let tempo = FakeFileAnalyzer::new(
+            info("tempo", &[TEMPO], Cost::Moderate),
+            Ok(vec![bpm(93.0, Basis::Signal, Some(0.03))]),
+        );
+        let registry = Registry::builder()
+            .file_analyzer(Arc::new(tempo.clone()))
+            .providers(TEMPO, ["tempo"])
+            .build()
+            .unwrap();
+        let (sink, queue, _wake) = event_channel();
+        let engine = Engine::with_tempo_store(
+            sink,
+            registry,
+            Arc::new(FirstListed),
+            &file.dir,
+            Arc::new(store.clone()),
+        );
+        engine.request(&file.path, &[TEMPO], Priority::Interactive);
+        let event = queue.recv_timeout(WAIT).expect("tempo result");
+        assert_eq!(reading(event), (TEMPO, "tempo".into(), Some(0.03)));
+        tempo.calls().len()
+    };
+
+    assert_eq!(analyse(), 1, "cold store analyses the file");
+    assert_eq!(
+        analyse(),
+        0,
+        "a new engine serves the unchanged low-confidence facet from the store"
+    );
+}
+
+#[test]
 fn a_tempo_store_hit_survives_root_relocation() {
     let file = TempFile::new("relocation");
     let original = file.dir.join("original");
@@ -1150,7 +1237,9 @@ fn a_file_changed_during_analysis_restarts_without_emitting_or_caching_stale_res
     let new_stamp = FacetFile::read(&file.path, Some(&file.dir)).unwrap();
     assert_ne!(old_stamp, new_stamp);
     assert!(store.get(&old_stamp, &key).unwrap().is_none());
-    assert!(store.get(&new_stamp, &key).unwrap().is_some());
+    eventually("the restarted facet to reach the store", || {
+        store.get(&new_stamp, &key).unwrap().is_some()
+    });
     assert_eq!(analyzer.calls.load(Ordering::SeqCst), 2);
 
     engine.request(&file.path, &[TEMPO], Priority::Interactive);

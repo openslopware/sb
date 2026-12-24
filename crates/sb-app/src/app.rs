@@ -58,6 +58,8 @@ const LIBRARY_SEARCH_LIMIT: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 /// Most adapter events one `tick` processes; a longer burst keeps the view animating until the
 /// queue has drained, so a single tick cannot starve the frontend.
 const MAX_EVENTS_PER_TICK: usize = 512;
+/// Static rows use the same detected-tempo confidence floor as hold loops and the frontend.
+const MIN_CONFIDENCE: f32 = 0.1;
 
 /// What takes keyboard input. Pane focus is separate and survives modals.
 enum Mode {
@@ -185,8 +187,9 @@ pub struct App {
     /// Loop points set this session (ADR-0026); a file without any loops whole.
     loop_points: HashMap<PathBuf, Region>,
     /// Every file's tempo readings, Signal-first, however the file was loaded: tree rows show
-    /// the first reading. Cleared when a newer index generation arrives, so old-generation
-    /// values do not survive a rebuild. `NowPlaying.tempo` follows the current file alone.
+    /// the first displayable reading, with Name fallback when Signal is below the confidence floor.
+    /// Cleared when a newer index generation arrives, so old-generation values do not survive a
+    /// rebuild. `NowPlaying.tempo` follows the current file alone.
     tempos: HashMap<PathBuf, Vec<TempoReading>>,
     /// Events remain queued after the last bounded drain; keeps the view animating until they
     /// are processed.
@@ -1634,7 +1637,7 @@ impl App {
                         tempo: self
                             .tempos
                             .get(path)
-                            .and_then(|readings| readings.first().cloned()),
+                            .and_then(|readings| row_tempo(readings)),
                     }
                 })
                 .collect(),
@@ -1834,6 +1837,22 @@ fn loaded<T: Default>(
 
 fn current_for<'a>(current: &'a mut Option<Current>, path: &Path) -> Option<&'a mut Current> {
     current.as_mut().filter(|c| c.path == path)
+}
+
+/// The static row's single reading. Prefer one the frontend can display so a hidden low-confidence
+/// Signal does not mask a Name claim; if every reading is hidden, keep the Signal-first value for
+/// the frontend's existing filter.
+fn row_tempo(readings: &[TempoReading]) -> Option<TempoReading> {
+    readings
+        .iter()
+        .find(|reading| {
+            reading.tempo.basis == Basis::Name
+                || reading
+                    .confidence
+                    .is_none_or(|confidence| confidence >= MIN_CONFIDENCE)
+        })
+        .or_else(|| readings.first())
+        .cloned()
 }
 
 /// Inserts or replaces the reading of `tempo.basis`, keeping the `Signal` reading first.

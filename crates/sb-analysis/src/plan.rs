@@ -610,9 +610,9 @@ mod tests {
                 Path::new("/lib/one shots/kick.wav"),
                 "tempo",
                 FacetKind::Tempo,
-                "no steady beat: tempo confidence 0.03 is below 0.10"
+                "no onsets to detect a tempo from: the audio is silent or steady"
             ),
-            "tempo failed for Tempo on /lib/one shots/kick.wav: no steady beat: tempo confidence 0.03 is below 0.10"
+            "tempo failed for Tempo on /lib/one shots/kick.wav: no onsets to detect a tempo from: the audio is silent or steady"
         );
     }
 }

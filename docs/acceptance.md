@@ -337,7 +337,7 @@ persistence, and multi-writer facet merging remain later work.
 
 The real-composition tests in `crates/samplebrowser/tests/tempo.rs` pass with autoplay disabled. They
 prove that background signal-derived and filename-derived BPM reach actual browser rows without
-auditioning those files, and that the real `tempo`/`3` and `filename`/`1` provider rows survive
+auditioning those files, and that the real `tempo`/`4` and `filename`/`1` provider rows survive
 shutdown and whole-library relocation. The ten tests in `tests/persistence.rs` include a seeded real
 SQLite tempo facet removed by `--reindex` while traversal rebuilds from the root, plus the existing
 process-restart, checkpoint, lock, and root-alias coverage. CLI parsing covers `--reindex`.
@@ -431,11 +431,13 @@ A running application exposed two reporting gaps after filename traversal reache
   Background request is running or queued. Interactive audition work does not count, empty Complete
   snapshots start no work, and newer scans clear the previous generation's flag. The index worker uses
   a 250 ms queue timeout while waiting rather than busy-spinning. The status bar renders
-  `index complete · BPM indexing · …` while the flag is true; Complete filename search remains available,
-  and same-generation completion does not clear row BPM. Provider failures are normal empty results and
+  `index complete · BPM indexing · …` while the flag is true; the progress follow-up below adds
+  completed/total counts. Complete filename search remains available, and same-generation completion
+  does not clear row BPM. Provider failures are normal empty results and
   do not leave the status running after the engine drains.
 - Provider-failure warnings now include the full request path, for example
-  `tempo failed for Tempo on /lib/one shots/kick.wav: no steady beat: tempo confidence 0.03 is below 0.10`.
+  `tempo failed for Tempo on /lib/one shots/kick.wav: no onsets to detect a tempo from: the audio is silent or steady`.
+  Completed low-confidence estimates no longer use this warning path; see the follow-up below.
 
 The follow-up suites cover running after final submission, all providers failing, engine idle versus
 Interactive work, newer scans, same-generation app updates, exact frontend text, and real-composition
@@ -448,3 +450,96 @@ worker keeps `tempo_running` true because work really is pending; there is no wa
 
 The release table above is the original T16 baseline. This reporting follow-up was verified with the
 workspace gate and real-composition tests, not a new release performance run.
+
+## Low-confidence tempo caching follow-up (2026-12-24)
+
+ADR-0033 is accepted. Tempo provider `4` returns every completed estimate as `Ok(Facet)`, including
+confidence below 0.1, so the existing engine and schema v4 store cache it with its BPM, confidence,
+and map. Version 3 rows are invalidated by the provider key; no schema migration was added. Genuine
+too-short, no-onset, non-repeating-onset, decode/I/O, and changing-file failures remain retryable
+errors and are not negatively cached.
+
+The static row now selects a displayable reading: confident Signal keeps priority, while a hidden
+low-confidence Signal falls back to a valid Name claim instead of masking it. `NowPlaying` retains
+both readings Signal-first, and the existing egui/hold confidence floors are unchanged.
+
+### Functional and workspace verification
+
+- The analyzer passes 29 tests (12 unit + 17 integration). Pure noise without a steady section
+  returns a finite positive BPM, confidence below 0.1, and a nonempty map; too-short, silence, and
+  steady-tone fixtures still fail.
+- `sb-analysis` passes 50 tests. A counting provider at confidence 0.03 runs once in a cold engine
+  and zero times in a fresh engine sharing the same store. This engine/store-port test is the
+  zero-provider-call proof; generic stamp and provider-version invalidation tests remain in force.
+- `sb-app` passes 208 tests, including confident Signal priority and low-Signal Name fallback in
+  both arrival orders. The real-composition suite passes 24 tests. Its deterministic 60 s
+  `noise_128bpm.wav` scenario runs two complete application compositions, waits for
+  `Complete && !tempo_running`, sees Name 128 on the row, and reads the same low-confidence Signal
+  facet and nonempty map from real SQLite after each shutdown. The composition test does not itself
+  count provider invocations.
+- The final required `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t16 make check` exits 0:
+  **822 passed, 0 failed, 5 ignored** across 59 suites. Affected totals are 108 `sb-core`, 50
+  `sb-analysis`, 29 `sb-analyzer-tempo`, 208 `sb-app`, 163 `sb-egui`, 62 `sb-index`, 69 `sb-library`,
+  and 24 `samplebrowser` tests. Formatting and `git diff --check` are clean.
+- The changed-file restart test now waits for the post-event cache write with the existing bounded
+  `eventually` helper because `announce()` precedes `absorb()`; it passed 20/20 isolated runs and
+  the final gate. An earlier parallel attempt also hit the unrelated `sb-index` lock-selection
+  flake once; its isolated test, all 62 single-threaded `sb-index` tests, and the final gate passed,
+  with no `sb-index` files changed.
+
+Final independent review reports no blocking, medium, or low findings. LikeC4 reports
+`Valid (33 files)`; `adr_0033` and `runtime` were exported and visually checked. ADR-0033 and its
+model relationships are accepted. No new release performance run was made; the release table above
+remains the original T16 baseline.
+
+## BPM indexing progress (2026-12-24)
+
+While `tempo_running` is true, the status bar now renders
+`index complete · BPM indexing <completed>/<total> · …`. `tempo_total` comes from the active tempo
+enumeration, independently of filename traversal's `files` count. `tempo_completed` is
+`submitted - Analysis::background_pending()` and updates through the existing 250 ms throttle.
+Successes and failures count as settled; Interactive auditions are excluded, and a superseded attempt
+and its requeue are not double-counted. `background_idle()` still waits for cancellation-requested
+work to clean up, and the final status resets both counts to zero. An older generation's cleanup can
+therefore briefly keep the flag true after a new generation's count reaches its total.
+
+### Verification
+
+- `sb-analysis` passes 51 tests, covering running/queued pending counts, Interactive exclusion,
+  failure cleanup, and preemption without double-counting or moving progress backward.
+- `sb-library` passes 47 unit + 23 integration tests. The progress regression proves initial `0/3`,
+  throttled `1/3` and `2/3` updates, and final reset. Independent fake idle/progress controls also
+  pin the final wait when pending is zero but cancellation cleanup is still running.
+- `sb-egui` passes 164 tests, including exact `BPM indexing 7/34` text and the earlier cross-row BPM
+  column-alignment regression. Real-composition tempo tests pass 24 tests; they verify draining, not
+  intermediate `n/N` text, which is pinned with a hand-built status.
+- The final required `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t16 make check` exits 0:
+  **825 passed, 0 failed, 5 ignored** across 59 suites. Affected totals are 108 `sb-core`, 51
+  `sb-analysis`, 29 `sb-analyzer-tempo`, 208 `sb-app`, 164 `sb-egui`, 62 `sb-index`, 70 `sb-library`,
+  and 24 `samplebrowser` tests. Formatting and `git diff --check` are clean.
+- Independent review found no blocking or medium issues. Its fake-adapter finding was addressed by
+  separating the idle gate from the progress count; focused re-review then reported no blocking,
+  medium, or low findings. An earlier parallel attempt hit an unrelated `sb-index` lock-selection
+  flake; the isolated test, all 62 single-threaded `sb-index` tests, and the final gate passed, with
+  no `sb-index` files changed.
+
+No new release performance run was made; the release table above remains the original T16 baseline.
+
+## Latest-activity status bar (2026-12-24)
+
+The status bar no longer retains a terminal filetree label beside newer work. `Building` renders one
+`indexing · N dirs · N files · N errors` activity; once coverage is Complete, tempo work replaces it
+with only `BPM indexing <completed>/<total>`. A newer traversal takes precedence over an older
+generation's tempo cleanup. A healthy drained Complete index renders no label, while degraded coverage
+and locked/unavailable persistence remain visible as warnings. Routine persistence and counter sections
+are no longer appended to BPM progress.
+
+### Verification
+
+- `sb-egui` passes 165 tests, including latest-activity replacement, the rescan/tempo-cleanup edge case,
+  healthy idle and warning states, and absence of stale filename/persistence text during BPM progress.
+- The final required `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t16 make check` exits 0:
+  **826 passed, 0 failed, 5 ignored** across 59 suites. Formatting and `git diff --check` are clean.
+- Two earlier parallel attempts hit unrelated `sb-index` lock-selection flakes. The affected tests and
+  all 62 `sb-index` tests passed single-threaded, the complete workspace passed with libtest's CLI
+  single-thread flag, and the final standard parallel gate also passed. No `sb-index` files changed.

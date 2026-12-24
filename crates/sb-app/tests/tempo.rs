@@ -54,7 +54,7 @@ fn tempo(h: &H) -> Vec<TempoReading> {
         .clone()
 }
 
-/// The tempo shown on the tree row of `file`: the first (Signal-first) of its readings.
+/// The displayable tempo selected for the tree row of `file`.
 fn row_tempo(h: &H, file: &str) -> Option<TempoReading> {
     h.view()
         .tree
@@ -81,6 +81,38 @@ fn both_readings_end_up_signal_first_whatever_the_arrival_order() {
                 reading(127.9, Basis::Signal, Some(0.8)),
                 reading(128.0, Basis::Name, None)
             ]
+        );
+        assert_eq!(
+            row_tempo(&h, "a.wav"),
+            Some(reading(127.9, Basis::Signal, Some(0.8))),
+            "a confident Signal keeps priority over Name"
+        );
+    }
+}
+
+#[test]
+fn a_hidden_signal_reading_does_not_mask_the_name_row_tempo() {
+    let signal = ("signal", facet(93.0, Basis::Signal, Some(0.03)));
+    let name = ("name", facet(128.0, Basis::Name, None));
+    for order in [
+        [signal.clone(), name.clone()],
+        [name.clone(), signal.clone()],
+    ] {
+        let mut h = setup(&["a.wav"]).build();
+        h.analysis.script_providers(FacetKind::Tempo, order);
+        h.play("a.wav");
+        assert_eq!(
+            tempo(&h),
+            [
+                reading(93.0, Basis::Signal, Some(0.03)),
+                reading(128.0, Basis::Name, None)
+            ],
+            "NowPlaying keeps both readings Signal-first"
+        );
+        assert_eq!(
+            row_tempo(&h, "a.wav"),
+            Some(reading(128.0, Basis::Name, None)),
+            "the hidden Signal reading must not mask the Name claim"
         );
     }
 }

@@ -449,6 +449,8 @@ fn canned_view() -> ViewModel {
             files: 4,
             errors: 0,
             tempo_running: false,
+            tempo_total: 0,
+            tempo_completed: 0,
         }),
         autoplay: true,
         looping: false,

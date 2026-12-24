@@ -25,16 +25,19 @@ feature comes from the dev-dependency, no `--features` needed).
 
 ## T12 index status
 
-- The status bar formats `coverage · persistence · N dirs · N files · N errors` for every
-  `ScanCoverage` and `IndexPersistence` state. Degraded coverage and locked/unavailable persistence
-  use the warning colour; other states use weak text.
+- The status bar shows one latest index activity rather than cumulative coverage, persistence, and
+  counter sections. `Building` renders `indexing · N dirs · N files · N errors`; once filename
+  coverage is Complete, running tempo work replaces it with `BPM indexing <completed>/<total>`.
+  A newer traversal takes precedence over an older generation's tempo cleanup. A healthy Complete
+  index renders no label. Degraded coverage and locked/unavailable persistence remain warnings and
+  use the warning colour; other activity uses weak text.
 - Flags are allocated first. The index label gets a bounded child rectangle capped at 520 logical
   pixels and no more than the remaining width, so long counts truncate instead of escaping the
   window or displacing flags/transient text. This replaced a `set_max_width` approach that overflowed
   right-to-left layout at 600 px.
-- The search prompt suppresses both index and transient summaries. Headless tests cover all 15
-  coverage/persistence combinations, flag/transient coexistence, search precedence, and measured
-  galley shrinkage and bounds at 1200 versus 600 px.
+- The search prompt suppresses both index and transient summaries. Headless tests cover latest-
+  activity replacement, idle warning/healthy states, flag/transient coexistence, search precedence,
+  and measured galley shrinkage and bounds at 1200 versus 600 px.
 
 ## T14 search prompts and keys
 
@@ -168,14 +171,17 @@ move the feature into `[workspace.dependencies]`. `log` stays declared but is un
 
 ## T16: browser-row tempo
 
-- Tree rows paint available file BPM right-aligned before shelf badges. Signal tempo below the
-  existing confidence floor and unknown tempo draw nothing; name-derived tempo keeps its `(name)`
-  label. Sorting and selection are app-owned and unchanged.
+- Tree rows paint available file BPM in a fixed right-aligned column after shelf badges, so badge
+  width cannot move the column. Signal tempo below the existing confidence floor and unknown tempo
+  draw nothing; name-derived tempo keeps its `(name)` label. Sorting and selection are app-owned and
+  unchanged.
 - `format::file_tempo` is deliberately separate from the now-playing formatter: static rows never
   consult a tempo map or acquire a `· now …` suffix. A headless regression uses a conflicting map
   span to prove only file BPM is drawn.
-- While `IndexStatus.tempo_running` is true, the status bar appends `BPM indexing` even when filename
-  coverage is Complete; library search continues to use that Complete snapshot.
-- Tests cover signal/name/unknown/unconfident rows, badge placement, the map-suffix regression, and
-  the exact `index complete · BPM indexing · root-local …` status. The targeted sb-egui suite passes
-  163 tests.
+- When filename coverage is Complete and `IndexStatus.tempo_running` is true, the status bar replaces
+  filename progress and persistence details with only `BPM indexing <completed>/<total>`; library
+  search continues to use that Complete snapshot. When tempo work drains, a healthy Complete index
+  leaves no status label.
+- Tests cover signal/name/unknown/unconfident rows, badge placement and cross-row BPM alignment, the
+  map-suffix regression, and the exact `BPM indexing 7/34` status with stale filename/persistence
+  sections absent. The targeted sb-egui suite passes 165 tests.

@@ -56,6 +56,8 @@ fn fake_library_scripts_and_holds_scan_replies() {
         files: 0,
         errors: 0,
         tempo_running: false,
+        tempo_total: 0,
+        tempo_completed: 0,
     };
     let complete = IndexStatus {
         coverage: ScanCoverage::Complete,
@@ -766,6 +768,8 @@ fn demo_exposes_every_index_state() {
                 files: 2,
                 errors: 0,
                 tempo_running: false,
+                tempo_total: 0,
+                tempo_completed: 0,
             };
             app.set_index_status(status.clone());
             assert_eq!(app.view().index_status.as_ref(), Some(&status));

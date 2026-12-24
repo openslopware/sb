@@ -1909,6 +1909,59 @@ fn tempo_waits_for_complete_and_is_submitted_in_bounded_chunks() {
 }
 
 #[test]
+fn tempo_status_reports_settled_progress_with_the_existing_throttle() {
+    let root = Path::new("/lib");
+    let (mut state, clock, queue, _store, analysis) = index_state_with_analysis();
+    state.start_scan(root, 1);
+    analysis.set_background_pending(2);
+    scan_read(
+        &mut state,
+        root,
+        1,
+        reading(vec![
+            file(&root.join("a.wav")),
+            file(&root.join("b.wav")),
+            file(&root.join("c.wav")),
+        ]),
+    );
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+
+    let initial = drain_statuses(&queue).last().unwrap().clone();
+    assert!(initial.tempo_running);
+    assert_eq!(initial.tempo_total, 3);
+    assert_eq!(initial.tempo_completed, 0);
+
+    state.tempo_chunk();
+    state.tempo_chunk();
+    assert!(
+        queue.drain().count() == 0,
+        "progress is not emitted before the interval"
+    );
+
+    clock.advance(PROGRESS_INTERVAL);
+    state.tempo_chunk();
+    let progress = next_status(&queue);
+    assert!(progress.tempo_running);
+    assert_eq!(progress.tempo_total, 3);
+    assert_eq!(progress.tempo_completed, 1);
+
+    analysis.set_background_pending(1);
+    clock.advance(PROGRESS_INTERVAL);
+    state.tempo_chunk();
+    let later = next_status(&queue);
+    assert_eq!(later.tempo_total, 3);
+    assert_eq!(later.tempo_completed, 2);
+
+    analysis.set_background_pending(0);
+    state.tempo_chunk();
+    let finished = next_status(&queue);
+    assert!(!finished.tempo_running);
+    assert_eq!(finished.tempo_total, 0);
+    assert_eq!(finished.tempo_completed, 0);
+}
+
+#[test]
 fn tempo_status_waits_for_background_idle_after_all_requests_fail() {
     let root = Path::new("/lib");
     let (mut state, _clock, queue, _store, analysis) = index_state_with_analysis();
@@ -1948,6 +2001,12 @@ fn tempo_status_waits_for_background_idle_after_all_requests_fail() {
         "submission alone must not clear the running status"
     );
 
+    analysis.set_background_pending(0);
+    assert_eq!(analysis.background_pending(), 0);
+    assert!(
+        !analysis.background_idle(),
+        "cancellation cleanup keeps the final wait open with zero progress-pending work"
+    );
     analysis.set_background_busy(false);
     state.tempo_chunk();
     assert!(!state.has_tempo());

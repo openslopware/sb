@@ -11,7 +11,7 @@ use common::*;
 use samplebrowser::{Cli, Locations};
 use sb_core::conformance::{Content, FixtureSpec, Format, write_fixture};
 use sb_core::{
-    Basis, FacetFile, FacetKey, FacetKind, FacetValue, ScanCoverage, TempoReading, ViewModel,
+    Basis, Facet, FacetFile, FacetKey, FacetKind, FacetValue, ScanCoverage, TempoReading, ViewModel,
 };
 
 fn click_wav(path: &Path, bpm: u32, beats: u64) {
@@ -47,13 +47,13 @@ fn row_tempo<'a>(v: &'a ViewModel, name: &str) -> Option<&'a TempoReading> {
         .as_ref()
 }
 
-fn stored_tempo(
+fn stored_facet(
     root: &Path,
     locations: &Locations,
     name: &str,
     provider: &str,
     version: &str,
-) -> Option<(Basis, f32)> {
+) -> Option<Facet> {
     let canonical = fs::canonicalize(root).unwrap();
     let selected = sb_index::open_stores(
         &canonical,
@@ -66,8 +66,17 @@ fn stored_tempo(
         version: version.into(),
         kind: FacetKind::Tempo,
     };
-    let facet = selected.store.get(&file, &key).ok()??;
-    match facet.value {
+    selected.store.get(&file, &key).ok().flatten()
+}
+
+fn stored_tempo(
+    root: &Path,
+    locations: &Locations,
+    name: &str,
+    provider: &str,
+    version: &str,
+) -> Option<(Basis, f32)> {
+    match stored_facet(root, locations, name, provider, version)?.value {
         FacetValue::Tempo(tempo) => Some((tempo.basis, tempo.bpm)),
         _ => None,
     }
@@ -168,7 +177,7 @@ fn background_index_shows_signal_and_name_tempo_in_browser_rows() {
     });
 
     drop(d);
-    let (basis, persisted) = stored_tempo(&lib, &locations, "z-beat_120bpm.wav", "tempo", "3")
+    let (basis, persisted) = stored_tempo(&lib, &locations, "z-beat_120bpm.wav", "tempo", "4")
         .expect("signal tempo persisted with the real provider key");
     assert_eq!(basis, Basis::Signal);
     assert!((persisted - 120.0).abs() <= 0.5, "persisted {persisted}");
@@ -180,7 +189,7 @@ fn background_index_shows_signal_and_name_tempo_in_browser_rows() {
     let relocated = tmp.path().join("relocated");
     fs::rename(&lib, &relocated).unwrap();
     let (basis, relocated_bpm) =
-        stored_tempo(&relocated, &locations, "z-beat_120bpm.wav", "tempo", "3")
+        stored_tempo(&relocated, &locations, "z-beat_120bpm.wav", "tempo", "4")
             .expect("the root-local facet survives relocation");
     assert_eq!(basis, Basis::Signal);
     assert!((relocated_bpm - 120.0).abs() <= 0.5);
@@ -188,4 +197,55 @@ fn background_index_shows_signal_and_name_tempo_in_browser_rows() {
         stored_tempo(&relocated, &locations, "named_128bpm.wav", "filename", "1"),
         Some((Basis::Name, 128.0))
     );
+}
+
+#[test]
+fn low_confidence_tempo_persists_across_restarts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    let file = "noise_128bpm.wav";
+    noise_wav(&lib.join(file), 60.0, 9);
+    let locations = locations(&tmp.path().join("state"));
+    let mut first_facet: Option<Facet> = None;
+
+    for run in 1..=2 {
+        let mut d = Driver::start(
+            Cli {
+                root: Some(lib.clone()),
+                export_root: None,
+                config: None,
+                reindex: false,
+            },
+            &locations,
+        );
+        d.ch('a');
+        d.wait("background tempo status to drain", |v| {
+            v.index_status.as_ref().is_some_and(|status| {
+                status.coverage == ScanCoverage::Complete && !status.tempo_running
+            })
+        });
+        let row = row_tempo(d.view(), file).expect("name tempo remains visible on the row");
+        assert_eq!(row.tempo.basis, Basis::Name, "run {run}");
+        assert_eq!(row.tempo.bpm, 128.0, "run {run}");
+        assert_eq!(row.confidence, None, "run {run}");
+        drop(d);
+
+        let facet = stored_facet(&lib, &locations, file, "tempo", "4")
+            .expect("low-confidence signal tempo persisted with the real provider key");
+        let confidence = facet.confidence.expect("signal tempo confidence");
+        assert!(confidence < 0.1, "run {run}: confidence {confidence}");
+        match &facet.value {
+            FacetValue::Tempo(tempo) => {
+                assert_eq!(tempo.basis, Basis::Signal);
+                assert!(tempo.bpm.is_finite() && tempo.bpm > 0.0);
+                assert!(tempo.map.as_ref().is_some_and(|map| !map.spans.is_empty()));
+            }
+            other => panic!("expected a tempo facet, got {other:?}"),
+        }
+        if let Some(first) = &first_facet {
+            assert_eq!(&facet, first, "the second run changed the persisted facet");
+        } else {
+            first_facet = Some(facet);
+        }
+    }
 }

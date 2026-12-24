@@ -164,9 +164,12 @@ because the lanes use a `Mutex` + `Condvar`. T8 may drop it.
 - `FacetFile::read(path, optional_root)` stats the file and lexically strips the browse root. A miss
   outside the root, a non-file, or unavailable mtime bypasses caching rather than guessing identity.
 - `TieredFacetStore` routes only `FacetKind::Tempo` to the persistent store. Cache read/write failures
-  are logged and treated as a miss/write failure, not a fatal analysis error.
-- Provider-failure warnings include the request's full path, so low-confidence tempo messages such as
-  `tempo failed for Tempo on /lib/kick.wav: …` identify the file in the logfile.
+  are logged and treated as a miss/write failure, not a fatal analysis error. Every `Ok(Facet)` is
+  cached with its confidence, including completed tempo estimates below 0.1 (ADR-0033); genuine
+  provider errors remain retryable and are not negatively cached.
+- Provider-failure warnings include the request's full path, so a genuine tempo error such as
+  `tempo failed for Tempo on /lib/kick.wav: no onsets to detect a tempo from: …` identifies the file
+  in the logfile. Completed low-confidence estimates no longer emit provider-failure warnings.
 - The planner re-stats before every cache read, cache emission, and provider emission. A changed stamp
   restarts the whole request with fresh owed/known state, so old provider results and cache hits cannot
   leak into later rounds. At most three restarts are allowed; exhaustion emits `file keeps changing`
@@ -175,11 +178,16 @@ because the lanes use a `Mutex` + `Condvar`. T8 may drop it.
 - Background dedupe uses a `HashSet` alongside the FIFO, keeping submission O(1) on large libraries;
   membership is removed on pop and cleared on cancellation, including interactive requeue.
   `Analysis::background_idle()` reports whether that FIFO and the running request are empty of
-  Background work; Interactive requests and queued Interactive work do not count.
-- Tests prove a second engine hits a shared store with zero provider calls, provider-version bumps
-  miss, root relocation preserves a relative hit, and changes during both provider execution and cache
-  reads emit only fresh results, a continuously changing file stops after three restarts before later
-  background work proceeds, neither restart exhaustion nor clean post-restart settlement fails an
-  already-reported kind, and background-idle tracking ignores Interactive work while covering running
-  and queued Background requests, and provider-failure log formatting includes the file path. The
-  targeted suite passes 49 tests.
+  Background work, including cancellation cleanup; Interactive requests and queued Interactive work
+  do not count. `Analysis::background_pending()` counts queued/running Background requests without
+  cancellation requested, so `submitted - pending` reports settled progress without counting
+  Interactive work or double-counting a superseded attempt and its requeue.
+- Tests prove a second engine hits a shared store with zero provider calls, including a completed
+  low-confidence tempo facet; provider-version bumps miss, root relocation preserves a relative hit,
+  and changes during both provider execution and cache reads emit only fresh results. A continuously
+  changing file stops after three restarts before later background work proceeds, neither restart
+  exhaustion nor clean post-restart settlement fails an already-reported kind, background-idle
+  tracking ignores Interactive work while covering running and queued Background requests, and
+  provider-failure log formatting includes the file path using a genuine retryable error. Pending
+  counts cover running/queued work, Interactive exclusion, failure cleanup, and preemption without
+  double-counting. The targeted suite passes 51 tests.

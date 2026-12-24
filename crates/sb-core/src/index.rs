@@ -48,7 +48,9 @@ pub enum IndexPersistence {
 /// failures. A failed background visit increments both `directories` and `errors`. Urgent
 /// observations refresh adapter working state but never advance these counts or heal/degrade
 /// coverage. `tempo_running` independently reports background facet analysis for this generation;
-/// a `Complete` filename snapshot remains searchable while it is true.
+/// a `Complete` filename snapshot remains searchable while it is true. `tempo_total` is the number
+/// of files in that enumeration and `tempo_completed` counts settled requests, whether they produced
+/// a reading or failed. Both are zero when no tempo enumeration is active.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexStatus {
     pub root: PathBuf,
@@ -61,6 +63,10 @@ pub struct IndexStatus {
     /// Background tempo requests are still being submitted, running, or queued. False means no
     /// such work is pending, not that every file produced a BPM reading.
     pub tempo_running: bool,
+    /// Files in the active background tempo enumeration, independent of traversal's `files` count.
+    pub tempo_total: u64,
+    /// Submitted tempo requests no longer queued or running; failures included.
+    pub tempo_completed: u64,
 }
 
 /// Size and modification time used to revalidate a persisted node. `modified == None` means the

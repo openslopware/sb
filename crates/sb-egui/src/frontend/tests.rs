@@ -1020,7 +1020,6 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
         "⚠ hat_x.wav missing",
         "44.1 kHz · 24 bit · stereo · WAV",
         "demo mode: canned data",
-        "index complete · memory · 6 dirs · 4 files · 0 errors",
         "play on select on",
         "play next off",
         "loop off",
@@ -1030,6 +1029,7 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
             "missing {expected:?} in:\n{shown}"
         );
     }
+    assert!(!shown.contains("index complete"), "{shown}");
 }
 
 /// Bounding rects of the text shapes whose text is exactly `wanted`.
@@ -1085,7 +1085,7 @@ fn tree_with(rows: Vec<TreeRow>) -> ViewModel {
 }
 
 #[test]
-fn a_tree_row_shows_its_tempo_right_aligned_before_the_shelf_badges() {
+fn a_tree_row_shows_its_tempo_right_aligned_after_the_shelf_badges() {
     let mut h = Harness::showing(tree_with(vec![tree_row(
         "kick.wav",
         Some(reading(127.9, Basis::Signal)),
@@ -1099,10 +1099,29 @@ fn a_tree_row_shows_its_tempo_right_aligned_before_the_shelf_badges() {
     assert_eq!(tempo.len(), 1, "tempo drawn once: {tempo:?}");
     assert_eq!(badges.len(), 1, "badges drawn once: {badges:?}");
     assert!(
-        tempo[0].right() <= badges[0].left(),
-        "tempo at {:?} must sit left of the badges at {:?}",
-        tempo[0],
-        badges[0]
+        badges[0].right() <= tempo[0].left(),
+        "badges at {:?} must sit left of the tempo at {:?}",
+        badges[0],
+        tempo[0]
+    );
+}
+
+#[test]
+fn tempo_right_edges_align_regardless_of_shelf_badges() {
+    let mut h = Harness::showing(tree_with(vec![
+        tree_row(
+            "kick.wav",
+            Some(reading(127.9, Basis::Signal)),
+            &["one shots"],
+        ),
+        tree_row("snare.wav", Some(reading(127.9, Basis::Signal)), &[]),
+    ]));
+    let output = h.frame(vec![]);
+    let tempo = text_rects(&output, "127.9 BPM");
+    assert_eq!(tempo.len(), 2, "tempo drawn on both rows: {tempo:?}");
+    assert!(
+        (tempo[0].right() - tempo[1].right()).abs() < 0.01,
+        "badge width moved the tempo column: {tempo:?}"
     );
 }
 
@@ -1205,58 +1224,69 @@ fn index_status(coverage: ScanCoverage, persistence: IndexPersistence) -> IndexS
             0
         },
         tempo_running: false,
+        tempo_total: 0,
+        tempo_completed: 0,
     }
 }
 
 #[test]
-fn index_status_renders_every_coverage_and_persistence_state() {
-    let coverages = [
-        (ScanCoverage::Building, "indexing"),
-        (ScanCoverage::Complete, "index complete"),
-        (ScanCoverage::Degraded, "index degraded"),
-    ];
-    let persistence_states = [
-        (IndexPersistence::Volatile, "memory"),
-        (IndexPersistence::RootLocal, "root-local"),
-        (IndexPersistence::XdgFallback, "XDG fallback"),
+fn index_status_shows_only_the_latest_activity() {
+    let mut status = index_status(ScanCoverage::Building, IndexPersistence::RootLocal);
+    status.tempo_running = true;
+    status.tempo_total = 34;
+    status.tempo_completed = 7;
+    assert_eq!(
+        index_summary(&status).as_deref(),
+        Some("indexing · 12 dirs · 34 files · 0 errors")
+    );
+
+    status.coverage = ScanCoverage::Complete;
+    assert_eq!(index_summary(&status).as_deref(), Some("BPM indexing 7/34"));
+
+    status.tempo_running = false;
+    assert_eq!(index_summary(&status), None);
+}
+
+#[test]
+fn idle_index_status_keeps_only_warnings() {
+    for persistence in [
+        IndexPersistence::Volatile,
+        IndexPersistence::RootLocal,
+        IndexPersistence::XdgFallback,
+    ] {
+        let status = index_status(ScanCoverage::Complete, persistence);
+        assert_eq!(index_summary(&status), None, "{persistence:?}");
+    }
+    for (persistence, expected) in [
         (IndexPersistence::Locked, "writer locked"),
         (IndexPersistence::Unavailable, "persistence unavailable"),
-    ];
-    for (coverage, coverage_text) in coverages {
-        for (persistence, persistence_text) in persistence_states {
-            let status = index_status(coverage, persistence);
-            let expected = format!(
-                "{coverage_text} · {persistence_text} · 12 dirs · 34 files · {} errors",
-                status.errors
-            );
-            let mut h = Harness::showing(ViewModel {
-                index_status: Some(status),
-                ..ViewModel::default()
-            });
-            let shown = rendered_text(&h.frame(vec![]));
-            assert!(
-                shown.contains(&expected),
-                "missing {expected:?} in:\n{shown}"
-            );
-        }
+    ] {
+        let status = index_status(ScanCoverage::Complete, persistence);
+        assert_eq!(index_summary(&status).as_deref(), Some(expected));
     }
+    let degraded = index_status(ScanCoverage::Degraded, IndexPersistence::RootLocal);
+    assert_eq!(
+        index_summary(&degraded).as_deref(),
+        Some("index degraded · 2 errors")
+    );
 }
 
 #[test]
-fn complete_filename_index_still_shows_running_bpm_analysis() {
+fn running_bpm_analysis_replaces_filename_index_status() {
     let mut status = index_status(ScanCoverage::Complete, IndexPersistence::RootLocal);
     status.tempo_running = true;
+    status.tempo_total = 34;
+    status.tempo_completed = 7;
     let mut h = Harness::showing(ViewModel {
         index_status: Some(status),
         ..ViewModel::default()
     });
 
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(
-        shown
-            .contains("index complete · BPM indexing · root-local · 12 dirs · 34 files · 0 errors"),
-        "missing tempo progress in:\n{shown}"
-    );
+    assert!(shown.contains("BPM indexing 7/34"), "{shown}");
+    for stale in ["index complete", "root-local", "12 dirs"] {
+        assert!(!shown.contains(stale), "stale {stale:?} in:\n{shown}");
+    }
 }
 
 #[test]
@@ -1277,7 +1307,7 @@ fn index_and_transient_status_coexist_with_the_flags() {
     });
     let shown = rendered_text(&h.frame(vec![]));
     for expected in [
-        "index degraded · writer locked · 12 dirs · 34 files · 2 errors",
+        "index degraded · 2 errors · writer locked",
         "transient warning",
         "play on select on",
         "play next on",
@@ -1374,7 +1404,8 @@ fn a_long_index_summary_truncates_without_displacing_flags_or_transient_status()
     );
 
     let shown = rendered_text(&narrow_output);
-    assert!(shown.contains("indexing · XDG fallback"), "{shown}");
+    assert!(shown.contains("indexing ·"), "{shown}");
+    assert!(!shown.contains("XDG fallback"), "{shown}");
     for expected in [
         "play on select on",
         "play next on",

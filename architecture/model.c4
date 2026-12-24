@@ -370,6 +370,38 @@ model {
     link ./adr/0032-background-tempo-facets.md 'ADR-0032'
     metadata { adr 'ADR-0032' }
   }
+
+  // ADR-0033: completed low-confidence estimates are successes; presentation filters them and keeps Name fallback.
+  sb.tempo -> sb.analysis.engine 'returns completed facets at any confidence' {
+    #accepted
+    technology 'Ok(Facet), confidence'
+    link ./adr/0033-cache-low-confidence-tempo.md 'ADR-0033'
+    metadata { adr 'ADR-0033' }
+  }
+  sb.analysis.engine -> sb.analysis.cache 'stores every successful facet' {
+    #accepted
+    technology 'value + confidence'
+    link ./adr/0033-cache-low-confidence-tempo.md 'ADR-0033'
+    metadata { adr 'ADR-0033' }
+  }
+  sb.analysis.cache -> sb.indexStore 'persists low-confidence tempo' {
+    #accepted
+    technology 'FacetStore port'
+    link ./adr/0033-cache-low-confidence-tempo.md 'ADR-0033'
+    metadata { adr 'ADR-0033' }
+  }
+  sb.analysis.engine -[async]-> sb.app 'emits FacetReady with confidence' {
+    #accepted
+    technology 'Provenance.confidence'
+    link ./adr/0033-cache-low-confidence-tempo.md 'ADR-0033'
+    metadata { adr 'ADR-0033' }
+  }
+  sb.app -> sb.egui 'selects displayable tempo; Name survives hidden Signal' {
+    #accepted
+    technology 'TempoReading.confidence'
+    link ./adr/0033-cache-low-confidence-tempo.md 'ADR-0033'
+    metadata { adr 'ADR-0033' }
+  }
   sb.tui -> sb.app 'Input in, ViewModel out' {
     technology 'AppHandle trait'
   }

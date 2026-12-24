@@ -114,13 +114,20 @@ recorded in `docs/acceptance.md`.
   runs on the frontend thread.
 - `tests/tempo.rs` proves background signal and filename BPM appear in real browser rows with
   autoplay disabled and without auditioning those files. It waits for the real engine's final
-  `tempo_running = false` status, then reads the actual `tempo`/`3` and `filename`/`1` rows after
+  `tempo_running = false` status, then reads the actual `tempo`/`4` and `filename`/`1` rows after
   shutdown and after renaming the whole library root.
 - `tests/persistence.rs` seeds a real SQLite tempo facet and proves `--reindex` removes it while
   rebuilding from the root. Its subprocess helpers wait for `tempo_running = false` before exiting,
   so detached analysis workers cannot leave WAL/SHM state for the next helper; the suite passed three
   consecutive runs. Analysis/store tests cover restart hits, provider/stamp invalidation, relocation,
   changed-file discard/retry, and primary/fallback clear failures.
+- ADR-0033 moves completed low-confidence tempo estimates onto the successful-facet cache path under
+  provider `tempo`/`4`; genuine errors remain retryable. `tests/tempo.rs` runs a deterministic 60 s
+  noise file named `noise_128bpm.wav` through two real application compositions. Both runs keep the
+  valid Name BPM visible while verifying the same persisted sub-0.1 Signal facet and nonempty map.
+  The engine regression proves a fresh engine performs zero provider calls for that unchanged facet;
+  existing egui/hold tests keep unreliable BPM hidden and unused. All three real-composition tempo
+  tests pass.
 
 ## Spec §11 performance (measured)
 

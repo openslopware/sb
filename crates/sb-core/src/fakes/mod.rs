@@ -541,6 +541,8 @@ impl Library for FakeLibrary {
                         files,
                         errors,
                         tempo_running: false,
+                        tempo_total: 0,
+                        tempo_completed: 0,
                     }]
                 }
             };
@@ -830,6 +832,7 @@ struct AnalysisState {
     requests: Vec<AnalysisRequest>,
     cancel_background_calls: usize,
     background_busy: bool,
+    background_pending: u64,
     /// `Ok` holds one `(provider, facet)` per `FacetReady`, in emit order.
     replies: HashMap<FacetKind, Result<Vec<(String, Facet)>, String>>,
 }
@@ -869,9 +872,14 @@ impl FakeAnalysis {
         lock(&self.state).cancel_background_calls
     }
 
-    /// Controls the point-in-time background-idle report independently of scripted facet replies.
+    /// Controls the background-idle gate independently of the progress count and scripted replies.
     pub fn set_background_busy(&self, busy: bool) {
         lock(&self.state).background_busy = busy;
+    }
+
+    /// Controls the queued/running progress count independently of the idle gate and scripted replies.
+    pub fn set_background_pending(&self, pending: u64) {
+        lock(&self.state).background_pending = pending;
     }
 }
 
@@ -918,7 +926,12 @@ impl Analysis for FakeAnalysis {
     }
 
     fn background_idle(&self) -> bool {
-        !lock(&self.state).background_busy
+        let state = lock(&self.state);
+        !state.background_busy && state.background_pending == 0
+    }
+
+    fn background_pending(&self) -> u64 {
+        lock(&self.state).background_pending
     }
 }
 

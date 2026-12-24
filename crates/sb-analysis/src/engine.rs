@@ -120,6 +120,14 @@ impl Shared {
         self.lanes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn background_pending(&self) -> u64 {
+        let lanes = self.lanes();
+        lanes.background.len() as u64
+            + u64::from(lanes.running.as_ref().is_some_and(|running| {
+                running.request.priority == Priority::Background && !running.cancel.is_cancelled()
+            }))
+    }
+
     fn background_idle(&self) -> bool {
         let lanes = self.lanes();
         lanes.background.is_empty()
@@ -292,6 +300,10 @@ impl Analysis for Engine {
     fn background_idle(&self) -> bool {
         self.shared.background_idle()
     }
+
+    fn background_pending(&self) -> u64 {
+        self.shared.background_pending()
+    }
 }
 
 /// Cloneable share of one engine for composition roots that also enumerate background work.
@@ -315,6 +327,10 @@ impl Analysis for EngineHandle {
 
     fn background_idle(&self) -> bool {
         self.0.shared.background_idle()
+    }
+
+    fn background_pending(&self) -> u64 {
+        self.0.shared.background_pending()
     }
 }
 

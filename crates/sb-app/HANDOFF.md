@@ -212,13 +212,15 @@ None.
 
 - Every `FacetReady` tempo is recorded by path, not only for the current file. Readings remain
   Signal-first with same-basis replacement; `NowPlaying.tempo` keeps its existing current-file-only
-  behavior. `TreeRow.tempo` uses the first reading without changing tree order or cursor state.
+  behavior. `TreeRow.tempo` uses the first displayable reading without changing tree order or cursor
+  state: a Signal below confidence 0.1 falls back to a Name claim instead of masking it (ADR-0033).
 - A strictly newer index generation clears row tempo so an older snapshot is not presented during a
   rebuild. The library's Complete-only enumeration repopulates rows; equal/older generations do not
   clear the cache. In particular, `tempo_running` changing from true to false within one generation
   updates the dedicated status without clearing the rows' BPM readings.
 - `tick` processes at most 512 queued adapter events. If more remain, `events_pending` keeps
   `animating` true so the frontend requests another pass instead of starving input/rendering.
-- Tests cover Signal-first row selection, generation invalidation, same-generation tempo-completion
-  status, current-file behavior, and a 600-event burst draining as 512 + 88. The zero-based status payloads `511` and `599` are asserted
+- Tests cover Signal-first `NowPlaying` readings, displayable row selection including Name fallback
+  in both arrival orders, generation invalidation, same-generation tempo-completion status,
+  current-file behavior, and a 600-event burst draining as 512 + 88. The zero-based status payloads `511` and `599` are asserted
   explicitly to avoid an off-by-one misreading.

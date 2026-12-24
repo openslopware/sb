@@ -616,9 +616,22 @@ fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
             ui.visuals().weak_text_color(),
         );
     }
-    // Trailing content is right-aligned at the row's edge: the shelf badges, and before them the
-    // tempo. The badges' painted rect places the tempo, so the two never overlap.
+    // Trailing content is right-aligned at the row's edge: the tempo, and before it the shelf
+    // badges. The tempo's painted rect places the badges, so the two never overlap and badge width
+    // cannot move the tempo column.
     let mut right = rect.right() - 6.0;
+    if let Some(reading) = &row.tempo
+        && let Some(text) = format::file_tempo(reading)
+    {
+        let painted = painter.text(
+            egui::pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            text,
+            font.clone(),
+            ui.visuals().weak_text_color(),
+        );
+        right = painted.left() - 8.0;
+    }
     if !row.shelves.is_empty() {
         let badges = row
             .shelves
@@ -632,24 +645,12 @@ fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let painted = painter.text(
+        painter.text(
             egui::pos2(right, rect.center().y),
             Align2::RIGHT_CENTER,
             badges,
             FontId::proportional(font.size * 0.85),
             ui.visuals().hyperlink_color,
-        );
-        right = painted.left() - 8.0;
-    }
-    if let Some(reading) = &row.tempo
-        && let Some(text) = format::file_tempo(reading)
-    {
-        painter.text(
-            egui::pos2(right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            text,
-            font.clone(),
-            ui.visuals().weak_text_color(),
         );
     }
 }
@@ -1100,6 +1101,9 @@ fn index_status_line(ui: &mut Ui, view: &ViewModel) {
     let Some(status) = &view.index_status else {
         return;
     };
+    let Some(summary) = index_summary(status) else {
+        return;
+    };
     let visuals = ui.visuals();
     let color = if status.coverage == ScanCoverage::Degraded
         || matches!(
@@ -1116,33 +1120,41 @@ fn index_status_line(ui: &mut Ui, view: &ViewModel) {
         vec2(width, height),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.add(egui::Label::new(RichText::new(index_summary(status)).color(color)).truncate());
+            ui.add(egui::Label::new(RichText::new(summary).color(color)).truncate());
         },
     );
 }
 
-fn index_summary(status: &IndexStatus) -> String {
-    let coverage = match status.coverage {
-        ScanCoverage::Building => "indexing",
-        ScanCoverage::Complete => "index complete",
-        ScanCoverage::Degraded => "index degraded",
-    };
-    let persistence = match status.persistence {
-        IndexPersistence::Volatile => "memory",
-        IndexPersistence::RootLocal => "root-local",
-        IndexPersistence::XdgFallback => "XDG fallback",
-        IndexPersistence::Locked => "writer locked",
-        IndexPersistence::Unavailable => "persistence unavailable",
-    };
-    let tempo = if status.tempo_running {
-        " · BPM indexing"
-    } else {
-        ""
-    };
-    format!(
-        "{coverage}{tempo} · {persistence} · {} dirs · {} files · {} errors",
-        status.directories, status.files, status.errors
-    )
+fn index_summary(status: &IndexStatus) -> Option<String> {
+    match status.coverage {
+        ScanCoverage::Building => Some(format!(
+            "indexing · {} dirs · {} files · {} errors",
+            status.directories, status.files, status.errors
+        )),
+        ScanCoverage::Degraded => {
+            let summary = format!("index degraded · {} errors", status.errors);
+            Some(match status.persistence {
+                IndexPersistence::Locked => format!("{summary} · writer locked"),
+                IndexPersistence::Unavailable => {
+                    format!("{summary} · persistence unavailable")
+                }
+                IndexPersistence::Volatile
+                | IndexPersistence::RootLocal
+                | IndexPersistence::XdgFallback => summary,
+            })
+        }
+        ScanCoverage::Complete if status.tempo_running => Some(format!(
+            "BPM indexing {}/{}",
+            status.tempo_completed, status.tempo_total
+        )),
+        ScanCoverage::Complete => match status.persistence {
+            IndexPersistence::Locked => Some("writer locked".into()),
+            IndexPersistence::Unavailable => Some("persistence unavailable".into()),
+            IndexPersistence::Volatile
+            | IndexPersistence::RootLocal
+            | IndexPersistence::XdgFallback => None,
+        },
+    }
 }
 
 fn fit_search_prompt(ui: &Ui, prefix: &str, text: &str, suffix: &str) -> String {

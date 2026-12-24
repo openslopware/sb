@@ -23,10 +23,14 @@ fn frames(seconds: f64) -> u64 {
     (seconds * f64::from(RATE)).round() as u64
 }
 
+fn analyse_facet(signal: &Signal, snap_loops: bool, block: usize) -> Result<Facet, String> {
+    let mut analyzer = TempoAnalyzerFactory { snap_loops }.create();
+    drive(analyzer.as_mut(), &signal.props(), signal, block)
+}
+
 /// Detected BPM and confidence, or the analyzer's error.
 fn analyse(signal: &Signal, snap_loops: bool, block: usize) -> Result<(f64, f32), String> {
-    let mut analyzer = TempoAnalyzerFactory { snap_loops }.create();
-    match drive(analyzer.as_mut(), &signal.props(), signal, block)? {
+    match analyse_facet(signal, snap_loops, block)? {
         Facet {
             value:
                 FacetValue::Tempo(Tempo {
@@ -79,7 +83,7 @@ fn factory_describes_a_mono_44k_tempo_analyzer() {
     assert!(factory.snap_loops);
     let info = factory.info();
     assert_eq!(info.id, "tempo");
-    assert_eq!(info.version, "3");
+    assert_eq!(info.version, "4");
     assert_eq!(info.cost, Cost::Moderate);
     assert_eq!(info.produces, [FacetKind::Tempo]);
     let analyzer = factory.create();
@@ -153,9 +157,8 @@ fn a_steady_tone_fails() {
 #[test]
 fn clicks_are_more_confident_than_noise() {
     let (_, clicks) = analyse(&click_track(120.0, RATE, 1, frames(30.0)), false, 4096).unwrap();
-    if let Ok((_, hiss)) = analyse(&noise(3, 0.5, RATE, 1, frames(30.0)), false, 4096) {
-        assert!(clicks > hiss, "clicks {clicks}, noise {hiss}");
-    }
+    let (_, hiss) = analyse(&noise(3, 0.5, RATE, 1, frames(30.0)), false, 4096).unwrap();
+    assert!(clicks > hiss, "clicks {clicks}, noise {hiss}");
 }
 
 /// The tempo map of `signal` analysed as if its source ran at `source_rate`.
@@ -260,8 +263,24 @@ fn a_mixed_tempo_file_in_noise_keeps_its_map_below_the_confidence_floor() {
 }
 
 #[test]
-fn noise_without_a_steady_section_still_fails() {
-    assert!(analyse(&noise(9, 0.6, RATE, 1, frames(60.0)), false, 4096).is_err());
+fn noise_without_a_steady_section_returns_a_low_confidence_facet() {
+    let signal = noise(9, 0.6, RATE, 1, frames(60.0));
+    match analyse_facet(&signal, false, 4096).unwrap() {
+        Facet {
+            value:
+                FacetValue::Tempo(Tempo {
+                    bpm,
+                    map: Some(map),
+                    ..
+                }),
+            confidence: Some(confidence),
+        } => {
+            assert!(confidence < 0.1, "confidence {confidence}");
+            assert!(bpm.is_finite() && bpm > 0.0, "bpm {bpm}");
+            assert!(!map.spans.is_empty(), "completed estimate lost its map");
+        }
+        other => panic!("expected a low-confidence signal tempo and map, got {other:?}"),
+    }
 }
 
 /// Clicks on the beat and, `offbeat` times as loud, halfway between.

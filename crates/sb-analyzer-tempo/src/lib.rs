@@ -14,6 +14,9 @@
 //! The confidence is the product of two fractions in `0..=1`: how strongly the onsets repeat at
 //! the period's multiples (the comb output, an autocorrelation coefficient, averaged over
 //! windows), and how many windows pick that period on their own, without the decoder's context.
+//! Every completed estimate is returned with its confidence, including low-confidence readings;
+//! consumers decide whether to display them, and the analysis cache stores them like any other
+//! successful facet.
 
 mod onset;
 mod period;
@@ -28,7 +31,7 @@ use std::sync::Arc;
 use onset::{HOP, OnsetDetector};
 use period::{MAX_PERIOD, MIN_PERIOD, PERIODS, period_of};
 
-const VERSION: &str = "3";
+const VERSION: &str = "4";
 const RATE: u32 = 44_100;
 /// Detection-function samples per second.
 const ONSET_RATE: f64 = RATE as f64 / HOP as f64;
@@ -47,17 +50,7 @@ const BEATS_PER_BAR: f64 = 4.0;
 /// beats, not as a fraction, so a long file whose reading is a beat or two off a bar line stays
 /// unsnapped while a short loop with a slightly coarse reading still snaps.
 const SNAP_TOLERANCE_BEATS: f64 = 0.25;
-/// Readings below this confidence fail unless the map holds a steady section
-/// ([`MIN_STEADY_WINDOWS`]); frontends then show the map only. Fewer than half the windows
-/// agreeing on a period whose multiples correlate at 0.2 is no beat a listener would tap to, and
-/// a failed reading lets the file name's claim stand alone instead of under a wrong detected
-/// value.
-const MIN_CONFIDENCE: f64 = 0.1;
-/// A stream whose overall reading fails still reports its map when this many consecutive windows
-/// (about 16 s) read the same tempo at [`MIN_CONFIDENCE`] or more: a section held that long is a
-/// beat, while drones and vocals on the corpus hold one for at most 7.
-const MIN_STEADY_WINDOWS: usize = 8;
-/// Consecutive windows read the same tempo when their periods differ by at most this share.
+/// Periods read as the same tempo when they differ by at most this share.
 const SAME_TEMPO: f64 = 0.02;
 
 /// Creates [`TempoAnalyzer`]s.
@@ -217,36 +210,11 @@ fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
     let map_path = viterbi::decode(&likelihoods, &map_transition());
     let triple = prefers_duple.then_some(period * 1.5);
     let map = tempo_map(&onsets, &windows, &combs, &map_path, triple);
-    if confidence < MIN_CONFIDENCE && longest_steady_run(&map) < MIN_STEADY_WINDOWS {
-        return Err(format!(
-            "no steady beat: tempo confidence {confidence:.2} is below {MIN_CONFIDENCE:.2}"
-        ));
-    }
     Ok(Estimate {
         bpm: bpm_of(period),
         confidence,
         map,
     })
-}
-
-/// The most consecutive readings at [`MIN_CONFIDENCE`] or more whose neighbours read the same
-/// tempo.
-fn longest_steady_run(map: &[Reading]) -> usize {
-    let mut longest = 0;
-    let mut run = 0;
-    let mut previous: Option<&Reading> = None;
-    for reading in map {
-        run = match previous {
-            _ if reading.salience < MIN_CONFIDENCE => 0,
-            Some(p) if p.salience >= MIN_CONFIDENCE && same_tempo(p.period, reading.period) => {
-                run + 1
-            }
-            _ => 1,
-        };
-        longest = longest.max(run);
-        previous = Some(reading);
-    }
-    longest
 }
 
 fn same_tempo(a: f64, b: f64) -> bool {
