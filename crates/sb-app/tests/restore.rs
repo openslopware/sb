@@ -1,14 +1,14 @@
-//! Saving the session on close and restoring it on start (ADR-0016).
+//! Saving the session slice on change and close, and restoring it on start (ADR-0016, ADR-0035).
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use common::*;
-use sb_core::fakes::MemSessionStore;
+use sb_core::fakes::MemStateStore;
 use sb_core::{
     Action, AdapterEvent, IndexStatus, Key, ListView, Pane, ScanCoverage, Session, Settings,
-    ShelfCursor, ShelfRow, ShelvesSession, StoreError, TreeRow, TreeSession,
+    ShelfCursor, ShelfRow, ShelvesSession, StateKey, StoreError, TreeRow, TreeSession,
 };
 
 const LIBRARY: &[&str] = &[
@@ -80,9 +80,7 @@ fn shelf_rows(h: &H) -> Vec<String> {
 }
 
 fn stored(h: &H) -> Session {
-    h.session_store
-        .stored(Path::new(ROOT))
-        .expect("a session for the root")
+    h.stored_session().expect("a session for the root")
 }
 
 #[test]
@@ -114,8 +112,11 @@ fn close_saves_the_tree_the_shelves_pane_and_the_focus() {
         },
     };
     assert_eq!(stored(&h), expected);
-    assert_eq!(h.session_store.saves().len(), 1);
-    assert_eq!(h.session_store.saves()[0].0, PathBuf::from(ROOT));
+    assert_eq!(
+        h.session_saves().last(),
+        Some(&expected),
+        "close saves the current session slice"
+    );
 
     h.close();
     assert_eq!(stored(&h), expected, "closing again saves the same session");
@@ -487,7 +488,10 @@ fn an_unreadable_session_store_is_never_written() {
     assert!(h.status_text().contains("session"), "{}", h.status_text());
     h.cursor_to("loop.wav");
     h.close();
-    assert!(h.session_store.saves().is_empty());
+    assert!(
+        h.session_saves().is_empty(),
+        "an unreadable store is never saved to"
+    );
 }
 
 #[test]
@@ -505,26 +509,37 @@ fn a_corrupt_session_store_starts_fresh_and_is_written_on_close() {
     );
     assert_eq!(h.view().tree.cursor, Some(0));
     h.close();
-    assert_eq!(h.session_store.saves().len(), 1);
+    assert_eq!(h.session_saves().len(), 1);
+    assert_eq!(h.flushes(), 1, "close flushes the store");
 }
 
 #[test]
 fn closing_leaves_other_roots_untouched() {
     let other = tree_session(&[], Some("elsewhere.wav"));
-    let store = MemSessionStore::new().with("/other", other.clone());
-    let mut h = setup(LIBRARY).session_store(store).build();
+    let other_key = StateKey::RootSession(PathBuf::from("/other"));
+    let store = MemStateStore::new().with(
+        other_key.clone(),
+        toml::Value::try_from(&other).expect("session serializes"),
+    );
+    let mut h = setup(LIBRARY).state_store(store).build();
     assert_eq!(
         h.view().tree.cursor,
         Some(0),
         "another root's entry is not ours"
     );
     h.close();
-    assert_eq!(h.session_store.stored(Path::new("/other")), Some(other));
-    let saved_roots: Vec<PathBuf> = h
-        .session_store
-        .saves()
-        .into_iter()
-        .map(|(r, _)| r)
-        .collect();
-    assert_eq!(saved_roots, [PathBuf::from(ROOT)]);
+    assert_eq!(
+        h.state_store
+            .stored(&other_key)
+            .and_then(|v| v.try_into().ok()),
+        Some(other),
+        "another root's slice is untouched"
+    );
+    assert!(
+        h.state_store.saves().iter().all(|(key, _)| match key {
+            StateKey::RootSession(_) => *key == session_key(),
+            StateKey::Shelves => true,
+        }),
+        "only the test root's session slice is saved"
+    );
 }

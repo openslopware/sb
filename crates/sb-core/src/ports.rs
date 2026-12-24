@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use crate::analysis::{FacetKind, Priority};
 use crate::index::IndexSearchQuery;
 use crate::pcm::Pcm;
-use crate::session::Session;
 use crate::settings::Settings;
 use crate::shelf::{ShelfItem, ShelfName, ShelfSet};
 use crate::timeline::{Frame, Region};
@@ -241,14 +240,6 @@ pub trait SettingsStore {
     fn load(&self) -> Result<Settings, StoreError>;
     /// Atomic: a failed save leaves the previous file intact.
     fn save(&self, settings: &Settings) -> Result<(), StoreError>;
-}
-
-/// Loads and saves the session of each root, keyed by the root's path.
-pub trait SessionStore {
-    /// `Ok(None)` when the file or the root's entry is missing.
-    fn load(&self, root: &Path) -> Result<Option<Session>, StoreError>;
-    /// Replaces the root's entry, moves it to the front and keeps the 50 most recent roots.
-    fn save(&self, root: &Path, session: &Session) -> Result<(), StoreError>;
 }
 
 /// Time source for debounce and timers, injectable for deterministic tests.

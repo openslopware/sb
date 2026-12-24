@@ -11,7 +11,7 @@ use common::*;
 use samplebrowser::Cli;
 use sb_core::{
     AdapterEvent, AppHandle, Codec, Frame, IndexPersistence, Key, Modal, Pane, PlayState,
-    ScanCoverage, ShelfRow, ViewModel,
+    ScanCoverage, ShelfName, ShelfRow, ViewModel,
 };
 
 fn playing(name: &str) -> impl Fn(&ViewModel) -> bool + '_ {
@@ -253,13 +253,27 @@ fn browse_audition_shelve_export_and_restore() {
     d.app.close();
     drop(d);
 
+    // ADR-0035: the last-used shelf is app state in the `[shelves]` table of state.toml,
+    // written by the debounced store and forced out by `close()`; shelves.json (format v2)
+    // holds shelf data only.
+    assert_eq!(
+        shelves_state(&locations).last_used,
+        Some(ShelfName::new("loops").expect("a valid shelf name")),
+        "the last-used shelf is in the [shelves] table of state.toml"
+    );
+    let shelves_json = fs::read_to_string(&locations.shelves).unwrap();
+    assert!(
+        !shelves_json.contains("last_used"),
+        "shelves.json v2 holds no app state: {shelves_json}"
+    );
+
     let mut d = Driver::start(Cli::default(), &locations);
     assert_eq!(d.view().root, lib, "last_root restored");
     assert!(!d.view().autoplay, "settings restored");
     assert_eq!(
         shelves(d.view()),
         [("drums".into(), 2, false), ("loops".into(), 2, true)],
-        "shelves and the last-used shelf restored"
+        "shelves and the last-used shelf restored from state.toml"
     );
     d.wait("expanded tree and selected file after restart", |v| {
         v.tree.rows.len() == 7
@@ -432,13 +446,15 @@ fn complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows
 }
 
 #[test]
-fn a_vanished_last_root_falls_back_to_home_and_a_corrupt_store_still_starts() {
+fn a_vanished_last_root_falls_back_to_home_and_corrupt_stores_still_start() {
     let tmp = tempfile::tempdir().unwrap();
     let locations = locations(tmp.path());
     fs::create_dir_all(locations.config.parent().unwrap()).unwrap();
     fs::write(&locations.config, "last_root = \"/no/such/dir\"\n").unwrap();
     fs::create_dir_all(locations.shelves.parent().unwrap()).unwrap();
     fs::write(&locations.shelves, "{ not json").unwrap();
+    fs::create_dir_all(locations.state.parent().unwrap()).unwrap();
+    fs::write(&locations.state, "{ not toml").unwrap();
 
     let d = Driver::start(Cli::default(), &locations);
     assert_eq!(d.view().root, locations.home);

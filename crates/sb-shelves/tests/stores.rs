@@ -79,8 +79,36 @@ fn shelves_roundtrip_through_a_missing_nested_directory() {
     store.save(&set).unwrap();
     assert_eq!(store.load().unwrap(), set);
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 1);
-    assert_eq!(json["last_used"], "Kicks");
+    assert_eq!(json["version"], 2);
+    assert!(
+        json.get("last_used").is_none(),
+        "last_used moved to the state store (ADR-0035): {json}"
+    );
+}
+
+#[test]
+fn a_version_1_shelves_file_loads_with_last_used_dropped() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("shelves.json");
+    fs::write(
+        &path,
+        r#"{"version":1,"shelves":[{"name":"Kicks","items":[{"path":"/s/kick 1.wav","region":null}]}],"last_used":"Kicks"}"#,
+    )
+    .unwrap();
+    let store = JsonShelfStore::new(&path);
+    let mut expected = ShelfSet::new();
+    let kicks = ShelfName::new("Kicks").unwrap();
+    expected.create(kicks.clone()).unwrap();
+    expected
+        .add(&kicks, ShelfItem::whole_file("/s/kick 1.wav"))
+        .unwrap();
+    assert_eq!(store.load().unwrap(), expected);
+
+    // Re-saving writes the version 2 shape without the key.
+    store.save(&expected).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["version"], 2);
+    assert!(json.get("last_used").is_none(), "{json}");
 }
 
 #[test]
@@ -119,8 +147,8 @@ fn corrupt_shelves_are_quarantined_and_next_load_is_empty() {
     let store = JsonShelfStore::new(&path);
     for garbage in [
         "{not json",
-        r#"{"version":2,"shelves":[],"last_used":null}"#,
-        r#"{"version":1,"shelves":[],"last_used":"ghost"}"#,
+        r#"{"version":3,"shelves":[]}"#,
+        r#"{"version":2,"shelves":[{"name":"a","items":[]},{"name":"A","items":[]}]}"#,
     ] {
         assert_corrupt_is_quarantined(&path, garbage, || store.load(), ShelfSet::is_empty);
     }

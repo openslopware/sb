@@ -217,7 +217,63 @@ fn a_quit_request_from_the_host_quits_like_q() {
     assert!(h.app.should_quit());
     assert_eq!(h.settings_store.save_count(), base + 1);
     h.close();
-    assert_eq!(h.session_store.saves().len(), 1);
+    assert_eq!(h.session_saves().len(), 1);
+    assert_eq!(h.flushes(), 1, "close flushes the state store");
+}
+
+#[test]
+fn a_cursor_move_saves_the_session_slice_without_closing() {
+    let mut h = setup(FILES).build();
+    assert!(
+        h.session_saves().is_empty(),
+        "nothing is saved before the first change"
+    );
+    h.press(Key::Down);
+    let saves = h.session_saves();
+    assert_eq!(saves.len(), 1, "one slice save per cursor move");
+    assert_eq!(saves[0].tree.cursor, Some(path("b.wav")));
+    assert_eq!(saves[0].focus, sb_core::Pane::Tree);
+    assert_eq!(h.flushes(), 0, "the adapter debounces the disk write");
+}
+
+#[test]
+fn expand_collapse_and_focus_changes_save_the_session_slice() {
+    let mut h = setup(&["dir/x.wav", "dir/y.wav", "z.wav"]).build();
+    h.act(Action::Activate);
+    h.tick();
+    let saves = h.session_saves();
+    assert_eq!(saves.len(), 1, "expanding the directory saves");
+    assert_eq!(saves[0].tree.expanded, [path("dir")]);
+
+    h.press(Key::Down);
+    h.press(Key::Tab);
+    let saves = h.session_saves();
+    assert_eq!(saves.len(), 3, "the cursor move and the focus change save");
+    assert_eq!(saves[1].tree.cursor, Some(path("dir/x.wav")));
+    assert_eq!(saves[2].focus, sb_core::Pane::Shelves);
+
+    h.press(Key::Backspace);
+    assert_eq!(
+        h.session_saves().len(),
+        3,
+        "Backspace with no shelves changes nothing"
+    );
+
+    h.close();
+    assert_eq!(h.session_saves().len(), 4, "close saves the session slice");
+    assert_eq!(h.flushes(), 1);
+}
+
+#[test]
+fn actions_that_change_no_session_state_save_nothing() {
+    let mut h = setup(FILES).build();
+    h.ch('?');
+    h.ch('?');
+    h.ch('L');
+    assert!(
+        h.session_saves().is_empty(),
+        "help and settings toggles leave the session untouched"
+    );
 }
 
 #[test]

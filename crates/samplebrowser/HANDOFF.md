@@ -1,6 +1,26 @@
-# samplebrowser handoff (T8, T13, T14, T15, T16)
+# samplebrowser handoff (T8, T13, T14, T15, T16, ADR-0035 unit 3)
 
 The binary is the real app: `cargo run --release -p samplebrowser -- <sample folder>`.
+
+## ADR-0035 unit 3 (composition root)
+
+- `compose` constructs `TomlStateStore::new(&locations.state)` (default flush interval), loads the
+  `RootSession(root)` slice as `Result<Option<Session>, StoreError>` and the `Shelves` slice as
+  `Result<ShelvesState, StoreError>` via `StateStoreExt::load_slice`, and passes both through
+  `Startup` (`session` unchanged in shape, `shelves_state` new). `Ports.session_store` is now
+  `Ports.state_store`. `Locations::platform` takes the state path from
+  `TomlStateStore::default_path()`; the CLI is unchanged.
+- The `[waveform]` table keeps its save-on-exit path: `load_waveform`/`save_waveform` now go
+  through `TomlStateStore`'s inherent `load_table`/`save_table`, so the debounced store's in-place
+  merge preserves `[waveform]` (and vice versa). `src/main.rs` is unchanged.
+- `tests/common/mod.rs` gains `shelves_state(locations)`, which reads the `[shelves]` table
+  straight from `state.toml` (call only after `close()`/drop, i.e. after the flush).
+  `tests/end_to_end.rs` asserts after quit that the last-used shelf is in `[shelves]` and that
+  `shelves.json` (v2) contains no `last_used`; the corrupt-store test now also corrupts
+  `state.toml`. Depends on the pinned contracts of units 1 (sb-core `state.rs`, sb-shelves
+  `TomlStateStore` with `default_path`/`new`/`load_table`/`save_table`) and 2 (`Ports.state_store`,
+  `Startup.shelves_state`, `App::close` flushing); unverified until they land (see below).
+- No new dependencies.
 
 ## Layout
 

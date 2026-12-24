@@ -9,9 +9,9 @@ use sb_core::{
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo, Frame,
     IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level, Library,
     ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
-    ScanCoverage, ScrubFeel, SearchKind, Session, SessionStore, Settings, SettingsStore, ShelfItem,
-    ShelfName, ShelfRow, ShelfSet, ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow,
-    ViewModel, find_match as find,
+    ScanCoverage, ScrubFeel, SearchKind, Session, Settings, SettingsStore, ShelfItem, ShelfName,
+    ShelfRow, ShelfSet, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status,
+    StoreError, Tempo, TempoReading, TreeRow, ViewModel, find_match as find,
 };
 
 use crate::hold::{self, Anchor};
@@ -29,7 +29,7 @@ pub struct Ports {
     pub exporter: Box<dyn Exporter>,
     pub shelf_store: Box<dyn ShelfStore>,
     pub settings_store: Box<dyn SettingsStore>,
-    pub session_store: Box<dyn SessionStore>,
+    pub state_store: Box<dyn StateStore>,
     pub clock: Box<dyn Clock>,
     /// Whether a path exists: once per member when a shelf is expanded, for the missing marker,
     /// and once per saved expanded directory at startup. `|p| p.exists()` in production.
@@ -43,14 +43,16 @@ pub struct Startup {
     /// Where shelves are exported (`--export-root`, else `settings.export_root`, else the
     /// platform default). Not written back to the settings.
     pub export_root: PathBuf,
-    /// The results of `SettingsStore::load`, `ShelfStore::load` and `SessionStore::load` for
-    /// `root`. On `Err` the core starts from defaults and shows a warning. After
-    /// `StoreError::Corrupt` it saves as usual (the store kept a backup); after any other error,
-    /// `StoreError::Invalid` included, it never saves that store, so an unreadable or hand-edited
-    /// file is not overwritten.
+    /// The results of `SettingsStore::load`, `ShelfStore::load` and the state store's slice
+    /// loads for `root` (`RootSession(root)` and `Shelves`). On `Err` the core starts from
+    /// defaults and shows a warning. After `StoreError::Corrupt` it saves as usual (the store
+    /// kept a backup); after any other error, `StoreError::Invalid` included, it never saves
+    /// that slice, so an unreadable or hand-edited file is not overwritten.
     pub settings: Result<Settings, StoreError>,
     pub shelves: Result<ShelfSet, StoreError>,
     pub session: Result<Option<Session>, StoreError>,
+    /// The global `[shelves]` slice: the last-used shelf. Same writable rules as the session.
+    pub shelves_state: Result<ShelvesState, StoreError>,
 }
 
 const DEFAULT_PAGE_SIZE: usize = 10;
@@ -256,6 +258,9 @@ pub struct App {
     export_root: PathBuf,
     shelves: ShelfSet,
     shelves_writable: bool,
+    /// The global shelves state (the `[shelves]` slice): which shelf was last added to.
+    shelves_state: ShelvesState,
+    shelves_state_writable: bool,
     session_writable: bool,
     tree: Tree,
     shelf_pane: ShelfPane,
@@ -302,6 +307,8 @@ impl App {
         let mut warnings = Vec::new();
         let (settings, settings_writable) = loaded(startup.settings, "settings", &mut warnings);
         let (shelves, shelves_writable) = loaded(startup.shelves, "shelves", &mut warnings);
+        let (shelves_state, shelves_state_writable) =
+            loaded(startup.shelves_state, "shelves state", &mut warnings);
         let (session, session_writable) = loaded(startup.session, "session", &mut warnings);
         let session = session.unwrap_or_default();
         let mut tree = Tree::new(startup.root.clone());
@@ -323,6 +330,8 @@ impl App {
             export_root: startup.export_root,
             shelves,
             shelves_writable,
+            shelves_state,
+            shelves_state_writable,
             session_writable,
             tree,
             shelf_pane,
@@ -434,12 +443,13 @@ impl App {
             Action::CursorDown => self.move_by(1),
             Action::PageUp => self.move_by(-page),
             Action::PageDown => self.move_by(page),
-            Action::First => self.select(0),
-            Action::Last => self.select(usize::MAX),
-            Action::SelectRow { pane, index } => {
-                self.focus = pane;
-                self.select(index);
+            Action::First => {
+                self.move_to(0);
             }
+            Action::Last => {
+                self.move_to(usize::MAX);
+            }
+            Action::SelectRow { pane, index } => self.focus_row(pane, index),
             Action::Activate => self.activate(),
             Action::CollapseOrParent => self.collapse_or_parent(),
             Action::TogglePlay => self.toggle_play(),
@@ -467,16 +477,17 @@ impl App {
                 self.focus = match self.focus {
                     Pane::Tree => Pane::Shelves,
                     Pane::Shelves => Pane::Tree,
-                }
+                };
+                self.save_session();
             }
             Action::OpenShelfPicker => self.open_picker(),
-            Action::AddToLastShelf => match self.shelves.last_used().map(|s| s.name().clone()) {
-                Some(name) => {
+            Action::AddToLastShelf => match self.shelves_state.last_used.clone() {
+                Some(name) if self.shelves.get(&name).is_some() => {
                     if let Some(file) = self.selected_file() {
                         self.add_to(&name, file);
                     }
                 }
-                None => self.open_picker(),
+                _ => self.open_picker(),
             },
             Action::Delete => self.delete_in_shelves(),
             Action::ExportShelf => self.export_selected_shelf(),
@@ -526,18 +537,37 @@ impl App {
             Pane::Shelves => self.shelf_pane.cursor(&self.shelves),
         };
         if let Some(index) = cursor {
-            self.select(index.saturating_add_signed(delta));
+            self.move_to(index.saturating_add_signed(delta));
         }
     }
 
-    fn select(&mut self, index: usize) {
+    /// Puts the focused pane's cursor on `index`; returns whether it moved.
+    fn select(&mut self, index: usize) -> bool {
         self.awaiting_first_hit = false;
-        let moved = match self.focus {
+        match self.focus {
             Pane::Tree => self.tree.set_cursor(index),
             Pane::Shelves => self.shelf_pane.set_cursor(&self.shelves, index),
-        };
+        }
+    }
+
+    /// Moves the focused pane's cursor to `index`: auditions the new row and saves the session
+    /// when the cursor moved.
+    fn move_to(&mut self, index: usize) -> bool {
+        let moved = self.select(index);
         if moved {
             self.landed();
+            self.save_session();
+        }
+        moved
+    }
+
+    /// Focuses `pane` and puts its cursor on `index`, saving the session when either changed.
+    fn focus_row(&mut self, pane: Pane, index: usize) {
+        let focus_changed = self.focus != pane;
+        self.focus = pane;
+        let moved = self.move_to(index);
+        if focus_changed && !moved {
+            self.save_session();
         }
     }
 
@@ -583,8 +613,15 @@ impl App {
         }
         match self.focus {
             Pane::Tree => {
+                let on_dir = self
+                    .tree
+                    .selected()
+                    .is_some_and(|r| r.entry.kind == EntryKind::Dir);
                 if let Some(dir) = self.tree.toggle() {
                     self.ports.library.list(&dir);
+                }
+                if on_dir {
+                    self.save_session();
                 }
             }
             Pane::Shelves => {
@@ -593,6 +630,7 @@ impl App {
                     if self.shelf_pane.is_expanded(&name) {
                         self.check_members(&name);
                     }
+                    self.save_session();
                 }
             }
         }
@@ -601,13 +639,29 @@ impl App {
     fn collapse_or_parent(&mut self) {
         self.awaiting_first_hit = false;
         let moved = match self.focus {
-            Pane::Tree => self.tree.collapse_or_parent(),
-            Pane::Shelves => {
-                let before = self.shelf_pane.cursor(&self.shelves);
-                if let Some(row) = self.shelf_pane.selected(&self.shelves) {
-                    self.shelf_pane.collapse(&self.shelves, row.shelf());
+            Pane::Tree => {
+                let collapses = self.tree.selected().is_some_and(|r| {
+                    r.entry.kind == EntryKind::Dir && self.tree.is_expanded(&r.entry.path)
+                });
+                let moved = self.tree.collapse_or_parent();
+                if collapses || moved {
+                    self.save_session();
                 }
-                self.shelf_pane.cursor(&self.shelves) != before
+                moved
+            }
+            Pane::Shelves => {
+                let before = self.shelf_pane.selected(&self.shelves);
+                let mut changed = false;
+                if let Some(row) = &before {
+                    let shelf = row.shelf().clone();
+                    let was_expanded = self.shelf_pane.is_expanded(&shelf);
+                    self.shelf_pane.collapse(&self.shelves, &shelf);
+                    changed = was_expanded || self.shelf_pane.selected(&self.shelves) != before;
+                }
+                if changed {
+                    self.save_session();
+                }
+                self.shelf_pane.selected(&self.shelves) != before
             }
         };
         if moved {
@@ -689,8 +743,11 @@ impl App {
             Origin::Tree => {
                 let next = self.tree.next_file_after(ended);
                 let on_ended = self.tree.selected().is_some_and(|r| r.entry.path == ended);
-                if on_ended && let Some(row) = next.as_deref().and_then(|p| self.tree.row_of(p)) {
-                    self.tree.set_cursor(row);
+                if on_ended
+                    && let Some(row) = next.as_deref().and_then(|p| self.tree.row_of(p))
+                    && self.tree.set_cursor(row)
+                {
+                    self.save_session();
                 }
                 next
             }
@@ -703,8 +760,10 @@ impl App {
                 if on_ended && let Some(item) = &next {
                     let target = ShelfRowId::Member(shelf.clone(), item.clone());
                     let rows = self.shelf_pane.rows(&self.shelves);
-                    if let Some(row) = rows.iter().position(|r| *r == target) {
-                        self.shelf_pane.set_cursor(&self.shelves, row);
+                    if let Some(row) = rows.iter().position(|r| *r == target)
+                        && self.shelf_pane.set_cursor(&self.shelves, row)
+                    {
+                        self.save_session();
                     }
                 }
                 next.map(|item| item.path)
@@ -1059,7 +1118,13 @@ impl App {
 
     fn open_picker(&mut self) {
         match self.selected_file() {
-            Some(file) => self.mode = Mode::Picker(Picker::new(file, &self.shelves)),
+            Some(file) => {
+                self.mode = Mode::Picker(Picker::new(
+                    file,
+                    &self.shelves,
+                    self.shelves_state.last_used.as_ref(),
+                ))
+            }
             None => self.say(Level::Info, "move the cursor onto a file to shelve it"),
         }
     }
@@ -1289,10 +1354,7 @@ impl App {
             })
             .find(|&i| find(&rows[i].entry.name, &term).is_some());
         match hit {
-            Some(index) => {
-                self.focus = Pane::Tree;
-                self.select(index);
-            }
+            Some(index) => self.focus_row(Pane::Tree, index),
             None => self.say(Level::Info, format!("no match for \"{term}\"")),
         }
     }
@@ -1304,10 +1366,12 @@ impl App {
                 for dir in dirs {
                     self.ports.library.list(&dir);
                 }
+                self.save_session();
                 self.say(Level::Info, format!("revealing {}…", hit.name));
             }
             RevealStart::Vanished(path) => {
                 self.remove_vanished_hit(&path);
+                self.save_session();
                 self.say(Level::Warn, format!("library hit vanished: {}", hit.name));
             }
             RevealStart::Rejected(path) => {
@@ -1334,8 +1398,7 @@ impl App {
     }
 
     fn land_reveal(&mut self, index: usize) {
-        self.focus = Pane::Tree;
-        self.select(index);
+        self.focus_row(Pane::Tree, index);
         self.library_hit_summary();
     }
 
@@ -1417,7 +1480,15 @@ impl App {
                 if let Mode::Confirm(name) = std::mem::replace(&mut self.mode, Mode::Browse) {
                     let before = self.shelf_pane.selected(&self.shelves);
                     match self.shelves.delete(&name) {
-                        Ok(_) => self.shelves_changed(before, format!("deleted shelf \"{name}\"")),
+                        Ok(_) => {
+                            let was_last_used =
+                                self.shelves_state.last_used.as_ref() == Some(&name);
+                            self.shelves_changed(before, format!("deleted shelf \"{name}\""));
+                            if was_last_used {
+                                self.shelves_state.last_used = None;
+                                self.save_shelves_state();
+                            }
+                        }
                         Err(e) => self.say(Level::Error, e.to_string()),
                     }
                 }
@@ -1432,7 +1503,9 @@ impl App {
         let shown = display_name(&file);
         match self.shelves.add(name, ShelfItem::whole_file(file)) {
             Ok(AddOutcome::Added) => {
-                self.shelves_changed(before, format!("added {shown} to \"{name}\""))
+                self.shelves_state.last_used = Some(name.clone());
+                self.shelves_changed(before, format!("added {shown} to \"{name}\""));
+                self.save_shelves_state();
             }
             Ok(AddOutcome::AlreadyPresent) => {
                 self.say(Level::Info, format!("{shown} is already on \"{name}\""))
@@ -1451,7 +1524,9 @@ impl App {
         });
         match created {
             Ok(name) => {
-                self.shelves_changed(before, format!("created \"{name}\" and added {shown}"))
+                self.shelves_state.last_used = Some(name.clone());
+                self.shelves_changed(before, format!("created \"{name}\" and added {shown}"));
+                self.save_shelves_state();
             }
             Err(e) => self.say(Level::Error, e.to_string()),
         }
@@ -1476,6 +1551,7 @@ impl App {
     /// After every shelf mutation: keep the shelves cursor on its row, report, save.
     fn shelves_changed(&mut self, before: Option<ShelfRowId>, message: String) {
         self.shelf_pane.retarget(&self.shelves, before);
+        self.save_session();
         self.say(Level::Info, message);
         if !self.shelves_writable {
             return self.say(
@@ -1517,6 +1593,48 @@ impl App {
     }
 
     // ---- settings and status ----
+
+    /// The root's current session slice.
+    fn session_slice(&self) -> Session {
+        Session {
+            focus: self.focus,
+            tree: self.tree.session(),
+            shelves: self.shelf_pane.session(&self.shelves),
+        }
+    }
+
+    /// Hands the root's session slice to the state store after a session-relevant change
+    /// (cursor move, expand/collapse, focus change); the adapter debounces the disk write.
+    fn save_session(&mut self) {
+        if !self.session_writable {
+            return;
+        }
+        let key = StateKey::RootSession(self.tree.root().to_path_buf());
+        if let Err(e) = self
+            .ports
+            .state_store
+            .save_slice(&key, &self.session_slice())
+        {
+            self.say(Level::Error, format!("could not save the session: {e}"));
+        }
+    }
+
+    /// Hands the global shelves slice (the last-used shelf) to the state store.
+    fn save_shelves_state(&mut self) {
+        if !self.shelves_state_writable {
+            return;
+        }
+        if let Err(e) = self
+            .ports
+            .state_store
+            .save_slice(&StateKey::Shelves, &self.shelves_state)
+        {
+            self.say(
+                Level::Error,
+                format!("could not save the shelves state: {e}"),
+            );
+        }
+    }
 
     fn save_settings(&mut self) {
         if !self.settings_writable {
@@ -1769,7 +1887,7 @@ impl App {
                 .collect(),
             cursor: self.tree.cursor(),
         };
-        let last_used = self.shelves.last_used().map(|s| s.name());
+        let last_used = self.shelves_state.last_used.as_ref();
         let shelves = ListView {
             rows: self
                 .shelf_pane
@@ -1921,18 +2039,35 @@ impl AppHandle for App {
         self.quit
     }
 
-    /// Saves the root's session. A failed save is only logged: the window is closing.
+    /// Saves the session and shelves slices, then flushes the store. Failures go to the status
+    /// line, which the frontend still shows while the window closes.
     fn close(&mut self) {
-        if !self.session_writable {
-            return;
+        if self.session_writable {
+            let key = StateKey::RootSession(self.tree.root().to_path_buf());
+            if let Err(e) = self
+                .ports
+                .state_store
+                .save_slice(&key, &self.session_slice())
+            {
+                self.say(Level::Error, format!("could not save the session: {e}"));
+            }
         }
-        let session = Session {
-            focus: self.focus,
-            tree: self.tree.session(),
-            shelves: self.shelf_pane.session(&self.shelves),
-        };
-        if let Err(e) = self.ports.session_store.save(self.tree.root(), &session) {
-            log::warn!("could not save the session: {e}");
+        if self.shelves_state_writable
+            && let Err(e) = self
+                .ports
+                .state_store
+                .save_slice(&StateKey::Shelves, &self.shelves_state)
+        {
+            self.say(
+                Level::Error,
+                format!("could not save the shelves state: {e}"),
+            );
+        }
+        if let Err(e) = self.ports.state_store.flush() {
+            self.say(
+                Level::Error,
+                format!("could not flush the state store: {e}"),
+            );
         }
     }
 }

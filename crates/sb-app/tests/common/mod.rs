@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use sb_app::{App, Ports, Startup};
 use sb_core::fakes::{
-    FakeAnalysis, FakeExporter, FakeLibrary, FakePlayer, LoadReply, ManualClock, MemSessionStore,
-    MemSettingsStore, MemShelfStore, PlayerCall,
+    FakeAnalysis, FakeExporter, FakeLibrary, FakePlayer, LoadReply, ManualClock, MemSettingsStore,
+    MemShelfStore, MemStateStore, PlayerCall,
 };
 use sb_core::{
     Action, AdapterEvent, AppHandle, EventSink, IndexPersistence, IndexSearchQuery,
     IndexSearchResults, IndexStatus, Input, Key, KeyPress, Library, Mods, ScanCoverage, Session,
-    SessionStore, Settings, ShelfItem, ShelfName, ShelfSet, StoreError, ViewModel, event_channel,
+    Settings, ShelfItem, ShelfName, ShelfSet, ShelvesState, StateKey, StateStore, StoreError,
+    ViewModel, event_channel,
 };
 
 pub const ROOT: &str = "/lib";
@@ -40,6 +41,43 @@ pub fn name(s: &str) -> ShelfName {
     ShelfName::new(s).unwrap()
 }
 
+/// The state-store key of the test root's session slice.
+pub fn session_key() -> StateKey {
+    StateKey::RootSession(path(""))
+}
+
+/// The session slice stored for the test root.
+pub fn stored_session(store: &MemStateStore) -> Option<Session> {
+    store.stored(&session_key()).and_then(|v| v.try_into().ok())
+}
+
+/// Every session slice saved so far, oldest first.
+pub fn session_saves(store: &MemStateStore) -> Vec<Session> {
+    store
+        .saves()
+        .into_iter()
+        .filter(|(key, _)| *key == session_key())
+        .filter_map(|(_, value)| value.try_into().ok())
+        .collect()
+}
+
+/// The shelves state slice stored under [`StateKey::Shelves`].
+pub fn stored_shelves_state(store: &MemStateStore) -> Option<ShelvesState> {
+    store
+        .stored(&StateKey::Shelves)
+        .and_then(|v| v.try_into().ok())
+}
+
+/// Every shelves state slice saved so far, oldest first.
+pub fn shelves_state_saves(store: &MemStateStore) -> Vec<ShelvesState> {
+    store
+        .saves()
+        .into_iter()
+        .filter(|(key, _)| *key == StateKey::Shelves)
+        .filter_map(|(_, value)| value.try_into().ok())
+        .collect()
+}
+
 /// A shelf set built from `(shelf, [relative paths])`, in order.
 pub fn shelf_set(shelves: &[(&str, &[&str])]) -> ShelfSet {
     let mut set = ShelfSet::new();
@@ -58,10 +96,11 @@ pub struct Setup {
     empty_dirs: Vec<&'static str>,
     settings: Result<Settings, StoreError>,
     shelves: Result<ShelfSet, StoreError>,
+    shelves_state: Result<ShelvesState, StoreError>,
     reply: LoadReply,
     missing: Vec<PathBuf>,
     root_error: Option<String>,
-    session_store: MemSessionStore,
+    state_store: MemStateStore,
     session_error: Option<StoreError>,
     hold_listings: bool,
     hold_search: bool,
@@ -134,13 +173,14 @@ pub fn setup(files: &[&'static str]) -> Setup {
         empty_dirs: Vec::new(),
         settings: Ok(Settings::default()),
         shelves: Ok(ShelfSet::new()),
+        shelves_state: Ok(ShelvesState::default()),
         reply: LoadReply::Loaded {
             frames: Some(FRAMES),
             sample_rate: RATE,
         },
         missing: Vec::new(),
         root_error: None,
-        session_store: MemSessionStore::new(),
+        state_store: MemStateStore::new(),
         session_error: None,
         hold_listings: false,
         hold_search: false,
@@ -175,6 +215,16 @@ impl Setup {
         self
     }
 
+    pub fn shelves_state(mut self, shelves_state: ShelvesState) -> Self {
+        self.shelves_state = Ok(shelves_state);
+        self
+    }
+
+    pub fn shelves_state_result(mut self, shelves_state: Result<ShelvesState, StoreError>) -> Self {
+        self.shelves_state = shelves_state;
+        self
+    }
+
     pub fn load_reply(mut self, reply: LoadReply) -> Self {
         self.reply = reply;
         self
@@ -185,19 +235,20 @@ impl Setup {
         self
     }
 
-    /// The session store; startup loads `ROOT`'s entry from it.
-    pub fn session_store(mut self, store: MemSessionStore) -> Self {
-        self.session_store = store;
+    /// The state store; startup loads `ROOT`'s session slice from it.
+    pub fn state_store(mut self, store: MemStateStore) -> Self {
+        self.state_store = store;
         self
     }
 
-    /// Stores `session` for `ROOT` before startup.
+    /// Stores `session` as `ROOT`'s session slice before startup.
     pub fn session(mut self, session: Session) -> Self {
-        self.session_store = self.session_store.with(ROOT, session);
+        let value = toml::Value::try_from(&session).expect("session serializes");
+        self.state_store = self.state_store.with(session_key(), value);
         self
     }
 
-    /// Startup gets this error in place of loading the session.
+    /// Startup gets this error in place of loading the session slice.
     pub fn session_error(mut self, error: StoreError) -> Self {
         self.session_error = Some(error);
         self
@@ -268,7 +319,14 @@ impl Setup {
         let library_port: Box<dyn Library> = Box::new(held.clone());
         let session = match self.session_error {
             Some(error) => Err(error),
-            None => self.session_store.load(Path::new(ROOT)),
+            None => match self.state_store.load_value(&session_key()) {
+                Ok(Some(value)) => value
+                    .try_into()
+                    .map(Some)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e))),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            },
         };
         let ports = Ports {
             library: library_port,
@@ -277,7 +335,7 @@ impl Setup {
             exporter: Box::new(exporter.clone()),
             shelf_store: Box::new(shelf_store.clone()),
             settings_store: Box::new(settings_store.clone()),
-            session_store: Box::new(self.session_store.clone()),
+            state_store: Box::new(self.state_store.clone()),
             clock: Box::new(clock.clone()),
             file_exists: Box::new(move |p: &Path| !probe.lock().unwrap().contains(p)),
         };
@@ -287,6 +345,7 @@ impl Setup {
             settings: self.settings,
             shelves: self.shelves,
             session,
+            shelves_state: self.shelves_state,
         };
         let app = App::new(ports, startup, queue);
         let mut h = H {
@@ -298,7 +357,7 @@ impl Setup {
             exporter,
             shelf_store,
             settings_store,
-            session_store: self.session_store,
+            state_store: self.state_store,
             held,
             clock,
             missing,
@@ -317,7 +376,7 @@ pub struct H {
     pub exporter: FakeExporter,
     pub shelf_store: MemShelfStore,
     pub settings_store: MemSettingsStore,
-    pub session_store: MemSessionStore,
+    pub state_store: MemStateStore,
     pub held: HeldLibrary,
     pub clock: ManualClock,
     pub missing: Arc<Mutex<HashSet<PathBuf>>>,
@@ -483,5 +542,30 @@ impl H {
             .as_ref()
             .map(|s| s.text.clone())
             .unwrap_or_default()
+    }
+
+    /// The session slice stored for the root.
+    pub fn stored_session(&self) -> Option<Session> {
+        stored_session(&self.state_store)
+    }
+
+    /// Every session slice saved so far, oldest first.
+    pub fn session_saves(&self) -> Vec<Session> {
+        session_saves(&self.state_store)
+    }
+
+    /// The shelves state slice stored under [`StateKey::Shelves`].
+    pub fn stored_shelves_state(&self) -> Option<ShelvesState> {
+        stored_shelves_state(&self.state_store)
+    }
+
+    /// Every shelves state slice saved so far, oldest first.
+    pub fn shelves_state_saves(&self) -> Vec<ShelvesState> {
+        shelves_state_saves(&self.state_store)
+    }
+
+    /// How often the state store was flushed.
+    pub fn flushes(&self) -> usize {
+        self.state_store.flushes()
     }
 }

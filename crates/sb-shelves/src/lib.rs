@@ -1,13 +1,17 @@
-//! T4: `ShelfStore` (JSON) and `SettingsStore` (TOML) adapters, and the `SessionStore` (TOML)
-//! state file, which is quarantined like the shelves file.
+//! T4: `ShelfStore` (JSON), `SettingsStore` (TOML) and `StateStore` (TOML) adapters; the state
+//! file is quarantined like the shelves file.
 //!
-//! A missing file loads as empty shelves or default settings. Saves are atomic and create missing
-//! parent directories.
+//! A missing file loads as empty shelves, default settings or missing state slices. Saves are
+//! atomic and create missing parent directories.
 //!
-//! A shelves file that fails to parse is renamed to `<file>.corrupt-<unix-ts>` and reported as
-//! [`StoreError::Corrupt`]; the next load then starts empty. The settings file is the user's
-//! config file: an invalid one is left in place ([`StoreError::Invalid`]), and a save rewrites only
-//! the settings keys, keeping every other table, key, comment and the ordering.
+//! A shelves or state file that fails to parse is renamed to `<file>.corrupt-<unix-ts>` and
+//! reported as [`StoreError::Corrupt`]; the next load then starts empty. The settings file is
+//! the user's config file: an invalid one is left in place ([`StoreError::Invalid`]), and a save
+//! rewrites only the settings keys, keeping every other table, key, comment and the ordering.
+//!
+//! The state store (ADR-0035) owns the save policy centrally: a background thread writes dirty
+//! slices once the state has been quiet for the flush interval, `flush` writes immediately and
+//! surfaces remembered write errors, and dropping the store flushes and joins the thread.
 
 mod file;
 
@@ -15,11 +19,14 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult};
+use std::thread;
+use std::time::Duration;
 
 use directories::ProjectDirs;
-use sb_core::{Session, SessionStore, Settings, SettingsStore, ShelfSet, ShelfStore, StoreError};
+use sb_core::{Settings, SettingsStore, ShelfSet, ShelfStore, StateKey, StateStore, StoreError};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 fn project_dirs() -> Option<ProjectDirs> {
@@ -143,32 +150,60 @@ impl TomlSettingsStore {
     }
 }
 
-/// Per-root sessions as `[[roots]]`, most recent first, plus frontend tables such as `[waveform]`.
-/// Each save rewrites only the item it owns.
-#[derive(Clone, Debug)]
-pub struct TomlSessionStore {
+/// App-owned state as `[[roots]]` entries (most recent first) and a top-level `[shelves]`
+/// table, next to frontend tables such as `[waveform]`. Each save marks a slice dirty; a
+/// background thread writes the file once the state has been quiet for the flush interval,
+/// and `flush` writes immediately. Every write re-reads the file and replaces only the items
+/// the dirty slices own, so `[waveform]` and unknown tables survive every flush.
+pub struct TomlStateStore {
     path: PathBuf,
+    shared: Arc<Shared>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+struct Shared {
+    /// Guards the dirty map and every file access, including `save_table` and quarantines.
+    state: Mutex<State>,
+    condvar: Condvar,
+    flush_interval: Duration,
+}
+
+#[derive(Default)]
+struct State {
+    /// Slices waiting for the next write, in save order; a re-saved key moves to the end, so
+    /// the most recently saved root lands at the front of `[[roots]]`.
+    dirty: Vec<(StateKey, toml::Value)>,
+    /// The last background write error, surfaced by the next `flush`.
+    remembered_error: Option<StoreError>,
+    shutdown: bool,
 }
 
 /// Sessions kept for the most recently saved roots.
 const MAX_ROOTS: usize = 50;
 
-#[derive(Default, Serialize, Deserialize)]
-struct Roots {
-    #[serde(default)]
-    roots: Vec<RootEntry>,
-}
+impl TomlStateStore {
+    /// The default flush interval (ADR-0035): the state must be quiet this long before the
+    /// background thread writes.
+    pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Serialize, Deserialize)]
-struct RootEntry {
-    path: PathBuf,
-    #[serde(flatten)]
-    session: Session,
-}
-
-impl TomlSessionStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self::with_flush_interval(path, Self::DEFAULT_FLUSH_INTERVAL)
+    }
+
+    /// `flush_interval` is injectable for tests.
+    pub fn with_flush_interval(path: impl Into<PathBuf>, flush_interval: Duration) -> Self {
+        let path = path.into();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            condvar: Condvar::new(),
+            flush_interval,
+        });
+        let thread = spawn_flush_thread(path.clone(), Arc::clone(&shared));
+        Self {
+            path,
+            shared,
+            thread: Some(thread),
+        }
     }
 
     /// `$XDG_STATE_HOME/samplebrowser/state.toml` on Linux, the data directory elsewhere, or
@@ -187,6 +222,7 @@ impl TomlSessionStore {
 
     /// The table `name`, or `T::default()` when the file or the table is missing.
     pub fn load_table<T: DeserializeOwned + Default>(&self, name: &str) -> Result<T, StoreError> {
+        let _guard = lock(&self.shared.state);
         self.parse(|text| {
             let mut doc: toml::Table = toml::from_str(text).map_err(|e| de_error(text, &e))?;
             doc.remove(name).map_or(Ok(T::default()), |value| {
@@ -195,10 +231,12 @@ impl TomlSessionStore {
         })
     }
 
-    /// Replaces the table `name` and keeps everything else in the file.
+    /// Replaces the table `name` and keeps everything else in the file. Writes immediately,
+    /// serialized with every other write through the store's lock.
     pub fn save_table(&self, name: &str, value: &impl Serialize) -> Result<(), StoreError> {
+        let _guard = lock(&self.shared.state);
         let doc = self.parse(parse_document)?;
-        self.write(doc, &BTreeMap::from([(name, value)]))
+        write_fresh(&self.path, doc, &BTreeMap::from([(name, value)]))
     }
 
     /// Quarantines a file `parse` rejects; a missing file parses as `T::default()`.
@@ -208,51 +246,224 @@ impl TomlSessionStore {
     ) -> Result<T, StoreError> {
         file::load_or_quarantine(&self.path, |bytes| parse(utf8(bytes)?))
     }
+}
 
-    /// Writes `doc` with each top-level item of `fresh` replacing the item of the same name.
-    fn write(&self, mut doc: DocumentMut, fresh: &impl Serialize) -> Result<(), StoreError> {
-        let text = toml::to_string(fresh).map_err(io::Error::other)?;
-        let fresh: DocumentMut = text.parse().map_err(io::Error::other)?;
-        for (key, item) in fresh.iter() {
-            doc.insert(key, item.clone());
+impl StateStore for TomlStateStore {
+    /// Reads the file; a slice saved but not yet written is not visible until its write lands.
+    fn load_value(&self, key: &StateKey) -> Result<Option<toml::Value>, StoreError> {
+        let _guard = lock(&self.shared.state);
+        let parsed = self.parse(parse_state)?;
+        match key {
+            StateKey::RootSession(root) => {
+                let path = toml::Value::try_from(root).map_err(io::Error::other)?;
+                Ok(parsed
+                    .roots
+                    .iter()
+                    .find(|entry| entry.get("path") == Some(&path))
+                    .map(|entry| {
+                        let mut table = entry
+                            .as_table()
+                            .expect("parse_state checks every entry")
+                            .clone();
+                        table.remove("path");
+                        toml::Value::Table(table)
+                    }))
+            }
+            StateKey::Shelves => Ok(parsed.shelves),
         }
-        file::save(&self.path, doc.to_string().as_bytes())
+    }
+
+    /// Marks the slice dirty; the background thread writes it after the flush interval.
+    fn save_value(&self, key: &StateKey, value: &toml::Value) -> Result<(), StoreError> {
+        let mut state = lock(&self.shared.state);
+        state.dirty.retain(|(k, _)| k != key);
+        state.dirty.push((key.clone(), value.clone()));
+        self.shared.condvar.notify_one();
+        Ok(())
+    }
+
+    /// Writes every pending slice now and returns any write error remembered since the last
+    /// flush.
+    fn flush(&self) -> Result<(), StoreError> {
+        let mut state = lock(&self.shared.state);
+        let written = write_pending(&self.path, &mut state);
+        let remembered = state.remembered_error.take();
+        match written {
+            Err(e) => Err(e),
+            Ok(()) => remembered.map_or(Ok(()), Err),
+        }
     }
 }
 
-impl SessionStore for TomlSessionStore {
-    fn load(&self, root: &Path) -> Result<Option<Session>, StoreError> {
-        let roots = self.parse(parse_roots)?;
-        Ok(roots
-            .roots
-            .into_iter()
-            .find(|entry| entry.path == root)
-            .map(|entry| entry.session))
+impl Drop for TomlStateStore {
+    fn drop(&mut self) {
+        // Flush pending slices, then stop the background thread and join it.
+        if let Err(e) = self.flush() {
+            log::warn!("final state flush of {} failed: {e}", self.path.display());
+        }
+        {
+            let mut state = lock(&self.shared.state);
+            state.shutdown = true;
+            self.shared.condvar.notify_one();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
+}
 
-    fn save(&self, root: &Path, session: &Session) -> Result<(), StoreError> {
-        let (doc, mut roots) =
-            self.parse(|text| Ok((parse_document(text)?, parse_roots(text)?)))?;
-        roots.roots.retain(|entry| entry.path != root);
-        roots.roots.insert(
-            0,
-            RootEntry {
-                path: root.to_owned(),
-                session: session.clone(),
-            },
-        );
-        roots.roots.truncate(MAX_ROOTS);
-        self.write(doc, &roots)
+/// The debounced writer: waits for dirty slices, then writes once the state has been quiet
+/// for the flush interval; every save notifies the condvar and restarts the quiet window.
+/// Write errors are logged and remembered for `flush`; a failed write stays dirty and is
+/// retried after the next interval.
+fn spawn_flush_thread(path: PathBuf, shared: Arc<Shared>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut state = lock(&shared.state);
+        loop {
+            if state.shutdown {
+                return;
+            }
+            if state.dirty.is_empty() {
+                state = wait(&shared.condvar, state);
+                continue;
+            }
+            let (guard, timeout) = wait_timeout(&shared.condvar, state, shared.flush_interval);
+            state = guard;
+            if state.shutdown {
+                return;
+            }
+            if !timeout.timed_out() {
+                // A save woke the thread: restart the quiet window.
+                continue;
+            }
+            if let Err(e) = write_pending(&path, &mut state) {
+                log::warn!("state write to {} failed: {e}", path.display());
+                state.remembered_error = Some(e);
+            }
+        }
+    })
+}
+
+/// Writes every dirty slice in one read-modify-write of the file. On success the dirty map
+/// is cleared; on failure it stays intact so a later flush retries. The caller holds the lock.
+fn write_pending(path: &Path, state: &mut State) -> Result<(), StoreError> {
+    if state.dirty.is_empty() {
+        return Ok(());
     }
+    write_dirty(path, &state.dirty)?;
+    state.dirty.clear();
+    Ok(())
+}
+
+/// Applies the dirty slices to the file, replacing only the items they own: the `[[roots]]`
+/// array for `RootSession` keys (replace the same path, most recent first, capped at
+/// `MAX_ROOTS`) and the top-level `[shelves]` table for `Shelves`. Everything else —
+/// `[waveform]`, unknown tables, comments — survives.
+fn write_dirty(path: &Path, dirty: &[(StateKey, toml::Value)]) -> Result<(), StoreError> {
+    let (doc, mut roots) = file::load_or_quarantine(path, |bytes| {
+        let text = utf8(bytes)?;
+        Ok((parse_document(text)?, parse_state(text)?.roots))
+    })?;
+    let mut fresh: BTreeMap<&str, toml::Value> = BTreeMap::new();
+    let mut roots_dirty = false;
+    for (key, value) in dirty {
+        match key {
+            StateKey::RootSession(root) => {
+                roots_dirty = true;
+                let path_value = toml::Value::try_from(root).map_err(io::Error::other)?;
+                roots.retain(|entry| entry.get("path") != Some(&path_value));
+                let toml::Value::Table(table) = value else {
+                    return Err(StoreError::Io(io::Error::other(
+                        "a RootSession slice is not a table",
+                    )));
+                };
+                let mut entry = table.clone();
+                entry.insert("path".to_owned(), path_value);
+                roots.insert(0, toml::Value::Table(entry));
+            }
+            StateKey::Shelves => {
+                fresh.insert("shelves", value.clone());
+            }
+        }
+    }
+    if roots_dirty {
+        roots.truncate(MAX_ROOTS);
+        fresh.insert("roots", toml::Value::Array(roots));
+    }
+    write_fresh(path, doc, &fresh)
+}
+
+/// The state file's owned items: the `[[roots]]` entries as opaque tables (most recent
+/// first) and the top-level `[shelves]` table. Everything else is left to the document merge.
+#[derive(Default)]
+struct ParsedState {
+    roots: Vec<toml::Value>,
+    shelves: Option<toml::Value>,
+}
+
+/// Parses the state file's owned items. A `roots` key that is not an array of tables with
+/// string `path` keys, or a `shelves` key that is not a table, is corrupt.
+fn parse_state(text: &str) -> Result<ParsedState, String> {
+    let value: toml::Value = toml::from_str(text).map_err(|e| de_error(text, &e))?;
+    let Some(table) = value.as_table() else {
+        return Err("the state file is not a table".to_owned());
+    };
+    let roots = match table.get("roots") {
+        None => Vec::new(),
+        Some(toml::Value::Array(entries)) => entries
+            .iter()
+            .map(|entry| match entry.as_table().and_then(|t| t.get("path")) {
+                Some(toml::Value::String(_)) => Ok(entry.clone()),
+                _ => Err("a [[roots]] entry needs a string `path`".to_owned()),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("`roots` is not an array of tables".to_owned()),
+    };
+    let shelves = match table.get("shelves") {
+        None => None,
+        Some(value @ toml::Value::Table(_)) => Some(value.clone()),
+        Some(_) => return Err("`shelves` is not a table".to_owned()),
+    };
+    Ok(ParsedState { roots, shelves })
+}
+
+/// Writes `doc` with each top-level item of `fresh` replacing the item of the same name.
+fn write_fresh(
+    path: &Path,
+    mut doc: DocumentMut,
+    fresh: &impl Serialize,
+) -> Result<(), StoreError> {
+    let text = toml::to_string(fresh).map_err(io::Error::other)?;
+    let fresh: DocumentMut = text.parse().map_err(io::Error::other)?;
+    for (key, item) in fresh.iter() {
+        doc.insert(key, item.clone());
+    }
+    file::save(path, doc.to_string().as_bytes())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condvar
+        .wait(guard)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn wait_timeout<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    interval: Duration,
+) -> (MutexGuard<'a, T>, WaitTimeoutResult) {
+    condvar
+        .wait_timeout(guard, interval)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn parse_document(text: &str) -> Result<DocumentMut, String> {
     text.parse::<DocumentMut>()
         .map_err(|e| located(text, e.span(), e.message()))
-}
-
-fn parse_roots(text: &str) -> Result<Roots, String> {
-    toml::from_str(text).map_err(|e| de_error(text, &e))
 }
 
 fn de_error(text: &str, e: &toml::de::Error) -> String {

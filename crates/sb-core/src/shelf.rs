@@ -4,11 +4,13 @@
 //! writes the same format:
 //!
 //! ```json
-//! {"version":1,"shelves":[{"name":"Kicks","items":[{"path":"/s/k.wav","region":null}]}],"last_used":"Kicks"}
+//! {"version":2,"shelves":[{"name":"Kicks","items":[{"path":"/s/k.wav","region":null}]}]}
 //! ```
 //!
-//! Deserialising rejects an unknown `version`, duplicate shelf names (case-insensitive), duplicate
-//! items within a shelf, and a `last_used` that names no shelf.
+//! Deserialising rejects an unknown `version`, duplicate shelf names (case-insensitive) and
+//! duplicate items within a shelf. Version 1 files carry one extra key, `last_used`, which is
+//! dropped on load (ADR-0035): the last-used shelf lives in the state store's `[shelves]` slice
+//! now, not next to the shelf contents.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -151,19 +153,13 @@ pub enum ShelfError {
     UnsupportedVersion(u32),
     #[error("shelf \"{shelf}\" lists {path} twice")]
     DuplicateItem { shelf: ShelfName, path: PathBuf },
-    #[error("last-used shelf \"{0}\" does not exist")]
-    UnknownLastUsed(ShelfName),
 }
 
-/// All shelves in display (creation) order, plus the last-used shelf.
-///
-/// The last-used shelf is the one most recently *added to* (an [`AddOutcome::Added`]); creating
-/// a shelf or a no-op add does not change it. Deleting it clears it.
+/// All shelves in display (creation) order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ShelfSetRepr", into = "ShelfSetRepr")]
 pub struct ShelfSet {
     shelves: Vec<Shelf>,
-    last_used: Option<ShelfName>,
 }
 
 impl ShelfSet {
@@ -188,10 +184,6 @@ impl ShelfSet {
         ShelfName::new(text).ok().and_then(|name| self.get(&name))
     }
 
-    pub fn last_used(&self) -> Option<&Shelf> {
-        self.last_used.as_ref().and_then(|name| self.get(name))
-    }
-
     /// Appends an empty shelf at the end of the display order.
     pub fn create(&mut self, name: ShelfName) -> Result<&Shelf, ShelfError> {
         if self.get(&name).is_some() {
@@ -206,9 +198,6 @@ impl ShelfSet {
 
     pub fn delete(&mut self, name: &ShelfName) -> Result<Shelf, ShelfError> {
         let index = self.index_of(name)?;
-        if self.last_used.as_ref() == Some(name) {
-            self.last_used = None;
-        }
         Ok(self.shelves.remove(index))
     }
 
@@ -220,7 +209,6 @@ impl ShelfSet {
             return Ok(AddOutcome::AlreadyPresent);
         }
         shelf.items.push(item);
-        self.last_used = Some(shelf.name.clone());
         Ok(AddOutcome::Added)
     }
 
@@ -250,13 +238,14 @@ impl ShelfSet {
     }
 }
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
+/// The persisted shape. A version 1 file carries one extra key, `last_used`, which serde
+/// ignores here, so a v1 file loads with it dropped (ADR-0035).
 #[derive(Serialize, Deserialize)]
 struct ShelfSetRepr {
     version: u32,
     shelves: Vec<Shelf>,
-    last_used: Option<ShelfName>,
 }
 
 impl From<ShelfSet> for ShelfSetRepr {
@@ -264,7 +253,6 @@ impl From<ShelfSet> for ShelfSetRepr {
         Self {
             version: FORMAT_VERSION,
             shelves: set.shelves,
-            last_used: set.last_used,
         }
     }
 }
@@ -273,7 +261,7 @@ impl TryFrom<ShelfSetRepr> for ShelfSet {
     type Error = ShelfError;
 
     fn try_from(repr: ShelfSetRepr) -> Result<Self, Self::Error> {
-        if repr.version != FORMAT_VERSION {
+        if repr.version != FORMAT_VERSION && repr.version != 1 {
             return Err(ShelfError::UnsupportedVersion(repr.version));
         }
         let mut set = ShelfSet::new();
@@ -288,12 +276,6 @@ impl TryFrom<ShelfSetRepr> for ShelfSet {
                 }
             }
         }
-        set.last_used = match repr.last_used {
-            Some(name) if set.get(&name).is_none() => {
-                return Err(ShelfError::UnknownLastUsed(name));
-            }
-            other => other,
-        };
         Ok(set)
     }
 }
@@ -380,44 +362,17 @@ mod tests {
     }
 
     #[test]
-    fn last_used_follows_successful_adds_only() {
-        let mut set = ShelfSet::new();
-        let (a, b) = (name("A"), name("B"));
-        set.create(a.clone()).unwrap();
-        assert!(
-            set.last_used().is_none(),
-            "creating does not mark a shelf used"
-        );
-        set.create(b.clone()).unwrap();
-        set.add(&a, ShelfItem::whole_file("/x.wav")).unwrap();
-        set.add(&b, ShelfItem::whole_file("/y.wav")).unwrap();
-        assert_eq!(set.last_used().map(Shelf::name), Some(&b));
-        set.add(&a, ShelfItem::whole_file("/x.wav")).unwrap();
-        assert_eq!(
-            set.last_used().map(Shelf::name),
-            Some(&b),
-            "a no-op add does not change last-used"
-        );
-        set.add(&a, ShelfItem::whole_file("/z.wav")).unwrap();
-        assert_eq!(set.last_used().map(Shelf::name), Some(&a));
-    }
-
-    #[test]
-    fn deleting_the_last_used_shelf_clears_it() {
+    fn delete_removes_the_shelf_and_reports_unknown_names() {
         let mut set = ShelfSet::new();
         let (a, b) = (name("A"), name("B"));
         set.create(a.clone()).unwrap();
         set.create(b.clone()).unwrap();
         set.add(&a, ShelfItem::whole_file("/x.wav")).unwrap();
-        set.delete(&b).unwrap();
-        assert_eq!(
-            set.last_used().map(Shelf::name),
-            Some(&a),
-            "unrelated delete"
-        );
+        let removed = set.delete(&b).unwrap();
+        assert_eq!(removed.name(), &b, "unrelated delete");
+        assert_eq!(set.shelves().len(), 1);
         let removed = set.delete(&name("a")).unwrap();
         assert_eq!(removed.items().len(), 1);
-        assert!(set.last_used().is_none());
         assert!(set.is_empty());
         assert_eq!(set.delete(&a), Err(ShelfError::NotFound(a)));
     }
@@ -478,30 +433,50 @@ mod tests {
         let json = serde_json::to_string(&set).unwrap();
         assert_eq!(
             json,
-            r#"{"version":1,"shelves":[{"name":"Kicks","items":[{"path":"/s/k.wav","region":null}]}],"last_used":"Kicks"}"#
+            r#"{"version":2,"shelves":[{"name":"Kicks","items":[{"path":"/s/k.wav","region":null}]}]}"#
         );
         let back: ShelfSet = serde_json::from_str(&json).unwrap();
         assert_eq!(back, set);
     }
 
     #[test]
+    fn json_version_1_loads_with_last_used_dropped() {
+        // A v1 file keeps loading; its `last_used` key is dropped (ADR-0035), even when it
+        // names no shelf, and the set re-saves as version 2 without the key.
+        for last_used in [r#""Kicks""#, r#""ghost""#, "null"] {
+            let json = format!(
+                r#"{{"version":1,"shelves":[{{"name":"Kicks","items":[{{"path":"/s/k.wav","region":null}}]}}],"last_used":{last_used}}}"#
+            );
+            let set: ShelfSet = serde_json::from_str(&json).unwrap();
+            let mut expected = ShelfSet::new();
+            let kicks = name("Kicks");
+            expected.create(kicks.clone()).unwrap();
+            expected
+                .add(&kicks, ShelfItem::whole_file("/s/k.wav"))
+                .unwrap();
+            assert_eq!(set, expected, "last_used = {last_used}");
+            assert_eq!(
+                serde_json::to_string(&set).unwrap(),
+                r#"{"version":2,"shelves":[{"name":"Kicks","items":[{"path":"/s/k.wav","region":null}]}]}"#,
+                "re-saved as version 2 without last_used"
+            );
+        }
+    }
+
+    #[test]
     fn json_with_invalid_content_is_rejected() {
         let cases = [
-            (r#"{"version":2,"shelves":[],"last_used":null}"#, "version"),
+            (r#"{"version":3,"shelves":[]}"#, "version"),
             (
-                r#"{"version":1,"shelves":[{"name":"a","items":[]},{"name":"A","items":[]}],"last_used":null}"#,
+                r#"{"version":2,"shelves":[{"name":"a","items":[]},{"name":"A","items":[]}]}"#,
                 "duplicate name",
             ),
             (
-                r#"{"version":1,"shelves":[{"name":"a","items":[{"path":"/x","region":null},{"path":"/x","region":null}]}],"last_used":null}"#,
+                r#"{"version":2,"shelves":[{"name":"a","items":[{"path":"/x","region":null},{"path":"/x","region":null}]}]}"#,
                 "duplicate item",
             ),
             (
-                r#"{"version":1,"shelves":[],"last_used":"ghost"}"#,
-                "dangling last_used",
-            ),
-            (
-                r#"{"version":1,"shelves":[{"name":" ","items":[]}],"last_used":null}"#,
+                r#"{"version":2,"shelves":[{"name":" ","items":[]}]}"#,
                 "empty name",
             ),
         ];

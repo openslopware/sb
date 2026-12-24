@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,8 +10,8 @@ use sb_app::App;
 use sb_audio::{Capture, GstPlayer};
 use sb_core::conformance::{CaptureOutput, Content, FixtureSpec, Format, write_fixture};
 use sb_core::{
-    Action, AppHandle, EntryKind, EventSink, Input, Key, KeyPress, Mods, ShelfRow, TreeRow,
-    ViewModel,
+    Action, AppHandle, EntryKind, EventSink, Input, Key, KeyPress, Mods, ShelfRow, ShelvesState,
+    TreeRow, ViewModel,
 };
 
 pub const RATE: u32 = 44_100;
@@ -150,6 +151,18 @@ pub fn locations(dir: &Path) -> Locations {
         home: dir.to_path_buf(),
         default_export_root: dir.join("export"),
     }
+}
+
+/// The `[shelves]` table of the state file, read straight from disk. Since ADR-0035 the
+/// last-used shelf is app state there, not shelf data in `shelves.json`. A missing file or
+/// table reads as the default; call only after the app has flushed (`close()` or drop).
+pub fn shelves_state(locations: &Locations) -> ShelvesState {
+    let text = fs::read_to_string(&locations.state).unwrap_or_default();
+    let mut table = toml::from_str::<toml::Table>(&text).unwrap_or_default();
+    table
+        .remove("shelves")
+        .map(|value| value.try_into().expect("a valid [shelves] table"))
+        .unwrap_or_default()
 }
 
 /// A 16-bit stereo noise WAV of `seconds`, at `path` (parents created).

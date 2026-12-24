@@ -3,8 +3,10 @@ use crate::analysis::{AudioSpec, Basis, Codec, FacetValue, Tempo};
 use crate::event::{EventQueue, event_channel};
 use crate::index::{FileStamp, IndexNode};
 use crate::input::{Action, Input, Key, KeyPress, Pane};
+use crate::session::Session;
 use crate::shelf::{ShelfItem, ShelfName};
 use crate::signals;
+use crate::state::{ShelvesState, StateStoreExt};
 use crate::view::{AppHandle, Modal, PickerItem, PlayState};
 use std::num::NonZeroUsize;
 
@@ -689,38 +691,73 @@ fn mem_stores_roundtrip_and_script_failures() {
 }
 
 #[test]
-fn mem_session_store_keeps_one_session_per_root_and_records_saves() {
-    let kept = Session {
+fn mem_state_store_keeps_one_value_per_key_and_records_saves_and_flushes() {
+    let key_a = StateKey::RootSession(PathBuf::from("/a"));
+    let key_b = StateKey::RootSession(PathBuf::from("/b"));
+    let kept = toml::Value::try_from(&Session {
         focus: Pane::Shelves,
         ..Session::default()
-    };
-    let store = MemSessionStore::new().with("/a", kept.clone());
-    assert_eq!(store.load(Path::new("/a")).unwrap(), Some(kept.clone()));
-    assert_eq!(store.load(Path::new("/b")).unwrap(), None);
+    })
+    .unwrap();
+    let store = MemStateStore::new().with(key_a.clone(), kept.clone());
+    assert_eq!(store.load_value(&key_a).unwrap(), Some(kept.clone()));
+    assert_eq!(store.load_value(&key_b).unwrap(), None);
 
-    let mut fresh = Session::default();
-    fresh.tree.cursor = Some("/b/kick.wav".into());
-    store.save(Path::new("/b"), &fresh).unwrap();
-    assert_eq!(
-        store.stored(Path::new("/a")),
-        Some(kept),
-        "other root untouched"
-    );
-    assert_eq!(store.saves(), [(PathBuf::from("/b"), fresh.clone())]);
+    let mut fresh_session = Session::default();
+    fresh_session.tree.cursor = Some("/b/kick.wav".into());
+    let fresh = toml::Value::try_from(&fresh_session).unwrap();
+    store.save_value(&key_b, &fresh).unwrap();
+    assert_eq!(store.stored(&key_a), Some(kept), "other key untouched");
+    assert_eq!(store.saves(), [(key_b.clone(), fresh.clone())]);
+    store.flush().unwrap();
+    assert_eq!(store.flushes(), 1);
 
     store.set_fail_saves(true);
-    assert!(store.save(Path::new("/b"), &Session::default()).is_err());
+    assert!(store.save_value(&key_b, &fresh).is_err());
     assert_eq!(
-        store.stored(Path::new("/b")),
-        Some(fresh),
+        store.stored(&key_b),
+        Some(fresh.clone()),
         "failed save keeps the old value"
     );
     assert_eq!(store.saves().len(), 1);
+    store.set_fail_flushes(true);
+    assert!(store.flush().is_err());
+    assert_eq!(store.flushes(), 2, "the failed flush is recorded too");
     store.set_corrupt("/backup");
     assert!(matches!(
-        store.load(Path::new("/a")),
+        store.load_value(&key_a),
         Err(StoreError::Corrupt { .. })
     ));
+}
+
+#[test]
+fn mem_state_store_round_trips_typed_slices() {
+    let store = MemStateStore::new();
+    let key = StateKey::RootSession(PathBuf::from("/a"));
+    let session = Session {
+        focus: Pane::Shelves,
+        ..Session::default()
+    };
+    store.save_slice(&key, &session).unwrap();
+    assert_eq!(store.load_slice::<Session>(&key).unwrap(), session);
+    assert_eq!(
+        store
+            .load_slice::<Session>(&StateKey::RootSession(PathBuf::from("/b")))
+            .unwrap(),
+        Session::default(),
+        "a missing slice loads the default"
+    );
+
+    let shelves = ShelvesState {
+        last_used: Some(ShelfName::new("Kicks").unwrap()),
+    };
+    store.save_slice(&StateKey::Shelves, &shelves).unwrap();
+    assert_eq!(
+        store
+            .load_slice::<ShelvesState>(&StateKey::Shelves)
+            .unwrap(),
+        shelves
+    );
 }
 
 #[test]

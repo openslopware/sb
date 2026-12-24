@@ -1,4 +1,4 @@
-# sb-app handoff (T6, T11, T14, T16, T17)
+# sb-app handoff (T6, T11, T14, T16, T17, ADR-0035 unit 2)
 
 The application core: a synchronous state machine behind `sb_core::AppHandle`. It owns key
 resolution, seek arithmetic, the audition debounce, the shelf and export flows, and persistence
@@ -206,7 +206,10 @@ T14 verification: `CARGO_TARGET_DIR=target/t14-app cargo test -p sb-app` passes.
 
 ## New dependencies
 
-None.
+- Dev-dependency `toml = "=1.2.3"` (exact pin): slice values cross the `StateStore` port as
+  `toml::Value`, so the tests encode and decode them (`MemStateStore::with`, `stored`, `saves`).
+  The library itself needs no new dependency; `StateStoreExt::{load_slice, save_slice}` keeps
+  `toml` inside sb-core.
 
 ## T16: path-keyed tempo and bounded event draining
 
@@ -255,3 +258,34 @@ None.
   restore/tree assertions now distinguish intended folder-availability changes from browser-state
   changes. A real-composition test also proves a newly auditioned, not-yet-indexed file appears on its
   file row without changing the folder snapshot.
+
+## ADR-0035 unit 2: consolidated state store
+
+- `Ports.session_store` is now `Ports.state_store: Box<dyn StateStore>`; `Startup` gains
+  `shelves_state: Result<ShelvesState, StoreError>` (the global `[shelves]` slice) next to the
+  unchanged `session: Result<Option<Session>, StoreError>`. The composition root loads both
+  slices (`StateKey::RootSession(root)`, `StateKey::Shelves`) and passes the `Result`s in; the
+  writable rules are unchanged (save only after `Ok` or `Corrupt`, never after other errors),
+  now tracked per slice (`session_writable`, `shelves_state_writable`).
+- `App` owns `shelves_state: ShelvesState`. Every former `ShelfSet::last_used()` read moved to
+  it: the `Action::AddToLastShelf` handler (a dangling name falls back to the picker), the
+  `derive_view` badge, and `Picker::new`'s preselect (now a `last_used: Option<&ShelfName>`
+  parameter). On `AddOutcome::Added` the app sets `shelves_state.last_used` and saves the
+  `StateKey::Shelves` slice; deleting the last-used shelf clears it and saves the slice.
+- Session saving is now push-based: `save_session()` hands the `RootSession(root)` slice to the
+  store on every session-relevant change (cursor moves via `move_to`, expand/collapse in
+  `activate`/`collapse_or_parent`, focus changes via `FocusNext`/`focus_row`, play-next cursor
+  follow, search-reveal expansion, and shelf mutations via `shelves_changed`); the adapter
+  debounces the disk write. `close()` saves the session and shelves slices, then calls `flush()`;
+  all failures go to the status line.
+- `ShelfPane`'s cursor is `Option<ShelfRowId>` (stable row identity) instead of a raw index.
+  `rows(set)` derivation is unchanged; movement resolves identity against the derived rows.
+  `retarget` keeps the cursor on its row by identity; a vanished member falls back to its shelf
+  row and a vanished shelf to the first row (mirroring the tree's nearest-visible-ancestor
+  restore). Behavior change vs. the old index clamp: after `d` removes the member under the
+  cursor, the cursor lands on the shelf row, not the next member.
+- Tests wire `sb_core::fakes::MemStateStore`; `tests/common` gains `session_key`,
+  `stored_session`, `session_saves`, `stored_shelves_state`, `shelves_state_saves` helpers and
+  `Setup::shelves_state`/`shelves_state_result` builders. New coverage: slice saves on cursor
+  move / expand / focus change, no save on session-irrelevant actions, `flush()` on close,
+  last-used slice saves on add and clearing on delete, picker preselect from the slice.

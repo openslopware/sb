@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use common::*;
 use sb_core::fakes::PlayerCall;
 use sb_core::{
-    Action, AppHandle, Key, Level, Modal, Pane, PickerItem, ShelfItem, ShelfRow, ShelfSet,
+    Action, AppHandle, Key, Level, Modal, Pane, PickerItem, ShelfItem, ShelfName, ShelfRow,
+    ShelfSet, ShelvesState,
 };
 
 const FILES: &[&str] = &["a.wav", "b.wav", "c.wav"];
@@ -55,8 +56,17 @@ fn picker_creates_a_shelf_inline_and_adds_the_file() {
     let stored = h.shelf_store.stored();
     assert_eq!(members(&stored, "drum loops"), [path("a.wav")]);
     assert_eq!(
-        stored.last_used().map(|s| s.name().as_str()),
-        Some("Drum Loops")
+        h.stored_shelves_state()
+            .and_then(|state| state.last_used)
+            .as_ref()
+            .map(ShelfName::as_str),
+        Some("Drum Loops"),
+        "the last-used shelf lives in the shelves state slice"
+    );
+    assert_eq!(
+        h.shelves_state_saves().len(),
+        1,
+        "one slice save per user action"
     );
     assert_eq!(h.shelf_store.save_count(), 1, "one save per user action");
     assert_eq!(h.view().tree.rows[0].shelves, ["Drum Loops"]);
@@ -65,7 +75,12 @@ fn picker_creates_a_shelf_inline_and_adds_the_file() {
 #[test]
 fn picker_starts_on_the_last_used_shelf() {
     let set = shelf_set(&[("One", &[]), ("Two", &["b.wav"]), ("Three", &[])]);
-    let mut h = setup(FILES).shelves(set).build();
+    let mut h = setup(FILES)
+        .shelves(set)
+        .shelves_state(ShelvesState {
+            last_used: Some(name("Two")),
+        })
+        .build();
     h.ch('s');
     let (_, items, selected) = picker(&h);
     assert_eq!(
@@ -157,12 +172,21 @@ fn ctrl_digit_adds_to_shelf_n_of_the_unfiltered_list() {
 #[test]
 fn adding_a_file_twice_is_a_no_op_that_says_so() {
     let set = shelf_set(&[("Keep", &["a.wav"])]);
-    let mut h = setup(FILES).shelves(set.clone()).build();
+    let mut h = setup(FILES)
+        .shelves(set.clone())
+        .shelves_state(ShelvesState {
+            last_used: Some(name("Keep")),
+        })
+        .build();
     h.ch('S');
     assert_eq!(
         h.shelf_store.save_count(),
         0,
         "nothing changed, nothing saved"
+    );
+    assert!(
+        h.shelves_state_saves().is_empty(),
+        "an already-present file does not move the last-used shelf"
     );
     assert_eq!(h.shelf_store.stored(), set);
     let status = h.view().status.clone().expect("status");
@@ -173,7 +197,12 @@ fn adding_a_file_twice_is_a_no_op_that_says_so() {
 #[test]
 fn shift_s_adds_to_the_last_used_shelf_without_the_picker() {
     let set = shelf_set(&[("One", &[]), ("Two", &["c.wav"])]);
-    let mut h = setup(FILES).shelves(set).build();
+    let mut h = setup(FILES)
+        .shelves(set)
+        .shelves_state(ShelvesState {
+            last_used: Some(name("Two")),
+        })
+        .build();
     h.press(Key::Down);
     h.ch('S');
     assert_eq!(h.view().modal, None);
@@ -182,6 +211,11 @@ fn shift_s_adds_to_the_last_used_shelf_without_the_picker() {
         [path("c.wav"), path("b.wav")]
     );
     assert_eq!(h.shelf_store.save_count(), 1);
+    assert_eq!(
+        h.stored_shelves_state().and_then(|state| state.last_used),
+        Some(name("Two")),
+        "adding re-affirms the last-used shelf in the state slice"
+    );
 }
 
 #[test]
@@ -209,7 +243,13 @@ fn the_picker_needs_a_file_under_the_cursor() {
 #[test]
 fn shelves_pane_lists_shelves_and_expands_members() {
     let set = shelf_set(&[("One", &["a.wav", "c.wav"]), ("Two", &["b.wav"])]);
-    let mut h = setup(FILES).shelves(set).missing("c.wav").build();
+    let mut h = setup(FILES)
+        .shelves(set)
+        .shelves_state(ShelvesState {
+            last_used: Some(name("Two")),
+        })
+        .missing("c.wav")
+        .build();
     h.press(Key::Tab);
     assert_eq!(
         h.view().shelves.rows,
@@ -303,8 +343,8 @@ fn d_removes_a_member_and_saves() {
     );
     assert_eq!(
         h.view().shelves.cursor,
-        Some(1),
-        "cursor moves to the next member"
+        Some(0),
+        "the removed member's row falls back to its shelf row"
     );
 }
 
@@ -330,6 +370,29 @@ fn deleting_a_shelf_needs_confirmation() {
     assert_eq!(stored.shelves().len(), 1);
     assert_eq!(h.shelf_store.save_count(), 1);
     assert!(h.view().tree.rows[0].shelves.is_empty());
+}
+
+#[test]
+fn deleting_the_last_used_shelf_clears_it_in_the_state_slice() {
+    let set = shelf_set(&[("One", &["a.wav"]), ("Two", &[])]);
+    let mut h = setup(FILES)
+        .shelves(set)
+        .shelves_state(ShelvesState {
+            last_used: Some(name("One")),
+        })
+        .build();
+    h.press(Key::Tab);
+    h.press(Key::Delete);
+    h.ch('y');
+    assert_eq!(
+        h.stored_shelves_state().and_then(|state| state.last_used),
+        None,
+        "the deleted shelf must not stay the last-used one"
+    );
+    assert_eq!(
+        h.shelves_state_saves().last(),
+        Some(&ShelvesState::default())
+    );
 }
 
 #[test]

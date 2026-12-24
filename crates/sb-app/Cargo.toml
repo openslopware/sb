@@ -12,3 +12,5 @@ sb-core.workspace = true
 
 [dev-dependencies]
 sb-core = { workspace = true, features = ["fakes"] }
+# Slice values cross the state-store port as toml::Value; tests encode and decode them.
+toml = "=1.2.3"

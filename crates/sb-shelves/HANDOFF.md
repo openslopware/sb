@@ -1,5 +1,33 @@
 # sb-shelves handoff (T4)
 
+## ADR-0035 update (state store unit)
+
+- `TomlSessionStore` is renamed to `TomlStateStore` and implements `sb_core::StateStore` over
+  `state.toml`: `StateKey::RootSession(root)` maps to the root's `[[roots]]` entry (replace same
+  path, MRU front, cap 50) and `StateKey::Shelves` to the top-level `[shelves]` table. Payloads
+  cross the port as opaque `toml::Value`s; the adapter validates only the file shape (a `[[roots]]`
+  entry needs a string `path`, `shelves` must be a table), never the payload.
+- Debounced flush: one background thread per store; a dirty map (save-ordered `Vec` keyed by
+  `StateKey`) behind a `Mutex` plus a condvar. `save_value` marks dirty and notifies; the thread
+  writes after the state has been quiet for the flush interval (default 1 s,
+  `TomlStateStore::DEFAULT_FLUSH_INTERVAL`, injectable via `with_flush_interval`). `flush()`
+  writes immediately and returns any remembered background write error; `Drop` flushes, signals
+  shutdown and joins the thread. All file access (writes, `save_table`, loads that may quarantine)
+  serializes through the same `Mutex`.
+- Semantics worth knowing for consumers:
+  - `load_value` reads the file; a slice saved but not yet written is not visible until its write
+    lands (call `flush()` first in tests that save-then-load).
+  - A failed background write stays dirty and is retried every interval; the error is logged and
+    remembered, and the next `flush()` surfaces it. A failed `flush()` write is returned directly.
+  - `TomlStateStore` is no longer `Clone`/`Debug` (it owns the background thread).
+  - Writes re-read the file and replace only the owned top-level items, so `[waveform]` and
+    unknown tables survive every flush; `load_table`/`save_table` are unchanged for `[waveform]`.
+- `JsonShelfStore` needed no logic change: `ShelfSet`'s serde form in sb-core is now version 2
+  (no `last_used`); v1 files load with `last_used` dropped.
+- sb-core note for the coordinator: `toml` moved from dev-dependencies to dependencies there
+  (the `StateStore` port crosses `toml::Value`); no new external dependency, no root `Cargo.toml`
+  change.
+
 ## Done
 
 - `JsonShelfStore` implements `ShelfStore`. It writes `ShelfSet`'s versioned serde form as pretty JSON.

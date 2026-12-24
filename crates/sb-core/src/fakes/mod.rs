@@ -30,14 +30,14 @@ use crate::index::{
 };
 use crate::pcm::Pcm;
 use crate::ports::{
-    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, ScrubFeel, SessionStore,
-    SettingsStore, ShelfStore, StoreError,
+    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, ScrubFeel, SettingsStore,
+    ShelfStore, StoreError,
 };
 use crate::search::find as find_match;
-use crate::session::Session;
 use crate::settings::Settings;
 use crate::shelf::ShelfSet;
 use crate::signals::Signal;
+use crate::state::{StateKey, StateStore};
 use crate::timeline::{Frame, Region};
 use crate::view::EntryKind;
 
@@ -1370,73 +1370,96 @@ impl SettingsStore for MemStore<Settings> {
     }
 }
 
-/// In-memory session store: one session per root, with every save recorded in order. Keeps
-/// every root (no cap) and no recency order.
+/// In-memory state store: one value per key, with every save and flush recorded in order.
+/// Keeps every key (no cap) and no recency order.
 #[derive(Clone, Default)]
-pub struct MemSessionStore {
-    state: Arc<Mutex<MemSessionState>>,
+pub struct MemStateStore {
+    state: Arc<Mutex<MemState>>,
 }
 
 #[derive(Default)]
-struct MemSessionState {
-    sessions: HashMap<PathBuf, Session>,
+struct MemState {
+    values: HashMap<StateKey, toml::Value>,
     corrupt_backup: Option<PathBuf>,
     fail_saves: bool,
-    saves: Vec<(PathBuf, Session)>,
+    fail_flushes: bool,
+    saves: Vec<(StateKey, toml::Value)>,
+    flushes: usize,
 }
 
-impl MemSessionStore {
+impl MemStateStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Stores `session` for `root` without recording a save.
-    pub fn with(self, root: impl Into<PathBuf>, session: Session) -> Self {
-        lock(&self.state).sessions.insert(root.into(), session);
+    /// Stores `value` for `key` without recording a save.
+    pub fn with(self, key: StateKey, value: toml::Value) -> Self {
+        lock(&self.state).values.insert(key, value);
         self
     }
 
-    /// Makes every `load` fail with `StoreError::Corrupt { backup, .. }`.
+    /// Makes every `load_value` fail with `StoreError::Corrupt { backup, .. }`.
     pub fn set_corrupt(&self, backup: impl Into<PathBuf>) {
         lock(&self.state).corrupt_backup = Some(backup.into());
     }
 
-    /// Makes every `save` fail with an I/O error and keep the stored sessions.
+    /// Makes every `save_value` fail with an I/O error and keep the stored values.
     pub fn set_fail_saves(&self, fail: bool) {
         lock(&self.state).fail_saves = fail;
     }
 
-    pub fn stored(&self, root: &Path) -> Option<Session> {
-        lock(&self.state).sessions.get(root).cloned()
+    /// Makes every `flush` fail with an I/O error.
+    pub fn set_fail_flushes(&self, fail: bool) {
+        lock(&self.state).fail_flushes = fail;
+    }
+
+    pub fn stored(&self, key: &StateKey) -> Option<toml::Value> {
+        lock(&self.state).values.get(key).cloned()
     }
 
     /// Every successful save, oldest first.
-    pub fn saves(&self) -> Vec<(PathBuf, Session)> {
+    pub fn saves(&self) -> Vec<(StateKey, toml::Value)> {
         lock(&self.state).saves.clone()
+    }
+
+    /// How often `flush` was called.
+    pub fn flushes(&self) -> usize {
+        lock(&self.state).flushes
     }
 }
 
-impl SessionStore for MemSessionStore {
-    fn load(&self, root: &Path) -> Result<Option<Session>, StoreError> {
+impl StateStore for MemStateStore {
+    fn load_value(&self, key: &StateKey) -> Result<Option<toml::Value>, StoreError> {
         let state = lock(&self.state);
         match &state.corrupt_backup {
             Some(backup) => Err(StoreError::Corrupt {
                 backup: backup.clone(),
                 reason: "scripted corruption".into(),
             }),
-            None => Ok(state.sessions.get(root).cloned()),
+            None => Ok(state.values.get(key).cloned()),
         }
     }
 
-    fn save(&self, root: &Path, session: &Session) -> Result<(), StoreError> {
+    fn save_value(&self, key: &StateKey, value: &toml::Value) -> Result<(), StoreError> {
         let mut state = lock(&self.state);
         if state.fail_saves {
             return Err(StoreError::Io(std::io::Error::other(
                 "scripted save failure",
             )));
         }
-        state.sessions.insert(root.to_owned(), session.clone());
-        state.saves.push((root.to_owned(), session.clone()));
+        state.values.insert(key.clone(), value.clone());
+        state.saves.push((key.clone(), value.clone()));
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), StoreError> {
+        let mut state = lock(&self.state);
+        state.flushes += 1;
+        if state.fail_flushes {
+            return Err(StoreError::Io(std::io::Error::other(
+                "scripted flush failure",
+            )));
+        }
         Ok(())
     }
 }

@@ -12,15 +12,15 @@ use sb_analyzer_peaks::PeaksAnalyzerFactory;
 use sb_analyzer_tempo::TempoAnalyzerFactory;
 use sb_app::{App, Ports, Startup};
 use sb_core::{
-    EventQueue, EventSink, FacetKind, FacetStore, Player, SelectionPolicy, SessionStore, Settings,
-    SettingsStore, ShelfStore, StoreError, SystemClock,
+    EventQueue, EventSink, FacetKind, FacetStore, Player, SelectionPolicy, Session, Settings,
+    SettingsStore, ShelfStore, ShelvesState, StateKey, StateStoreExt, StoreError, SystemClock,
 };
 use sb_decode_gst::{GstDecoder, GstProbe};
 use sb_egui::{Layout, Theme, Waveform};
 use sb_export::FsExporter;
 use sb_extract_filename::FileNameTempo;
 use sb_library::{FsLibrary, FsLibraryOptions};
-use sb_shelves::{JsonShelfStore, TomlSessionStore, TomlSettingsStore};
+use sb_shelves::{JsonShelfStore, TomlSettingsStore, TomlStateStore};
 use serde::de::DeserializeOwned;
 
 /// Peak buckets per file: enough for one column per pixel on a 4K-wide waveform.
@@ -58,7 +58,8 @@ pub struct Locations {
     /// The default config file, holding the settings and the theme.
     pub config: PathBuf,
     pub shelves: PathBuf,
-    /// The app-written session state (ADR-0016).
+    /// The app-written state file: per-root sessions and the global `[shelves]` table
+    /// (ADR-0016 layout, ADR-0035 store), plus frontend tables such as `[waveform]`.
     pub state: PathBuf,
     /// XDG fallback index directory; `None` simulates unavailable persistent fallback storage.
     pub index: Option<PathBuf>,
@@ -76,7 +77,7 @@ impl Locations {
         let music = user
             .audio_dir()
             .map_or_else(|| home.join("Music"), Path::to_path_buf);
-        let state = TomlSessionStore::default_path()?;
+        let state = TomlStateStore::default_path()?;
         let locks = state.parent().map(|dir| dir.join("locks"));
         let index =
             directories::BaseDirs::new().map(|base| base.cache_dir().join("samplebrowser/index"));
@@ -128,8 +129,9 @@ fn persistent_analysis(sink: EventSink, root: &Path, store: Arc<dyn FacetStore>)
     ))
 }
 
-/// Builds the app from real adapters. Each store is loaded exactly once: after a corrupt file
-/// the store has already moved it aside, so a second load would hide the warning.
+/// Builds the app from real adapters. Each store is loaded exactly once per slice: after a
+/// corrupt file the store has already moved it aside, so a second load of the same slice would
+/// hide the warning.
 pub fn compose(
     cli: Cli,
     locations: &Locations,
@@ -169,9 +171,16 @@ pub fn compose(
     }
     let analysis = persistent_analysis(sink.clone(), &root, selected.store.clone());
     let library_analysis = analysis.clone();
-    let session_store = TomlSessionStore::new(&locations.state);
-    let session = session_store.load(&root);
+    // ADR-0035: one consolidated state store behind the `StateStore` port. The composition root
+    // loads both slices and hands them to the app through `Startup`; the adapter debounces the
+    // disk writes and `App::close` forces the final flush.
+    let state_store = TomlStateStore::new(&locations.state);
+    let session: Result<Option<Session>, StoreError> =
+        state_store.load_slice(&StateKey::RootSession(root.clone()));
     log_load("session", &locations.state, &session);
+    let shelves_state: Result<ShelvesState, StoreError> =
+        state_store.load_slice(&StateKey::Shelves);
+    log_load("shelves state", &locations.state, &shelves_state);
 
     App::new(
         Ports {
@@ -188,7 +197,7 @@ pub fn compose(
             exporter: Box::new(FsExporter::new(sink)),
             shelf_store: Box::new(shelf_store),
             settings_store: Box::new(settings_store),
-            session_store: Box::new(session_store),
+            state_store: Box::new(state_store),
             clock: Box::new(SystemClock),
             file_exists: Box::new(|p: &Path| p.exists()),
         },
@@ -198,6 +207,7 @@ pub fn compose(
             settings,
             shelves,
             session,
+            shelves_state,
         },
         queue,
     )
@@ -228,7 +238,7 @@ pub fn save_layout(path: &Path, layout: &Layout) {
 /// The `[waveform]` table of the state file at `path`; the whole-file zoom when it is missing or
 /// unreadable.
 pub fn load_waveform(path: &Path) -> Waveform {
-    TomlSessionStore::new(path)
+    TomlStateStore::new(path)
         .load_table("waveform")
         .unwrap_or_else(|e| {
             log::warn!("waveform zoom at {}: {e}", path.display());
@@ -237,7 +247,7 @@ pub fn load_waveform(path: &Path) -> Waveform {
 }
 
 pub fn save_waveform(path: &Path, waveform: &Waveform) {
-    if let Err(e) = TomlSessionStore::new(path).save_table("waveform", waveform) {
+    if let Err(e) = TomlStateStore::new(path).save_table("waveform", waveform) {
         log::warn!("waveform zoom not saved to {}: {e}", path.display());
     }
 }

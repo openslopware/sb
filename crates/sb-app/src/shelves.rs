@@ -23,7 +23,8 @@ impl ShelfRowId {
 
 pub(crate) struct ShelfPane {
     expanded: HashSet<ShelfName>,
-    cursor: usize,
+    /// The cursor row's stable identity, resolved against the derived rows on every use.
+    cursor: Option<ShelfRowId>,
 }
 
 impl ShelfPane {
@@ -37,7 +38,7 @@ impl ShelfPane {
                 .filter(|name| set.get(name).is_some())
                 .cloned()
                 .collect(),
-            cursor: 0,
+            cursor: None,
         };
         let rows = pane.rows(set);
         let on_member = |row: &ShelfRowId| match (row, &session.cursor) {
@@ -55,9 +56,10 @@ impl ShelfPane {
         };
         pane.cursor = rows
             .iter()
-            .position(on_member)
-            .or_else(|| rows.iter().position(on_shelf))
-            .unwrap_or(0);
+            .find(|row| on_member(row))
+            .or_else(|| rows.iter().find(|row| on_shelf(row)))
+            .or_else(|| rows.first())
+            .cloned();
         pane
     }
 
@@ -99,25 +101,32 @@ impl ShelfPane {
         self.expanded.contains(name)
     }
 
+    /// The cursor's index in the derived rows, when its identity still resolves.
     pub(crate) fn cursor(&self, set: &ShelfSet) -> Option<usize> {
-        let len = self.rows(set).len();
-        (len > 0).then(|| self.cursor.min(len - 1))
+        let rows = self.rows(set);
+        self.cursor
+            .as_ref()
+            .and_then(|cursor| rows.iter().position(|row| row == cursor))
     }
 
+    /// The cursor row, when its identity still resolves against the derived rows.
     pub(crate) fn selected(&self, set: &ShelfSet) -> Option<ShelfRowId> {
         let rows = self.rows(set);
-        let index = self.cursor.min(rows.len().checked_sub(1)?);
-        rows.into_iter().nth(index)
+        self.cursor
+            .as_ref()
+            .and_then(|cursor| rows.iter().find(|row| *row == cursor).cloned())
     }
 
     /// Clamps `index`; returns whether the cursor moved.
     pub(crate) fn set_cursor(&mut self, set: &ShelfSet, index: usize) -> bool {
-        let Some(last) = self.rows(set).len().checked_sub(1) else {
+        let rows = self.rows(set);
+        let Some(last) = rows.len().checked_sub(1) else {
             return false;
         };
-        let before = self.cursor(set);
-        self.cursor = index.min(last);
-        before != Some(self.cursor)
+        let target = rows[index.min(last)].clone();
+        let moved = self.cursor.as_ref() != Some(&target);
+        self.cursor = Some(target);
+        moved
     }
 
     /// Expands a collapsed shelf, collapses an expanded one; the cursor stays on the shelf row.
@@ -135,20 +144,35 @@ impl ShelfPane {
 
     fn focus_shelf(&mut self, set: &ShelfSet, name: &ShelfName) {
         let target = ShelfRowId::Shelf(name.clone());
-        if let Some(index) = self.rows(set).iter().position(|r| *r == target) {
-            self.cursor = index;
+        if self.rows(set).contains(&target) {
+            self.cursor = Some(target);
         }
     }
 
-    /// After `set` changed: back onto the row `before` if it still exists, otherwise the same
-    /// index (the row that took its place), clamped.
+    /// After `set` changed: back onto the row `before` if it still exists. A vanished member
+    /// falls back to its shelf row and a vanished shelf to the first row, mirroring how the
+    /// tree puts a vanished cursor on its nearest visible ancestor.
     pub(crate) fn retarget(&mut self, set: &ShelfSet, before: Option<ShelfRowId>) {
         self.expanded.retain(|name| set.get(name).is_some());
         let rows = self.rows(set);
-        if let Some(index) = before.and_then(|b| rows.iter().position(|r| *r == b)) {
-            self.cursor = index;
-        }
-        self.cursor = self.cursor.min(rows.len().saturating_sub(1));
+        let target = before.or_else(|| self.cursor.clone());
+        self.cursor = target
+            .and_then(|target| resolve_row(&target, &rows))
+            .or_else(|| rows.first().cloned());
+    }
+}
+
+/// The row `id` resolves to in `rows`: itself when still present, else its shelf row.
+fn resolve_row(id: &ShelfRowId, rows: &[ShelfRowId]) -> Option<ShelfRowId> {
+    if rows.contains(id) {
+        return Some(id.clone());
+    }
+    match id {
+        ShelfRowId::Member(shelf, _) => rows
+            .iter()
+            .find(|row| matches!(row, ShelfRowId::Shelf(name) if name == shelf))
+            .cloned(),
+        ShelfRowId::Shelf(_) => None,
     }
 }
 
@@ -199,11 +223,14 @@ pub(crate) struct Picker {
 }
 
 impl Picker {
-    /// Starts on the last-used shelf.
-    pub(crate) fn new(file: std::path::PathBuf, set: &ShelfSet) -> Self {
-        let selected = set
-            .last_used()
-            .and_then(|last| set.shelves().iter().position(|s| s.name() == last.name()))
+    /// Starts on the last-used shelf, else the first.
+    pub(crate) fn new(
+        file: std::path::PathBuf,
+        set: &ShelfSet,
+        last_used: Option<&ShelfName>,
+    ) -> Self {
+        let selected = last_used
+            .and_then(|last| set.shelves().iter().position(|s| s.name() == last))
             .unwrap_or(0);
         Self {
             file,

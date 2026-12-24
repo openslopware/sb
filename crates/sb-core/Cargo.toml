@@ -19,8 +19,8 @@ crossbeam-channel.workspace = true
 log.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 hound = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
-toml.workspace = true
