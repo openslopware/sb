@@ -21,7 +21,7 @@ sb-decode-gst = { path = "crates/sb-decode-gst" }
 sb-analyzer-peaks = { path = "crates/sb-analyzer-peaks" }
 sb-analyzer-tempo = { path = "crates/sb-analyzer-tempo" }
 sb-extract-filename = { path = "crates/sb-extract-filename" }
-sb-shelves = { path = "crates/sb-shelves" }
+sb-stores = { path = "crates/sb-stores" }
 sb-export = { path = "crates/sb-export" }
 
 crossbeam-channel = "0.5.17"

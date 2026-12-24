@@ -7,7 +7,7 @@ use sb_core::{
     Pane, Session, ShelfCursor, ShelfName, ShelvesSession, ShelvesState, StateKey, StateStore,
     StateStoreExt, StoreError, TreeSession,
 };
-use sb_shelves::TomlStateStore;
+use sb_stores::TomlStateStore;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 

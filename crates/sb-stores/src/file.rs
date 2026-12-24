@@ -1,4 +1,4 @@
-//! Whole-file persistence shared by both stores: load-or-quarantine and atomic replace.
+//! Whole-file persistence shared by all three stores: load-or-quarantine and atomic replace.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};

@@ -614,8 +614,10 @@ range peaks, frame-nudge keys), region/loop export via `Decoder(range)` → `Enc
 
 ### Architectural debt
 
-- **`sb-shelves` owns more than shelves.** It implements `ShelfStore`, but also `SettingsStore`
-  (`config.toml`) and, from ADR-0035, `StateStore` (`state.toml`). Move settings and state
-  persistence into their own adapter crate(s) so `sb-shelves` manages only shelves; the shared
-  atomic-write and `toml_edit` merge helpers move with them. Needs an ADR; touches the
-  composition root, the model and the ADR references.
+- **Persistence adapters live in one crate — accepted reality, renamed `sb-stores` (2026-12-24).**
+  The crate always held three file adapters (`ShelfStore`, `SettingsStore`, `StateStore`), and
+  the shelves code is a small minority of it. Splitting was rejected: the shared atomic-write
+  and `toml_edit` merge helpers would move to `sb-core` or be duplicated, only the composition
+  root depends on the crate, and ADR-0035/0036 made the state store the architectural
+  centerpiece. The crate was renamed to match what it is; ADR and plan texts written before the
+  rename still say `sb-shelves`. Revisit if a fourth store ever arrives.

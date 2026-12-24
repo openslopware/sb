@@ -14,7 +14,7 @@ use sb_core::{
     Action, AppHandle, EntryKind, EventSink, Input, Key, KeyPress, Mods, ShelfRow, ShelvesState,
     TreeRow, ViewModel,
 };
-use sb_shelves::TomlStateStore;
+use sb_stores::TomlStateStore;
 
 pub const RATE: u32 = 44_100;
 pub const TIMEOUT: Duration = Duration::from_secs(15);

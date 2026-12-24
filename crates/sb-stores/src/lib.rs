@@ -1,5 +1,6 @@
-//! T4: `ShelfStore` (JSON), `SettingsStore` (TOML) and `StateStore` (TOML) adapters; the state
-//! file is quarantined like the shelves file.
+//! File-persistence adapters (crate `sb-stores`, formerly `sb-shelves`): `ShelfStore` (JSON
+//! shelves), `SettingsStore` (TOML config) and `StateStore` (TOML app state); the state file is
+//! quarantined like the shelves file.
 //!
 //! A missing file loads as empty shelves, default settings or missing state slices. Saves are
 //! atomic and create missing parent directories.

@@ -21,7 +21,7 @@ use sb_egui::Theme;
 use sb_export::FsExporter;
 use sb_extract_filename::FileNameTempo;
 use sb_library::{FsLibrary, FsLibraryOptions};
-use sb_shelves::{JsonShelfStore, TomlSettingsStore, TomlStateStore};
+use sb_stores::{JsonShelfStore, TomlSettingsStore, TomlStateStore};
 use serde::de::DeserializeOwned;
 
 /// Peak buckets per file: enough for one column per pixel on a 4K-wide waveform.

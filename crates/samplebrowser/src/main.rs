@@ -6,7 +6,7 @@ use clap::Parser;
 use samplebrowser::{Cli, Locations, compose, load_theme};
 use sb_audio::GstPlayer;
 use sb_core::{AdapterEvent, EventSink};
-use sb_shelves::TomlStateStore;
+use sb_stores::TomlStateStore;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 

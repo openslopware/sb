@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use sb_core::{
     SeekStep, Settings, SettingsStore, ShelfItem, ShelfName, ShelfSet, ShelfStore, StoreError,
 };
-use sb_shelves::{JsonShelfStore, TomlSettingsStore};
+use sb_stores::{JsonShelfStore, TomlSettingsStore};
 use tempfile::TempDir;
 
 fn sample_shelves() -> ShelfSet {

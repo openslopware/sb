@@ -10,7 +10,7 @@ use common::*;
 use samplebrowser::{Cli, load_theme};
 use sb_core::{Action, Level, StateKey, StateStore, StateStoreExt};
 use sb_egui::{ColorName, Layout, Theme, WaveMode, Waveform};
-use sb_shelves::TomlStateStore;
+use sb_stores::TomlStateStore;
 
 const CONFIG: &str = r#"# my samplebrowser setup
 autoplay = false

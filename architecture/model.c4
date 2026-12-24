@@ -253,9 +253,9 @@ model {
       metadata { adr 'ADR-0028' }
     }
 
-    shelves = container 'sb-shelves' {
+    shelves = container 'sb-stores' {
       #accepted
-      description 'Shelf, settings and session stores: named shelves of absolute paths, last-used shelf, last root, per-root session state; atomic JSON/TOML writes under XDG dirs'
+      description 'File-persistence adapters (formerly sb-shelves): shelves.json (ShelfStore), config.toml (SettingsStore), state.toml (StateStore, debounced flush); atomic JSON/TOML writes under XDG dirs'
       technology 'Rust, serde'
       link ./adr/0004-shelves-flat-export.md 'ADR-0004'
       metadata { adr 'ADR-0004' }

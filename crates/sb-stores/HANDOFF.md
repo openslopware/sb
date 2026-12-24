@@ -1,4 +1,4 @@
-# sb-shelves handoff (T4)
+# sb-stores handoff (formerly sb-shelves, T4)
 
 ## ADR-0036 update (uistore unit)
 

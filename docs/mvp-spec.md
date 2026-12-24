@@ -268,7 +268,7 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `sb-analysis` | `Analysis` adapter, pure Rust: registry, staged planner, `FirstListed` policy, facet cache, fan-out | `sb-core` |
 | `sb-decode-gst` | `GstDecoder` (one decode, tee + appsink per `AudioSpec`) and `GstProbe` (Discoverer → `Properties`) | `sb-core` |
 | `sb-analyzer-peaks` | `Analyzer` plugin: waveform min/max buckets, pure Rust | `sb-core` |
-| `sb-shelves` | `ShelfStore` + `SettingsStore` adapters | `sb-core` |
+| `sb-stores` | `ShelfStore` + `SettingsStore` + `StateStore` adapters (formerly `sb-shelves`) | `sb-core` |
 | `sb-export` | `Exporter` adapter | `sb-core` |
 | `samplebrowser` | binary, composition root | all |
 
@@ -426,9 +426,9 @@ pub trait SelectionPolicy: Send + Sync {
     fn select(&self, kind: FacetKind, candidates: &[Candidate], known: &[FacetValue]) -> Vec<String>;
 }
 
-// ---- domain (pure, in sb-core so both sb-app and sb-shelves share it) ----
+// ---- domain (pure, in sb-core so both sb-app and sb-stores share it) ----
 pub struct ShelfItem { pub path: PathBuf, pub region: Option<Region> }   // region: None in the MVP
-pub struct ShelfSet { /* shelves in display order + last_used */ }
+pub struct ShelfSet { /* shelves in display order */ }
 // create, delete, add(shelf, item) -> Added|AlreadyPresent, remove, find_case_insensitive, shelves_of(path)
 pub struct Settings { /* §8 keys, with defaults */ }
 

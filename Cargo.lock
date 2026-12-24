@@ -3518,7 +3518,7 @@ dependencies = [
  "sb-extract-filename",
  "sb-index",
  "sb-library",
- "sb-shelves",
+ "sb-stores",
  "serde",
  "signal-hook",
  "tempfile",
@@ -3650,7 +3650,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "sb-shelves"
+name = "sb-stores"
 version = "0.3.0"
 dependencies = [
  "directories",

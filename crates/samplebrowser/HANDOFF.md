@@ -17,7 +17,7 @@ The binary is the real app: `cargo run --release -p samplebrowser -- <sample fol
   straight from `state.toml` (call only after `close()`/drop, i.e. after the flush).
   `tests/end_to_end.rs` asserts after quit that the last-used shelf is in `[shelves]` and that
   `shelves.json` (v2) contains no `last_used`; the corrupt-store test now also corrupts
-  `state.toml`. Depends on the pinned contracts of units 1 (sb-core `state.rs`, sb-shelves
+  `state.toml`. Depends on the pinned contracts of units 1 (sb-core `state.rs`, sb-stores
   `TomlStateStore` with `default_path`/`new`/`load_table`/`save_table`) and 2 (`Ports.state_store`,
   `Startup.shelves_state`, `App::close` flushing); unverified until they land (see below).
 - No new dependencies.
