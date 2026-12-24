@@ -350,7 +350,7 @@ model {
     metadata { adr 'ADR-0016' }
   }
   sb.app -> sb.shelves 'saves the root session on close' {
-    #accepted
+    #deprecated
     technology 'SessionStore port'
     link ./adr/0016-session-state-file.md 'ADR-0016'
     metadata { adr 'ADR-0016' }
@@ -472,6 +472,30 @@ model {
   }
   sb.app -> sb.shelves 'reads / mutates shelves' {
     technology 'ShelfStore port'
+  }
+  sb.app -> sb.shelves 'saves state slices' {
+    #accepted
+    technology 'StateStore port'
+    link ./adr/0035-consolidated-state-store.md 'ADR-0035'
+    metadata { adr 'ADR-0035' }
+  }
+  sb.bin -> sb.shelves 'loads state slices' {
+    #accepted
+    technology 'StateStore port'
+    link ./adr/0035-consolidated-state-store.md 'ADR-0035'
+    metadata { adr 'ADR-0035' }
+  }
+  sb.shelves -> sb.stateFile 'debounced flush' {
+    #accepted
+    technology 'toml_edit, atomic write'
+    link ./adr/0035-consolidated-state-store.md 'ADR-0035'
+    metadata { adr 'ADR-0035' }
+  }
+  sb.shelves -> sb.shelfDb 'writes format v2, data only' {
+    #accepted
+    technology 'JSON, version 2'
+    link ./adr/0035-consolidated-state-store.md 'ADR-0035'
+    metadata { adr 'ADR-0035' }
   }
   sb.app -> sb.export 'starts shelf export' {
     technology 'Exporter port'

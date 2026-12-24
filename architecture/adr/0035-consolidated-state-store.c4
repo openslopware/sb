@@ -1,0 +1,8 @@
+views {
+  view adr_0035 {
+    title 'ADR-0035: consolidated state store, opaque slices, debounced flush'
+    include sb.bin, sb.app, sb.shelves, sb.stateFile, sb.shelfDb
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0035'
+  }
+}

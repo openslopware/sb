@@ -619,3 +619,12 @@ range peaks, frame-nudge keys), region/loop export via `Decoder(range)` → `Enc
   settings and session persistence into their own adapter crate(s) so `sb-shelves` manages only
   shelves; the shared atomic-write and `toml_edit` merge helpers move with them. Needs an ADR;
   touches the composition root, the model and the ADR references.
+- **`ShelfSet` mixes shelf data with application state.** `last_used` (`sb-core/src/shelf.rs`)
+  is ephemeral app state persisted in the user's `shelves.json`, while the rest of the
+  shelves-pane state lives in `state.toml` per-root entries; save policies are scattered per
+  owner (on mutation, on change, on close, on exit), and every `ShelfPane` method takes
+  `&ShelfSet` with the cursor a raw index into derived rows. ADR-0035 (accepted) separates
+  them: shelf data only in `shelves.json` (format v2), last-used in a global `[shelves]` table
+  in `state.toml`, one consolidated `StateStore` port with typed keys and opaque component-owned
+  slices, a central debounced flush in the adapter, and a restructured shelves-pane state model
+  in `sb-app`. Frontend-owned slices (`[waveform]`, `[layout]`) are deferred to a follow-up ADR.

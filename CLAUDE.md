@@ -30,6 +30,20 @@ ships the change.
 elements, states, caps, EOS, bus messages, egui types, terminal key codes) appear outside the adapter
 crate that uses that backend. Ports state guarantees; adapters map their backend onto them.
 
+## ADR lifecycle
+
+Check an ADR's status before following it; `architecture/adr/` is the source of truth for why.
+Statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
+
+- An ADR whose decisions are now known to be wrong is **tombstoned, never silently rewritten**:
+  add a warning blockquote at the very top of the file (above the title) — `> **DEPRECATED**` or
+  `> **SUPERSEDED by ADR-NNNN**` — with one line on why and a pointer to the replacing ADR, and
+  set the Status line to match. The body stays unchanged for history.
+- Partial supersession: the tombstone names the superseded sections and states what still stands.
+- Mirror the state in the LikeC4 model (`architecture/model.c4`): a tombstoned ADR's elements and
+  relationships get `#deprecated`; the replacing ADR's get `#accepted`.
+- A tombstoned ADR is history, not guidance: follow the pointer to the replacing ADR.
+
 ## Building and the gate
 
 Use your own target dir when sharing the working tree, to avoid cargo lock contention:
