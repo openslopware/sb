@@ -15,6 +15,26 @@ cargo run --release -p samplebrowser -- ~/samples
 
 Always use `--release`. Analysis is several times slower in debug.
 
+### AppImage
+
+The AppImage bundles GStreamer and its plugins, so it needs neither Rust nor a
+GStreamer install:
+
+```sh
+chmod +x samplebrowser-*.AppImage
+./samplebrowser-*.AppImage ~/samples
+```
+
+The root folder is the first argument, exactly as with the cargo-run binary; with
+no argument it opens the last folder, else `$HOME`. `--export-root`, `--config`
+and `--reindex` work the same way.
+
+Build one yourself with `make appimage` (output in `target/appimage/`, see
+[`packaging/appimage/README.md`](packaging/appimage/README.md)). Caveats of the
+prebuilt bundle: it is built on Arch and needs glibc 2.44 or newer, `m4a` files are
+listed but not decoded (libav is left out to keep the download near 25 MB), and
+`SB_AUDIO_SINK` descriptions can only name the bundled elements.
+
 ## Your library
 
 - Pass the folder as the argument: `samplebrowser ~/samples`.
