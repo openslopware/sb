@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=samplebrowser
+Comment=Keyboard-first browser for folders of audio samples
+Exec=samplebrowser
+Icon=samplebrowser
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=audio;samples;browser;

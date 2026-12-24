@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Smoke-test a built AppImage without touching the host GStreamer setup:
+# extract it, generate one file per bundled format, run the app headless under
+# Xvfb with a fakesink, and check that every file got analysed (a row in the
+# index's facets table proves uridecodebin decoded it inside the bundle).
+#
+# Usage: packaging/appimage/verify-appimage.sh target/appimage/samplebrowser-*.AppImage
+set -euo pipefail
+
+appimage=${1:?usage: verify-appimage.sh path/to/samplebrowser-*.AppImage}
+appimage=$(readlink -f "$appimage")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+
+"$appimage" --appimage-extract >/dev/null
+mv squashfs-root appdir
+
+mkdir -p samples home
+# A 120 BPM click track, four seconds long: long enough for the tempo analyzer
+# (which needs two beats) and with onsets that repeat at a beat period. Only tempo
+# facets are persisted to the index (peaks and properties stay in an in-memory LRU,
+# see sb-analysis's TieredFacetStore), so a tempo row per file is the end-to-end
+# proof that the bundle decoded it.
+for spec in "wav:pcm_s16le" "flac:flac" "mp3:libmp3lame" "ogg:libvorbis" "opus:libopus" "aiff:pcm_s16be"; do
+  ext=${spec%%:*}
+  codec=${spec##*:}
+  ffmpeg -v error -f lavfi \
+    -i "aevalsrc=if(lt(mod(t\,0.5)\,0.02)\,sin(2*PI*1000*t)\,0):s=44100:d=4" \
+    -c:a "$codec" -y "samples/click.$ext"
+done
+echo "generated: $(ls samples)"
+
+set +e
+xvfb-run -a env \
+  HOME="$work/home" \
+  XDG_CONFIG_HOME="$work/home/.config" \
+  XDG_STATE_HOME="$work/home/.state" \
+  XDG_CACHE_HOME="$work/home/.cache" \
+  SB_AUDIO_SINK="fakesink sync=true" \
+  RUST_LOG=info \
+  timeout --signal=TERM 45 "$work/appdir/AppRun" "$work/samples" >run.log 2>&1
+status=$?
+set -e
+
+echo "exit status: $status (124 = still running when the timeout sent TERM, which is expected)"
+if [[ $status -ne 0 && $status -ne 124 ]]; then
+  echo "FAILED: app exited abnormally" >&2
+  tail -40 run.log >&2
+  exit 1
+fi
+
+if grep -Ei "panicked|cannot create|no audio stream|GStreamer is not available|no suitable audio" run.log; then
+  echo "FAILED: errors in the log" >&2
+  exit 1
+fi
+
+python3 - "$work/samples" <<'EOF'
+import sqlite3, sys, pathlib
+root = pathlib.Path(sys.argv[1])
+expected = len(list(root.glob("click.*")))
+rows = 0
+for db in root.rglob("*.sqlite"):
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+    if "facets" not in tables:
+        continue
+    rows += conn.execute("select count(*) from facets where provider = 'tempo'").fetchone()[0]
+print(f"tempo facets: {rows} of {expected} files")
+if rows < expected:
+    print("FAILED: not every format was decoded inside the bundle", file=sys.stderr)
+    sys.exit(1)
+EOF
+
+echo "OK: bundle decoded and indexed the test files"

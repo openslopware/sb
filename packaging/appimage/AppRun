@@ -1,0 +1,20 @@
+#!/bin/sh
+# Launcher for the bundled samplebrowser AppImage.
+#
+# Points GStreamer at the bundled plugin directory and libraries so the app runs
+# on a machine with no GStreamer installed. GST_PLUGIN_SYSTEM_PATH_1_0 *replaces*
+# the host plugin path, so only the elements listed in make-appimage.sh exist:
+# an SB_AUDIO_SINK description naming anything else will fail to build.
+set -e
+
+here=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+
+export GST_PLUGIN_SYSTEM_PATH_1_0="$here/usr/lib/gstreamer-1.0"
+export GST_PLUGIN_SCANNER="$here/usr/lib/gstreamer-1.0/gst-plugin-scanner"
+# The registry cache must be writable; never let it default into the (read-only) bundle.
+export GST_REGISTRY="${XDG_CACHE_HOME:-$HOME/.cache}/samplebrowser/gstreamer-registry.bin"
+export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+mkdir -p "$(dirname -- "$GST_REGISTRY")"
+
+exec "$here/usr/bin/samplebrowser" "$@"
