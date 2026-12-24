@@ -1,16 +1,21 @@
 //! Tests for the SQLite store. Lives in a submodule because of its size.
 
-use std::ffi::OsString;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
-use sb_core::{EntryKind, FileStamp, IndexNode};
+use sb_core::{
+    Basis, Cost, EntryKind, Facet, FacetFile, FacetKey, FacetKind, FacetValue, FileStamp,
+    IndexNode, ProviderInfo, Tempo, TempoMap, TempoSpan,
+};
 use tempfile::TempDir;
 
 use super::*;
@@ -957,7 +962,7 @@ fn migration_from_v1_backs_up_and_preserves_data() {
         assert_eq!(store.generation(), 6);
         assert_eq!(store.resume_generation(), Some(6));
 
-        // Schema is now v2 with the errors column and the filter/encoding keys.
+        // Schema is now v4 with the errors column, filter/encoding keys, and tempo facets.
         let conn = Connection::open(&db).unwrap();
         assert_eq!(
             meta_get_u64(&conn, META_SCHEMA_VERSION).unwrap(),
@@ -982,7 +987,7 @@ fn migration_from_v1_backs_up_and_preserves_data() {
                 path.file_name()
                     .unwrap()
                     .to_string_lossy()
-                    .contains(".pre-v2-")
+                    .contains(".pre-v1-")
             })
             .collect();
         assert_eq!(backups.len(), 1);
@@ -996,6 +1001,182 @@ fn migration_from_v1_backs_up_and_preserves_data() {
             .unwrap();
         assert_eq!(count, 1);
     }
+}
+
+#[test]
+fn migration_from_v2_adds_tempo_facets_with_a_backup() {
+    let (_dir, root) = temp_root();
+    let dir = root.join(ROOT_LOCAL_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(MARKER_FILE), MARKER_CONTENT).unwrap();
+    let db = db_path(&root);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA_V2_DDL).unwrap();
+    meta_put_u64(&conn, META_SCHEMA_VERSION, SCHEMA_VERSION_V2).unwrap();
+    meta_put_u64(&conn, META_FILTER_VERSION, FILTER_VERSION).unwrap();
+    meta_put_u64(&conn, META_ENCODING_VERSION, ENCODING_VERSION).unwrap();
+    meta_put_u64(&conn, META_ACTIVE_GENERATION, 4).unwrap();
+    conn.execute(
+        "INSERT INTO active_nodes (path, kind, size, mtime_secs, mtime_nanos)
+         VALUES (?1, ?2, 0, NULL, NULL)",
+        params![b"dir".as_slice(), KIND_DIR],
+    )
+    .unwrap();
+    drop(conn);
+
+    let opened = open_root_local(&root).expect("v2 migration succeeds");
+    assert!(
+        opened.notice.unwrap().contains("from schema v2 to v4"),
+        "the notice names the actual source version"
+    );
+    let store = opened.store;
+    assert_eq!(store.load().unwrap().active.unwrap().generation, 4);
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        meta_get_u64(&conn, META_SCHEMA_VERSION).unwrap(),
+        Some(SCHEMA_VERSION)
+    );
+    let facet_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'facets'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(facet_tables, 1);
+    drop(conn);
+
+    let backups: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".pre-v2-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup = Connection::open(&backups[0]).unwrap();
+    assert_eq!(
+        meta_get_u64(&backup, META_SCHEMA_VERSION).unwrap(),
+        Some(SCHEMA_VERSION_V2)
+    );
+}
+
+#[test]
+fn migration_from_v3_rebuilds_facets_behind_a_generation_fence() {
+    let (_dir, root) = temp_root();
+    let dir = root.join(ROOT_LOCAL_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(MARKER_FILE), MARKER_CONTENT).unwrap();
+    let db = db_path(&root);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA_V2_DDL).unwrap();
+    conn.execute_batch(SCHEMA_V3_FACETS_DDL).unwrap();
+    meta_put_u64(&conn, META_SCHEMA_VERSION, SCHEMA_VERSION_V3).unwrap();
+    meta_put_u64(&conn, META_FILTER_VERSION, FILTER_VERSION).unwrap();
+    meta_put_u64(&conn, META_ENCODING_VERSION, ENCODING_VERSION).unwrap();
+    meta_put_u64(&conn, META_GENERATION, 7).unwrap();
+    meta_put_u64(&conn, META_ACTIVE_GENERATION, 7).unwrap();
+    conn.execute(
+        "INSERT INTO facets
+         (path, provider, version, kind, size, mtime_secs, mtime_nanos, bpm, basis, confidence)
+         VALUES (?1, 'tempo', '3', 2, 42, 1700000000, 123456789, 99.0, 0, 0.5)",
+        [os_str_bytes(OsStr::new("dir/song.wav")).as_ref()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let opened = open_root_local(&root).expect("v3 migration succeeds");
+    assert!(
+        opened.notice.unwrap().contains("from schema v3 to v4"),
+        "the notice names the actual source version"
+    );
+    let store = opened.store;
+    let file = facet_file();
+    let key = tempo_key("3");
+    assert_eq!(
+        store.get(&file, &key).unwrap(),
+        None,
+        "the preserved v3 row is orphaned behind generation floor 1"
+    );
+    store.put(&file, key.clone(), tempo_facet()).unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), Some(tempo_facet()));
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        meta_get_u64(&conn, META_SCHEMA_VERSION).unwrap(),
+        Some(SCHEMA_VERSION)
+    );
+    assert_eq!(meta_get_u64(&conn, META_FACET_GENERATION).unwrap(), Some(1));
+    drop(conn);
+    drop(store);
+
+    let backups: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".pre-v3-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup = Connection::open(&backups[0]).unwrap();
+    assert_eq!(
+        meta_get_u64(&backup, META_SCHEMA_VERSION).unwrap(),
+        Some(SCHEMA_VERSION_V3)
+    );
+    let old_rows: i64 = backup
+        .query_row("SELECT COUNT(*) FROM facets", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(old_rows, 1, "the backup preserves the intermediate row");
+}
+
+#[test]
+fn migration_from_compatible_v3_preserves_current_facets_and_a_newer_floor() {
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    let file = facet_file();
+    let key = tempo_key("3");
+    store.clear().unwrap();
+    store.clear().unwrap();
+    store.put(&file, key.clone(), tempo_facet()).unwrap();
+    drop(store);
+
+    // Simulate an intermediate v3 database that already has the generation column and floor.
+    let db = db_path(&root);
+    set_meta_u64(&db, META_SCHEMA_VERSION, SCHEMA_VERSION_V3);
+    let opened = open_root_local(&root).expect("compatible v3 migration succeeds");
+    assert!(
+        opened.notice.unwrap().contains("from schema v3 to v4"),
+        "the notice names the actual source version"
+    );
+    let store = opened.store;
+    assert_eq!(
+        store.get(&file, &key).unwrap(),
+        Some(tempo_facet()),
+        "a compatible table and its current-generation row are kept"
+    );
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        meta_get_u64(&conn, META_SCHEMA_VERSION).unwrap(),
+        Some(SCHEMA_VERSION)
+    );
+    assert_eq!(
+        meta_get_u64(&conn, META_FACET_GENERATION).unwrap(),
+        Some(2),
+        "migration never lowers an existing floor to the v3 minimum"
+    );
+    let temporary_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'facets_v3'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(temporary_tables, 0, "no rebuild table is left behind");
 }
 
 #[test]
@@ -1243,6 +1424,178 @@ fn crash_left_wal_is_bypassed_without_creating_shm() {
         sidecar_names(&copied_root.join(ROOT_LOCAL_DIR)),
         orphan_names
     );
+}
+
+fn facet_file() -> FacetFile {
+    FacetFile {
+        path: PathBuf::from("dir/song.wav"),
+        stamp: FileStamp {
+            size: 42,
+            modified: Some(UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789)),
+        },
+    }
+}
+
+fn tempo_key(version: &str) -> FacetKey {
+    FacetKey::new(
+        &ProviderInfo {
+            id: "tempo".into(),
+            version: version.into(),
+            produces: vec![FacetKind::Tempo],
+            cost: Cost::Moderate,
+        },
+        FacetKind::Tempo,
+    )
+}
+
+fn tempo_facet() -> Facet {
+    Facet {
+        value: FacetValue::Tempo(Tempo {
+            bpm: 123.4,
+            basis: Basis::Signal,
+            map: Some(Arc::new(TempoMap {
+                spans: vec![
+                    TempoSpan {
+                        start: 0,
+                        bpm: 120.0,
+                        confidence: 0.9,
+                    },
+                    TempoSpan {
+                        start: 44_100,
+                        bpm: 128.0,
+                        confidence: 0.8,
+                    },
+                ],
+            })),
+        }),
+        confidence: Some(0.75),
+    }
+}
+
+#[test]
+fn tempo_facets_round_trip_and_invalidate_by_stamp_version_and_retention() {
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    let file = facet_file();
+    let key = tempo_key("3");
+    let facet = tempo_facet();
+    store.put(&file, key.clone(), facet.clone()).unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), Some(facet.clone()));
+    drop(store);
+    let store = open_root(&root);
+    assert_eq!(
+        store.get(&file, &key).unwrap(),
+        Some(facet.clone()),
+        "an ordinary reopen keeps the same facet generation"
+    );
+
+    let mut changed = file.clone();
+    changed.stamp.size += 1;
+    assert_eq!(store.get(&changed, &key).unwrap(), None);
+    assert_eq!(store.get(&file, &tempo_key("4")).unwrap(), None);
+
+    store.retain(&HashSet::from([file.path.clone()])).unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), Some(facet.clone()));
+    store.retain(&HashSet::new()).unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), None);
+
+    store.put(&file, key.clone(), facet).unwrap();
+    store.clear().unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), None);
+}
+
+#[test]
+fn invalid_tempo_dto_does_not_disable_the_store() {
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    let file = facet_file();
+    let key = tempo_key("3");
+    let mut invalid = tempo_facet();
+    let FacetValue::Tempo(tempo) = &mut invalid.value else {
+        unreachable!()
+    };
+    tempo.map = Some(Arc::new(TempoMap {
+        spans: vec![TempoSpan {
+            start: 1,
+            bpm: 120.0,
+            confidence: 0.9,
+        }],
+    }));
+    assert!(matches!(
+        store.put(&file, key.clone(), invalid),
+        Err(IndexStoreError::Corrupt(_))
+    ));
+    assert_eq!(store.persistence(), IndexPersistence::RootLocal);
+    store.put(&file, key.clone(), tempo_facet()).unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), Some(tempo_facet()));
+}
+
+#[test]
+fn failed_reindex_clear_orphans_old_facets_across_reopen() {
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    let file = facet_file();
+    let key = tempo_key("3");
+    let mut old = tempo_facet();
+    let FacetValue::Tempo(tempo) = &mut old.value else {
+        unreachable!()
+    };
+    tempo.bpm = 99.0;
+    store.put(&file, key.clone(), old).unwrap();
+
+    let conn = Connection::open(db_path(&root)).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_facet_clear
+         BEFORE DELETE ON facets
+         BEGIN SELECT RAISE(ABORT, 'scripted clear failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+    assert!(store.clear().is_err());
+    assert_eq!(
+        store.get(&file, &key).unwrap(),
+        None,
+        "the local generation fence applies even when deletion fails"
+    );
+    drop(store);
+
+    let conn = Connection::open(db_path(&root)).unwrap();
+    conn.execute_batch("DROP TRIGGER reject_facet_clear")
+        .unwrap();
+    drop(conn);
+    let store = open_root(&root);
+    assert_eq!(
+        store.get(&file, &key).unwrap(),
+        None,
+        "the persisted generation fence orphans the old row after reopen"
+    );
+
+    let fresh = tempo_facet();
+    store.put(&file, key.clone(), fresh.clone()).unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), Some(fresh));
+    assert_eq!(store.persistence(), IndexPersistence::RootLocal);
+}
+
+#[test]
+fn a_corrupt_stored_facet_is_a_miss_not_a_store_failure() {
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    let file = facet_file();
+    let key = tempo_key("3");
+    store.put(&file, key.clone(), tempo_facet()).unwrap();
+    let conn = Connection::open(db_path(&root)).unwrap();
+    conn.execute("UPDATE facets SET basis = 99", []).unwrap();
+    drop(conn);
+
+    assert_eq!(store.get(&file, &key).unwrap(), None);
+    assert_eq!(store.persistence(), IndexPersistence::RootLocal);
+    assert_eq!(
+        store.get(&file, &key).unwrap(),
+        None,
+        "the corrupt row was deleted rather than disabling the store"
+    );
+    store.put(&file, key.clone(), tempo_facet()).unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), Some(tempo_facet()));
 }
 
 #[test]

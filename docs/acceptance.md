@@ -325,3 +325,126 @@ The final independent review reports no blocking or medium issues. It verified t
 write rule, narrowed search evidence, newer crash-left WAL without SHM, genuine hot-journal fallback,
 and missing-main orphaned WAL/journal preservation. T15 is accepted within the documented limits; T16
 has not been started.
+
+## Persistent background tempo facets — T16 (2026-12-23)
+
+T16 implements ADR-0032 for tempo only. A shared root-bound store persists filename snapshots and
+tempo facets, one analysis engine serves interactive and background requests, and available file BPM
+appears in browser rows without auditioning each file. Tags, artwork, watchers, peaks/properties
+persistence, and multi-writer facet merging remain later work.
+
+### Functional acceptance
+
+The real-composition tests in `crates/samplebrowser/tests/tempo.rs` pass with autoplay disabled. They
+prove that background signal-derived and filename-derived BPM reach actual browser rows without
+auditioning those files, and that the real `tempo`/`3` and `filename`/`1` provider rows survive
+shutdown and whole-library relocation. The ten tests in `tests/persistence.rs` include a seeded real
+SQLite tempo facet removed by `--reindex` while traversal rebuilds from the root, plus the existing
+process-restart, checkpoint, lock, and root-alias coverage. CLI parsing covers `--reindex`.
+
+The library and analysis suites prove the boundary conditions:
+
+- Only a zero-error `Complete` publication prunes missing facets and enumerates tempo work;
+  `Building` and `Degraded` enumerate nothing. Submission uses 64-file worker chunks, O(1) background
+  dedupe, and `Priority::Background`, preserving search responsiveness and interactive preemption.
+- Facet identity is root-relative path + exact size/mtime + provider id/version/kind. Ordinary reopen
+  keeps the facet generation for restart hits; `--reindex` clears on the index worker and advances a
+  reindex-only floor. Clear failure degrades the current scan separately from traversal errors, so it
+  does not poison later checkpoints.
+- The planner re-stats before cache and provider emissions. Changed results are neither emitted nor
+  cached. A continuously changing file gets the initial attempt plus at most three restarts, then
+  unresolved kinds fail with `file keeps changing` and later background work proceeds. Neither cap
+  exhaustion nor a clean post-restart provider failure emits a contradictory terminal failure for a
+  kind already reported.
+- Schema v4 migrates v1/v2/v3 after a consistent backup. An intermediate v3 table without
+  `facets.generation` is rebuilt transactionally with its rows preserved at generation 0 behind floor
+  1; a compatible v3 table and a newer existing floor are preserved. A corrupt stored facet is
+  deleted and treated as a miss rather than disabling the store.
+
+The app/UI suites cover Signal-first path-keyed readings, newer-generation invalidation, static row
+formatting without a playhead-map suffix, and bounded frontend draining. The 600-event regression
+drains as 512 + 88 with zero-based payloads 511 and 599.
+
+### Release responsiveness and memory
+
+Final command, run three times against the final code:
+
+```text
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t16-release cargo test --release -p samplebrowser \
+  --test perf index_scan_large_library -- --ignored --nocapture --test-threads=1
+```
+
+The fixture is the same 50,001-empty-WAV tree through real `compose` and filesystem adapters. Every
+run opened `alpha` and `nested` while coverage was `Building`/`Building`, then reached generation 1,
+`Complete`, `RootLocal`, 4 directories, 50,001 files, and 0 errors. The table gives ranges across the
+three invocations; each individual measurement inside the test has n=1.
+
+| Measurement | Three-run range |
+|---|---:|
+| `Driver::start` (player + compose) | 14.5–24.8 ms |
+| Root listing and initial status | 0.3 ms |
+| `alpha` Enter to 3 rows, while `Building` | 0.3 ms |
+| `nested` Enter to 4 rows, while `Building` | 0.3 ms |
+| Startup through `Complete` | 377.8–384.8 ms |
+| Slowest single dispatch/tick through `Complete` | 0.014–0.023 ms |
+| `/ kick` to an already-visible indexed hit | 5.8–6.2 ms |
+| `/ s49999` to a hit revealed in the 50,000-file directory | 118.7–129.7 ms |
+| Slowest single search dispatch/tick | 17.137–17.491 ms |
+| Process RSS baseline / at `Complete` | 8.8–8.9 / 88.3–89.3 MiB |
+| Sampled peak RSS / delta from baseline | 88.2–89.3 / 79.3–80.5 MiB |
+
+RSS is process-wide, including the harness, player, and index, and is sampled at approximately
+0.2 ms intervals, so shorter transients can be missed. The wide-hit figure includes the index query,
+urgent wide-directory listing, cursor reveal, and core view derivation. These are core measurements,
+not cross-machine benchmarks or egui frame-time measurements.
+
+### Workspace gate, architecture, and independent review
+
+The final required target/t16 gate, rerun as
+`CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t16 make check`, exits 0. An earlier attempt stopped at
+a linker bus error with 141 MiB free; removing only generated T16 release/incremental artifacts and
+disabling incremental compilation allowed the rerun to complete. Formatting, workspace Clippy with
+`-D warnings` on all targets/features, and all tests pass: **813 passed, 0 failed, 5 ignored** across 59 unit, integration,
+and doc-test suites. The ignored tests are the two release measurements and three documentation
+tests. The directly affected crates account for 675 passing tests: 108 `sb-core`, 46 `sb-analysis`,
+62 `sb-index`, 45 `sb-library` unit + 23 integration, 206 `sb-app`, 162 `sb-egui`, and 23
+`samplebrowser` tests.
+
+`git diff --check` is clean. LikeC4 reports `Valid (32 files)`; `runtime`, `crates`, `adr_0028`, and
+`adr_0032` were exported and visually checked. ADR-0032 is accepted.
+
+The final independent re-review reports no blocking, medium, or unaddressed low findings. Two
+residuals are explicitly accepted and documented:
+
+- If both facet-floor metadata writes **and** the subsequent deletion fail during reindex, the local
+  floor still fences old rows in the current process and the clear reports an error, but the persisted
+  floor can remain unchanged and old rows can become reachable after reopen.
+- Restarts can emit a facet more than once. Current consumers tolerate this: tempo readings dedupe by
+  basis, and peaks/properties overwrite. Exactly-once emission across restarts is not claimed.
+
+## Tempo status and diagnostics follow-up
+
+A running application exposed two reporting gaps after filename traversal reached `Complete`.
+
+- `IndexStatus.tempo_running` now independently tracks background BPM work for the current generation.
+  It remains true after the last file is submitted until `Analysis::background_idle()` confirms that no
+  Background request is running or queued. Interactive audition work does not count, empty Complete
+  snapshots start no work, and newer scans clear the previous generation's flag. The index worker uses
+  a 250 ms queue timeout while waiting rather than busy-spinning. The status bar renders
+  `index complete · BPM indexing · …` while the flag is true; Complete filename search remains available,
+  and same-generation completion does not clear row BPM. Provider failures are normal empty results and
+  do not leave the status running after the engine drains.
+- Provider-failure warnings now include the full request path, for example
+  `tempo failed for Tempo on /lib/one shots/kick.wav: no steady beat: tempo confidence 0.03 is below 0.10`.
+
+The follow-up suites cover running after final submission, all providers failing, engine idle versus
+Interactive work, newer scans, same-generation app updates, exact frontend text, and real-composition
+drain. The persistence subprocess helpers also wait for `!tempo_running` before exiting so detached
+workers cannot leave WAL/SHM state for the next process; that suite passed three consecutive runs. The
+final default `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t16 make check` exits 0 with **819 passed,
+0 failed, 5 ignored** across 59 suites. Independent review found no open findings and verified that the
+scheduler mutex orders the last warm-up facet event before the final false status. A hung analysis
+worker keeps `tempo_running` true because work really is pending; there is no watchdog timeout.
+
+The release table above is the original T16 baseline. This reporting follow-up was verified with the
+workspace gate and real-composition tests, not a new release performance run.

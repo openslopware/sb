@@ -4,22 +4,21 @@
 //! runs the earliest stage that has work: cheap file analyzers, one decode shared by the
 //! cheapest tier of picked stream analyzers, expensive file analyzers. A facet is settled once the policy picks no
 //! provider that has not run for it yet. Each round settles a facet or runs a provider that had
-//! not run for its facet, so the loop ends.
+//! not run for its facet, so the loop ends. A changing file restarts the request at most three
+//! times before its remaining unsuccessful facets fail.
 
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::thread;
 
-use sb_core::{
-    AdapterEvent, Analyzer, AnalyzerFactory, AudioProps, AudioSpec, BlockSink, CancelToken,
-    Candidate, DecodeError, Facet, FacetKind, FacetValue, FileAnalyzer, Provenance, ProviderInfo,
-    SelectionPolicy,
-};
-
-use crate::cache::{FacetKey, FacetStore, FileStamp};
 use crate::engine::{Reporter, Request};
 use crate::registry::{ProviderIdx, Registry, Role};
+use sb_core::{
+    AdapterEvent, Analyzer, AnalyzerFactory, AudioProps, AudioSpec, BlockSink, CancelToken,
+    Candidate, DecodeError, Facet, FacetFile, FacetKey, FacetKind, FacetStore, FacetValue,
+    FileAnalyzer, Provenance, ProviderInfo, SelectionPolicy,
+};
 
 /// A facet the request still owes, and how each provider that ran for it fared, in run order.
 /// A provider appears at most once; `Err` holds its error prefixed with its id.
@@ -96,11 +95,50 @@ struct Ctx<'a> {
     reporter: &'a Reporter,
 }
 
+const MAX_FILE_CHANGE_RESTARTS: usize = 3;
+
+/// Restarts against a new stamp, or fails the remaining unsuccessful facets after the restart
+/// budget is exhausted. A facet reported by an earlier attempt is never terminally failed.
+fn restart_after_change(
+    request: &Request,
+    restarts: &mut usize,
+    produced: &[FacetKind],
+    owed: &[Owed],
+    reporter: &Reporter,
+    context: &str,
+) -> bool {
+    if *restarts < MAX_FILE_CHANGE_RESTARTS {
+        *restarts += 1;
+        log::warn!(
+            "file changed during {context}: {}; restarting against the new stamp ({}/{MAX_FILE_CHANGE_RESTARTS})",
+            request.path.display(),
+            *restarts
+        );
+        return true;
+    }
+    log::warn!(
+        "file kept changing during {context}: {}; giving up after {MAX_FILE_CHANGE_RESTARTS} restarts",
+        request.path.display()
+    );
+    for facet in owed
+        .iter()
+        .filter(|o| !o.produced() && !produced.contains(&o.kind))
+    {
+        reporter.emit(AdapterEvent::FacetFailed {
+            path: request.path.clone(),
+            kind: facet.kind,
+            message: "file keeps changing".into(),
+        });
+    }
+    false
+}
+
 pub(crate) fn run(
     request: &Request,
+    root: Option<&Path>,
     registry: &Registry,
     policy: &dyn SelectionPolicy,
-    store: &mut dyn FacetStore,
+    store: &dyn FacetStore,
     cancel: &CancelToken,
     reporter: &Reporter,
 ) {
@@ -111,55 +149,147 @@ pub(crate) fn run(
         cancel,
         reporter,
     };
-    let stamp = FileStamp::read(&request.path);
-    let mut owed: Vec<Owed> = request
-        .kinds
-        .iter()
-        .map(|&kind| Owed {
-            kind,
-            ran: Vec::new(),
-        })
-        .collect();
-    let mut known: Vec<FacetValue> = Vec::new();
-    while !owed.is_empty() && !cancel.is_cancelled() {
-        let mut picks = ctx.pick(&mut owed, &known);
-        let picked = picks.len();
-        picks.retain(|pick| {
-            let info = &registry.provider(pick.provider).info;
-            let key = FacetKey::new(info, pick.kind);
-            let Some(facet) = stamp.as_ref().and_then(|s| store.get(s, &key)) else {
-                return true;
-            };
-            known.push(facet.value.clone());
-            ctx.ready(info, facet);
-            record(&mut owed, pick.kind, pick.provider, Ok(()));
-            false
-        });
-        // A cache answer changes `known`, so the policy picks again before anything runs.
-        if picks.len() < picked {
-            continue;
+    let mut restarts = 0;
+    let mut produced = Vec::new();
+    'request: loop {
+        if cancel.is_cancelled() {
+            return;
         }
-        // Recorded even when cancelled: finished providers' results are valid cache entries.
-        let attempts = ctx.execute(ctx.plan(&picks));
-        for attempt in attempts {
-            absorb(
-                registry,
-                store,
-                stamp.as_ref(),
-                &mut owed,
-                &mut known,
-                attempt,
-            );
+        let stamp = FacetFile::read(&request.path, root);
+        let mut owed: Vec<Owed> = request
+            .kinds
+            .iter()
+            .map(|&kind| Owed {
+                kind,
+                ran: Vec::new(),
+            })
+            .collect();
+        let mut known: Vec<FacetValue> = Vec::new();
+        while !owed.is_empty() && !cancel.is_cancelled() {
+            if FacetFile::read(&request.path, root) != stamp {
+                if !restart_after_change(
+                    request,
+                    &mut restarts,
+                    &produced,
+                    &owed,
+                    reporter,
+                    "analysis",
+                ) {
+                    return;
+                }
+                continue 'request;
+            }
+            let picks = ctx.pick(&mut owed, &known, &produced);
+            let mut waiting = Vec::with_capacity(picks.len());
+            let mut cache_answer = false;
+            for pick in picks {
+                if FacetFile::read(&request.path, root) != stamp {
+                    if !restart_after_change(
+                        request,
+                        &mut restarts,
+                        &produced,
+                        &owed,
+                        reporter,
+                        "cache lookup",
+                    ) {
+                        return;
+                    }
+                    continue 'request;
+                }
+                let info = &registry.provider(pick.provider).info;
+                let key = FacetKey::new(info, pick.kind);
+                let facet = match stamp.as_ref() {
+                    Some(stamp) => match store.get(stamp, &key) {
+                        Ok(facet) => facet,
+                        Err(error) => {
+                            log::warn!(
+                                "facet cache read failed for {}: {error}",
+                                ctx.path.display()
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let Some(facet) = facet else {
+                    waiting.push(pick);
+                    continue;
+                };
+                if FacetFile::read(&request.path, root) != stamp {
+                    if !restart_after_change(
+                        request,
+                        &mut restarts,
+                        &produced,
+                        &owed,
+                        reporter,
+                        "cached facet emission",
+                    ) {
+                        return;
+                    }
+                    continue 'request;
+                }
+                known.push(facet.value.clone());
+                ctx.ready(info, facet);
+                if !produced.contains(&pick.kind) {
+                    produced.push(pick.kind);
+                }
+                record(&mut owed, pick.kind, pick.provider, Ok(()));
+                cache_answer = true;
+            }
+            // A cache answer changes `known`, so the policy picks again before anything runs.
+            if cache_answer {
+                continue;
+            }
+            let attempts = ctx.execute(ctx.plan(&waiting));
+            for attempt in attempts {
+                if FacetFile::read(&request.path, root) != stamp {
+                    if !restart_after_change(
+                        request,
+                        &mut restarts,
+                        &produced,
+                        &owed,
+                        reporter,
+                        "analysis",
+                    ) {
+                        return;
+                    }
+                    continue 'request;
+                }
+                ctx.announce(&attempt);
+                for &kind in &attempt.kinds {
+                    if attempt.facet(kind).is_some() && !produced.contains(&kind) {
+                        produced.push(kind);
+                    }
+                }
+                absorb(
+                    ctx.path,
+                    registry,
+                    store,
+                    stamp.as_ref(),
+                    &mut owed,
+                    &mut known,
+                    attempt,
+                );
+            }
         }
+        return;
     }
+}
+
+fn provider_failure_log(path: &Path, provider: &str, kind: FacetKind, message: &str) -> String {
+    format!(
+        "{provider} failed for {kind:?} on {}: {message}",
+        path.display()
+    )
 }
 
 /// Records how a provider run fared for each facet it was picked for, and caches what it
 /// produced.
 fn absorb(
+    path: &Path,
     registry: &Registry,
-    store: &mut dyn FacetStore,
-    stamp: Option<&FileStamp>,
+    store: &dyn FacetStore,
+    stamp: Option<&FacetFile>,
     owed: &mut [Owed],
     known: &mut Vec<FacetValue>,
     attempt: Attempt,
@@ -173,7 +303,7 @@ fn absorb(
                 Err(format!("{}: produced no {kind:?} facet", info.id))
             }
             (Err(message), _) => {
-                log::warn!("{} failed for {kind:?}: {message}", info.id);
+                log::warn!("{}", provider_failure_log(path, &info.id, kind, message));
                 Err(format!("{}: {message}", info.id))
             }
         };
@@ -185,8 +315,10 @@ fn absorb(
         .filter(|f| info.produces.contains(&f.value.kind()))
     {
         known.push(facet.value.clone());
-        if let Some(stamp) = stamp {
-            store.put(stamp, FacetKey::new(info, facet.value.kind()), facet);
+        if let Some(stamp) = stamp
+            && let Err(error) = store.put(stamp, FacetKey::new(info, facet.value.kind()), facet)
+        {
+            log::warn!("facet cache write failed for {}: {error}", info.id);
         }
     }
 }
@@ -194,7 +326,12 @@ fn absorb(
 impl Ctx<'_> {
     /// Asks the policy for every owed facet and picks each chosen provider that has not run for
     /// it yet. Facets with no such provider are settled and leave `owed`.
-    fn pick(&self, owed: &mut Vec<Owed>, known: &[FacetValue]) -> Vec<Pick> {
+    fn pick(
+        &self,
+        owed: &mut Vec<Owed>,
+        known: &[FacetValue],
+        produced: &[FacetKind],
+    ) -> Vec<Pick> {
         let mut picks = Vec::new();
         owed.retain(|o| {
             let list = self.registry.list(o.kind);
@@ -217,7 +354,7 @@ impl Ctx<'_> {
                 }
             }
             if fresh.is_empty() {
-                self.settle(o, &candidates, &chosen);
+                self.settle(o, &candidates, &chosen, produced);
                 return false;
             }
             picks.extend(fresh.into_iter().map(|provider| Pick {
@@ -229,9 +366,15 @@ impl Ctx<'_> {
         picks
     }
 
-    /// Reports `FacetFailed` for a settled facet that no provider produced.
-    fn settle(&self, o: &Owed, candidates: &[Candidate], chosen: &[String]) {
-        if o.produced() {
+    /// Reports `FacetFailed` for a settled facet that no attempt produced.
+    fn settle(
+        &self,
+        o: &Owed,
+        candidates: &[Candidate],
+        chosen: &[String],
+        produced: &[FacetKind],
+    ) {
+        if o.produced() || produced.contains(&o.kind) {
             return;
         }
         let message = if candidates.iter().all(|c| c.failed) {
@@ -317,7 +460,6 @@ impl Ctx<'_> {
                 kinds,
                 result,
             };
-            self.announce(&attempt);
             attempts.push(attempt);
         }
         attempts
@@ -343,9 +485,7 @@ impl Ctx<'_> {
             .unwrap_or_else(|message| Err(DecodeError::Failed(message)));
             match decoded {
                 Ok(_) => {
-                    let attempts = fan_out.finish(picks);
-                    attempts.iter().for_each(|a| self.announce(a));
-                    return attempts;
+                    return fan_out.finish(picks);
                 }
                 Err(_) if self.cancel.is_cancelled() => return Vec::new(),
                 Err(error) => {
@@ -457,4 +597,22 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("unknown panic")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_failure_log_includes_the_file_path() {
+        assert_eq!(
+            provider_failure_log(
+                Path::new("/lib/one shots/kick.wav"),
+                "tempo",
+                FacetKind::Tempo,
+                "no steady beat: tempo confidence 0.03 is below 0.10"
+            ),
+            "tempo failed for Tempo on /lib/one shots/kick.wav: no steady beat: tempo confidence 0.03 is below 0.10"
+        );
+    }
 }

@@ -1,92 +1,110 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lru::LruCache;
-use sb_core::{Facet, FacetKind, ProviderInfo};
+use sb_core::{Facet, FacetFile, FacetKey, FacetKind, FacetStore, IndexStoreError};
 
-/// A file's identity as the cache sees it: a rewrite changes size or mtime and misses.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct FileStamp {
-    path: PathBuf,
-    size: u64,
-    modified: SystemTime,
-}
-
-impl FileStamp {
-    /// `None` when the file cannot be stat'ed; that request then bypasses the cache.
-    pub fn read(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self {
-            path: path.to_path_buf(),
-            size: meta.len(),
-            modified: meta.modified().ok()?,
-        })
-    }
-}
-
-/// Which provider, at which version, produced a facet of `kind`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct FacetKey {
-    provider: String,
-    version: String,
-    kind: FacetKind,
-}
-
-impl FacetKey {
-    pub fn new(info: &ProviderInfo, kind: FacetKind) -> Self {
-        Self {
-            provider: info.id.clone(),
-            version: info.version.clone(),
-            kind,
-        }
-    }
-}
-
-/// Facet storage owned by the engine's worker. The seam where a persistent index (SQLite,
-/// ADR-0006) replaces the in-memory LRU. Stores the confidence with the value, so a hit reports
-/// what the provider reported.
-pub(crate) trait FacetStore: Send {
-    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<Facet>;
-    fn put(&mut self, file: &FileStamp, key: FacetKey, facet: Facet);
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Least-recently-used over files; every facet of an evicted file goes with it.
 pub(crate) struct LruFacetStore {
-    files: LruCache<FileStamp, HashMap<FacetKey, Facet>>,
+    files: Mutex<LruCache<FacetFile, HashMap<FacetKey, Facet>>>,
 }
 
 impl LruFacetStore {
     pub fn new(files: NonZeroUsize) -> Self {
         Self {
-            files: LruCache::new(files),
+            files: Mutex::new(LruCache::new(files)),
         }
     }
 }
 
 impl FacetStore for LruFacetStore {
-    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<Facet> {
-        self.files.get(file)?.get(key).cloned()
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+        Ok(lock(&self.files)
+            .get(file)
+            .and_then(|facets| facets.get(key))
+            .cloned())
     }
 
-    fn put(&mut self, file: &FileStamp, key: FacetKey, facet: Facet) {
-        self.files
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
+        lock(&self.files)
             .get_or_insert_mut(file.clone(), HashMap::new)
             .insert(key, facet);
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        lock(&self.files).clear();
+        Ok(())
+    }
+
+    fn retain(&self, present: &std::collections::HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        lock(&self.files).retain(|file, _| present.contains(&file.path));
+        Ok(())
+    }
+}
+
+/// Persistent tempo with the original in-memory cache for every other facet kind.
+pub(crate) struct TieredFacetStore {
+    tempo: Arc<dyn FacetStore>,
+    other: LruFacetStore,
+}
+
+impl TieredFacetStore {
+    pub fn new(tempo: Arc<dyn FacetStore>, files: NonZeroUsize) -> Self {
+        Self {
+            tempo,
+            other: LruFacetStore::new(files),
+        }
+    }
+}
+
+impl FacetStore for TieredFacetStore {
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+        if key.kind == FacetKind::Tempo {
+            self.tempo.get(file, key)
+        } else {
+            self.other.get(file, key)
+        }
+    }
+
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
+        if key.kind == FacetKind::Tempo {
+            self.tempo.put(file, key, facet)
+        } else {
+            self.other.put(file, key, facet)
+        }
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        self.tempo.clear()?;
+        self.other.clear()
+    }
+
+    fn retain(&self, present: &std::collections::HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        self.tempo.retain(present)?;
+        self.other.retain(present)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sb_core::{Codec, Cost, FacetValue};
+    use sb_core::{Codec, Cost, FacetValue, FileStamp, ProviderInfo};
+    use std::time::SystemTime;
 
-    fn stamp(name: &str) -> FileStamp {
-        FileStamp {
+    fn stamp(name: &str) -> FacetFile {
+        FacetFile {
             path: PathBuf::from(name),
-            size: 1,
-            modified: SystemTime::UNIX_EPOCH,
+            stamp: FileStamp {
+                size: 1,
+                modified: Some(SystemTime::UNIX_EPOCH),
+            },
         }
     }
 
@@ -114,16 +132,13 @@ mod tests {
 
     #[test]
     fn evicts_the_least_recently_used_file() {
-        let mut store = LruFacetStore::new(NonZeroUsize::new(2).unwrap());
-        store.put(&stamp("/a"), key(), value());
-        store.put(&stamp("/b"), key(), value());
-        assert!(store.get(&stamp("/a"), &key()).is_some(), "touches /a");
-        store.put(&stamp("/c"), key(), value());
-        assert!(
-            store.get(&stamp("/b"), &key()).is_none(),
-            "/b was least recent"
-        );
-        assert!(store.get(&stamp("/a"), &key()).is_some());
-        assert!(store.get(&stamp("/c"), &key()).is_some());
+        let store = LruFacetStore::new(NonZeroUsize::new(2).unwrap());
+        store.put(&stamp("/a"), key(), value()).unwrap();
+        store.put(&stamp("/b"), key(), value()).unwrap();
+        assert!(store.get(&stamp("/a"), &key()).unwrap().is_some());
+        store.put(&stamp("/c"), key(), value()).unwrap();
+        assert!(store.get(&stamp("/b"), &key()).unwrap().is_none());
+        assert!(store.get(&stamp("/a"), &key()).unwrap().is_some());
+        assert!(store.get(&stamp("/c"), &key()).unwrap().is_some());
     }
 }

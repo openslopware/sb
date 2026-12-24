@@ -26,6 +26,14 @@ fn config_flag_parses() {
         Cli::try_parse_from(["samplebrowser", "--config", "/tmp/sb.toml", "/samples"]).unwrap();
     assert_eq!(cli.config.as_deref(), Some("/tmp/sb.toml".as_ref()));
     assert_eq!(cli.root.as_deref(), Some("/samples".as_ref()));
+    assert!(!cli.reindex);
+}
+
+#[test]
+fn reindex_flag_parses() {
+    let cli = Cli::try_parse_from(["samplebrowser", "--reindex", "/samples"]).unwrap();
+    assert!(cli.reindex);
+    assert_eq!(cli.root.as_deref(), Some("/samples".as_ref()));
 }
 
 #[test]
@@ -41,6 +49,7 @@ fn config_flag_feeds_settings_and_theme_and_saves_keep_the_theme() {
         root: Some(lib.clone()),
         export_root: None,
         config: Some(config.clone()),
+        reindex: false,
     };
 
     let theme = load_theme(&cli.config_path(&locations));

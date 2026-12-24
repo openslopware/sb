@@ -1,14 +1,15 @@
-# samplebrowser handoff (T8, T13, T14, T15)
+# samplebrowser handoff (T8, T13, T14, T15, T16)
 
 The binary is the real app: `cargo run --release -p samplebrowser -- <sample folder>`.
 
 ## Layout
 
-- `src/lib.rs` holds `Cli` (clap, spec §9), `Locations` (store paths, index/lock paths, `$HOME`,
-  default export root), `analysis(sink)` (the registry: `Properties: [gst-probe]`, `Peaks: [peaks]`,
-  4096 buckets, `FirstListed`) and `compose(cli, locations, player, sink, queue) -> App`. T15 selects
-  an `sb-index` store using a canonical persistence root but preserves the original browse root for
-  app state, settings, sessions, status events, and search reveal.
+- `src/lib.rs` holds `Cli` (clap, spec §9, including `--reindex`), `Locations` (store paths,
+  index/lock paths, `$HOME`, default export root), `analysis(sink)` (the public registry constructor)
+  and `compose(cli, locations, player, sink, queue) -> App`. T15 selects an `sb-index` store using a
+  canonical persistence root but preserves the original browse root for app state, settings,
+  sessions, status events, and search reveal. T16 shares one persistent-tempo engine between app and
+  library while retaining that original root for lexical facet paths.
 - `src/main.rs` sets up `env_logger` (`samplebrowser=info,sb_=info`), makes `ROOT` absolute
   (it is stored as `last_root`) and rejects a non-directory, calls `gst::init`, builds
   `GstPlayer::new` (an error exits 1 with the message), composes and calls `sb_egui::run`
@@ -101,6 +102,25 @@ with byte/name preservation, symlink collisions, missing/malformed generation me
 terminal-generation write suppression,
 runtime health failover, and lock pairing. Final release measurements and the workspace gate are
 recorded in `docs/acceptance.md`.
+
+## T16 persistent tempo acceptance
+
+- `compose` injects the same selected store into snapshot and facet roles and shares one
+  `EngineHandle` between `App` and `FsLibraryOptions`. `Engine::with_tempo_store` keys facets by the
+  original browse root, so aliases and relocation retain relative identity. The public `analysis(sink)`
+  constructor remains available to the existing tempo-scan example.
+- `--reindex` passes through CLI → library request → index worker. It suppresses resume and clears
+  tempo before fresh traversal; storage clear failure degrades the scan. No SQLite deletion or clear
+  runs on the frontend thread.
+- `tests/tempo.rs` proves background signal and filename BPM appear in real browser rows with
+  autoplay disabled and without auditioning those files. It waits for the real engine's final
+  `tempo_running = false` status, then reads the actual `tempo`/`3` and `filename`/`1` rows after
+  shutdown and after renaming the whole library root.
+- `tests/persistence.rs` seeds a real SQLite tempo facet and proves `--reindex` removes it while
+  rebuilding from the root. Its subprocess helpers wait for `tempo_running = false` before exiting,
+  so detached analysis workers cannot leave WAL/SHM state for the next helper; the suite passed three
+  consecutive runs. Analysis/store tests cover restart hits, provider/stamp invalidation, relocation,
+  changed-file discard/retry, and primary/fallback clear failures.
 
 ## Spec §11 performance (measured)
 

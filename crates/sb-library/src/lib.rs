@@ -13,10 +13,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use sb_core::{
-    AdapterEvent, EventSink, IndexSearchQuery, IndexSnapshotStore, Library, SystemClock,
+    AdapterEvent, Analysis, EventSink, IndexSearchQuery, IndexSnapshotStore, Library, SystemClock,
 };
 
-use crate::index::{ClockHandle, IndexState, Observation, ObservationOrigin};
+use crate::index::{ClockHandle, IndexState, Observation, ObservationOrigin, PROGRESS_INTERVAL};
 use crate::listing::Reading;
 
 const URGENT_RETRY: Duration = Duration::from_millis(10);
@@ -31,8 +31,14 @@ enum InteractiveRequest {
 
 #[derive(Debug)]
 enum IndexRequest {
-    Scan { root: PathBuf, generation: u64 },
-    Search { query: IndexSearchQuery },
+    Scan {
+        root: PathBuf,
+        generation: u64,
+        reindex: bool,
+    },
+    Search {
+        query: IndexSearchQuery,
+    },
     Observe(Observation),
     Shutdown,
 }
@@ -42,6 +48,7 @@ struct ScanState {
     root: Option<PathBuf>,
     started: bool,
     resume: Option<u64>,
+    reindex: bool,
 }
 
 #[derive(Default)]
@@ -93,6 +100,15 @@ impl Shared {
     }
 }
 
+/// Optional worker integrations selected by the composition root.
+#[derive(Default)]
+pub struct FsLibraryOptions {
+    /// Suppress the first checkpoint resume and clear tempo facets on the index worker.
+    pub reindex: bool,
+    /// Submit tempo requests only after a zero-error Complete publication.
+    pub analysis: Option<Arc<dyn Analysis + Send + Sync>>,
+}
+
 /// Independent interactive and background-index workers over a root-bound snapshot store.
 ///
 /// Requests are matched by the path as given, without canonicalisation; the composition root keys
@@ -125,26 +141,53 @@ impl Workers {
 
 impl FsLibrary {
     pub fn new(sink: EventSink, store: Arc<dyn IndexSnapshotStore>) -> Self {
+        Self::with_options(sink, store, FsLibraryOptions::default())
+    }
+
+    pub fn with_options(
+        sink: EventSink,
+        store: Arc<dyn IndexSnapshotStore>,
+        options: FsLibraryOptions,
+    ) -> Self {
         let reader: Reader = Arc::new(listing::read_listing);
         let clock: ClockHandle = Arc::new(SystemClock);
-        let (library, workers) = Self::with_dependencies(sink, clock, reader, store);
+        let (library, workers) =
+            Self::with_dependencies_options(sink, clock, reader, store, options);
         workers.detach();
         library
     }
 
+    #[cfg(test)]
     fn with_dependencies(
         sink: EventSink,
         clock: ClockHandle,
         reader: Reader,
         store: Arc<dyn IndexSnapshotStore>,
     ) -> (Self, Workers) {
+        Self::with_dependencies_options(sink, clock, reader, store, FsLibraryOptions::default())
+    }
+
+    fn with_dependencies_options(
+        sink: EventSink,
+        clock: ClockHandle,
+        reader: Reader,
+        store: Arc<dyn IndexSnapshotStore>,
+        options: FsLibraryOptions,
+    ) -> (Self, Workers) {
+        let reindex = options.reindex;
+        let analysis = options.analysis;
         let (interactive, interactive_queue) = mpsc::channel();
         let (index, index_queue) = mpsc::channel();
         let pending = Arc::new(Mutex::new(HashSet::new()));
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(store.generation()),
             scan_lock: Mutex::new(ScanState {
-                resume: store.resume_generation(),
+                resume: if reindex {
+                    None
+                } else {
+                    store.resume_generation()
+                },
+                reindex,
                 ..ScanState::default()
             }),
             ..Shared::default()
@@ -174,7 +217,9 @@ impl FsLibrary {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("sb-library-index".into())
-                .spawn(move || run_index(&index_queue, sink, clock, &reader, &shared, store))
+                .spawn(move || {
+                    run_index(&index_queue, sink, clock, &reader, &shared, store, analysis)
+                })
                 .expect("spawning the index library worker")
         };
 
@@ -223,7 +268,7 @@ impl Library for FsLibrary {
             return false;
         }
         let next = self.shared.generation.load(Ordering::SeqCst) + 1;
-        let generation = if scan.started {
+        let generation = if scan.started || scan.reindex {
             next
         } else {
             scan.resume.unwrap_or(next)
@@ -233,6 +278,7 @@ impl Library for FsLibrary {
             .send(IndexRequest::Scan {
                 root: root.to_path_buf(),
                 generation,
+                reindex: scan.reindex,
             })
             .is_err()
         {
@@ -243,6 +289,7 @@ impl Library for FsLibrary {
             scan.started = true;
             scan.root = Some(root.to_path_buf());
             scan.resume = None;
+            scan.reindex = false;
         }
         self.shared.generation.store(generation, Ordering::SeqCst);
         true
@@ -338,8 +385,9 @@ fn run_index(
     reader: &Reader,
     shared: &Shared,
     store: Arc<dyn IndexSnapshotStore>,
+    analysis: Option<Arc<dyn Analysis + Send + Sync>>,
 ) {
-    let mut state = IndexState::new(sink, clock, store);
+    let mut state = IndexState::with_analysis(sink, clock, store, analysis);
     loop {
         if shared.cancel.load(Ordering::SeqCst) {
             break;
@@ -375,6 +423,26 @@ fn run_index(
 
         if state.has_search() {
             state.search_chunk();
+            continue;
+        }
+
+        if state.has_tempo() {
+            // Submit bounded batches, draining index requests between them. Once everything is
+            // submitted, wait for either an index request or the next background-idle poll instead
+            // of spinning while the analysis engine drains.
+            if state.tempo_submitted() {
+                match queue.recv_timeout(PROGRESS_INTERVAL) {
+                    Ok(request) => {
+                        if !handle_index_request(&mut state, request) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            state.tempo_chunk();
             continue;
         }
 
@@ -459,7 +527,11 @@ fn run_index(
 
 fn handle_index_request(state: &mut IndexState, request: IndexRequest) -> bool {
     match request {
-        IndexRequest::Scan { root, generation } => state.start_scan(&root, generation),
+        IndexRequest::Scan {
+            root,
+            generation,
+            reindex,
+        } => state.start_scan_with_reindex(&root, generation, reindex),
         IndexRequest::Search { query } => state.start_search(query),
         IndexRequest::Observe(observation) => state.observe(observation),
         IndexRequest::Shutdown => return false,

@@ -55,6 +55,9 @@ pub struct Startup {
 
 const DEFAULT_PAGE_SIZE: usize = 10;
 const LIBRARY_SEARCH_LIMIT: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+/// Most adapter events one `tick` processes; a longer burst keeps the view animating until the
+/// queue has drained, so a single tick cannot starve the frontend.
+const MAX_EVENTS_PER_TICK: usize = 512;
 
 /// What takes keyboard input. Pane focus is separate and survives modals.
 enum Mode {
@@ -181,6 +184,13 @@ pub struct App {
     missing: HashSet<PathBuf>,
     /// Loop points set this session (ADR-0026); a file without any loops whole.
     loop_points: HashMap<PathBuf, Region>,
+    /// Every file's tempo readings, Signal-first, however the file was loaded: tree rows show
+    /// the first reading. Cleared when a newer index generation arrives, so old-generation
+    /// values do not survive a rebuild. `NowPlaying.tempo` follows the current file alone.
+    tempos: HashMap<PathBuf, Vec<TempoReading>>,
+    /// Events remain queued after the last bounded drain; keeps the view animating until they
+    /// are processed.
+    events_pending: bool,
     focus: Pane,
     mode: Mode,
     /// The most recent confirmed search and its optional in-flight/bounded index results.
@@ -230,6 +240,8 @@ impl App {
             tree,
             shelf_pane,
             loop_points: HashMap::new(),
+            tempos: HashMap::new(),
+            events_pending: false,
             missing: HashSet::new(),
             focus: session.focus,
             mode: Mode::Browse,
@@ -1512,6 +1524,15 @@ impl App {
                 value,
                 provenance,
             } => {
+                // Every file's tempo is recorded, not only the current file's, so tree rows can
+                // show it; `NowPlaying.tempo` keeps following the current file alone.
+                if let FacetValue::Tempo(tempo) = &value {
+                    record_tempo(
+                        self.tempos.entry(path.clone()).or_default(),
+                        tempo.clone(),
+                        provenance.confidence,
+                    );
+                }
                 if let Some(cur) = current_for(&mut self.current, &path) {
                     match value {
                         FacetValue::Peaks(peaks) => cur.peaks = Some(peaks),
@@ -1562,6 +1583,15 @@ impl App {
                 {
                     return;
                 }
+                if self
+                    .index_status
+                    .as_ref()
+                    .is_some_and(|current| status.generation > current.generation)
+                {
+                    // A newer generation rebuilds the index; readings of the old one must not
+                    // survive it.
+                    self.tempos.clear();
+                }
                 self.index_status = Some(status);
                 self.sync_library_search(false);
             }
@@ -1601,6 +1631,10 @@ impl App {
                         loading: dir && self.tree.is_loading(path),
                         shelves: badges.get(path).cloned().unwrap_or_default(),
                         matched: term.and_then(|t| find(&row.entry.name, t)),
+                        tempo: self
+                            .tempos
+                            .get(path)
+                            .and_then(|readings| readings.first().cloned()),
                     }
                 })
                 .collect(),
@@ -1657,7 +1691,9 @@ impl App {
             self.keymap.help(&[pane, Context::Global])
         });
         // A pending audition fires only from `tick`, and the frontend ticks only while animating.
-        let animating = self.audition.is_some()
+        // So does a queue that a bounded drain has not caught up with yet.
+        let animating = self.events_pending
+            || self.audition.is_some()
             || self.current.as_ref().is_some_and(|c| {
                 c.pending_seek.is_some()
                     || c.pending_hold.is_some()
@@ -1727,10 +1763,11 @@ impl AppHandle for App {
 
     fn tick(&mut self) -> bool {
         self.fire_audition();
-        let events: Vec<AdapterEvent> = self.queue.drain().collect();
+        let events: Vec<AdapterEvent> = self.queue.drain().take(MAX_EVENTS_PER_TICK).collect();
         for event in events {
             self.handle(event);
         }
+        self.events_pending = !self.queue.is_empty();
         self.flush_hold();
         self.flush_rubber();
         let now = self.ports.clock.now();

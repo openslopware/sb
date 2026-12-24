@@ -42,9 +42,9 @@ pub mod signals;
 
 pub use analysis::{
     Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Basis, BlockSink, CancelToken, Candidate,
-    Channels, Codec, Cost, DecodeError, Decoder, Facet, FacetKind, FacetValue, FileAnalyzer,
-    PeakBucket, Peaks, Priority, Provenance, ProviderInfo, SelectionPolicy, Tempo, TempoMap,
-    TempoSpan,
+    Channels, Codec, Cost, DecodeError, Decoder, Facet, FacetFile, FacetKey, FacetKind, FacetStore,
+    FacetValue, FileAnalyzer, PeakBucket, Peaks, Priority, Provenance, ProviderInfo,
+    SelectionPolicy, Tempo, TempoMap, TempoSpan,
 };
 pub use event::{AdapterEvent, DirEntry, EventQueue, EventSink, WakeSlot, event_channel};
 pub use index::{

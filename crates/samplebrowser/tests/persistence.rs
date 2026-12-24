@@ -11,11 +11,11 @@ use std::process::{Command, Stdio};
 use common::*;
 use samplebrowser::Cli;
 use sb_core::{
-    AdapterEvent, AppHandle, EntryKind, EventQueue, FileStamp, IndexNode, IndexPersistence,
-    IndexSearchQuery, IndexSearchResults, IndexStatus, Key, Library, LibrarySnapshot,
-    ScanCheckpoint, ScanCoverage,
+    AdapterEvent, AppHandle, Basis, EntryKind, EventQueue, Facet, FacetFile, FacetKey, FacetKind,
+    FacetValue, FileStamp, IndexNode, IndexPersistence, IndexSearchQuery, IndexSearchResults,
+    IndexStatus, Key, Library, LibrarySnapshot, ScanCheckpoint, ScanCoverage, Tempo,
 };
-use sb_library::FsLibrary;
+use sb_library::{FsLibrary, FsLibraryOptions};
 
 fn print_status(status: &IndexStatus) {
     println!(
@@ -105,13 +105,14 @@ fn persistence_process_helper() {
             root: Some(root),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations,
     );
-    driver.wait("terminal index", |view| {
-        view.index_status
-            .as_ref()
-            .is_some_and(|status| status.coverage != ScanCoverage::Building)
+    driver.wait("terminal index and tempo drain", |view| {
+        view.index_status.as_ref().is_some_and(|status| {
+            status.coverage != ScanCoverage::Building && !status.tempo_running
+        })
     });
     let status = driver.view().index_status.clone().unwrap();
     print_status(&status);
@@ -158,6 +159,7 @@ fn restored_snapshot_search_reveals_ancestors_after_process_restart() {
             root: Some(lib.clone()),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations,
     );
@@ -330,6 +332,127 @@ fn sqlite_building_checkpoint_resumes_counters_retained_nodes_and_search() {
 }
 
 #[test]
+fn reindex_suppresses_building_resume_and_rebuilds_from_the_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(lib.join("new.wav"), b"").unwrap();
+    fs::write(lib.join("keep.txt"), b"user data").unwrap();
+    let locations = locations(tmp.path());
+    let canonical = fs::canonicalize(&lib).unwrap();
+    let stale = IndexNode::new(
+        PathBuf::from("checkpoint-only.wav"),
+        EntryKind::File,
+        FileStamp::default(),
+    );
+
+    let selected = sb_index::open_stores(
+        &canonical,
+        locations.index.as_deref(),
+        locations.locks.as_deref(),
+    );
+    selected
+        .store
+        .publish(&LibrarySnapshot {
+            generation: 1,
+            nodes: vec![stale.clone()],
+        })
+        .unwrap();
+    selected
+        .store
+        .save_checkpoint(&ScanCheckpoint {
+            generation: 2,
+            coverage: ScanCoverage::Building,
+            working: vec![stale],
+            retained: Vec::new(),
+            remaining: Vec::new(),
+            visited: vec![PathBuf::new()],
+            authoritative: Vec::new(),
+            directories: 1,
+            files: 1,
+            errors: 0,
+        })
+        .unwrap();
+    assert_eq!(selected.store.resume_generation(), Some(2));
+    let facet_file = FacetFile::read(&lib.join("new.wav"), Some(&lib)).unwrap();
+    let facet_key = FacetKey {
+        provider: "tempo".into(),
+        version: "3".into(),
+        kind: FacetKind::Tempo,
+    };
+    selected
+        .store
+        .put(
+            &facet_file,
+            facet_key.clone(),
+            Facet {
+                value: FacetValue::Tempo(Tempo {
+                    bpm: 120.0,
+                    basis: Basis::Signal,
+                    map: None,
+                }),
+                confidence: Some(0.9),
+            },
+        )
+        .unwrap();
+    assert!(
+        selected
+            .store
+            .get(&facet_file, &facet_key)
+            .unwrap()
+            .is_some()
+    );
+    drop(selected);
+
+    let selected = sb_index::open_stores(
+        &canonical,
+        locations.index.as_deref(),
+        locations.locks.as_deref(),
+    );
+    let store = selected.store.clone();
+    let (sink, queue, _wake) = sb_core::event_channel();
+    let library = FsLibrary::with_options(
+        sink,
+        store.clone(),
+        FsLibraryOptions {
+            reindex: true,
+            ..FsLibraryOptions::default()
+        },
+    );
+    assert!(library.scan(&lib));
+    let status = terminal_status(&queue);
+    assert_eq!(status.coverage, ScanCoverage::Complete);
+    assert_eq!(
+        status.generation, 3,
+        "the old Building generation is not resumed"
+    );
+    assert!(
+        store.get(&facet_file, &facet_key).unwrap().is_none(),
+        "reindex cleared the persisted tempo facet on the index worker"
+    );
+    assert_eq!(
+        (status.directories, status.files, status.errors),
+        (1, 1, 0),
+        "counters come from a fresh root traversal"
+    );
+
+    let stored = store.load().unwrap();
+    let active = stored.active.unwrap();
+    assert_eq!(active.generation, 3);
+    assert_eq!(
+        active
+            .nodes
+            .iter()
+            .map(|node| node.path.as_path())
+            .collect::<Vec<_>>(),
+        [Path::new("new.wav")]
+    );
+    assert!(stored.checkpoint.is_none());
+    assert_eq!(fs::read(lib.join("keep.txt")).unwrap(), b"user data");
+    assert!(lib.join(".samplebrowser/index.sqlite").is_file());
+}
+
+#[test]
 fn sqlite_degraded_checkpoint_retries_in_a_fresh_generation_without_deletion() {
     let tmp = tempfile::tempdir().unwrap();
     let lib = tmp.path().join("library");
@@ -468,6 +591,7 @@ fn relative_dot_root_preserves_raw_echo_settings_session_and_search() {
             root: Some(alias.clone()),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations,
     );
@@ -537,6 +661,7 @@ fn symlinked_root_preserves_status_echo_and_search_reveal() {
             root: Some(alias.clone()),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations,
     );
@@ -575,6 +700,7 @@ fn user_owned_index_directory_collision_uses_xdg_without_overwrite() {
             root: Some(lib.clone()),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations,
     );

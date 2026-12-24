@@ -87,6 +87,8 @@ pub struct TreeRow {
     pub shelves: Vec<String>,
     /// Byte range in `name` matching the search term.
     pub matched: Option<Range<usize>>,
+    /// The file's tempo, the first (Signal-first) of its readings; `None` until one arrives.
+    pub tempo: Option<TempoReading>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

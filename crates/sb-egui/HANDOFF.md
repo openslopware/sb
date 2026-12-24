@@ -1,4 +1,4 @@
-# sb-egui handoff (T7, T12, T14)
+# sb-egui handoff (T7, T12, T14, T16)
 
 egui/eframe frontend. It renders `sb_core::ViewModel` and translates keyboard, pointer and
 scroll input into `sb_core::Input`. It holds no application logic and computes no positions.
@@ -165,3 +165,17 @@ move the feature into `[workspace.dependencies]`. `log` stays declared but is un
 ## Contract requests
 
 - Resolved in sb-core: `Modal::Confirm` carries `yes` and `no` key labels; the dialog shows them.
+
+## T16: browser-row tempo
+
+- Tree rows paint available file BPM right-aligned before shelf badges. Signal tempo below the
+  existing confidence floor and unknown tempo draw nothing; name-derived tempo keeps its `(name)`
+  label. Sorting and selection are app-owned and unchanged.
+- `format::file_tempo` is deliberately separate from the now-playing formatter: static rows never
+  consult a tempo map or acquire a `· now …` suffix. A headless regression uses a conflicting map
+  span to prove only file BPM is drawn.
+- While `IndexStatus.tempo_running` is true, the status bar appends `BPM indexing` even when filename
+  coverage is Complete; library search continues to use that Complete snapshot.
+- Tests cover signal/name/unknown/unconfident rows, badge placement, the map-suffix regression, and
+  the exact `index complete · BPM indexing · root-local …` status. The targeted sb-egui suite passes
+  163 tests.

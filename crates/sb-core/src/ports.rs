@@ -165,6 +165,10 @@ pub struct ScrubFeel {
 pub trait Analysis {
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority);
     fn cancel_background(&self);
+    /// Whether no `Background` request is running or queued. Interactive requests do not count.
+    /// This is a point-in-time observation for index adapters reporting facet warm-up separately
+    /// from filename traversal; callers must check again after submitting more work.
+    fn background_idle(&self) -> bool;
 }
 
 /// Shelf export (spec §7). `export` returns at once; the adapter emits throttled

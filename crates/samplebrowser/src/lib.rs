@@ -7,26 +7,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
-use sb_analysis::{AllListed, ByKind, Engine, FirstListed, Registry};
+use sb_analysis::{AllListed, ByKind, Engine, EngineHandle, FirstListed, Registry};
 use sb_analyzer_peaks::PeaksAnalyzerFactory;
 use sb_analyzer_tempo::TempoAnalyzerFactory;
 use sb_app::{App, Ports, Startup};
 use sb_core::{
-    EventQueue, EventSink, FacetKind, Player, SessionStore, Settings, SettingsStore, ShelfStore,
-    StoreError, SystemClock,
+    EventQueue, EventSink, FacetKind, FacetStore, Player, SelectionPolicy, SessionStore, Settings,
+    SettingsStore, ShelfStore, StoreError, SystemClock,
 };
 use sb_decode_gst::{GstDecoder, GstProbe};
 use sb_egui::{Layout, Theme, Waveform};
 use sb_export::FsExporter;
 use sb_extract_filename::FileNameTempo;
-use sb_library::FsLibrary;
+use sb_library::{FsLibrary, FsLibraryOptions};
 use sb_shelves::{JsonShelfStore, TomlSessionStore, TomlSettingsStore};
 use serde::de::DeserializeOwned;
 
 /// Peak buckets per file: enough for one column per pixel on a 4K-wide waveform.
 const PEAK_BUCKETS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
-/// `samplebrowser [ROOT] [--export-root DIR] [--config FILE]` (spec §9).
+/// `samplebrowser [ROOT] [--export-root DIR] [--config FILE] [--reindex]` (spec §9).
 #[derive(Debug, Default, Parser)]
 #[command(version, about = "Keyboard-first audio sample browser")]
 pub struct Cli {
@@ -39,6 +39,9 @@ pub struct Cli {
     /// $XDG_CONFIG_HOME/samplebrowser/config.toml.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
+    /// Force a fresh full traversal and tempo rebuild, ignoring any resumable checkpoint.
+    #[arg(long)]
+    pub reindex: bool,
 }
 
 impl Cli {
@@ -89,10 +92,8 @@ impl Locations {
     }
 }
 
-/// The analysis engine: `gst-probe` for properties, `peaks` for the waveform, and for tempo both
-/// `filename` and `tempo`, so the name's claim and the detected value both reach the app.
-pub fn analysis(sink: EventSink) -> Engine {
-    let registry = Registry::builder()
+fn analysis_registry() -> Registry {
+    Registry::builder()
         .decoder(Arc::new(GstDecoder::new()))
         .file_analyzer(Arc::new(GstProbe::new()))
         .file_analyzer(Arc::new(FileNameTempo))
@@ -104,9 +105,27 @@ pub fn analysis(sink: EventSink) -> Engine {
         .providers(FacetKind::Peaks, ["peaks"])
         .providers(FacetKind::Tempo, ["tempo", "filename"])
         .build()
-        .expect("the built-in analysis registry is consistent");
-    let policy = ByKind::new(FirstListed).with(FacetKind::Tempo, AllListed);
-    Engine::new(sink, registry, Arc::new(policy))
+        .expect("the built-in analysis registry is consistent")
+}
+
+fn analysis_policy() -> Arc<dyn SelectionPolicy> {
+    Arc::new(ByKind::new(FirstListed).with(FacetKind::Tempo, AllListed))
+}
+
+/// The analysis engine: `gst-probe` for properties, `peaks` for the waveform, and for tempo both
+/// `filename` and `tempo`, so the name's claim and the detected value both reach the app.
+pub fn analysis(sink: EventSink) -> Engine {
+    Engine::new(sink, analysis_registry(), analysis_policy())
+}
+
+fn persistent_analysis(sink: EventSink, root: &Path, store: Arc<dyn FacetStore>) -> EngineHandle {
+    EngineHandle::new(Engine::with_tempo_store(
+        sink,
+        analysis_registry(),
+        analysis_policy(),
+        root,
+        store,
+    ))
 }
 
 /// Builds the app from real adapters. Each store is loaded exactly once: after a corrupt file
@@ -148,15 +167,24 @@ pub fn compose(
     if let Some(warning) = selected.warning {
         log::warn!("index persistence: {warning}");
     }
+    let analysis = persistent_analysis(sink.clone(), &root, selected.store.clone());
+    let library_analysis = analysis.clone();
     let session_store = TomlSessionStore::new(&locations.state);
     let session = session_store.load(&root);
     log_load("session", &locations.state, &session);
 
     App::new(
         Ports {
-            library: Box::new(FsLibrary::new(sink.clone(), selected.store)),
+            library: Box::new(FsLibrary::with_options(
+                sink.clone(),
+                selected.store,
+                FsLibraryOptions {
+                    reindex: cli.reindex,
+                    analysis: Some(Arc::new(library_analysis)),
+                },
+            )),
             player,
-            analysis: Box::new(analysis(sink.clone())),
+            analysis: Box::new(analysis),
             exporter: Box::new(FsExporter::new(sink)),
             shelf_store: Box::new(shelf_store),
             settings_store: Box::new(settings_store),

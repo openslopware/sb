@@ -1,4 +1,4 @@
-# sb-index handoff (T15)
+# sb-index handoff (T15, T16)
 
 ## Done
 
@@ -13,7 +13,7 @@ optional warning; `VolatileIndexStore` is also public for an explicit memory-onl
   in metadata for collision detection. Node paths remain relative; only the store key is root-specific.
 - **Memory:** dynamic failover and total persistence failure continue in memory. `Locked`,
   `Unavailable`, `RootLocal`, and `XdgFallback` health is independent of scan coverage.
-- **SQLite:** schema v2, transactional v1→v2 migration with a pre-migration `VACUUM INTO` backup, WAL,
+- **SQLite:** schema v4, transactional v1/v2/v3→v4 migration with a pre-migration `VACUUM INTO` backup, WAL,
   exact size/mtime seconds+nanoseconds (including pre-epoch), active snapshots, and complete
   working+retained/queue/set checkpoints. Full loads use one read transaction on the index worker;
   generation/resume/health metadata queries are cheap.
@@ -67,8 +67,12 @@ optional warning; `VolatileIndexStore` is also public for an explicit memory-onl
 - Collision handling rejects static symlink/path cases; it is not a defense against a malicious actor
   concurrently swapping parent directories or hard-linking database files. App writer locks coordinate
   cooperating processes, not hostile filesystem mutation.
-- This is a filename snapshot store, not the T16 `FacetStore`. Tags, BPM, artwork, facet cleanup, and
-  background analysis enumeration are not implemented here.
+- Reindex fencing across reopen is conditional if both facet-floor metadata writes fail **and** the
+  facet deletion also fails. The advanced local floor still hides old rows in the current process and
+  the clear reports an error, but the persisted floor can remain unchanged, making old rows reachable
+  after reopen. A successful metadata retry or deletion removes this ambiguity.
+- T16 persists tempo facets only. Tags, artwork, other facet kinds, watchers, and multi-writer facet
+  merging remain later work. Peaks and properties are not written to SQLite.
 
 ## Dependencies
 
@@ -86,3 +90,24 @@ invalidation, locks and lock pairing, dynamic fallback/health, volatile behavior
 consistency. The current targeted run also passes 97 `sb-core` tests and 40 `sb-library` unit + 23
 integration tests. Final workspace Clippy/tests, independent review, LikeC4 validation, and release
 measurements are recorded in `docs/acceptance.md`.
+
+## T16: portable tempo facets
+
+- `FacetStore` is implemented by SQLite, volatile memory, the selection wrapper, and dynamic
+  failover. Tempo identity is root-relative path + exact size/mtime + provider id/version/kind.
+  Reads reject stale stamps; writes validate BPM, confidence, basis, and tempo-map spans.
+- Schema v4 adds the `facets` table and backs up v1/v2/v3 databases before migration. Intermediate v3
+  tables lacking the generation column are rebuilt transactionally, with old rows preserved at
+  generation 0 behind floor 1. Rows carry a reindex-only generation namespace; ordinary reopen/scan
+  reuse keeps the same floor. `retain` prunes
+  missing paths only when called by the library after a zero-error `Complete` scan.
+- `clear` advances a local and persisted generation floor before deletion, retrying the meta write once
+  and attempting deletion even after a meta failure. A persisted floor makes old rows miss after reopen
+  even when deletion fails; fresh rows use the new floor and clean older identities on write. The
+  conditional double-meta-write-plus-delete failure limit is listed above.
+- Failover clear is deliberately stronger than ordinary writes: it attempts primary and fallback, but
+  any primary failure is returned. A successful volatile clear cannot hide old primary rows. Stored
+  row corruption deletes only that facet and returns a miss; actual SQLite failures still degrade health.
+- The targeted T16 suite passes 62 tests, including normal reopen hits, failed-clear fencing across
+  reopen, stamp/provider/retention invalidation, v2/v3→v4 migration with missing and compatible
+  generation columns, corrupt-row recovery, and clear failover. Final workspace and release evidence is recorded in `docs/acceptance.md`.

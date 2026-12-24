@@ -4,11 +4,13 @@
 //! selected when no persistent store can be opened, used directly when memory is the explicit
 //! choice, and serves as the fallback target when a persistent primary fails at runtime.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use sb_core::{
-    IndexPersistence, IndexSnapshotStore, IndexStoreError, LibrarySnapshot, ScanCheckpoint,
-    ScanCoverage, StoredIndex,
+    Facet, FacetFile, FacetKey, FacetStore, IndexPersistence, IndexSnapshotStore, IndexStoreError,
+    LibrarySnapshot, ScanCheckpoint, ScanCoverage, StoredIndex,
 };
 
 /// A production in-memory index store. All operations are validated like the persistent stores
@@ -23,6 +25,7 @@ struct State {
     active: Option<LibrarySnapshot>,
     checkpoint: Option<ScanCheckpoint>,
     generation: u64,
+    facets: HashMap<FacetFile, HashMap<FacetKey, Facet>>,
 }
 
 fn active_generation(state: &State) -> u64 {
@@ -63,6 +66,38 @@ impl VolatileIndexStore {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl FacetStore for VolatileIndexStore {
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+        let state = self.lock();
+        Ok(state
+            .facets
+            .get(file)
+            .and_then(|facets| facets.get(key))
+            .cloned())
+    }
+
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
+        self.lock()
+            .facets
+            .entry(file.clone())
+            .or_default()
+            .insert(key, facet);
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        self.lock().facets.clear();
+        Ok(())
+    }
+
+    fn retain(&self, present: &std::collections::HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        self.lock()
+            .facets
+            .retain(|file, _| present.contains(&file.path));
+        Ok(())
     }
 }
 

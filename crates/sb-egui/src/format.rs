@@ -119,6 +119,15 @@ pub(crate) fn tempo(readings: &[TempoReading], at: u64) -> Option<String> {
     }
 }
 
+/// One file's tempo for a static browser row, without a playhead-dependent map span.
+pub(crate) fn file_tempo(reading: &TempoReading) -> Option<String> {
+    match reading.tempo.basis {
+        Basis::Signal if reading.confidence.is_some_and(|c| c < MIN_CONFIDENCE) => None,
+        Basis::Signal => Some(format!("{} BPM", bpm(reading.tempo.bpm))),
+        Basis::Name => Some(format!("{} BPM (name)", bpm(reading.tempo.bpm))),
+    }
+}
+
 /// The map's tempo at `at` when it is confident.
 fn live(tempo: &Tempo, at: u64) -> Option<f32> {
     let span = tempo.map.as_ref()?.at(at)?;

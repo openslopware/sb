@@ -12,7 +12,7 @@ mod demo;
 
 pub use demo::DemoApp;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use crate::analysis::{
     Analyzer, AnalyzerFactory, AudioProps, AudioSpec, BlockSink, CancelToken, Channels,
-    DecodeError, Decoder, Facet, FacetKind, FileAnalyzer, Priority, Provenance, ProviderInfo,
+    DecodeError, Decoder, Facet, FacetFile, FacetKey, FacetKind, FacetStore, FileAnalyzer,
+    Priority, Provenance, ProviderInfo,
 };
 use crate::event::{AdapterEvent, DirEntry, EventSink};
 use crate::index::{
@@ -59,6 +60,8 @@ struct FakeIndexState {
     fail_writes: bool,
     checkpoints: Vec<ScanCheckpoint>,
     publications: Vec<LibrarySnapshot>,
+    facets: HashMap<FacetFile, HashMap<FacetKey, Facet>>,
+    facets_invalidated: bool,
 }
 
 fn active_generation(state: &FakeIndexState) -> u64 {
@@ -130,6 +133,62 @@ impl FakeIndexSnapshotStore {
         let mut state = lock(&self.state);
         state.fail_load = load;
         state.fail_writes = writes;
+    }
+}
+
+impl FacetStore for FakeIndexSnapshotStore {
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+        let state = lock(&self.state);
+        if state.fail_load {
+            return Err(IndexStoreError::Unavailable("scripted load failure".into()));
+        }
+        if state.facets_invalidated {
+            return Ok(None);
+        }
+        Ok(state
+            .facets
+            .get(file)
+            .and_then(|facets| facets.get(key))
+            .cloned())
+    }
+
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
+        let mut state = lock(&self.state);
+        if state.fail_writes {
+            return Err(IndexStoreError::Unavailable(
+                "scripted write failure".into(),
+            ));
+        }
+        state
+            .facets
+            .entry(file.clone())
+            .or_default()
+            .insert(key, facet);
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        let mut state = lock(&self.state);
+        state.facets_invalidated = true;
+        if state.fail_writes {
+            return Err(IndexStoreError::Unavailable(
+                "scripted write failure".into(),
+            ));
+        }
+        state.facets.clear();
+        state.facets_invalidated = false;
+        Ok(())
+    }
+
+    fn retain(&self, present: &HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        let mut state = lock(&self.state);
+        if state.fail_writes {
+            return Err(IndexStoreError::Unavailable(
+                "scripted write failure".into(),
+            ));
+        }
+        state.facets.retain(|file, _| present.contains(&file.path));
+        Ok(())
     }
 }
 
@@ -481,6 +540,7 @@ impl Library for FakeLibrary {
                         directories,
                         files,
                         errors,
+                        tempo_running: false,
                     }]
                 }
             };
@@ -769,6 +829,7 @@ pub struct FakeAnalysis {
 struct AnalysisState {
     requests: Vec<AnalysisRequest>,
     cancel_background_calls: usize,
+    background_busy: bool,
     /// `Ok` holds one `(provider, facet)` per `FacetReady`, in emit order.
     replies: HashMap<FacetKind, Result<Vec<(String, Facet)>, String>>,
 }
@@ -806,6 +867,11 @@ impl FakeAnalysis {
 
     pub fn cancel_background_calls(&self) -> usize {
         lock(&self.state).cancel_background_calls
+    }
+
+    /// Controls the point-in-time background-idle report independently of scripted facet replies.
+    pub fn set_background_busy(&self, busy: bool) {
+        lock(&self.state).background_busy = busy;
     }
 }
 
@@ -849,6 +915,10 @@ impl Analysis for FakeAnalysis {
 
     fn cancel_background(&self) {
         lock(&self.state).cancel_background_calls += 1;
+    }
+
+    fn background_idle(&self) -> bool {
+        !lock(&self.state).background_busy
     }
 }
 

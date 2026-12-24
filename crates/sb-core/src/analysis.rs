@@ -6,11 +6,13 @@
 //! [`SelectionPolicy`] decides which providers run. The interchange format between decoder and
 //! analyzers is interleaved `f32` samples in `-1.0..=1.0`, shaped by an [`AudioSpec`].
 
+use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::index::{FileStamp, IndexStoreError};
 use crate::timeline::Region;
 
 /// Closed on purpose: a new facet needs a core change and a rendering in every frontend.
@@ -100,6 +102,69 @@ pub struct Provenance {
     pub version: String,
     /// The provider's [`Facet::confidence`]: `None` when it measures rather than estimates.
     pub confidence: Option<f32>,
+}
+
+/// A file's cache identity. `path` is root-relative when a root is supplied to [`FacetFile::read`],
+/// which keeps persistent facets portable and independent of browse-root aliases.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FacetFile {
+    pub path: PathBuf,
+    pub stamp: FileStamp,
+}
+
+impl FacetFile {
+    /// Stats `path` for the cache. Returns `None` when the file is outside `root`, is not a file,
+    /// or has no modification time; those requests bypass the cache rather than guessing identity.
+    pub fn read(path: &Path, root: Option<&Path>) -> Option<Self> {
+        let relative = match root {
+            Some(root) => path.strip_prefix(root).ok()?.to_path_buf(),
+            None => path.to_path_buf(),
+        };
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(Self {
+            path: relative,
+            stamp: FileStamp {
+                size: metadata.len(),
+                modified: Some(metadata.modified().ok()?),
+            },
+        })
+    }
+}
+
+/// Which provider, at which version, produced a facet of `kind`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FacetKey {
+    pub provider: String,
+    pub version: String,
+    pub kind: FacetKind,
+}
+
+impl FacetKey {
+    pub fn new(info: &ProviderInfo, kind: FacetKind) -> Self {
+        Self {
+            provider: info.id.clone(),
+            version: info.version.clone(),
+            kind,
+        }
+    }
+}
+
+/// Thread-safe facet persistence shared by the analysis worker and the root-bound index store.
+/// Implementations may evict or decline kinds they do not support; a miss is always safe. `clear`
+/// is a reindex invalidation barrier, not just a best-effort delete: old values must become
+/// unreachable even when clearing reports an error. `retain` uses root-relative file paths and is
+/// called only after a Complete scan.
+pub trait FacetStore: Send + Sync {
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError>;
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError>;
+    fn clear(&self) -> Result<(), IndexStoreError>;
+    fn retain(&self, present: &HashSet<PathBuf>) -> Result<(), IndexStoreError>;
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

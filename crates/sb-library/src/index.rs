@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sb_core::{
-    AdapterEvent, Clock, EntryKind, EventSink, IndexSearchHit, IndexSearchQuery,
-    IndexSearchResults, IndexSnapshotStore, IndexStatus, LibrarySnapshot, ScanCheckpoint,
-    ScanCoverage, StoredIndex, find_match,
+    AdapterEvent, Analysis, Clock, EntryKind, EventSink, FacetKind, IndexSearchHit,
+    IndexSearchQuery, IndexSearchResults, IndexSnapshotStore, IndexStatus, LibrarySnapshot,
+    Priority, ScanCheckpoint, ScanCoverage, StoredIndex, find_match,
 };
 
 use crate::arena::{Arena, RelPath};
@@ -21,6 +21,8 @@ pub(crate) const CHECKPOINT_READS: usize = 256;
 /// Arena nodes examined per search chunk; the worker drains its queue between chunks so newer
 /// queries, observations and rescans are never blocked behind a search.
 pub(crate) const SEARCH_CHUNK: usize = 512;
+/// Files submitted to the analysis engine between index-queue checks.
+pub(crate) const TEMPO_CHUNK: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObservationOrigin {
@@ -112,6 +114,12 @@ struct Traversal {
     queued: HashSet<RelPath>,
 }
 
+struct TempoEnumeration {
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    cursor: usize,
+}
+
 impl Traversal {
     fn new(root: &Path) -> Self {
         let mut queued = HashSet::new();
@@ -144,6 +152,8 @@ pub(crate) struct IndexState {
     sink: EventSink,
     clock: ClockHandle,
     store: Arc<dyn IndexSnapshotStore>,
+    analysis: Option<Arc<dyn Analysis + Send + Sync>>,
+    tempo: Option<TempoEnumeration>,
     initialized: bool,
     root: Option<PathBuf>,
     generation: u64,
@@ -154,6 +164,7 @@ pub(crate) struct IndexState {
     visited: HashSet<RelPath>,
     authoritative: HashSet<RelPath>,
     progress: Progress,
+    reindex_clear_failed: bool,
     traversal: Option<Traversal>,
     in_flight: Option<PathBuf>,
     last_progress: Option<Instant>,
@@ -164,15 +175,27 @@ pub(crate) struct IndexState {
 }
 
 impl IndexState {
+    #[cfg(test)]
     pub(crate) fn new(
         sink: EventSink,
         clock: ClockHandle,
         store: Arc<dyn IndexSnapshotStore>,
     ) -> Self {
+        Self::with_analysis(sink, clock, store, None)
+    }
+
+    pub(crate) fn with_analysis(
+        sink: EventSink,
+        clock: ClockHandle,
+        store: Arc<dyn IndexSnapshotStore>,
+        analysis: Option<Arc<dyn Analysis + Send + Sync>>,
+    ) -> Self {
         Self {
             sink,
             clock,
             store,
+            analysis,
+            tempo: None,
             initialized: false,
             root: None,
             generation: 0,
@@ -183,6 +206,7 @@ impl IndexState {
             visited: HashSet::new(),
             authoritative: HashSet::new(),
             progress: Progress::default(),
+            reindex_clear_failed: false,
             traversal: None,
             in_flight: None,
             last_progress: None,
@@ -193,16 +217,28 @@ impl IndexState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn start_scan(&mut self, root: &Path, generation: u64) {
+        self.start_scan_with_reindex(root, generation, false);
+    }
+
+    pub(crate) fn start_scan_with_reindex(&mut self, root: &Path, generation: u64, reindex: bool) {
         if generation <= self.generation {
             return;
         }
+        if let Some(analysis) = &self.analysis {
+            analysis.cancel_background();
+        }
+        self.tempo = None;
+        self.reindex_clear_failed = false;
         if self.search.take().is_some() {
             log::debug!("index generation {generation} invalidates the in-progress search");
         }
         let checkpoint = self.initialize(root);
         if let Some(checkpoint) = checkpoint.filter(|checkpoint| {
-            checkpoint.generation == generation && checkpoint.coverage == ScanCoverage::Building
+            !reindex
+                && checkpoint.generation == generation
+                && checkpoint.coverage == ScanCoverage::Building
         }) {
             self.resume_checkpoint(root, generation, &checkpoint);
             return;
@@ -219,6 +255,17 @@ impl IndexState {
         if !same_root {
             self.active = None;
         }
+        self.reindex_clear_failed = if reindex {
+            match self.store.clear() {
+                Ok(()) => false,
+                Err(error) => {
+                    log::warn!("tempo facet clear failed; degrading the reindex: {error}");
+                    true
+                }
+            }
+        } else {
+            false
+        };
         let previous = std::mem::take(&mut self.working);
         self.retained = same_root.then_some(previous);
         self.root = Some(root.to_path_buf());
@@ -392,6 +439,42 @@ impl IndexState {
         self.traversal.is_some()
     }
 
+    pub(crate) fn has_tempo(&self) -> bool {
+        self.tempo.is_some()
+    }
+
+    pub(crate) fn tempo_submitted(&self) -> bool {
+        self.tempo
+            .as_ref()
+            .is_some_and(|tempo| tempo.cursor == tempo.files.len())
+    }
+
+    pub(crate) fn tempo_chunk(&mut self) {
+        let Some(analysis) = self.analysis.clone() else {
+            self.tempo = None;
+            return;
+        };
+        let submitted = {
+            let Some(tempo) = self.tempo.as_mut() else {
+                return;
+            };
+            let end = (tempo.cursor + TEMPO_CHUNK).min(tempo.files.len());
+            for relative in &tempo.files[tempo.cursor..end] {
+                analysis.request(
+                    &tempo.root.join(relative),
+                    &[FacetKind::Tempo],
+                    Priority::Background,
+                );
+            }
+            tempo.cursor = end;
+            tempo.cursor == tempo.files.len()
+        };
+        if submitted && analysis.background_idle() {
+            self.tempo = None;
+            self.emit_status();
+        }
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -418,7 +501,7 @@ impl IndexState {
         if self.traversal.is_none() {
             return;
         }
-        self.coverage = if self.progress.errors == 0 {
+        self.coverage = if self.progress.errors == 0 && !self.reindex_clear_failed {
             ScanCoverage::Complete
         } else {
             ScanCoverage::Degraded
@@ -439,7 +522,7 @@ impl IndexState {
                 if let Err(error) = self.store.publish(&value) {
                     log::warn!("index publish failed; keeping the snapshot in memory: {error}");
                 }
-                let files = snapshot.arena.relative_files().len();
+                let files = snapshot.arena.relative_files();
                 let root_entries = snapshot
                     .arena
                     .dir_entries(&snapshot.root, &RelPath::default())
@@ -449,9 +532,22 @@ impl IndexState {
                     snapshot.generation,
                     snapshot.root.display(),
                     snapshot.arena.live_len(),
-                    files,
+                    files.len(),
                     root_entries
                 );
+                if self.analysis.is_some() {
+                    let present = files.iter().cloned().collect();
+                    if let Err(error) = self.store.retain(&present) {
+                        log::warn!("tempo facet retention failed: {error}");
+                    }
+                    if !files.is_empty() {
+                        self.tempo = Some(TempoEnumeration {
+                            root: snapshot.root.clone(),
+                            files,
+                            cursor: 0,
+                        });
+                    }
+                }
                 self.active = Some(Arc::new(snapshot));
                 self.retained = None;
             }
@@ -661,7 +757,7 @@ impl IndexState {
         }
     }
 
-    fn checkpoint_value(&self) -> Option<ScanCheckpoint> {
+    pub(crate) fn checkpoint_value(&self) -> Option<ScanCheckpoint> {
         let root = self.root.clone()?;
         let traversal = self.traversal.as_ref()?;
         let mut remaining: Vec<PathBuf> = traversal
@@ -745,7 +841,8 @@ impl IndexState {
                 persistence: self.store.persistence(),
                 directories: self.progress.directories,
                 files: self.progress.files,
-                errors: self.progress.errors,
+                errors: self.progress.errors + u64::from(self.reindex_clear_failed),
+                tempo_running: self.tempo.is_some(),
             },
         });
     }

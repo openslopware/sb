@@ -9,8 +9,9 @@
 //!
 //! Paths are lossless, versioned same-OS BLOBs validated with [`validate_relative`]: raw Unix bytes
 //! or checked UTF-16LE on Windows. [`FileStamp`] keeps its exact size and `SystemTime`
-//! seconds/nanoseconds. Schema v2 migrates transactionally
-//! from v1 (which may lack the scan `errors` column) after a `VACUUM INTO` backup. Unknown or
+//! seconds/nanoseconds. Schema v4 adds tempo facets with reindex generations and migrates
+//! transactionally from v1/v2/v3 after a `VACUUM INTO` backup (v1 may also lack the scan `errors`
+//! column). Unknown or
 //! user-created paths and newer schema/filter/encoding versions are left untouched and bypassed;
 //! app-owned corrupt or invalidated databases are quarantined and rebuilt.
 
@@ -23,19 +24,22 @@ use std::io::ErrorKind;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::ffi::ErrorCode;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sb_core::{
-    EntryKind, FileStamp, IndexNode, IndexPersistence, IndexSnapshotStore, IndexStoreError,
-    LibrarySnapshot, ScanCheckpoint, ScanCoverage, StoredIndex, validate_relative,
+    Basis, EntryKind, Facet, FacetFile, FacetKey, FacetStore, FacetValue, FileStamp, IndexNode,
+    IndexPersistence, IndexSnapshotStore, IndexStoreError, LibrarySnapshot, ScanCheckpoint,
+    ScanCoverage, StoredIndex, Tempo, TempoMap, TempoSpan, validate_relative,
 };
 use sha2::{Digest, Sha256};
 
-pub(crate) const SCHEMA_VERSION: u64 = 2;
+pub(crate) const SCHEMA_VERSION: u64 = 4;
 const SCHEMA_VERSION_V1: u64 = 1;
+const SCHEMA_VERSION_V2: u64 = 2;
+const SCHEMA_VERSION_V3: u64 = 3;
 pub(crate) const FILTER_VERSION: u64 = 1;
 #[cfg(unix)]
 pub(crate) const ENCODING_VERSION: u64 = 1;
@@ -53,6 +57,7 @@ const META_FILTER_VERSION: &str = "filter_version";
 const META_ENCODING_VERSION: &str = "encoding_version";
 const META_GENERATION: &str = "generation";
 const META_ACTIVE_GENERATION: &str = "active_generation";
+const META_FACET_GENERATION: &str = "facet_generation";
 const META_ROOT: &str = "root";
 
 const COVERAGE_BUILDING: i64 = 0;
@@ -68,8 +73,61 @@ const SCOPE_AUTHORITATIVE: i64 = 2;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(1_000);
 
-/// Schema v2. `meta` values are BLOBs: versions and generations are 8-byte big-endian, the XDG
-/// root is the raw OsStr bytes.
+/// Schema v4. `meta` values are BLOBs: versions and generations are 8-byte big-endian, the XDG
+/// root is the raw OsStr bytes. Tempo facets share the root-relative path encoding.
+const SCHEMA_V4_DDL: &str = "
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS active_nodes (
+    path BLOB PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_secs INTEGER,
+    mtime_nanos INTEGER
+);
+CREATE TABLE IF NOT EXISTS checkpoint (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation INTEGER NOT NULL,
+    coverage INTEGER NOT NULL,
+    directories INTEGER NOT NULL,
+    files INTEGER NOT NULL,
+    errors INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS checkpoint_nodes (
+    scope INTEGER NOT NULL,
+    path BLOB NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_secs INTEGER,
+    mtime_nanos INTEGER,
+    PRIMARY KEY (scope, path)
+);
+CREATE TABLE IF NOT EXISTS checkpoint_paths (
+    scope INTEGER NOT NULL,
+    path BLOB NOT NULL,
+    PRIMARY KEY (scope, path)
+);
+CREATE TABLE IF NOT EXISTS facets (
+    path BLOB NOT NULL,
+    provider TEXT NOT NULL,
+    version TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL,
+    mtime_secs INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL,
+    bpm REAL NOT NULL,
+    basis INTEGER NOT NULL,
+    confidence REAL,
+    tempo_map BLOB,
+    PRIMARY KEY (path, provider, version, kind, generation)
+);
+";
+
+/// Schema v2, kept for migration fixtures: the snapshot tables before tempo facets.
+#[cfg(test)]
 const SCHEMA_V2_DDL: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -103,6 +161,25 @@ CREATE TABLE IF NOT EXISTS checkpoint_paths (
     scope INTEGER NOT NULL,
     path BLOB NOT NULL,
     PRIMARY KEY (scope, path)
+);
+";
+
+/// Intermediate v3 facets, before the reindex generation column was added.
+#[cfg(test)]
+const SCHEMA_V3_FACETS_DDL: &str = "
+CREATE TABLE facets (
+    path BLOB NOT NULL,
+    provider TEXT NOT NULL,
+    version TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_secs INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL,
+    bpm REAL NOT NULL,
+    basis INTEGER NOT NULL,
+    confidence REAL,
+    tempo_map BLOB,
+    PRIMARY KEY (path, provider, version, kind)
 );
 ";
 
@@ -626,6 +703,8 @@ pub(crate) struct SqliteIndexStore {
     conn: Mutex<Connection>,
     health: Mutex<IndexPersistence>,
     generation: AtomicU64,
+    /// Reindex-only facet namespace. Normal scans never advance it, so restart hits remain valid.
+    facet_generation: AtomicU64,
 }
 
 impl std::fmt::Debug for SqliteIndexStore {
@@ -634,6 +713,10 @@ impl std::fmt::Debug for SqliteIndexStore {
             .debug_struct("SqliteIndexStore")
             .field("health", &self.persistence())
             .field("generation", &self.generation.load(Ordering::Relaxed))
+            .field(
+                "facet_generation",
+                &self.facet_generation.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1092,7 +1175,7 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
                 path.display()
             ))));
         }
-        SCHEMA_VERSION_V1 | SCHEMA_VERSION => {}
+        SCHEMA_VERSION_V1 | SCHEMA_VERSION_V2 | SCHEMA_VERSION_V3 | SCHEMA_VERSION => {}
         version => {
             return Ok(Existing::Bypass(OpenError::Unknown(format!(
                 "unrecognized schema {version} in {}; leaving it untouched",
@@ -1126,9 +1209,9 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
         }
     }
 
-    // v1 predates these keys and receives them during migration. For v2, reject newer or
+    // v1 predates these keys and receives them during migration. For v2+, reject newer or
     // invalidated stores before the read-write connection is opened.
-    if schema_version == SCHEMA_VERSION
+    if schema_version >= SCHEMA_VERSION_V2
         && let Err(existing) = check_filter_encoding(&conn, path)
     {
         return Ok(existing);
@@ -1146,10 +1229,11 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
         conn: Mutex::new(conn),
         health: Mutex::new(kind.health()),
         generation: AtomicU64::new(0),
+        facet_generation: AtomicU64::new(0),
     };
     let mut notice = None;
-    if schema_version == SCHEMA_VERSION_V1 {
-        notice = Some(migrate_v1_to_v2(&store, path)?);
+    if schema_version != SCHEMA_VERSION {
+        notice = Some(migrate_to_current(&store, path, schema_version)?);
     }
 
     let conn = store.lock();
@@ -1160,6 +1244,22 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
     }
     if let Err(existing) = reconcile_generation(&conn, path) {
         return Ok(existing);
+    }
+    match meta_get_u64(&conn, META_FACET_GENERATION) {
+        Ok(generation) => {
+            store
+                .facet_generation
+                .store(generation.unwrap_or(0), Ordering::Relaxed);
+        }
+        Err(error) => {
+            return Ok(Existing::Rebuild {
+                tag: "corrupt",
+                reason: format!(
+                    "{} has invalid facet generation metadata: {error}",
+                    path.display()
+                ),
+            });
+        }
     }
     configure(&conn)?;
     drop(conn);
@@ -1332,15 +1432,17 @@ fn create_fresh(path: &Path, kind: StoreKind, root: &Path) -> Result<OpenedStore
         conn: Mutex::new(conn),
         health: Mutex::new(kind.health()),
         generation: AtomicU64::new(0),
+        facet_generation: AtomicU64::new(0),
     };
     let result = (|| -> Result<(), IndexStoreError> {
         let conn = store.lock();
         let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
-        tx.execute_batch(SCHEMA_V2_DDL).map_err(sqlite_err)?;
+        tx.execute_batch(SCHEMA_V4_DDL).map_err(sqlite_err)?;
         meta_put_u64(&tx, META_SCHEMA_VERSION, SCHEMA_VERSION)?;
         meta_put_u64(&tx, META_FILTER_VERSION, FILTER_VERSION)?;
         meta_put_u64(&tx, META_ENCODING_VERSION, ENCODING_VERSION)?;
         meta_put_u64(&tx, META_GENERATION, 0)?;
+        meta_put_u64(&tx, META_FACET_GENERATION, 0)?;
         if kind == StoreKind::Xdg {
             // The raw root detects key collisions; root-local meta never persists the root.
             let root_bytes = os_str_bytes(root.as_os_str());
@@ -1380,9 +1482,13 @@ fn configure(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Transactional v1 → v2 migration, preceded by a consistent `VACUUM INTO` backup.
-fn migrate_v1_to_v2(store: &SqliteIndexStore, path: &Path) -> Result<String, OpenError> {
-    let backup = unique_sidecar(path, "pre-v2");
+/// Transactional migration to the current schema, preceded by a consistent `VACUUM INTO` backup.
+fn migrate_to_current(
+    store: &SqliteIndexStore,
+    path: &Path,
+    from_version: u64,
+) -> Result<String, OpenError> {
+    let backup = unique_sidecar(path, &format!("pre-v{from_version}"));
     store.backup_to(&backup).map_err(|error| {
         OpenError::Failed(format!(
             "cannot back up {} before migration: {error}",
@@ -1392,8 +1498,30 @@ fn migrate_v1_to_v2(store: &SqliteIndexStore, path: &Path) -> Result<String, Ope
     let result = (|| -> Result<(), IndexStoreError> {
         let conn = store.lock();
         let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
-        // CREATE TABLE IF NOT EXISTS adds any table v1 lacked; existing tables are kept.
-        tx.execute_batch(SCHEMA_V2_DDL).map_err(sqlite_err)?;
+        // Intermediate v3 DBs may predate the facet generation column. Rebuild just that table
+        // and preserve its rows at generation 0, behind the new floor, instead of letting every
+        // later prepare fail with `no such column: generation`.
+        if from_version == SCHEMA_VERSION_V3
+            && !column_exists(&tx, "facets", "generation").map_err(sqlite_err)?
+        {
+            tx.execute("ALTER TABLE facets RENAME TO facets_v3", [])
+                .map_err(sqlite_err)?;
+            tx.execute_batch(SCHEMA_V4_DDL).map_err(sqlite_err)?;
+            tx.execute(
+                "INSERT INTO facets
+                 (path, provider, version, kind, generation, size, mtime_secs, mtime_nanos,
+                  bpm, basis, confidence, tempo_map)
+                 SELECT path, provider, version, kind, 0, size, mtime_secs, mtime_nanos,
+                        bpm, basis, confidence, tempo_map
+                 FROM facets_v3",
+                [],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute("DROP TABLE facets_v3", []).map_err(sqlite_err)?;
+        } else {
+            // CREATE TABLE IF NOT EXISTS adds any table v1/v2 lacked; compatible tables are kept.
+            tx.execute_batch(SCHEMA_V4_DDL).map_err(sqlite_err)?;
+        }
         if !column_exists(&tx, "checkpoint", "errors").map_err(sqlite_err)? {
             tx.execute(
                 "ALTER TABLE checkpoint ADD COLUMN errors INTEGER NOT NULL DEFAULT 0",
@@ -1418,17 +1546,28 @@ fn migrate_v1_to_v2(store: &SqliteIndexStore, path: &Path) -> Result<String, Ope
         let active = meta_get_u64(&tx, META_ACTIVE_GENERATION)?.unwrap_or(0);
         let checkpoint = checkpoint_generation(&tx)?.unwrap_or(0);
         meta_put_u64(&tx, META_GENERATION, recorded.max(active).max(checkpoint))?;
+        let facet_generation = meta_get_u64(&tx, META_FACET_GENERATION)?.unwrap_or(0);
+        let minimum_facet_generation = if from_version == SCHEMA_VERSION_V3 {
+            1
+        } else {
+            0
+        };
+        meta_put_u64(
+            &tx,
+            META_FACET_GENERATION,
+            facet_generation.max(minimum_facet_generation),
+        )?;
         tx.commit().map_err(sqlite_err)?;
         Ok(())
     })();
     result.map_err(|error| {
         OpenError::Failed(format!(
-            "cannot migrate {} from schema v1: {error}",
+            "cannot migrate {} from schema v{from_version}: {error}",
             path.display()
         ))
     })?;
     Ok(format!(
-        "migrated {} from schema v1 to v{SCHEMA_VERSION}; backup at {}",
+        "migrated {} from schema v{from_version} to v{SCHEMA_VERSION}; backup at {}",
         path.display(),
         backup.display()
     ))
@@ -1499,6 +1638,8 @@ fn remove_with_sidecars(path: &Path) {
         let _ = fs::remove_file(PathBuf::from(sidecar));
     }
 }
+
+mod facets;
 
 #[cfg(test)]
 mod tests;

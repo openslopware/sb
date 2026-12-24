@@ -1,0 +1,17 @@
+views {
+  view adr_0032 {
+    title 'ADR-0032: background tempo facets share the portable index'
+    include sb.bin, sb.library.indexer, sb.analysis.engine, sb.analysis.cache, sb.indexStore, sb.core, sb.portableDb, sb.app, sb.egui
+    exclude * -> *
+    include sb.bin -> sb.library.indexer
+    include sb.library.indexer -> sb.analysis.engine
+    include sb.library.indexer -> sb.indexStore
+    include sb.analysis.engine -> sb.analysis.cache
+    include sb.analysis.cache -> sb.indexStore
+    include sb.indexStore -> sb.core
+    include sb.indexStore -> sb.portableDb
+    include sb.analysis.engine -> sb.app
+    include sb.app -> sb.egui
+    autoLayout LeftRight
+  }
+}

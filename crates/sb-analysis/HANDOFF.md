@@ -1,4 +1,4 @@
-# sb-analysis handoff (T3a)
+# sb-analysis handoff (T3a, T16)
 
 The `Analysis` adapter: a pure-Rust engine over a `Registry` of decoders, stream analyzers and
 file analyzers, with the `FirstListed` policy, an LRU facet cache and an Interactive lane.
@@ -8,6 +8,8 @@ Tested with sb-core fakes only (25 tests). No new dependencies.
 
 - `Engine::new(sink: EventSink, registry: Registry, policy: Arc<dyn SelectionPolicy>)`, which
   implements `sb_core::Analysis`. Dropping it cancels the running job and joins the worker.
+- T16 adds public `Engine::with_store`, `Engine::with_tempo_store`, and cloneable `EngineHandle`.
+  The latter shares one engine between interactive app requests and library background enumeration.
 - `Registry::builder()` with `.decoder(Arc<dyn Decoder>)`, `.analyzer(Arc<dyn AnalyzerFactory>)`,
   `.file_analyzer(Arc<dyn FileAnalyzer>)`, `.providers(kind, ids)` and
   `.build() -> Result<Registry, RegistryError>`.
@@ -49,9 +51,9 @@ whose `produces` lacks the kind.
 - `Role::{Stream, File}` plus `Cost` decide the stage. A stream analyzer runs in the decode
   stage. A file analyzer runs in the cheap stage, or in the expensive stage when its cost is
   `Expensive`.
-- Cache (cache.rs): `FileStamp { path, size, mtime }` × `FacetKey { provider id, version, kind }`
-  → `FacetValue`, behind the internal `FacetStore` trait. `LruFacetStore` evicts whole files,
-  with 256 files.
+- Cache (cache.rs): `FacetFile { root-relative path, size, mtime }` ×
+  `FacetKey { provider id, version, kind }` → `Facet`, behind the public `FacetStore` trait.
+  `LruFacetStore` evicts whole files, with 256 files; T16 routes tempo to persistent storage.
 
 ### Planner loop
 
@@ -126,11 +128,12 @@ Every round resolves a facet or fails a provider, so the loop terminates.
   live candidates are ignored with a warning.
 - **One decode per round, not per request.** If a stream analyzer fails and the policy picks
   another stream analyzer, that fallback costs a second decode.
-- **Background lane.** The lane is minimal, with no indexer behind it: a FIFO queue with no
-  duplicates, run only when no Interactive request is pending, and preempted (cancelled and
-  requeued at the front) by an Interactive request. `cancel_background` clears the queue and
-  cancels a running background job.
-- `Engine::with_store` is `pub(crate)`. The `FacetStore` seam is internal, as the task states.
+- **Background lane.** The lane is a FIFO queue with no duplicates, run only when no Interactive
+  request is pending, and preempted (cancelled and requeued at the front) by an Interactive request.
+  `cancel_background` clears the queue and cancels a running background job. T16's library supplies
+  Complete-only tempo work in bounded chunks.
+- `Engine::with_store` and `Engine::with_tempo_store` are public composition APIs. The latter keeps
+  peaks/properties in the local LRU and routes tempo to the injected persistent `FacetStore`.
 
 ## Known gaps
 
@@ -155,3 +158,28 @@ Every round resolves a facet or fails a provider, so the loop terminates.
 
 None. The crate uses `sb-core`, `lru` and `log`. `crossbeam-channel` stays declared but unused,
 because the lanes use a `Mutex` + `Condvar`. T8 may drop it.
+
+## T16: persistent facets and extraction races
+
+- `FacetFile::read(path, optional_root)` stats the file and lexically strips the browse root. A miss
+  outside the root, a non-file, or unavailable mtime bypasses caching rather than guessing identity.
+- `TieredFacetStore` routes only `FacetKind::Tempo` to the persistent store. Cache read/write failures
+  are logged and treated as a miss/write failure, not a fatal analysis error.
+- Provider-failure warnings include the request's full path, so low-confidence tempo messages such as
+  `tempo failed for Tempo on /lib/kick.wav: …` identify the file in the logfile.
+- The planner re-stats before every cache read, cache emission, and provider emission. A changed stamp
+  restarts the whole request with fresh owed/known state, so old provider results and cache hits cannot
+  leak into later rounds. At most three restarts are allowed; exhaustion emits `file keeps changing`
+  only for remaining unsuccessful kinds, never for a kind already reported by an earlier attempt.
+  Successful results are cached under the unchanged stamp.
+- Background dedupe uses a `HashSet` alongside the FIFO, keeping submission O(1) on large libraries;
+  membership is removed on pop and cleared on cancellation, including interactive requeue.
+  `Analysis::background_idle()` reports whether that FIFO and the running request are empty of
+  Background work; Interactive requests and queued Interactive work do not count.
+- Tests prove a second engine hits a shared store with zero provider calls, provider-version bumps
+  miss, root relocation preserves a relative hit, and changes during both provider execution and cache
+  reads emit only fresh results, a continuously changing file stops after three restarts before later
+  background work proceeds, neither restart exhaustion nor clean post-restart settlement fails an
+  already-reported kind, and background-idle tracking ignores Interactive work while covering running
+  and queued Background requests, and provider-failure log formatting includes the file path. The
+  targeted suite passes 49 tests.

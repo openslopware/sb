@@ -40,7 +40,7 @@ model {
 
     core = container 'sb-core' {
       #accepted
-      description 'Contracts only: Input, Action, ViewModel, KeyPress, Frame/Region timeline, EventSink, conformance kit, port traits (Library, Player, Analysis, ShelfStore, Exporter, Clock), facet model, provider roles (Decoder, Analyzer, FileAnalyzer, SelectionPolicy), AppHandle trait, fakes. No I/O, no GStreamer, no UI deps.'
+      description 'Contracts only: Input, Action, ViewModel, KeyPress, Frame/Region timeline, EventSink, conformance kit, port traits (Library, Player, Analysis, ShelfStore, Exporter, Clock), facet model, provider roles (Decoder, Analyzer, FileAnalyzer, SelectionPolicy), FacetStore, AppHandle trait, fakes. No I/O, no GStreamer, no UI deps.'
       technology 'Rust library'
       link ./adr/0001-hexagonal-core.md 'ADR-0001'
       metadata { adr 'ADR-0001' }
@@ -48,7 +48,7 @@ model {
 
     app = container 'sb-app' {
       #accepted
-      description 'Application core: state machine owning browse tree, selection, playback state, shelves, modal state; resolves KeyPresses via keymap; debounces auditioning; builds ViewModel. Implements AppHandle.'
+      description 'Application core: state machine owning browse tree, selection, playback state, shelves, modal state and per-path tempo readings; resolves KeyPresses via keymap; debounces auditioning; builds ViewModel. Implements AppHandle.'
       technology 'Rust library'
       link ./adr/0001-hexagonal-core.md 'ADR-0001'
       link ./adr/0005-sync-core-async-adapters.md 'ADR-0005'
@@ -74,7 +74,7 @@ model {
 
     egui = container 'sb-egui' {
       #accepted
-      description 'GUI frontend: renders ViewModel (tree, waveform, shelf panel, modals), maps keys to KeyPress, scroll/click to Actions. Depends on sb-core only.'
+      description 'GUI frontend: renders ViewModel (tree with available BPM, waveform, shelf panel, modals), maps keys to KeyPress, scroll/click to Actions. Depends on sb-core only.'
       technology 'Rust, egui/eframe'
       link ./adr/0002-egui-frontend.md 'ADR-0002'
       metadata { adr 'ADR-0002' }
@@ -110,22 +110,24 @@ model {
       }
       indexer = component 'Background index worker' {
         #accepted
-        description 'Owns the complete in-memory filename tree, persistent cache reconciliation, iterative traversal and scan progress'
+        description 'Owns the complete in-memory filename tree, persistent cache reconciliation, iterative traversal and scan progress; enumerates tempo only after Complete and resets facets on the worker for --reindex'
         technology 'Rust, worker thread'
         link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
         link ./adr/0028-portable-root-local-index.md 'ADR-0028'
         link ./adr/0031-resumable-snapshot-store-contract.md 'ADR-0031'
-        metadata { adr 'ADR-0027, ADR-0028, ADR-0031' }
+        link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+        metadata { adr 'ADR-0027, ADR-0028, ADR-0031, ADR-0032' }
       }
     }
 
     indexStore = container 'sb-index (support crate)' {
       #accepted
-      description 'Root-bound SQLite snapshots, raw relative path/time encoding, migrations, writer locks, and dynamic root-local/XDG/volatile fallback behind sb-core ports'
+      description 'Root-bound SQLite snapshots and tempo facets, raw relative path/time encoding, migrations, writer locks, and dynamic root-local/XDG/volatile fallback behind sb-core ports'
       technology 'Rust, SQLite'
       link ./adr/0028-portable-root-local-index.md 'ADR-0028'
       link ./adr/0031-resumable-snapshot-store-contract.md 'ADR-0031'
-      metadata { adr 'ADR-0028, ADR-0031' }
+      link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+      metadata { adr 'ADR-0028, ADR-0031, ADR-0032' }
     }
 
     audio = container 'sb-audio' {
@@ -148,9 +150,11 @@ model {
 
       engine = component 'Engine / scheduler' {
         #accepted
-        description 'Interactive lane (current selection, latest wins; MVP) and background lane (library indexing, idle priority; post-MVP). Stages: file analyzers, one decode per stream-analyzer cost tier, cheapest first and each reported as it ends (ADR-0013), expensive file analyzers; falls back on failure.'
+        description 'Interactive lane (current selection, latest wins) and background lane (Complete-library tempo, idle priority with interactive preemption). Stages: file analyzers, one decode per stream-analyzer cost tier, cheapest first and each reported as it ends (ADR-0013), expensive file analyzers; falls back on failure.'
         technology 'Rust, worker threads'
         link ./adr/0013-cheap-analyzers-first.md 'ADR-0013'
+        link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+        metadata { adr 'ADR-0013, ADR-0032' }
       }
       policy = component 'Selection policy' {
         #accepted
@@ -161,16 +165,10 @@ model {
       }
       cache = component 'Facet cache' {
         #accepted
-        description 'Keyed by path + size + mtime + provider id + provider version. MVP: in-memory LRU; post-MVP: backed by the metadata index.'
-        technology 'lru'
-      }
-      background = component 'Background library planner' {
-        #accepted
-        #planned
-        description 'Enumerates the active immutable snapshot and schedules per-file facet analysis at idle priority'
-        technology 'Rust, worker thread'
-        link ./adr/0028-portable-root-local-index.md 'ADR-0028'
-        metadata { adr 'ADR-0028' }
+        description 'Keyed by relative path + size + mtime + provider id + provider version + facet kind + reindex generation. Peaks/properties use the in-memory LRU; tempo uses the injectable persistent FacetStore.'
+        technology 'lru + FacetStore port'
+        link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+        metadata { adr 'ADR-0032' }
       }
     }
 
@@ -240,7 +238,7 @@ model {
     }
     metaDb = database 'XDG snapshot cache (fallback)' {
       #accepted
-      description 'Fallback when the root-local index is read-only, locked or has a path collision; keyed by canonical root with relative node paths, so it is not portable with the library'
+      description 'Fallback when the root-local index is read-only, locked or has a path collision; keyed by canonical root with relative node and tempo-facet paths, so it is not portable with the library'
       technology 'SQLite, root key plus relative paths'
       link ./adr/0006-analysis-engine.md 'ADR-0006'
       link ./adr/0028-portable-root-local-index.md 'ADR-0028'
@@ -248,7 +246,7 @@ model {
     }
     portableDb = database 'Portable library index' {
       #accepted
-      description 'Primary app-owned hidden SQLite index inside the media root; relative paths and file stamps let a copied library reuse filename snapshots now and facets, tags, BPM and artwork in T16'
+      description 'Primary app-owned hidden SQLite index inside the media root; relative paths and file stamps let a copied library reuse filename snapshots and tempo facets, with tags and artwork still planned'
       technology 'SQLite, relative paths'
       link ./adr/0028-portable-root-local-index.md 'ADR-0028'
       metadata { adr 'ADR-0028' }
@@ -297,6 +295,12 @@ model {
   user -> sb.egui 'navigates, auditions, seeks, shelves' {
     technology 'keyboard, touchpad, mouse'
   }
+  user -> sb.bin '--reindex forces a fresh generation and tempo rebuild' {
+    #proposed
+    technology 'clap flag'
+    link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+    metadata { adr 'ADR-0032' }
+  }
   user -> sb.egui.keys 'hold: h; visible search: f; library search: /' {
     #accepted
     technology 'keyboard'
@@ -317,6 +321,12 @@ model {
   }
   user -> sb.tui 'same, in a terminal'
   sb.bin -> sb.app 'constructs with adapters'
+  sb.bin -> sb.library.indexer 'configures worker-side --reindex' {
+    #proposed
+    technology 'FsLibrary options'
+    link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+    metadata { adr 'ADR-0032' }
+  }
   sb.bin -> sb.egui 'launches with AppHandle, Theme, Layout'
   sb.bin -> sb.configFile 'reads [theme], [layout] at startup'
   sb.bin -> sb.shelves 'saves [layout] on exit' {
@@ -353,6 +363,12 @@ model {
 
   sb.egui -> sb.app 'Input in, ViewModel out' {
     technology 'AppHandle trait'
+  }
+  sb.app -> sb.egui 'publishes per-row tempo readings' {
+    #proposed
+    technology 'TreeRow.tempo'
+    link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+    metadata { adr 'ADR-0032' }
   }
   sb.tui -> sb.app 'Input in, ViewModel out' {
     technology 'AppHandle trait'
@@ -485,12 +501,14 @@ model {
     link ./adr/0029-complete-index-search-source.md 'ADR-0029'
     metadata { adr 'ADR-0029' }
   }
-  sb.library.indexer -> sb.indexStore 'loads, checkpoints, and publishes relative snapshots' {
+  sb.library.indexer -> sb.indexStore 'loads, checkpoints, publishes snapshots; clears and prunes tempo facets' {
     #accepted
-    technology 'IndexSnapshotStore port'
+    #proposed
+    technology 'IndexSnapshotStore + FacetStore ports'
     link ./adr/0028-portable-root-local-index.md 'ADR-0028'
     link ./adr/0031-resumable-snapshot-store-contract.md 'ADR-0031'
-    metadata { adr 'ADR-0028, ADR-0031' }
+    link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+    metadata { adr 'ADR-0028, ADR-0031, ADR-0032' }
   }
   sb.indexStore -> sb.portableDb 'stores relative paths' {
     #accepted
@@ -506,23 +524,17 @@ model {
   }
   sb.audio -> gst 'decodes into memory, feeds output'
   sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
-  sb.analysis.cache -> sb.indexStore 'persists facets later' {
-    #planned
+  sb.analysis.cache -> sb.indexStore 'persists tempo facets' {
+    #proposed
     technology 'FacetStore port'
-    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
-    metadata { adr 'ADR-0028' }
+    link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+    metadata { adr 'ADR-0032' }
   }
-  sb.analysis.background -> sb.indexStore 'reads active snapshot' {
-    #planned
-    technology 'IndexSnapshotStore::load'
-    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
-    metadata { adr 'ADR-0028' }
-  }
-  sb.analysis.background -> sb.analysis.engine 'requests file facets' {
-    #accepted
-    technology 'Analysis::request'
-    link ./adr/0028-portable-root-local-index.md 'ADR-0028'
-    metadata { adr 'ADR-0028' }
+  sb.library.indexer -> sb.analysis.engine 'requests Tempo after Complete; cancels on new scan' {
+    #proposed
+    technology 'Analysis::request, Background'
+    link ./adr/0032-background-tempo-facets.md 'ADR-0032'
+    metadata { adr 'ADR-0032' }
   }
   sb.analysis.engine -> sb.analysis.policy 'select(kind, candidates, known) per stage' {
     technology 'SelectionPolicy'

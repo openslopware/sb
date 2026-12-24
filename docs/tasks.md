@@ -298,8 +298,9 @@ The first vertical slice is T9–T13: a responsive, volatile filename index with
 It excludes SQLite/root writes, global search UI, metadata extraction/analysis, filesystem watching,
 multi-writer merging, cross-restart resume, and directory-symlink behavior changes. T14–T16 are
 follow-on slices. **T15 supersedes T13/T14's temporary no-root-writes and volatile-only limits for
-filename snapshots**; those sections remain below as historical acceptance records. Metadata
-facets remain T16. File contract requests before each `sb-core` change; crate ownership rules apply.
+filename snapshots**; those sections remain below as historical acceptance records. Persistent tempo
+facets are T16; other metadata remains later. File contract requests before each `sb-core` change;
+crate ownership rules apply.
 
 ### T9: core scan/status contracts and fakes
 
@@ -460,24 +461,46 @@ source-switching matrix is not rerun against SQLite.
   restart search smoke tests, not the full T14 frontend matrix. Crash tests kill a helper only after
   a transaction/journal readiness handshake, never at an arbitrary timing.
 
-### T16: analysis enumeration, persistent facets, then BPM/tags/art
+### T16: persistent background tempo facets
 
-**Owns:** coordinator `sb-core` contract, then `crates/sb-analysis/**`, then provider crates · **Depends:** T15
+**Owns:** coordinator `sb-core` contract, `sb-index`, `sb-library`, `sb-analysis`, `sb-app`, `sb-egui`,
+and composition · **Depends:** T15
 
-- File the facet/analysis-injection contract request. Decide `FacetStore` mutability and the owner of
-  absolute-to-relative `FileStamp` conversion against the real engine; do not freeze those details in
-  T9. Make store injection public and generalize `FileStamp`/`FacetKey` in `sb-core`.
-- Enumerate only active `Complete` snapshots in the background planner, then schedule existing
-  per-path `Analysis` requests. Interactive work preempts background work; no active snapshot means no
-  background enumeration, not a fallback to a partial tree.
-- Persist facets by file stamp and provider version. Delete missing-file facets only after `Complete`
-  confirms absence; stat before/after extraction and discard/retry when a file changes.
-- Add typed tag/artwork facets and `Basis::Tag`, preserve raw and normalized tags, retain tag/name/
-  signal BPM provenance, and lazy-load artwork. Watcher and multi-writer merging remain separate decisions.
+- Add root-relative `FacetFile`/`FacetKey` and a thread-safe `FacetStore` shared with
+  `IndexSnapshotStore`. Identity includes exact size/mtime, provider id/version, and facet kind.
+  Schema v4 persists tempo only; peaks and properties keep their process-local LRU.
+- Inject the existing `Analysis` port into `FsLibrary`. Only a zero-error `Complete` snapshot prunes
+  missing facets and enumerates files, in bounded worker chunks; `Building` and `Degraded` enumerate
+  nothing. New scans cancel older background work, and interactive requests retain preemption.
+- Stat before cache/provider emissions. A changed file's result is neither emitted nor cached; the
+  request restarts at most three times, then remaining unsuccessful facets fail with
+  `file keeps changing` so later work can proceed. Root aliases and relocation preserve relative
+  facet identity.
+- Add `--reindex` to suppress checkpoint resume and clear tempo on the index worker. A reindex-only
+  generation floor invalidates old rows before deletion; once persisted, it keeps them invalid after
+  reopen even when deletion fails. Normal scans keep the floor for restart reuse. Clear is a
+  destructive barrier across primary/fallback stores, and failure degrades the current scan without
+  becoming a persisted traversal error. The conditional double-meta-write-plus-delete reopen limit is
+  documented in `sb-index/HANDOFF.md`.
+- Share one engine between app and library. Path-keyed tempo events populate `TreeRow.tempo` without
+  changing sort/selection; static rows show file BPM only, never a playhead-map suffix. The app drains
+  at most 512 adapter events per tick and keeps animating until the queue is empty.
+  `IndexStatus.tempo_running` independently stays true until `Analysis::background_idle()` confirms
+  the engine drained, so the status bar shows `BPM indexing` after filename Complete without disabling
+  index search or counting Interactive audition work.
 
-**Tests:** no `Building`/`Degraded` enumeration, background preemption/cancellation, facet
-hit/miss/version/stamp invalidation, extraction-time changes, cleanup only after `Complete`, raw tag
-preservation, lazy artwork, and composition injecting the same concrete store as both traits.
+**Tests:** no `Building`/`Degraded` enumeration, O(1) deduplicated submission and cancellation,
+existing interactive preemption, facet hit/miss/version/stamp invalidation, changes during provider
+and cache reads, bounded restarts for a continuously changing file, cleanup only after `Complete`,
+real SQLite migration (including compatible v3)/reindex/clear failover and failed-clear reopen
+fencing, restart and root relocation, real-composition signal/name BPM rows
+without auditioning those files, and tempo status remaining running after submission until the real
+engine drains. Tags, artwork, watchers, and multi-writer facet merging remain later
+decisions.
+
+**Acceptance:** the real 50,001-file release measurement remains responsive during tempo warm-up,
+`CARGO_TARGET_DIR=target/t16 make check` and `git diff --check` pass, LikeC4 validates and exports the
+affected views, and independent review finds no blocking/medium issues.
 
 ---
 

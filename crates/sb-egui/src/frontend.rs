@@ -616,6 +616,9 @@ fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
             ui.visuals().weak_text_color(),
         );
     }
+    // Trailing content is right-aligned at the row's edge: the shelf badges, and before them the
+    // tempo. The badges' painted rect places the tempo, so the two never overlap.
+    let mut right = rect.right() - 6.0;
     if !row.shelves.is_empty() {
         let badges = row
             .shelves
@@ -629,12 +632,24 @@ fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        painter.text(
-            egui::pos2(rect.right() - 6.0, rect.center().y),
+        let painted = painter.text(
+            egui::pos2(right, rect.center().y),
             Align2::RIGHT_CENTER,
             badges,
             FontId::proportional(font.size * 0.85),
             ui.visuals().hyperlink_color,
+        );
+        right = painted.left() - 8.0;
+    }
+    if let Some(reading) = &row.tempo
+        && let Some(text) = format::file_tempo(reading)
+    {
+        painter.text(
+            egui::pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            text,
+            font.clone(),
+            ui.visuals().weak_text_color(),
         );
     }
 }
@@ -1119,8 +1134,13 @@ fn index_summary(status: &IndexStatus) -> String {
         IndexPersistence::Locked => "writer locked",
         IndexPersistence::Unavailable => "persistence unavailable",
     };
+    let tempo = if status.tempo_running {
+        " · BPM indexing"
+    } else {
+        ""
+    };
     format!(
-        "{coverage} · {persistence} · {} dirs · {} files · {} errors",
+        "{coverage}{tempo} · {persistence} · {} dirs · {} files · {} errors",
         status.directories, status.files, status.errors
     )
 }

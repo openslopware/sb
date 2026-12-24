@@ -1,4 +1,4 @@
-# sb-app handoff (T6, T11, T14)
+# sb-app handoff (T6, T11, T14, T16)
 
 The application core: a synchronous state machine behind `sb_core::AppHandle`. It owns key
 resolution, seek arithmetic, the audition debounce, the shelf and export flows, and persistence
@@ -207,3 +207,18 @@ T14 verification: `CARGO_TARGET_DIR=target/t14-app cargo test -p sb-app` passes.
 ## New dependencies
 
 None.
+
+## T16: path-keyed tempo and bounded event draining
+
+- Every `FacetReady` tempo is recorded by path, not only for the current file. Readings remain
+  Signal-first with same-basis replacement; `NowPlaying.tempo` keeps its existing current-file-only
+  behavior. `TreeRow.tempo` uses the first reading without changing tree order or cursor state.
+- A strictly newer index generation clears row tempo so an older snapshot is not presented during a
+  rebuild. The library's Complete-only enumeration repopulates rows; equal/older generations do not
+  clear the cache. In particular, `tempo_running` changing from true to false within one generation
+  updates the dedicated status without clearing the rows' BPM readings.
+- `tick` processes at most 512 queued adapter events. If more remain, `events_pending` keeps
+  `animating` true so the frontend requests another pass instead of starving input/rendering.
+- Tests cover Signal-first row selection, generation invalidation, same-generation tempo-completion
+  status, current-file behavior, and a 600-event burst draining as 512 + 88. The zero-based status payloads `511` and `599` are asserted
+  explicitly to avoid an off-by-one misreading.

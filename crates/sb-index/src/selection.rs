@@ -7,15 +7,16 @@
 //! [`IndexPersistence::Unavailable`]. [`IndexPersistence::Volatile`] is only reported by an
 //! explicitly constructed [`VolatileIndexStore`], never by this selection.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fs2::FileExt;
 use sb_core::{
-    IndexPersistence, IndexSnapshotStore, IndexStoreError, LibrarySnapshot, ScanCheckpoint,
-    StoredIndex,
+    Facet, FacetFile, FacetKey, FacetStore, IndexPersistence, IndexSnapshotStore, IndexStoreError,
+    LibrarySnapshot, ScanCheckpoint, StoredIndex,
 };
 
 use crate::sqlite::{self, OpenedStore, SqliteIndexStore};
@@ -181,6 +182,24 @@ struct SelectedStoreImpl {
     _locks: Vec<File>,
 }
 
+impl FacetStore for SelectedStoreImpl {
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+        self.inner.get(file, key)
+    }
+
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
+        self.inner.put(file, key, facet)
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        self.inner.clear()
+    }
+
+    fn retain(&self, present: &HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        self.inner.retain(present)
+    }
+}
+
 impl IndexSnapshotStore for SelectedStoreImpl {
     fn generation(&self) -> u64 {
         self.inner.generation()
@@ -221,6 +240,24 @@ struct FixedHealthStore {
 impl FixedHealthStore {
     fn new(inner: Arc<dyn IndexSnapshotStore>, health: IndexPersistence) -> Self {
         Self { inner, health }
+    }
+}
+
+impl FacetStore for FixedHealthStore {
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+        self.inner.get(file, key)
+    }
+
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
+        self.inner.put(file, key, facet)
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        self.inner.clear()
+    }
+
+    fn retain(&self, present: &HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        self.inner.retain(present)
     }
 }
 
@@ -329,6 +366,63 @@ fn is_contention(error: &IndexStoreError) -> bool {
                 || message.contains("database is busy")
         }
         _ => false,
+    }
+}
+
+impl FacetStore for FallbackStore {
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+        if !self.is_disabled() {
+            match self.primary.get(file, key) {
+                Ok(facet) => return Ok(facet),
+                Err(error) if self.should_failover(&error) => self.failover("facet get", &error),
+                Err(error) => return Err(error),
+            }
+        }
+        self.fallback.get(file, key)
+    }
+
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
+        if !self.is_disabled() {
+            match self.primary.put(file, key.clone(), facet.clone()) {
+                Ok(()) => return Ok(()),
+                Err(error) if self.should_failover(&error) => self.failover("facet put", &error),
+                Err(error) => return Err(error),
+            }
+        }
+        self.fallback.put(file, key, facet)
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        // Unlike a write, a clear is a destructive reindex barrier. Success on the fallback must
+        // not hide an uncleared primary that a later process could reopen and reuse.
+        let primary = if self.is_disabled() {
+            Err(IndexStoreError::Unavailable(
+                "cannot clear the disabled primary store".into(),
+            ))
+        } else {
+            self.primary.clear()
+        };
+        let fallback = self.fallback.clear();
+        match primary {
+            Ok(()) => fallback,
+            Err(error) => {
+                if self.should_failover(&error) {
+                    self.failover("facet clear", &error);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn retain(&self, present: &HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        if !self.is_disabled() {
+            match self.primary.retain(present) {
+                Ok(()) => return Ok(()),
+                Err(error) if self.should_failover(&error) => self.failover("facet retain", &error),
+                Err(error) => return Err(error),
+            }
+        }
+        self.fallback.retain(present)
     }
 }
 

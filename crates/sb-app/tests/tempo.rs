@@ -2,7 +2,8 @@ mod common;
 
 use common::*;
 use sb_core::{
-    AdapterEvent, Basis, Facet, FacetKind, FacetValue, Key, Provenance, Tempo, TempoReading,
+    AdapterEvent, Basis, Facet, FacetKind, FacetValue, Key, Provenance, ScanCoverage, Tempo,
+    TempoReading,
 };
 
 fn facet(bpm: f32, basis: Basis, confidence: Option<f32>) -> Facet {
@@ -53,6 +54,16 @@ fn tempo(h: &H) -> Vec<TempoReading> {
         .clone()
 }
 
+/// The tempo shown on the tree row of `file`: the first (Signal-first) of its readings.
+fn row_tempo(h: &H, file: &str) -> Option<TempoReading> {
+    h.view()
+        .tree
+        .rows
+        .iter()
+        .find(|r| r.name == file)
+        .and_then(|r| r.tempo.clone())
+}
+
 #[test]
 fn both_readings_end_up_signal_first_whatever_the_arrival_order() {
     let signal = ("signal", facet(127.9, Basis::Signal, Some(0.8)));
@@ -91,11 +102,68 @@ fn a_second_reading_of_the_same_basis_replaces_the_first() {
 }
 
 #[test]
-fn a_reading_for_another_file_is_ignored() {
+fn a_reading_for_another_file_lands_on_its_tree_row() {
     let mut h = setup(&["a.wav", "b.wav"]).build();
     h.play("b.wav");
-    emit_tempo(&mut h, "a.wav", 128.0, Basis::Signal);
+    emit_tempo(&mut h, "a.wav", 128.0, Basis::Name);
+    emit_tempo(&mut h, "a.wav", 127.9, Basis::Signal);
+    // NowPlaying still follows the current file alone.
     assert!(tempo(&h).is_empty());
+    // The row shows the first (Signal-first) reading, whatever the arrival order.
+    assert_eq!(
+        row_tempo(&h, "a.wav"),
+        Some(reading(127.9, Basis::Signal, None))
+    );
+    assert_eq!(row_tempo(&h, "b.wav"), None);
+}
+
+#[test]
+fn a_newer_index_generation_clears_the_row_tempos() {
+    let mut h = setup(&["a.wav"]).build();
+    emit_tempo(&mut h, "a.wav", 128.0, Basis::Signal);
+    assert_eq!(
+        row_tempo(&h, "a.wav"),
+        Some(reading(128.0, Basis::Signal, None))
+    );
+    // The startup scan is generation 1; the same generation keeps the readings…
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: scan_status(1, ScanCoverage::Complete),
+    });
+    h.tick();
+    assert_eq!(
+        row_tempo(&h, "a.wav"),
+        Some(reading(128.0, Basis::Signal, None))
+    );
+    // …a newer one clears them, so old-generation values do not survive a rebuild.
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: scan_status(2, ScanCoverage::Complete),
+    });
+    h.tick();
+    assert_eq!(row_tempo(&h, "a.wav"), None);
+}
+
+#[test]
+fn tempo_completion_status_keeps_the_row_readings() {
+    let mut h = setup(&["a.wav"]).build();
+    emit_tempo(&mut h, "a.wav", 128.0, Basis::Signal);
+    let mut status = scan_status(1, ScanCoverage::Complete);
+    status.tempo_running = true;
+    h.sink.emit(AdapterEvent::IndexStatusChanged {
+        status: status.clone(),
+    });
+    h.tick();
+    assert!(h.view().index_status.as_ref().unwrap().tempo_running);
+    assert!(row_tempo(&h, "a.wav").is_some());
+
+    status.tempo_running = false;
+    h.sink.emit(AdapterEvent::IndexStatusChanged { status });
+    h.tick();
+    assert!(!h.view().index_status.as_ref().unwrap().tempo_running);
+    assert_eq!(
+        row_tempo(&h, "a.wav"),
+        Some(reading(128.0, Basis::Signal, None)),
+        "the final status must not clear values from the same generation"
+    );
 }
 
 #[test]
@@ -106,6 +174,11 @@ fn a_failed_tempo_shows_no_message() {
     h.play("a.wav");
     assert_eq!(h.view().status, None);
     assert!(tempo(&h).is_empty());
+    assert_eq!(
+        row_tempo(&h, "a.wav"),
+        None,
+        "a failure leaves no row value"
+    );
 }
 
 #[test]
@@ -118,6 +191,11 @@ fn changing_the_selection_clears_the_readings() {
     h.settle();
     assert_eq!(h.view().now_playing.as_ref().unwrap().path, path("b.wav"));
     assert!(tempo(&h).is_empty());
+    // Only NowPlaying follows the selection; the row keeps its reading.
+    assert_eq!(
+        row_tempo(&h, "a.wav"),
+        Some(reading(128.0, Basis::Signal, None))
+    );
 }
 
 #[test]

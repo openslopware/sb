@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{
@@ -10,8 +11,9 @@ use egui::{
 };
 use sb_core::fakes::DemoApp;
 use sb_core::{
-    Action, AppHandle, IndexPersistence, IndexStatus, Input, Key, KeyPress, Mods, Pane,
-    ScanCoverage, ViewModel,
+    Action, AppHandle, Basis, EntryKind, IndexPersistence, IndexStatus, Input, Key, KeyPress,
+    ListView, Mods, Pane, ScanCoverage, Tempo, TempoMap, TempoReading, TempoSpan, TreeRow,
+    ViewModel,
 };
 
 use super::*;
@@ -1030,11 +1032,11 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
     }
 }
 
-/// Top edges of the text shapes whose text is exactly `wanted`.
-fn text_tops(output: &FullOutput, wanted: &str) -> Vec<f32> {
-    fn collect(shape: &Shape, wanted: &str, out: &mut Vec<f32>) {
+/// Bounding rects of the text shapes whose text is exactly `wanted`.
+fn text_rects(output: &FullOutput, wanted: &str) -> Vec<Rect> {
+    fn collect(shape: &Shape, wanted: &str, out: &mut Vec<Rect>) {
         match shape {
-            Shape::Text(t) if t.galley.text() == wanted => out.push(t.visual_bounding_rect().top()),
+            Shape::Text(t) if t.galley.text() == wanted => out.push(t.visual_bounding_rect()),
             Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, wanted, out)),
             _ => {}
         }
@@ -1044,6 +1046,119 @@ fn text_tops(output: &FullOutput, wanted: &str) -> Vec<f32> {
         collect(&clipped.shape, wanted, &mut out);
     }
     out
+}
+
+/// Top edges of the text shapes whose text is exactly `wanted`.
+fn text_tops(output: &FullOutput, wanted: &str) -> Vec<f32> {
+    text_rects(output, wanted).iter().map(|r| r.top()).collect()
+}
+
+fn tree_row(name: &str, tempo: Option<TempoReading>, shelves: &[&str]) -> TreeRow {
+    TreeRow {
+        depth: 0,
+        name: name.into(),
+        kind: EntryKind::File,
+        expanded: false,
+        loading: false,
+        shelves: shelves.iter().map(|s| (*s).into()).collect(),
+        matched: None,
+        tempo,
+    }
+}
+
+fn reading(bpm: f32, basis: Basis) -> TempoReading {
+    TempoReading {
+        tempo: Tempo {
+            bpm,
+            basis,
+            map: None,
+        },
+        confidence: None,
+    }
+}
+
+fn tree_with(rows: Vec<TreeRow>) -> ViewModel {
+    ViewModel {
+        tree: ListView { rows, cursor: None },
+        ..ViewModel::default()
+    }
+}
+
+#[test]
+fn a_tree_row_shows_its_tempo_right_aligned_before_the_shelf_badges() {
+    let mut h = Harness::showing(tree_with(vec![tree_row(
+        "kick.wav",
+        Some(reading(127.9, Basis::Signal)),
+        &["one shots"],
+    )]));
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(shown.contains("127.9 BPM"), "tempo shown: {shown}");
+    let tempo = text_rects(&output, "127.9 BPM");
+    let badges = text_rects(&output, "⏺one shots");
+    assert_eq!(tempo.len(), 1, "tempo drawn once: {tempo:?}");
+    assert_eq!(badges.len(), 1, "badges drawn once: {badges:?}");
+    assert!(
+        tempo[0].right() <= badges[0].left(),
+        "tempo at {:?} must sit left of the badges at {:?}",
+        tempo[0],
+        badges[0]
+    );
+}
+
+#[test]
+fn a_tree_row_uses_file_bpm_without_a_live_map_suffix() {
+    let mut mapped = reading(127.9, Basis::Signal);
+    mapped.tempo.map = Some(Arc::new(TempoMap {
+        spans: vec![TempoSpan {
+            start: 0,
+            bpm: 140.2,
+            confidence: 1.0,
+        }],
+    }));
+    let mut h = Harness::showing(tree_with(vec![tree_row("kick.wav", Some(mapped), &[])]));
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("127.9 BPM"), "file BPM shown: {shown}");
+    assert!(!shown.contains("now"), "no live suffix: {shown}");
+    assert!(!shown.contains("140.2"), "no map BPM: {shown}");
+}
+
+#[test]
+fn a_tree_row_labels_a_name_basis_tempo() {
+    let mut h = Harness::showing(tree_with(vec![tree_row(
+        "kick.wav",
+        Some(reading(128.0, Basis::Name)),
+        &[],
+    )]));
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown.contains("128 BPM (name)"),
+        "name basis shown: {shown}"
+    );
+}
+
+#[test]
+fn a_tree_row_without_a_tempo_draws_none() {
+    let mut h = Harness::showing(tree_with(vec![
+        tree_row("kick.wav", None, &["one shots"]),
+        tree_row("snare.wav", None, &[]),
+    ]));
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(!shown.contains("BPM"), "no tempo drawn: {shown}");
+    // The badges still render as before.
+    assert!(shown.contains("⏺one shots"), "badges kept: {shown}");
+}
+
+#[test]
+fn an_unconfident_row_tempo_draws_nothing() {
+    let mut low = reading(127.9, Basis::Signal);
+    low.confidence = Some(0.05);
+    let mut h = Harness::showing(tree_with(vec![tree_row("kick.wav", Some(low), &[])]));
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        !shown.contains("BPM"),
+        "below the confidence floor nothing is drawn: {shown}"
+    );
 }
 
 #[test]
@@ -1089,6 +1204,7 @@ fn index_status(coverage: ScanCoverage, persistence: IndexPersistence) -> IndexS
         } else {
             0
         },
+        tempo_running: false,
     }
 }
 
@@ -1124,6 +1240,23 @@ fn index_status_renders_every_coverage_and_persistence_state() {
             );
         }
     }
+}
+
+#[test]
+fn complete_filename_index_still_shows_running_bpm_analysis() {
+    let mut status = index_status(ScanCoverage::Complete, IndexPersistence::RootLocal);
+    status.tempo_running = true;
+    let mut h = Harness::showing(ViewModel {
+        index_status: Some(status),
+        ..ViewModel::default()
+    });
+
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown
+            .contains("index complete · BPM indexing · root-local · 12 dirs · 34 files · 0 errors"),
+        "missing tempo progress in:\n{shown}"
+    );
 }
 
 #[test]

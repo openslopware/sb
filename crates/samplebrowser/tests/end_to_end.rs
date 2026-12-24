@@ -102,6 +102,7 @@ fn browse_audition_shelve_export_and_restore() {
             root: Some(lib.clone()),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations,
     );
@@ -283,6 +284,7 @@ fn startup_scan_reports_status_and_nested_browsing_with_a_persistent_index() {
             root: Some(lib.clone()),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations,
     );
@@ -337,6 +339,7 @@ fn complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows
             root: Some(lib.clone()),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations,
     );

@@ -5,9 +5,22 @@ batches them into an `sb-core` change and marks each entry resolved.
 
 Format: `- [ ] <crate>: <what> — <why>`
 
-## Open
-
 ## Resolved
+
+- [x] T16 follow-up, sb-library, sb-analysis, sb-app, sb-egui: generation-scoped
+  `IndexStatus.tempo_running` and `Analysis::background_idle()` — the status bar distinguishes a
+  Complete filename snapshot from BPM analysis still running or queued, without disabling search or
+  counting interactive audition work.
+- [x] T16, sb-analysis, sb-index: root-relative `FacetFile`/`FacetKey` and an injectable, thread-safe
+  `FacetStore` shared with `IndexSnapshotStore`, including clear and Complete-only retention — tempo
+  persists with exact file stamps and provider versions without frontend I/O or sibling-crate
+  dependencies.
+- [x] T16, sb-library: inject the existing `Analysis` port for Complete-only background tempo
+  enumeration and worker-side reindex reset — older or partial snapshots schedule no decoding, and
+  interactive work retains preemption.
+- [x] T16, sb-app, sb-egui: optional per-row `TempoReading` fed by path-keyed facet events, with
+  bounded adapter-event draining — available BPM appears without changing ordering or stalling on
+  a large cache warm-up.
 
 - [x] T15, sb-library, sb-index: root-bound `IndexSnapshotStore` with relative nodes/stamps,
   consistent active+checkpoint loads, working+retained checkpoint state, cheap generation/resume

@@ -1,11 +1,14 @@
 use super::*;
 use crate::arena::{Arena, RelPath};
-use crate::index::{CHECKPOINT_INTERVAL, CHECKPOINT_READS, PROGRESS_INTERVAL, SEARCH_CHUNK};
+use crate::index::{
+    CHECKPOINT_INTERVAL, CHECKPOINT_READS, PROGRESS_INTERVAL, SEARCH_CHUNK, TEMPO_CHUNK,
+};
 use crate::listing::VisibleEntry;
-use sb_core::fakes::{FakeIndexSnapshotStore, ManualClock};
+use sb_core::fakes::{FakeAnalysis, FakeIndexSnapshotStore, ManualClock};
 use sb_core::{
-    DirEntry, EntryKind, EventQueue, FileStamp, IndexNode, IndexSearchQuery, IndexSearchResults,
-    IndexStatus, LibrarySnapshot, ScanCheckpoint, ScanCoverage, StoredIndex, event_channel,
+    Basis, DirEntry, EntryKind, EventQueue, Facet, FacetFile, FacetKey, FacetKind, FacetStore,
+    FacetValue, FileStamp, IndexNode, IndexSearchQuery, IndexSearchResults, IndexStatus,
+    LibrarySnapshot, Priority, ScanCheckpoint, ScanCoverage, StoredIndex, Tempo, event_channel,
 };
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -28,6 +31,62 @@ fn index_state_with_store() -> (IndexState, ManualClock, EventQueue, FakeIndexSn
 fn index_state() -> (IndexState, ManualClock, EventQueue) {
     let (state, clock, queue, _) = index_state_with_store();
     (state, clock, queue)
+}
+
+fn index_state_with_analysis() -> (
+    IndexState,
+    ManualClock,
+    EventQueue,
+    FakeIndexSnapshotStore,
+    FakeAnalysis,
+) {
+    let (sink, queue, _wake) = event_channel();
+    let clock = ManualClock::new();
+    let store = FakeIndexSnapshotStore::default();
+    let analysis = FakeAnalysis::new(sink.clone());
+    let state = IndexState::with_analysis(
+        sink,
+        Arc::new(clock.clone()),
+        Arc::new(store.clone()),
+        Some(Arc::new(analysis.clone())),
+    );
+    (state, clock, queue, store, analysis)
+}
+
+fn facet_file(path: &str) -> FacetFile {
+    FacetFile {
+        path: PathBuf::from(path),
+        stamp: FileStamp::default(),
+    }
+}
+
+fn facet_key() -> FacetKey {
+    FacetKey {
+        provider: "test".into(),
+        version: "1".into(),
+        kind: FacetKind::Tempo,
+    }
+}
+
+fn tempo_facet() -> Facet {
+    Facet {
+        value: FacetValue::Tempo(Tempo {
+            bpm: 120.0,
+            basis: Basis::Name,
+            map: None,
+        }),
+        confidence: None,
+    }
+}
+
+fn seed_facet(store: &FakeIndexSnapshotStore, path: &str) {
+    store
+        .put(&facet_file(path), facet_key(), tempo_facet())
+        .unwrap();
+}
+
+fn stored_facet(store: &FakeIndexSnapshotStore, path: &str) -> Option<Facet> {
+    store.get(&facet_file(path), &facet_key()).unwrap()
 }
 
 fn query(
@@ -1801,4 +1860,189 @@ fn checkpoints_use_bounded_reads_and_time_without_counting_urgent_reads() {
         observe(&mut state, root, revision as u64, reading(Vec::new()));
     }
     assert_eq!(store.checkpoints().len(), 2);
+}
+
+#[test]
+fn tempo_waits_for_complete_and_is_submitted_in_bounded_chunks() {
+    let root = Path::new("/lib");
+    let (mut state, _clock, queue, _store, analysis) = index_state_with_analysis();
+    state.start_scan(root, 1);
+    assert_eq!(analysis.cancel_background_calls(), 1);
+    assert!(analysis.requests().is_empty());
+    assert!(!state.has_tempo());
+
+    let entries = (0..TEMPO_CHUNK + 2)
+        .map(|n| file(&root.join(format!("{n:03}.wav"))))
+        .collect();
+    scan_read(&mut state, root, 1, reading(entries));
+    assert!(analysis.requests().is_empty(), "Building submitted tempo");
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+    let terminal = drain_statuses(&queue).last().unwrap().clone();
+    assert_eq!(terminal.coverage, ScanCoverage::Complete);
+    assert!(terminal.tempo_running);
+    assert!(state.has_tempo());
+    assert!(
+        analysis.requests().is_empty(),
+        "finish_scan monopolized the worker with the whole warm-up"
+    );
+
+    state.tempo_chunk();
+    let requests = analysis.requests();
+    assert_eq!(requests.len(), TEMPO_CHUNK);
+    assert!(state.has_tempo());
+    for (n, request) in requests.iter().enumerate() {
+        assert_eq!(request.path, root.join(format!("{n:03}.wav")));
+        assert_eq!(request.kinds, [FacetKind::Tempo]);
+        assert_eq!(request.priority, Priority::Background);
+    }
+
+    state.start_scan(root, 2);
+    assert_eq!(analysis.cancel_background_calls(), 2);
+    assert!(!state.has_tempo());
+    assert!(
+        !drain_statuses(&queue).last().unwrap().tempo_running,
+        "a newer scan clears the previous generation's tempo status"
+    );
+    state.tempo_chunk();
+    assert_eq!(analysis.requests().len(), TEMPO_CHUNK);
+}
+
+#[test]
+fn tempo_status_waits_for_background_idle_after_all_requests_fail() {
+    let root = Path::new("/lib");
+    let (mut state, _clock, queue, _store, analysis) = index_state_with_analysis();
+    analysis.set_background_busy(true);
+    analysis.script(FacetKind::Tempo, Err("no beat found".into()));
+    state.start_scan(root, 1);
+    scan_read(
+        &mut state,
+        root,
+        1,
+        reading(vec![file(&root.join("a.wav")), file(&root.join("b.wav"))]),
+    );
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+
+    let running = drain_statuses(&queue).last().unwrap().clone();
+    assert_eq!(running.coverage, ScanCoverage::Complete);
+    assert!(running.tempo_running);
+
+    state.tempo_chunk();
+    assert_eq!(analysis.requests().len(), 2, "both files were submitted");
+    assert!(state.has_tempo());
+    assert!(state.tempo_submitted());
+    let events: Vec<_> = queue.drain().collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::FacetFailed { .. }))
+            .count(),
+        2,
+        "provider failure is a normal empty BPM result"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::IndexStatusChanged { .. })),
+        "submission alone must not clear the running status"
+    );
+
+    analysis.set_background_busy(false);
+    state.tempo_chunk();
+    assert!(!state.has_tempo());
+    let finished = drain_statuses(&queue);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].coverage, ScanCoverage::Complete);
+    assert!(!finished[0].tempo_running);
+}
+
+#[test]
+fn degraded_scan_neither_prunes_nor_enumerates_tempo() {
+    let root = Path::new("/lib");
+    let (mut state, _clock, queue, store, analysis) = index_state_with_analysis();
+    seed_facet(&store, "old.wav");
+    state.start_scan(root, 1);
+    scan_read(&mut state, root, 1, Err("root failed".into()));
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+
+    assert_eq!(
+        drain_statuses(&queue).last().unwrap().coverage,
+        ScanCoverage::Degraded
+    );
+    assert!(stored_facet(&store, "old.wav").is_some());
+    assert!(!state.has_tempo());
+    assert!(analysis.requests().is_empty());
+}
+
+#[test]
+fn complete_scan_prunes_missing_facets_before_tempo_submission() {
+    let root = Path::new("/lib");
+    let (mut state, _clock, _queue, store, analysis) = index_state_with_analysis();
+    seed_facet(&store, "keep.wav");
+    seed_facet(&store, "gone.wav");
+    state.start_scan(root, 1);
+    scan_read(
+        &mut state,
+        root,
+        1,
+        reading(vec![file(&root.join("keep.wav"))]),
+    );
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+
+    assert!(stored_facet(&store, "keep.wav").is_some());
+    assert!(stored_facet(&store, "gone.wav").is_none());
+    state.tempo_chunk();
+    let requests = analysis.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, root.join("keep.wav"));
+    assert!(!state.has_tempo());
+}
+
+#[test]
+fn reindex_clears_tempo_on_the_index_worker() {
+    let root = Path::new("/lib");
+    let (mut state, _clock, queue, store, analysis) = index_state_with_analysis();
+    seed_facet(&store, "old.wav");
+    state.start_scan_with_reindex(root, 1, true);
+
+    assert!(stored_facet(&store, "old.wav").is_none());
+    assert_eq!(analysis.cancel_background_calls(), 1);
+    assert!(analysis.requests().is_empty());
+    scan_read(&mut state, root, 1, reading(Vec::new()));
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+    assert_eq!(
+        drain_statuses(&queue).last().unwrap().coverage,
+        ScanCoverage::Complete
+    );
+}
+
+#[test]
+fn failed_reindex_clear_degrades_without_poisoning_checkpoints() {
+    let root = Path::new("/lib");
+    let (mut state, _clock, queue, store, analysis) = index_state_with_analysis();
+    seed_facet(&store, "old.wav");
+    store.set_failures(false, true);
+    state.start_scan_with_reindex(root, 1, true);
+    assert!(
+        stored_facet(&store, "old.wav").is_none(),
+        "a failed clear still invalidates old facet reads"
+    );
+    assert_eq!(
+        state.checkpoint_value().unwrap().errors,
+        0,
+        "clear failure is not a traversal error and must not poison resume"
+    );
+    scan_read(&mut state, root, 1, reading(Vec::new()));
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+
+    let terminal = drain_statuses(&queue).last().unwrap().clone();
+    assert_eq!(terminal.coverage, ScanCoverage::Degraded);
+    assert_eq!(terminal.errors, 1);
+    assert!(!state.has_tempo());
+    assert!(analysis.requests().is_empty());
 }

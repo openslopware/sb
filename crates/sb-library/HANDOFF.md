@@ -1,4 +1,4 @@
-# sb-library handoff (T10, search added in T14, persistence added in T15)
+# sb-library handoff (T10, T14, T15, T16)
 
 ## Done
 
@@ -60,7 +60,7 @@ not rewrite the active snapshot.
   volatile-only limit is historical, not a current gap. Persistent checkpoints can hold working and
   retained trees simultaneously, increasing memory and write volume during a rescan.
 - Changing roots drops the previous active/retention state. Multiple simultaneous roots remain
-  future work. Metadata facets, tags, BPM, artwork, and watchers remain T16/later work.
+  future work. T16 adds tempo facets; tags, artwork, and watchers remain later work.
 - Continuous urgent I/O can starve the background scan; urgent responsiveness is deliberately
   prioritized. Independent threads do not remove kernel or shared-disk contention.
 - Production drop detaches rather than joins. A worker finishes its current OS read before exiting;
@@ -161,3 +161,26 @@ integration), `cargo fmt -p sb-core -p sb-library` is clean, and Clippy over bot
   `samplebrowser`, not a rerun of the full T14 frontend matrix. The current targeted suite is 40 unit
   + 23 integration tests; final workspace verification and release measurements are recorded in
   `docs/acceptance.md`.
+
+## T16: Complete-only tempo enumeration and reindex
+
+- `FsLibraryOptions` carries `reindex` and an optional thread-safe `Analysis` handle. Composition
+  shares one engine with the app; `FsLibrary::new` keeps the no-background-analysis default.
+- Every accepted new scan cancels older engine background work. Only zero-error `Complete`
+  publication calls `FacetStore::retain` and creates a tempo enumeration from the arena's sorted
+  root-relative files. `Building` and `Degraded` create none.
+- The index worker submits at most `TEMPO_CHUNK` (64) requests per pass and drains its request queue
+  between passes. Search retains priority, urgent observations stay responsive, and a rescan drops
+  the remaining enumeration. Requests use `Priority::Background`, preserving interactive preemption.
+  `IndexStatus.tempo_running` stays true after the last submission until `Analysis::background_idle()`
+  confirms the engine drained; the worker polls with `PROGRESS_INTERVAL` rather than spinning, and a
+  newer scan clears the previous generation's flag. Empty Complete snapshots start no tempo work.
+- `--reindex` allocates a fresh generation, suppresses checkpoint resume, and clears facets on the
+  index worker before traversal. Clear failure forces `Degraded` and reports one terminal error through
+  separate state, not `progress.errors`, so checkpoints cannot poison a later resumed session. The
+  store's generation fence invalidates old reads even when deletion fails; failover cannot hide an
+  uncleared primary.
+- Six focused state tests cover bounded submission/cancellation, Complete-only retention,
+  Building/Degraded silence, successful reindex clear, clear-failure degradation, and status remaining
+  running after failed submissions until background idle. The targeted suite passes 46 unit + 23
+  integration tests; final evidence is in `docs/acceptance.md`.

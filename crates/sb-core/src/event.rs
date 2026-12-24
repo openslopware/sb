@@ -26,8 +26,10 @@ pub enum AdapterEvent {
     },
     /// Background index progress or a terminal scan state. Adapters throttle running updates to
     /// roughly four per second and emit one terminal `Complete` or `Degraded` status when traversal
-    /// finishes. Superseded or cancelled scans emit no later events and require no terminal status.
-    /// Individual file and error events are not emitted; terminal statuses carry summary counts.
+    /// finishes. `tempo_running` independently stays true until background facet analysis drains,
+    /// with a final status when it does. Superseded or cancelled scans emit no later events and
+    /// require no terminal status. Individual file and error events are not emitted; terminal
+    /// statuses carry summary counts.
     IndexStatusChanged {
         status: IndexStatus,
     },
@@ -130,6 +132,12 @@ impl EventQueue {
     /// Every event queued so far, without blocking. The core calls this from `tick`.
     pub fn drain(&self) -> impl Iterator<Item = AdapterEvent> + '_ {
         self.receiver.try_iter()
+    }
+
+    /// Whether no events are waiting. The core uses it after a bounded [`EventQueue::drain`] to
+    /// keep the view animating until the queue has caught up.
+    pub fn is_empty(&self) -> bool {
+        self.receiver.is_empty()
     }
 
     /// Waits up to `timeout` for the next event. For tests and tooling (conformance checks,
@@ -275,5 +283,16 @@ mod tests {
         });
         assert_eq!(queue.recv_timeout(Duration::from_secs(5)), Some(ended(7)));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn is_empty_tracks_the_queue() {
+        let (sink, queue, _slot) = event_channel();
+        assert!(queue.is_empty());
+        sink.emit(ended(1));
+        sink.emit(ended(2));
+        assert!(!queue.is_empty());
+        assert_eq!(queue.drain().count(), 2);
+        assert!(queue.is_empty());
     }
 }

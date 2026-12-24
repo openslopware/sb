@@ -1,21 +1,22 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use sb_core::{
-    AdapterEvent, Analysis, CancelToken, EventSink, FacetKind, Priority, SelectionPolicy,
+    AdapterEvent, Analysis, CancelToken, EventSink, FacetKind, FacetStore, Priority,
+    SelectionPolicy,
 };
 
-use crate::cache::{FacetStore, LruFacetStore};
+use crate::cache::{LruFacetStore, TieredFacetStore};
 use crate::plan;
 use crate::registry::Registry;
 
 const CACHED_FILES: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// One `Analysis::request`, normalised: `kinds` deduplicated, in request order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Request {
     pub path: PathBuf,
     pub kinds: Vec<FacetKind>,
@@ -40,18 +41,26 @@ struct Lanes {
     /// At most one: a newer Interactive request replaces the queued one.
     interactive: Option<Request>,
     background: VecDeque<Request>,
+    background_queued: HashSet<Request>,
     closed: bool,
 }
 
 impl Lanes {
+    fn queue_background(&mut self, request: Request, front: bool) {
+        if !self.background_queued.insert(request.clone()) {
+            return;
+        }
+        if front {
+            self.background.push_front(request);
+        } else {
+            self.background.push_back(request);
+        }
+    }
+
     fn submit(&mut self, request: Request) {
         match request.priority {
             Priority::Interactive => self.submit_interactive(request),
-            Priority::Background => {
-                if !self.background.contains(&request) {
-                    self.background.push_back(request);
-                }
-            }
+            Priority::Background => self.queue_background(request, false),
         }
     }
 
@@ -70,13 +79,15 @@ impl Lanes {
         {
             running.cancel.cancel();
             if running.request.priority == Priority::Background {
-                self.background.push_front(running.request.clone());
+                let request = running.request.clone();
+                self.queue_background(request, true);
             }
         }
     }
 
     fn cancel_background(&mut self) {
         self.background.clear();
+        self.background_queued.clear();
         if let Some(running) = &self.running
             && running.request.priority == Priority::Background
         {
@@ -85,9 +96,16 @@ impl Lanes {
     }
 
     fn next(&mut self) -> Option<Request> {
-        self.interactive
+        let next = self
+            .interactive
             .take()
-            .or_else(|| self.background.pop_front())
+            .or_else(|| self.background.pop_front());
+        if let Some(request) = &next
+            && request.priority == Priority::Background
+        {
+            self.background_queued.remove(request);
+        }
+        next
     }
 }
 
@@ -100,6 +118,15 @@ struct Shared {
 impl Shared {
     fn lanes(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn background_idle(&self) -> bool {
+        let lanes = self.lanes();
+        lanes.background.is_empty()
+            && lanes
+                .running
+                .as_ref()
+                .is_none_or(|running| running.request.priority != Priority::Background)
     }
 
     /// Blocks until there is a job or the engine is dropped.
@@ -161,15 +188,44 @@ impl Engine {
             sink,
             registry,
             policy,
-            Box::new(LruFacetStore::new(CACHED_FILES)),
+            Arc::new(LruFacetStore::new(CACHED_FILES)),
         )
     }
 
-    pub(crate) fn with_store(
+    /// Injects a complete facet cache. Paths are absolute unless the caller uses
+    /// [`Engine::with_tempo_store`], which also keeps peaks and properties in the local LRU.
+    pub fn with_store(
         sink: EventSink,
         registry: Registry,
         policy: Arc<dyn SelectionPolicy>,
-        mut store: Box<dyn FacetStore>,
+        store: Arc<dyn FacetStore>,
+    ) -> Self {
+        Self::with_store_and_root(sink, registry, policy, None, store)
+    }
+
+    /// Persists tempo beneath `root` while retaining the existing LRU for other facet kinds.
+    pub fn with_tempo_store(
+        sink: EventSink,
+        registry: Registry,
+        policy: Arc<dyn SelectionPolicy>,
+        root: &Path,
+        store: Arc<dyn FacetStore>,
+    ) -> Self {
+        Self::with_store_and_root(
+            sink,
+            registry,
+            policy,
+            Some(root.to_path_buf()),
+            Arc::new(TieredFacetStore::new(store, CACHED_FILES)),
+        )
+    }
+
+    fn with_store_and_root(
+        sink: EventSink,
+        registry: Registry,
+        policy: Arc<dyn SelectionPolicy>,
+        root: Option<PathBuf>,
+        store: Arc<dyn FacetStore>,
     ) -> Self {
         let shared = Arc::new(Shared {
             lanes: Mutex::default(),
@@ -188,9 +244,10 @@ impl Engine {
                         };
                         plan::run(
                             &request,
+                            root.as_deref(),
                             &registry,
                             policy.as_ref(),
-                            store.as_mut(),
+                            store.as_ref(),
                             &cancel,
                             &reporter,
                         );
@@ -231,6 +288,34 @@ impl Analysis for Engine {
     fn cancel_background(&self) {
         self.shared.lanes().cancel_background();
     }
+
+    fn background_idle(&self) -> bool {
+        self.shared.background_idle()
+    }
+}
+
+/// Cloneable share of one engine for composition roots that also enumerate background work.
+#[derive(Clone)]
+pub struct EngineHandle(Arc<Engine>);
+
+impl EngineHandle {
+    pub fn new(engine: Engine) -> Self {
+        Self(Arc::new(engine))
+    }
+}
+
+impl Analysis for EngineHandle {
+    fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority) {
+        self.0.request(path, kinds, priority);
+    }
+
+    fn cancel_background(&self) {
+        self.0.cancel_background();
+    }
+
+    fn background_idle(&self) -> bool {
+        self.0.shared.background_idle()
+    }
 }
 
 impl Drop for Engine {
@@ -246,5 +331,44 @@ impl Drop for Engine {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(priority: Priority) -> Request {
+        Request {
+            path: PathBuf::from("beat.wav"),
+            kinds: vec![FacetKind::Tempo],
+            priority,
+        }
+    }
+
+    #[test]
+    fn background_dedupe_tracks_queue_membership() {
+        let mut lanes = Lanes::default();
+        let background = request(Priority::Background);
+        lanes.submit(background.clone());
+        lanes.submit(background.clone());
+        assert_eq!(lanes.background.len(), 1);
+        assert_eq!(lanes.next(), Some(background.clone()));
+        assert!(lanes.background_queued.is_empty());
+
+        lanes.running = Some(Running {
+            request: background.clone(),
+            cancel: CancelToken::new(),
+            replay: false,
+        });
+        lanes.submit_interactive(request(Priority::Interactive));
+        assert_eq!(lanes.background.len(), 1);
+        assert!(lanes.background_queued.contains(&background));
+        lanes.queue_background(background.clone(), true);
+        assert_eq!(lanes.background.len(), 1, "requeue stays deduplicated");
+
+        lanes.cancel_background();
+        assert!(lanes.background.is_empty());
+        assert!(lanes.background_queued.is_empty());
     }
 }

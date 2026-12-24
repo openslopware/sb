@@ -21,7 +21,7 @@ mod plan;
 mod policy;
 mod registry;
 
-pub use engine::Engine;
+pub use engine::{Engine, EngineHandle};
 pub use policy::{AllListed, ByKind, FirstListed};
 pub use registry::{Registry, RegistryBuilder, RegistryError};
 

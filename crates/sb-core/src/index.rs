@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::analysis::FacetStore;
 use crate::view::EntryKind;
 
 /// Traversal state of the current scan generation.
@@ -46,7 +47,8 @@ pub enum IndexPersistence {
 /// in successful background listings, and `errors` counts background directory and per-entry
 /// failures. A failed background visit increments both `directories` and `errors`. Urgent
 /// observations refresh adapter working state but never advance these counts or heal/degrade
-/// coverage.
+/// coverage. `tempo_running` independently reports background facet analysis for this generation;
+/// a `Complete` filename snapshot remains searchable while it is true.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexStatus {
     pub root: PathBuf,
@@ -56,6 +58,9 @@ pub struct IndexStatus {
     pub directories: u64,
     pub files: u64,
     pub errors: u64,
+    /// Background tempo requests are still being submitted, running, or queued. False means no
+    /// such work is pending, not that every file produced a BPM reading.
+    pub tempo_running: bool,
 }
 
 /// Size and modification time used to revalidate a persisted node. `modified == None` means the
@@ -262,7 +267,7 @@ pub enum IndexStoreError {
 /// non-fatal to browsing: implementations or their fallback wrapper continue in memory and report
 /// the resulting health through `persistence`. Generations are monotonic per store, not distributed
 /// across stores; a stale write must not replace newer active or checkpoint state (a no-op is valid).
-pub trait IndexSnapshotStore: Send + Sync {
+pub trait IndexSnapshotStore: FacetStore {
     /// Greatest generation known in metadata, without loading any nodes.
     fn generation(&self) -> u64;
     /// Generation of a `Building` checkpoint that the next first scan should resume.

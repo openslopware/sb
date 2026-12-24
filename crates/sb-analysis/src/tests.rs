@@ -12,11 +12,12 @@ use sb_core::fakes::{DecodeScript, FakeAnalyzerFactory, FakeDecoder, FakeFileAna
 use sb_core::signals::{Signal, sine};
 use sb_core::{
     AdapterEvent, Analysis, AudioProps, AudioSpec, Basis, BlockSink, CancelToken, Candidate,
-    Channels, Cost, DecodeError, Decoder, EventQueue, Facet, FacetKind, FacetValue, FileAnalyzer,
-    PeakBucket, Peaks, Priority, ProviderInfo, Region, SelectionPolicy, Tempo, event_channel,
+    Channels, Cost, DecodeError, Decoder, EventQueue, Facet, FacetFile, FacetKey, FacetKind,
+    FacetStore, FacetValue, FileAnalyzer, IndexStoreError, PeakBucket, Peaks, Priority,
+    ProviderInfo, Region, SelectionPolicy, Tempo, event_channel,
 };
 
-use crate::cache::{FacetKey, FacetStore, FileStamp, LruFacetStore};
+use crate::cache::LruFacetStore;
 use crate::{AllListed, ByKind, Engine, FirstListed, Registry, RegistryError};
 
 use FacetKind::{Peaks as PEAKS, Properties as PROPS, Tempo as TEMPO};
@@ -728,6 +729,49 @@ fn background_requests_wait_behind_interactive_ones() {
 }
 
 #[test]
+fn background_idle_ignores_interactive_requests() {
+    let a = Path::new("/a.wav");
+    let (rig, decoder) = gated_rig(&[a]);
+    assert!(rig.engine.background_idle());
+
+    rig.request(a, &[PEAKS]);
+    eventually("A's interactive decode to start", || {
+        !decoder.started().is_empty()
+    });
+    assert!(
+        rig.engine.background_idle(),
+        "audition work must not hold the background index status open"
+    );
+
+    decoder.open();
+    assert_eq!(rig.take(1), [ready(a, PEAKS, "peaks")]);
+    eventually("interactive cleanup", || rig.engine.background_idle());
+}
+
+#[test]
+fn background_idle_tracks_running_and_queued_requests() {
+    let a = Path::new("/a.wav");
+    let b = Path::new("/b.wav");
+    let (rig, decoder) = gated_rig(&[a, b]);
+    assert!(rig.engine.background_idle());
+
+    rig.engine.request(a, &[PEAKS], Priority::Background);
+    eventually("A's background decode to start", || {
+        !decoder.started().is_empty()
+    });
+    assert!(!rig.engine.background_idle());
+    rig.engine.request(b, &[PEAKS], Priority::Background);
+    assert!(!rig.engine.background_idle(), "B is still queued");
+
+    decoder.open();
+    assert_eq!(
+        rig.take(2),
+        [ready(a, PEAKS, "peaks"), ready(b, PEAKS, "peaks")]
+    );
+    eventually("background queue to drain", || rig.engine.background_idle());
+}
+
+#[test]
 fn an_interactive_request_preempts_running_background_work() {
     let a = Path::new("/a.wav");
     let b = Path::new("/b.wav");
@@ -876,12 +920,20 @@ fn a_new_size_misses_the_cache() {
 struct SharedStore(Arc<Mutex<LruFacetStore>>);
 
 impl FacetStore for SharedStore {
-    fn get(&mut self, file: &FileStamp, key: &FacetKey) -> Option<Facet> {
+    fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
         self.0.lock().unwrap().get(file, key)
     }
 
-    fn put(&mut self, file: &FileStamp, key: FacetKey, facet: Facet) {
-        self.0.lock().unwrap().put(file, key, facet);
+    fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
+        self.0.lock().unwrap().put(file, key, facet)
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        self.0.lock().unwrap().clear()
+    }
+
+    fn retain(&self, present: &std::collections::HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        self.0.lock().unwrap().retain(present)
     }
 }
 
@@ -964,7 +1016,7 @@ fn a_provider_version_bump_misses_the_cache() {
             sink,
             registry,
             Arc::new(FirstListed),
-            Box::new(store.clone()),
+            Arc::new(store.clone()),
         );
         engine.request(&file.path, &[PROPS], Priority::Interactive);
         let event = queue.recv_timeout(WAIT).map(seen);
@@ -975,6 +1027,472 @@ fn a_provider_version_bump_misses_the_cache() {
     assert_eq!(probe_calls("1"), 1, "cold store");
     assert_eq!(probe_calls("1"), 0, "same version: served from the store");
     assert_eq!(probe_calls("2"), 1, "bumped version: runs again");
+}
+
+#[test]
+fn a_tempo_store_hit_survives_root_relocation() {
+    let file = TempFile::new("relocation");
+    let original = file.dir.join("original");
+    fs::create_dir(&original).unwrap();
+    let original_file = original.join("beat.wav");
+    fs::write(&original_file, b"audio").unwrap();
+    let store = SharedStore(Arc::new(Mutex::new(LruFacetStore::new(
+        NonZeroUsize::new(4).unwrap(),
+    ))));
+    let analyse = |root: &Path, path: &Path| {
+        let name_parser = FakeFileAnalyzer::new(
+            info("name", &[TEMPO], Cost::Cheap),
+            Ok(vec![
+                FacetValue::Tempo(Tempo {
+                    bpm: 120.0,
+                    basis: Basis::Name,
+                    map: None,
+                })
+                .into(),
+            ]),
+        );
+        let registry = Registry::builder()
+            .file_analyzer(Arc::new(name_parser.clone()))
+            .providers(TEMPO, ["name"])
+            .build()
+            .unwrap();
+        let (sink, queue, _wake) = event_channel();
+        let engine = Engine::with_tempo_store(
+            sink,
+            registry,
+            Arc::new(FirstListed),
+            root,
+            Arc::new(store.clone()),
+        );
+        engine.request(path, &[TEMPO], Priority::Interactive);
+        assert_eq!(
+            queue.recv_timeout(WAIT).map(seen),
+            Some(ready(path, TEMPO, "name"))
+        );
+        name_parser.calls().len()
+    };
+
+    assert_eq!(analyse(&original, &original_file), 1, "cold store");
+    let relocated = file.dir.join("relocated");
+    fs::rename(&original, &relocated).unwrap();
+    assert_eq!(
+        analyse(&relocated, &relocated.join("beat.wav")),
+        0,
+        "the same root-relative path and stamp hit after relocation"
+    );
+}
+
+#[test]
+fn a_file_changed_during_analysis_restarts_without_emitting_or_caching_stale_results() {
+    struct ChangeOnce {
+        calls: AtomicUsize,
+        changed: AtomicBool,
+    }
+
+    impl FileAnalyzer for ChangeOnce {
+        fn info(&self) -> ProviderInfo {
+            info("change", &[TEMPO], Cost::Cheap)
+        }
+
+        fn analyze(&self, path: &Path, _cancel: &CancelToken) -> Result<Vec<Facet>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let first = !self.changed.swap(true, Ordering::SeqCst);
+            if first {
+                fs::write(path, b"changed").unwrap();
+            }
+            Ok(vec![
+                FacetValue::Tempo(Tempo {
+                    bpm: if first { 110.0 } else { 120.0 },
+                    basis: Basis::Signal,
+                    map: None,
+                })
+                .into(),
+            ])
+        }
+    }
+
+    let file = TempFile::new("changed-during-analysis");
+    let old_stamp = FacetFile::read(&file.path, Some(&file.dir)).unwrap();
+    let analyzer = Arc::new(ChangeOnce {
+        calls: AtomicUsize::new(0),
+        changed: AtomicBool::new(false),
+    });
+    let registry = Registry::builder()
+        .file_analyzer(analyzer.clone())
+        .providers(TEMPO, ["change"])
+        .build()
+        .unwrap();
+    let store = SharedStore(Arc::new(Mutex::new(LruFacetStore::new(
+        NonZeroUsize::new(4).unwrap(),
+    ))));
+    let (sink, queue, _wake) = event_channel();
+    let engine = Engine::with_tempo_store(
+        sink,
+        registry,
+        Arc::new(FirstListed),
+        &file.dir,
+        Arc::new(store.clone()),
+    );
+    let key = FacetKey::new(&analyzer.info(), TEMPO);
+
+    engine.request(&file.path, &[TEMPO], Priority::Interactive);
+    match queue.recv_timeout(WAIT) {
+        Some(AdapterEvent::FacetReady {
+            value: FacetValue::Tempo(tempo),
+            provenance,
+            ..
+        }) => {
+            assert_eq!(tempo.bpm, 120.0, "the stale 110 BPM result was emitted");
+            assert_eq!(provenance.provider, "change");
+        }
+        other => panic!("expected the restarted result, got {other:?}"),
+    }
+    let new_stamp = FacetFile::read(&file.path, Some(&file.dir)).unwrap();
+    assert_ne!(old_stamp, new_stamp);
+    assert!(store.get(&old_stamp, &key).unwrap().is_none());
+    assert!(store.get(&new_stamp, &key).unwrap().is_some());
+    assert_eq!(analyzer.calls.load(Ordering::SeqCst), 2);
+
+    engine.request(&file.path, &[TEMPO], Priority::Interactive);
+    assert_eq!(
+        queue.recv_timeout(WAIT).map(seen),
+        Some(ready(&file.path, TEMPO, "change"))
+    );
+    assert_eq!(
+        analyzer.calls.load(Ordering::SeqCst),
+        2,
+        "the successful retry is cached"
+    );
+}
+
+#[test]
+fn a_continuously_changing_file_exhausts_restarts_and_releases_the_worker() {
+    struct ChangeAlways {
+        changing: PathBuf,
+        calls: AtomicUsize,
+    }
+
+    impl FileAnalyzer for ChangeAlways {
+        fn info(&self) -> ProviderInfo {
+            info("change", &[TEMPO], Cost::Cheap)
+        }
+
+        fn analyze(&self, path: &Path, _cancel: &CancelToken) -> Result<Vec<Facet>, String> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if path == self.changing {
+                fs::write(path, vec![b'x'; call + 4]).unwrap();
+            }
+            Ok(vec![bpm(120.0, Basis::Signal, None)])
+        }
+    }
+
+    let file = TempFile::new("always-changing");
+    let stable = file.dir.join("stable.wav");
+    fs::write(&stable, b"stable").unwrap();
+    let analyzer = Arc::new(ChangeAlways {
+        changing: file.path.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let registry = Registry::builder()
+        .file_analyzer(analyzer.clone())
+        .providers(TEMPO, ["change"])
+        .build()
+        .unwrap();
+    let store = SharedStore(Arc::new(Mutex::new(LruFacetStore::new(
+        NonZeroUsize::new(4).unwrap(),
+    ))));
+    let (sink, queue, _wake) = event_channel();
+    let engine = Engine::with_tempo_store(
+        sink,
+        registry,
+        Arc::new(FirstListed),
+        &file.dir,
+        Arc::new(store),
+    );
+
+    engine.request(&file.path, &[TEMPO], Priority::Interactive);
+    match queue.recv_timeout(WAIT) {
+        Some(AdapterEvent::FacetFailed {
+            path,
+            kind: TEMPO,
+            message,
+        }) => {
+            assert_eq!(path, file.path);
+            assert!(message.contains("file keeps changing"), "{message}");
+        }
+        other => panic!("expected the restart-budget failure, got {other:?}"),
+    }
+    assert_eq!(
+        analyzer.calls.load(Ordering::SeqCst),
+        4,
+        "the initial attempt plus three restarts"
+    );
+
+    engine.request(&stable, &[TEMPO], Priority::Background);
+    assert_eq!(
+        queue.recv_timeout(WAIT).map(seen),
+        Some(ready(&stable, TEMPO, "change")),
+        "the single worker accepts later background work"
+    );
+    assert_eq!(analyzer.calls.load(Ordering::SeqCst), 5);
+    assert!(queue.recv_timeout(QUIET).is_none());
+}
+
+#[test]
+fn restart_exhaustion_does_not_fail_a_kind_already_reported() {
+    struct ChangeOnTempoGet {
+        inner: SharedStore,
+        path: PathBuf,
+        writes: AtomicUsize,
+    }
+
+    impl FacetStore for ChangeOnTempoGet {
+        fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+            if key.kind == TEMPO {
+                let write = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+                fs::write(&self.path, vec![b'x'; write + 4]).unwrap();
+            }
+            self.inner.get(file, key)
+        }
+
+        fn put(
+            &self,
+            file: &FacetFile,
+            key: FacetKey,
+            facet: Facet,
+        ) -> Result<(), IndexStoreError> {
+            self.inner.put(file, key, facet)
+        }
+
+        fn clear(&self) -> Result<(), IndexStoreError> {
+            self.inner.clear()
+        }
+
+        fn retain(
+            &self,
+            present: &std::collections::HashSet<PathBuf>,
+        ) -> Result<(), IndexStoreError> {
+            self.inner.retain(present)
+        }
+    }
+
+    let file = TempFile::new("reported-before-restart-cap");
+    let inner = SharedStore(Arc::new(Mutex::new(LruFacetStore::new(
+        NonZeroUsize::new(4).unwrap(),
+    ))));
+    let props_info = info("props", &[PROPS], Cost::Cheap);
+    inner
+        .put(
+            &FacetFile::read(&file.path, None).unwrap(),
+            FacetKey::new(&props_info, PROPS),
+            properties(),
+        )
+        .unwrap();
+    let store = Arc::new(ChangeOnTempoGet {
+        inner,
+        path: file.path.clone(),
+        writes: AtomicUsize::new(0),
+    });
+    let props = FakeFileAnalyzer::new(props_info, Err("no properties".into()));
+    let tempo = FakeFileAnalyzer::new(
+        info("tempo", &[TEMPO], Cost::Cheap),
+        Ok(vec![bpm(120.0, Basis::Signal, None)]),
+    );
+    let registry = Registry::builder()
+        .file_analyzer(Arc::new(props.clone()))
+        .file_analyzer(Arc::new(tempo.clone()))
+        .providers(PROPS, ["props"])
+        .providers(TEMPO, ["tempo"])
+        .build()
+        .unwrap();
+    let (sink, queue, _wake) = event_channel();
+    let engine = Engine::with_store(sink, registry, Arc::new(FirstListed), store.clone());
+
+    engine.request(&file.path, &[PROPS, TEMPO], Priority::Interactive);
+    assert_eq!(
+        queue.recv_timeout(WAIT).map(seen),
+        Some(ready(&file.path, PROPS, "props")),
+        "the initial stamp serves Properties from the cache"
+    );
+    match queue.recv_timeout(WAIT) {
+        Some(AdapterEvent::FacetFailed {
+            path,
+            kind: TEMPO,
+            message,
+        }) => {
+            assert_eq!(path, file.path);
+            assert!(message.contains("file keeps changing"), "{message}");
+        }
+        other => panic!("expected only the unresolved Tempo failure, got {other:?}"),
+    }
+    assert!(
+        queue.recv_timeout(QUIET).is_none(),
+        "Properties was already reported and must not also fail terminally"
+    );
+    assert_eq!(store.writes.load(Ordering::SeqCst), 4);
+    assert_eq!(props.calls().len(), 3, "three restarted provider attempts");
+    assert_eq!(tempo.calls().len(), 3);
+}
+
+#[test]
+fn a_clean_failure_after_restart_does_not_contradict_an_earlier_ready() {
+    struct FailAfterRestart {
+        calls: AtomicUsize,
+    }
+
+    impl FileAnalyzer for FailAfterRestart {
+        fn info(&self) -> ProviderInfo {
+            info("props", &[PROPS], Cost::Cheap)
+        }
+
+        fn analyze(&self, _path: &Path, _cancel: &CancelToken) -> Result<Vec<Facet>, String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(vec![properties()])
+            } else {
+                Err("the replacement file is corrupt".into())
+            }
+        }
+    }
+
+    struct ChangeOncePeaks {
+        calls: AtomicUsize,
+    }
+
+    impl FileAnalyzer for ChangeOncePeaks {
+        fn info(&self) -> ProviderInfo {
+            info("peaks", &[PEAKS], Cost::Expensive)
+        }
+
+        fn analyze(&self, path: &Path, _cancel: &CancelToken) -> Result<Vec<Facet>, String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs::write(path, b"changed").unwrap();
+            }
+            Ok(vec![peaks()])
+        }
+    }
+
+    let file = TempFile::new("clean-failure-after-restart");
+    let props = Arc::new(FailAfterRestart {
+        calls: AtomicUsize::new(0),
+    });
+    let peaks = Arc::new(ChangeOncePeaks {
+        calls: AtomicUsize::new(0),
+    });
+    let registry = Registry::builder()
+        .file_analyzer(props.clone())
+        .file_analyzer(peaks.clone())
+        .providers(PROPS, ["props"])
+        .providers(PEAKS, ["peaks"])
+        .build()
+        .unwrap();
+    let rig = rig(registry, Arc::new(FirstListed));
+
+    rig.request(&file.path, &[PROPS, PEAKS]);
+
+    assert_eq!(
+        rig.take(2),
+        [
+            ready(&file.path, PROPS, "props"),
+            ready(&file.path, PEAKS, "peaks")
+        ],
+        "the clean post-restart Properties failure is not emitted"
+    );
+    assert_eq!(rig.rest(), []);
+    assert_eq!(props.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(peaks.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_file_changed_during_a_cache_get_is_not_emitted() {
+    struct ChangeOnGet {
+        inner: SharedStore,
+        path: PathBuf,
+        changed: AtomicBool,
+    }
+
+    impl FacetStore for ChangeOnGet {
+        fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+            if !self.changed.swap(true, Ordering::SeqCst) {
+                fs::write(&self.path, b"changed").unwrap();
+            }
+            self.inner.get(file, key)
+        }
+
+        fn put(
+            &self,
+            file: &FacetFile,
+            key: FacetKey,
+            facet: Facet,
+        ) -> Result<(), IndexStoreError> {
+            self.inner.put(file, key, facet)
+        }
+
+        fn clear(&self) -> Result<(), IndexStoreError> {
+            self.inner.clear()
+        }
+
+        fn retain(
+            &self,
+            present: &std::collections::HashSet<PathBuf>,
+        ) -> Result<(), IndexStoreError> {
+            self.inner.retain(present)
+        }
+    }
+
+    let file = TempFile::new("changed-during-cache-get");
+    let old_stamp = FacetFile::read(&file.path, Some(&file.dir)).unwrap();
+    let analyzer = FakeFileAnalyzer::new(
+        info("change", &[TEMPO], Cost::Cheap),
+        Ok(vec![
+            FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            })
+            .into(),
+        ]),
+    );
+    let key = FacetKey::new(&analyzer.info(), TEMPO);
+    let inner = SharedStore(Arc::new(Mutex::new(LruFacetStore::new(
+        NonZeroUsize::new(4).unwrap(),
+    ))));
+    inner
+        .put(
+            &old_stamp,
+            key.clone(),
+            FacetValue::Tempo(Tempo {
+                bpm: 110.0,
+                basis: Basis::Signal,
+                map: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    let store = Arc::new(ChangeOnGet {
+        inner: inner.clone(),
+        path: file.path.clone(),
+        changed: AtomicBool::new(false),
+    });
+    let registry = Registry::builder()
+        .file_analyzer(Arc::new(analyzer.clone()))
+        .providers(TEMPO, ["change"])
+        .build()
+        .unwrap();
+    let (sink, queue, _wake) = event_channel();
+    let engine = Engine::with_tempo_store(sink, registry, Arc::new(FirstListed), &file.dir, store);
+
+    engine.request(&file.path, &[TEMPO], Priority::Interactive);
+    match queue.recv_timeout(WAIT) {
+        Some(AdapterEvent::FacetReady {
+            value: FacetValue::Tempo(tempo),
+            ..
+        }) => assert_eq!(tempo.bpm, 120.0, "the stale cached 110 BPM was emitted"),
+        other => panic!("expected the fresh provider result, got {other:?}"),
+    }
+    assert_eq!(analyzer.calls().len(), 1);
+    let new_stamp = FacetFile::read(&file.path, Some(&file.dir)).unwrap();
+    assert!(inner.get(&old_stamp, &key).unwrap().is_some());
+    assert!(inner.get(&new_stamp, &key).unwrap().is_some());
 }
 
 #[test]
@@ -1269,7 +1787,7 @@ fn all_listed_runs_only_the_provider_missing_from_the_cache() {
             .unwrap();
         let (sink, queue, _wake) = event_channel();
         let engine =
-            Engine::with_store(sink, registry, Arc::new(AllListed), Box::new(store.clone()));
+            Engine::with_store(sink, registry, Arc::new(AllListed), Arc::new(store.clone()));
         Rig { engine, queue }
     };
     let name = name_parser(named());

@@ -377,6 +377,7 @@ struct StubCalls {
     loads: usize,
     saves: usize,
     publishes: usize,
+    clears: usize,
 }
 
 #[derive(Default)]
@@ -413,11 +414,34 @@ impl StubStore {
             loads: calls.loads,
             saves: calls.saves,
             publishes: calls.publishes,
+            clears: calls.clears,
         }
     }
 
     fn failed(&self) -> Option<IndexStoreError> {
         (*self.failure.lock().unwrap()).map(StubFailure::error)
+    }
+}
+
+impl FacetStore for StubStore {
+    fn get(&self, _file: &FacetFile, _key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
+        Ok(None)
+    }
+
+    fn put(&self, _file: &FacetFile, _key: FacetKey, _facet: Facet) -> Result<(), IndexStoreError> {
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), IndexStoreError> {
+        self.calls.lock().unwrap().clears += 1;
+        match self.failed() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn retain(&self, _present: &HashSet<PathBuf>) -> Result<(), IndexStoreError> {
+        Ok(())
     }
 }
 
@@ -511,6 +535,27 @@ fn write_failure_retries_on_the_fallback_and_reports_contention() {
     // Resume metadata is now served by the fallback.
     assert_eq!(wrapper.resume_generation(), Some(6));
     assert_eq!(primary.calls().saves, 1);
+}
+
+#[test]
+fn facet_clear_never_hides_an_uncleared_primary_behind_the_fallback() {
+    let primary = Arc::new(StubStore::new(IndexPersistence::RootLocal, None));
+    let fallback = Arc::new(StubStore::new(IndexPersistence::Unavailable, None));
+    let wrapper = FallbackStore::new(primary.clone(), fallback.clone());
+
+    wrapper.clear().unwrap();
+    assert_eq!((primary.calls().clears, fallback.calls().clears), (1, 1));
+
+    primary.set_failure(Some(StubFailure::Busy));
+    assert!(wrapper.clear().is_err());
+    assert_eq!((primary.calls().clears, fallback.calls().clears), (2, 2));
+    assert_eq!(wrapper.persistence(), IndexPersistence::Locked);
+
+    assert!(
+        wrapper.clear().is_err(),
+        "an already-disabled primary still cannot guarantee a reindex clear"
+    );
+    assert_eq!((primary.calls().clears, fallback.calls().clears), (2, 3));
 }
 
 #[test]

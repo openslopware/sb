@@ -3,13 +3,16 @@
 
 mod common;
 
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use common::*;
-use samplebrowser::Cli;
+use samplebrowser::{Cli, Locations};
 use sb_core::conformance::{Content, FixtureSpec, Format, write_fixture};
-use sb_core::{Basis, ViewModel};
+use sb_core::{
+    Basis, FacetFile, FacetKey, FacetKind, FacetValue, ScanCoverage, TempoReading, ViewModel,
+};
 
 fn click_wav(path: &Path, bpm: u32, beats: u64) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -35,6 +38,41 @@ fn bpm(v: &ViewModel, basis: Basis) -> Option<f32> {
         .map(|r| r.tempo.bpm)
 }
 
+fn row_tempo<'a>(v: &'a ViewModel, name: &str) -> Option<&'a TempoReading> {
+    v.tree
+        .rows
+        .iter()
+        .find(|row| row.name == name)?
+        .tempo
+        .as_ref()
+}
+
+fn stored_tempo(
+    root: &Path,
+    locations: &Locations,
+    name: &str,
+    provider: &str,
+    version: &str,
+) -> Option<(Basis, f32)> {
+    let canonical = fs::canonicalize(root).unwrap();
+    let selected = sb_index::open_stores(
+        &canonical,
+        locations.index.as_deref(),
+        locations.locks.as_deref(),
+    );
+    let file = FacetFile::read(&root.join(name), Some(root))?;
+    let key = FacetKey {
+        provider: provider.into(),
+        version: version.into(),
+        kind: FacetKind::Tempo,
+    };
+    let facet = selected.store.get(&file, &key).ok()??;
+    match facet.value {
+        FacetValue::Tempo(tempo) => Some((tempo.basis, tempo.bpm)),
+        _ => None,
+    }
+}
+
 #[test]
 fn a_loop_shows_its_detected_and_its_named_tempo() {
     let tmp = tempfile::tempdir().unwrap();
@@ -46,6 +84,7 @@ fn a_loop_shows_its_detected_and_its_named_tempo() {
             root: Some(lib.clone()),
             export_root: None,
             config: None,
+            reindex: false,
         },
         &locations(&tmp.path().join("state")),
     );
@@ -75,4 +114,78 @@ fn a_loop_shows_its_detected_and_its_named_tempo() {
     assert_eq!(bpm(v, Basis::Name), Some(120.0));
     let detected = bpm(v, Basis::Signal).unwrap();
     assert!((detected - 120.0).abs() <= 0.5, "detected {detected}");
+}
+
+#[test]
+fn background_index_shows_signal_and_name_tempo_in_browser_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    noise_wav(&lib.join("a-kick.wav"), 0.5, 1);
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("named_128bpm.wav"), b"").unwrap();
+    click_wav(&lib.join("z-beat_120bpm.wav"), 120, 16);
+    let locations = locations(&tmp.path().join("state"));
+    let mut d = Driver::start(
+        Cli {
+            root: Some(lib.clone()),
+            export_root: None,
+            config: None,
+            reindex: false,
+        },
+        &locations,
+    );
+    d.ch('a');
+
+    d.wait("background browser tempo", |v| {
+        v.index_status
+            .as_ref()
+            .is_some_and(|status| status.coverage == ScanCoverage::Complete)
+            && row_tempo(v, "named_128bpm.wav").is_some_and(|reading| {
+                reading.tempo.basis == Basis::Name && reading.tempo.bpm == 128.0
+            })
+            && row_tempo(v, "z-beat_120bpm.wav").is_some_and(|reading| {
+                reading.tempo.basis == Basis::Signal && (reading.tempo.bpm - 120.0).abs() <= 0.5
+            })
+    });
+    assert!(
+        d.view()
+            .now_playing
+            .as_ref()
+            .is_none_or(|np| { np.name != "named_128bpm.wav" && np.name != "z-beat_120bpm.wav" }),
+        "row tempo must not require auditioning either file: {:?}",
+        d.view().now_playing
+    );
+    assert_eq!(
+        row_tempo(d.view(), "named_128bpm.wav").unwrap().tempo.bpm,
+        128.0
+    );
+    let detected = row_tempo(d.view(), "z-beat_120bpm.wav").unwrap().tempo.bpm;
+    assert!((detected - 120.0).abs() <= 0.5, "detected {detected}");
+    d.wait("background tempo status to drain", |v| {
+        v.index_status.as_ref().is_some_and(|status| {
+            status.coverage == ScanCoverage::Complete && !status.tempo_running
+        })
+    });
+
+    drop(d);
+    let (basis, persisted) = stored_tempo(&lib, &locations, "z-beat_120bpm.wav", "tempo", "3")
+        .expect("signal tempo persisted with the real provider key");
+    assert_eq!(basis, Basis::Signal);
+    assert!((persisted - 120.0).abs() <= 0.5, "persisted {persisted}");
+    assert_eq!(
+        stored_tempo(&lib, &locations, "named_128bpm.wav", "filename", "1"),
+        Some((Basis::Name, 128.0))
+    );
+
+    let relocated = tmp.path().join("relocated");
+    fs::rename(&lib, &relocated).unwrap();
+    let (basis, relocated_bpm) =
+        stored_tempo(&relocated, &locations, "z-beat_120bpm.wav", "tempo", "3")
+            .expect("the root-local facet survives relocation");
+    assert_eq!(basis, Basis::Signal);
+    assert!((relocated_bpm - 120.0).abs() <= 0.5);
+    assert_eq!(
+        stored_tempo(&relocated, &locations, "named_128bpm.wav", "filename", "1"),
+        Some((Basis::Name, 128.0))
+    );
 }
