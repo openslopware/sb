@@ -12,9 +12,12 @@
 #
 # 2. Manual: bump locally with packaging/release/bump-version.sh, commit, then
 #    `git tag v0.2.2 && git push origin v0.2.2`. The tag push triggers this
-#    workflow, which builds from the tag and attaches the AppImages to the release
-#    (creating it if needed). A warning is printed if the tag and Cargo.toml
-#    disagree. `Run workflow` with `tag: v0.2.2` rebuilds an existing tag.
+#    workflow. If the tag and Cargo.toml disagree, the prepare job bumps the
+#    version itself, pushes the bump commit to the default branch and moves the
+#    tag onto that commit, so tag, manifest and artifact filenames agree; the
+#    build then runs from the bump commit. If they already agree, the tag is
+#    built as-is. `Run workflow` with `tag: v0.2.2` rebuilds an existing tag
+#    without moving it (a warning is printed on mismatch).
 #
 # The bump and the build live in one workflow because a tag pushed with
 # GITHUB_TOKEN does not trigger other workflows.
@@ -59,24 +62,33 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          if [[ -n "$INPUT_VERSION" ]]; then
-            if [[ -n $(git ls-remote --tags origin "refs/tags/v$INPUT_VERSION") ]]; then
-              echo "tag v$INPUT_VERSION already exists; refusing to overwrite" >&2
-              exit 1
-            fi
-            # cargo metadata refreshes Cargo.lock and needs no system libraries,
-            # but it does need the pinned toolchain.
+          DEFAULT_BRANCH=${DEFAULT_BRANCH:-master}
+          install_toolchain() {
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --profile minimal --default-toolchain 1.100 >/dev/null
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
-            packaging/release/bump-version.sh "$INPUT_VERSION"
+          }
+          bump_and_commit() {
+            install_toolchain
+            packaging/release/bump-version.sh "$1"
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add Cargo.toml Cargo.lock
-            git commit -m "Bump version to $INPUT_VERSION"
+            git commit -m "Bump version to $1"
+          }
+          if [[ -n "$INPUT_VERSION" ]]; then
+            # Dispatch with a version: bump, push the branch, build that commit;
+            # the release job creates the tag.
+            if [[ -n $(git ls-remote --tags origin "refs/tags/v$INPUT_VERSION") ]]; then
+              echo "tag v$INPUT_VERSION already exists; refusing to overwrite" >&2
+              exit 1
+            fi
+            bump_and_commit "$INPUT_VERSION"
             git push origin "HEAD:$GITHUB_REF_NAME"
             sha=$(git rev-parse HEAD)
             {
@@ -90,11 +102,30 @@ jobs:
               echo "provide either version or tag" >&2
               exit 1
             fi
-            {
-              echo "ref=$tag"
-              echo "sha=$(git rev-parse "$tag^{commit}")"
-              echo "tag=$tag"
-            } >> "$GITHUB_OUTPUT"
+            manifest=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+            if [[ "$manifest" != "${tag#v}" && "$EVENT_NAME" == push ]]; then
+              # Tag push whose manifest disagrees: bump, push the bump commit to
+              # the default branch and move the tag onto it, so the tag, the
+              # manifest and the artifact filenames all agree. Rebuilds dispatched
+              # with a tag input never move tags.
+              echo "Cargo.toml is $manifest but the tag is $tag; bumping and moving the tag onto the bump commit"
+              bump_and_commit "${tag#v}"
+              sha=$(git rev-parse HEAD)
+              git push origin "HEAD:$DEFAULT_BRANCH"
+              git tag -f "$tag" "$sha"
+              git push -f origin "refs/tags/$tag"
+              {
+                echo "ref=$sha"
+                echo "sha=$sha"
+                echo "tag=$tag"
+              } >> "$GITHUB_OUTPUT"
+            else
+              {
+                echo "ref=$tag"
+                echo "sha=$(git rev-parse "$tag^{commit}")"
+                echo "tag=$tag"
+              } >> "$GITHUB_OUTPUT"
+            fi
           fi
 
   appimage:

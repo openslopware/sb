@@ -87,8 +87,14 @@ build is smoke-tested inside the image build:
     from the workflow token; if `master` is branch-protected, use the manual path.
   - **Manual:** `packaging/release/bump-version.sh 0.2.2`, commit, then
     `git tag v0.2.2 && git push origin v0.2.2` — the tag push triggers the same
-    workflow. Dispatching with `tag: v0.2.2` rebuilds an existing tag. A warning
-    is printed when the tag and `Cargo.toml` disagree.
+    workflow. If the tag and `Cargo.toml` disagree, the prepare job bumps the
+    version itself, pushes the bump commit to the default branch and moves the
+    tag onto it, so tag, manifest and artifact filenames agree; if they already
+    agree the tag is built untouched. Dispatching with `tag: v0.2.2` rebuilds an
+    existing tag without moving it, warning on mismatch. Moving a tag needs the
+    repo to allow force-pushing tags, and the bump push needs the default branch
+    to accept pushes from the workflow token — if either is protected, use the
+    automated path or bump locally before tagging.
 
   The bump and the build live in one workflow because a tag pushed with
   `GITHUB_TOKEN` does not trigger other workflows. `gh` is always called with
