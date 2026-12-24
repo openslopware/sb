@@ -1,5 +1,9 @@
 .PHONY: check fix run c4 appimage appimage-docker help
 
+# Ubuntu baseline for appimage-docker; older means wider glibc compatibility.
+# 22.04 = glibc 2.35, 24.04 = 2.39, 26.04 = 2.43.
+UBUNTU ?= 22.04
+
 check: ## Check formatting, lint and run all tests (default)
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -20,13 +24,14 @@ appimage: ## Build the release binary, pack an AppImage into target/appimage/ an
 	packaging/appimage/make-appimage.sh
 	packaging/appimage/verify-appimage.sh
 
-appimage-docker: ## Build the AppImage on Ubuntu 22.04 (glibc 2.35) in Docker, for older distros
+appimage-docker: ## Build the AppImage on Ubuntu $(UBUNTU) in Docker (override: make appimage-docker UBUNTU=26.04)
 	mkdir -p target/appimage
-	docker build --build-arg VCS_REF=$$(git rev-parse --short HEAD) \
+	docker build --build-arg UBUNTU_VERSION=$(UBUNTU) \
+		--build-arg VCS_REF=$$(git rev-parse --short HEAD) \
 		--build-arg WITH_LIBAV=$${WITH_LIBAV:-0} \
-		-f packaging/appimage/Dockerfile -t samplebrowser-appimage .
+		-f packaging/appimage/Dockerfile -t samplebrowser-appimage:ubuntu$(UBUNTU) .
 	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR)/target/appimage:/out \
-		samplebrowser-appimage sh -c 'cp /build/target/appimage/*.AppImage /out/'
+		samplebrowser-appimage:ubuntu$(UBUNTU) sh -c 'cp /build/target/appimage/*.AppImage /out/'
 
 help: ## List available targets
 	@awk -F ':.*## ' '/^[a-zA-Z0-9_-]+:.*## / {printf "%-8s %s\n", $$1, $$2}' $(MAKEFILE_LIST)

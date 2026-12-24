@@ -66,9 +66,12 @@ fi
 version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
 # VCS_REF is passed by the Docker build, which copies the tree without .git.
 commit=${VCS_REF:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}
+# APPIMAGE_BASELINE (e.g. ubuntu22.04) is set by the Docker build and keeps
+# artifacts of different baselines from overwriting each other.
+baseline=${APPIMAGE_BASELINE:-}
 build=target/appimage
 appdir=$build/SampleBrowser.AppDir
-out=$build/samplebrowser-${version}-${commit}-${arch}.AppImage
+out=$build/samplebrowser-${version}-${commit}${baseline:+-$baseline}-${arch}.AppImage
 
 # Elements the app needs, evidenced by crates/sb-audio and crates/sb-decode-gst:
 #   uridecodebin/decodebin (playback), appsrc/appsink (app), filesrc/queue/fakesink

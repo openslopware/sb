@@ -29,10 +29,21 @@ user base:
   useless for anyone on an older distro (a user on glibc < 2.44 sees
   ``version `GLIBC_2.44' not found``).
 - `make appimage-docker` builds the whole stack — Rust, GStreamer, plugins — inside
-  an Ubuntu 22.04 container (glibc 2.35, see `Dockerfile`), which covers Ubuntu
-  22.04/24.04, Debian 12, Mint 21 and most current desktop Linux. The image build
-  runs the same pack + smoke-test steps, and the artifact is copied back into
-  `target/appimage/`. `WITH_LIBAV=1 make appimage-docker` also bundles libav.
+  an Ubuntu container (see `Dockerfile`), which covers that Ubuntu and everything
+  newer. The baseline is a parameter, and the artifact filename carries it so
+  builds never collide:
+
+  ```sh
+  make appimage-docker                 # Ubuntu 22.04, glibc 2.35 — widest compatibility
+  make appimage-docker UBUNTU=24.04    # glibc 2.39
+  make appimage-docker UBUNTU=26.04    # glibc 2.43
+  WITH_LIBAV=1 make appimage-docker UBUNTU=26.04
+  ```
+
+  Each baseline gets its own image tag (`samplebrowser-appimage:ubuntu<version>`),
+  so their build caches are independent. The image build runs the same pack +
+  smoke-test steps and copies the artifact back into `target/appimage/`, named
+  `samplebrowser-<version>-<commit>-ubuntu<baseline>-<arch>.AppImage`.
 
 `make-appimage.sh` finds the GStreamer plugin directory and `gst-plugin-scanner`
 itself (Arch, Debian/Ubuntu multiarch and Fedora layouts), so both targets share

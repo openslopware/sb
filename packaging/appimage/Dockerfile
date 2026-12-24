@@ -1,11 +1,14 @@
-# Build the distributable AppImage on Ubuntu 22.04 (glibc 2.35), the oldest
-# baseline we support. An AppImage requires glibc only up to the version of the
-# machine it is built on, so building here is what lets the artifact run on older
-# distros; `make appimage` on Arch instead produces a binary needing glibc 2.44.
+# Build the distributable AppImage on a chosen Ubuntu baseline. An AppImage
+# requires glibc only up to the version of the machine it is built on, so the
+# baseline chooses the user base: older baseline, wider compatibility.
+#   22.04 = glibc 2.35 (default, widest)   24.04 = glibc 2.39   26.04 = glibc 2.43
+# `make appimage` on Arch instead produces a binary needing glibc 2.44.
 #
-#   make appimage-docker                 # build, pack, smoke-test, copy artifact out
-#   WITH_LIBAV=1 make appimage-docker    # also bundle libav for m4a decoding
-FROM ubuntu:22.04
+#   make appimage-docker                   # Ubuntu 22.04
+#   make appimage-docker UBUNTU=26.04      # Ubuntu 26.04
+#   WITH_LIBAV=1 make appimage-docker     # also bundle libav for m4a decoding
+ARG UBUNTU_VERSION=22.04
+FROM ubuntu:${UBUNTU_VERSION}
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -30,7 +33,9 @@ COPY . .
 
 ARG VCS_REF=unknown
 ARG WITH_LIBAV=0
-ENV VCS_REF=${VCS_REF} WITH_LIBAV=${WITH_LIBAV}
+ARG UBUNTU_VERSION
+# Recorded in the artifact filename so builds of different baselines never collide.
+ENV VCS_REF=${VCS_REF} WITH_LIBAV=${WITH_LIBAV} APPIMAGE_BASELINE=ubuntu${UBUNTU_VERSION}
 
 # Separate layers so a packaging-only change does not recompile Rust.
 RUN cargo build --release -p samplebrowser

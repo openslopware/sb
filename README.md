@@ -31,12 +31,13 @@ and `--reindex` work the same way.
 
 Build one yourself with `make appimage` (output in `target/appimage/`, see
 [`packaging/appimage/README.md`](packaging/appimage/README.md)); use
-`make appimage-docker` for the portable build, which compiles everything on an
-Ubuntu 22.04 baseline and therefore runs on glibc 2.35 and newer. A plain
-`make appimage` on Arch needs glibc 2.44. In both bundles `m4a` files are listed
-but not decoded (libav is left out to keep the download near 25 MB; set
-`WITH_LIBAV=1` to include it), and `SB_AUDIO_SINK` descriptions can only name the
-bundled elements.
+`make appimage-docker` for a portable build, which compiles everything on an
+Ubuntu baseline you choose — `UBUNTU=22.04` (default, glibc 2.35, runs on Ubuntu
+22.04/24.04/26.04, Debian 12 and similar), `UBUNTU=24.04` (glibc 2.39) or
+`UBUNTU=26.04` (glibc 2.43). A plain `make appimage` on Arch needs glibc 2.44.
+In all bundles `m4a` files are listed but not decoded (libav is left out to keep
+the download near 25 MB; set `WITH_LIBAV=1` to include it), and `SB_AUDIO_SINK`
+descriptions can only name the bundled elements.
 
 ## Your library
 
