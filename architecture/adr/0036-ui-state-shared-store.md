@@ -4,8 +4,8 @@
 - Date: 2026-12-24
 - View: adr_0036 (`architecture/images/adr/adr_0036.png`)
 - Extends: ADR-0035, ADR-0016, ADR-0011
-- Supersedes in part: ADR-0011 (`[layout]` in the config file), ADR-0016 (UI state saved by the
-  composition root on exit)
+- Supersedes: ADR-0011 (`[layout]` in the config file); supersedes in part: ADR-0016 (UI state
+  saved by the composition root on exit)
 
 ## Context
 

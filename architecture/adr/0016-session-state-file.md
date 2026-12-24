@@ -2,12 +2,16 @@
 > app-owned state is replaced by a central debounced flush behind the consolidated `StateStore`
 > port ([ADR-0035](0035-consolidated-state-store.md)); the UI-state persistence path (`run()`
 > in/out, `[waveform]` saved by the composition root on exit) is replaced by frontend slice saves
-> through the shared port ([ADR-0036](0036-ui-state-shared-store.md)). Restore semantics, file
-> layout and session shape still stand. Body kept unchanged for history.
+> through the shared port ([ADR-0036](0036-ui-state-shared-store.md)). Also superseded: the
+> `SessionStore` port bullet (the port was removed and replaced by `StateStore` in ADR-0035; the
+> `Session` type survives) and the "`[layout]` stays in the config file" clause (`[layout]` moved
+> to the state file in ADR-0036; `last_root` stays). Restore semantics, file layout and session
+> shape still stand. Body kept unchanged for history.
 
 # ADR-0016: Session state is restored per root from an app-owned state file
 
-- Status: superseded in part by ADR-0035 and ADR-0036
+- Status: superseded in part by ADR-0035 and ADR-0036 (save policy, `SessionStore` port,
+  `[layout]` location, UI-state persistence path)
 - Date: 2026-12-21
 - View: adr_0016 (`architecture/images/adr/adr_0016.png`)
 - Extends: ADR-0010, ADR-0011
