@@ -30,10 +30,13 @@ no argument it opens the last folder, else `$HOME`. `--export-root`, `--config`
 and `--reindex` work the same way.
 
 Build one yourself with `make appimage` (output in `target/appimage/`, see
-[`packaging/appimage/README.md`](packaging/appimage/README.md)). Caveats of the
-prebuilt bundle: it is built on Arch and needs glibc 2.44 or newer, `m4a` files are
-listed but not decoded (libav is left out to keep the download near 25 MB), and
-`SB_AUDIO_SINK` descriptions can only name the bundled elements.
+[`packaging/appimage/README.md`](packaging/appimage/README.md)); use
+`make appimage-docker` for the portable build, which compiles everything on an
+Ubuntu 22.04 baseline and therefore runs on glibc 2.35 and newer. A plain
+`make appimage` on Arch needs glibc 2.44. In both bundles `m4a` files are listed
+but not decoded (libav is left out to keep the download near 25 MB; set
+`WITH_LIBAV=1` to include it), and `SB_AUDIO_SINK` descriptions can only name the
+bundled elements.
 
 ## Your library
 

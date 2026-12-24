@@ -19,6 +19,40 @@ packaging/appimage/verify-appimage.sh   # newest AppImage in target/appimage/
 Needs `patchelf`, `curl` and FUSE. `appimagetool` is downloaded on first use into
 `${XDG_CACHE_HOME:-~/.cache}/samplebrowser/appimage/`.
 
+## Which glibc the artifact requires
+
+An AppImage needs glibc only up to the version of the machine it is **built** on,
+and we deliberately do not bundle `libc`/`libm`. So the build machine chooses your
+user base:
+
+- `make appimage` on Arch builds against glibc 2.44 — fine for your own machines,
+  useless for anyone on an older distro (a user on glibc < 2.44 sees
+  ``version `GLIBC_2.44' not found``).
+- `make appimage-docker` builds the whole stack — Rust, GStreamer, plugins — inside
+  an Ubuntu 22.04 container (glibc 2.35, see `Dockerfile`), which covers Ubuntu
+  22.04/24.04, Debian 12, Mint 21 and most current desktop Linux. The image build
+  runs the same pack + smoke-test steps, and the artifact is copied back into
+  `target/appimage/`. `WITH_LIBAV=1 make appimage-docker` also bundles libav.
+
+`make-appimage.sh` finds the GStreamer plugin directory and `gst-plugin-scanner`
+itself (Arch, Debian/Ubuntu multiarch and Fedora layouts), so both targets share
+one script; `GST_PLUGIN_DIR` and `GST_PLUGIN_SCANNER` override the discovery.
+
+## Testing on another distro
+
+`container-verify.sh` runs the same smoke test inside a foreign distro container,
+which is how a glibc floor is checked before publishing:
+
+```sh
+docker run --rm -v "$PWD":/repo:ro -v "$PWD"/target/appimage/samplebrowser-*.AppImage:/app/sb.AppImage:ro \
+  debian:12 bash /repo/packaging/appimage/container-verify.sh
+```
+
+It installs only X/GL and ffmpeg — no GStreamer — so a pass proves the bundle is
+self-contained on that distro. The Ubuntu 22.04 build was verified this way on
+Debian 12 (glibc 2.36, pass) and Ubuntu 20.04 (glibc 2.31, fails at `GLIBC_2.35`
+as expected).
+
 ## What goes in
 
 - `usr/bin/samplebrowser` — the release binary, debug info stripped, rpath `$ORIGIN/../lib`.
@@ -45,7 +79,5 @@ because `AppRun` replaces the plugin path.
 ## Notes
 
 - `samplebrowser.png` is a placeholder icon; replace it before publishing.
-- The bundle targets the glibc of the build machine's vintage. Building on the oldest
-  distro you want to support keeps the requirement low.
 - Bundled GStreamer is LGPL; shipping the shared libraries as separate files keeps
   that simple. Statically linking them instead would add LGPL relinking obligations.

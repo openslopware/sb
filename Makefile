@@ -1,4 +1,4 @@
-.PHONY: check fix run c4 appimage help
+.PHONY: check fix run c4 appimage appimage-docker help
 
 check: ## Check formatting, lint and run all tests (default)
 	cargo fmt --all --check
@@ -19,6 +19,14 @@ appimage: ## Build the release binary, pack an AppImage into target/appimage/ an
 	cargo build --release -p samplebrowser
 	packaging/appimage/make-appimage.sh
 	packaging/appimage/verify-appimage.sh
+
+appimage-docker: ## Build the AppImage on Ubuntu 22.04 (glibc 2.35) in Docker, for older distros
+	mkdir -p target/appimage
+	docker build --build-arg VCS_REF=$$(git rev-parse --short HEAD) \
+		--build-arg WITH_LIBAV=$${WITH_LIBAV:-0} \
+		-f packaging/appimage/Dockerfile -t samplebrowser-appimage .
+	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR)/target/appimage:/out \
+		samplebrowser-appimage sh -c 'cp /build/target/appimage/*.AppImage /out/'
 
 help: ## List available targets
 	@awk -F ':.*## ' '/^[a-zA-Z0-9_-]+:.*## / {printf "%-8s %s\n", $$1, $$2}' $(MAKEFILE_LIST)

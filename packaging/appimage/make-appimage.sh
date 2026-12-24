@@ -13,7 +13,9 @@
 # Knobs (environment):
 #   WITH_LIBAV=1     also bundle libav + the mp4 demuxer, which adds m4a/aac support
 #                    at the cost of ~200 MB of codec dependencies (x265, aom, icu, ...)
-#   GST_PLUGIN_DIR   where to read libgst*.so from (default /usr/lib/gstreamer-1.0)
+#   GST_PLUGIN_DIR   where to read libgst*.so from (default: first of the usual
+#                    layouts that holds libgstcoreelements.so)
+#   GST_PLUGIN_SCANNER  path of gst-plugin-scanner (default: found by search)
 #
 # Needs: patchelf, strip, ldd, curl, and FUSE (or appimagetool is extracted and run
 # from its squashfs instead). appimagetool itself is downloaded on first use and
@@ -26,16 +28,44 @@ cd "$root"
 
 bin=${1:-target/release/samplebrowser}
 with_libav=${WITH_LIBAV:-0}
-gst_plugin_dir=${GST_PLUGIN_DIR:-/usr/lib/gstreamer-1.0}
 arch=$(uname -m)
 
 [[ -x $bin ]] || { echo "no binary at $bin; run: cargo build --release -p samplebrowser" >&2; exit 1; }
-for tool in patchelf strip ldd curl; do
+for tool in patchelf strip ldd curl file; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
 
+# Plugin layouts differ per distro: Arch uses /usr/lib/gstreamer-1.0, Debian and
+# Ubuntu use the multiarch directory, Fedora /usr/lib64. pkg-config's pluginsdir
+# variable is not reliable across them, so probe for a directory that actually
+# holds the core plugin.
+if [[ -z ${GST_PLUGIN_DIR:-} ]]; then
+  multiarch=$(gcc -print-multiarch 2>/dev/null || true)
+  for cand in /usr/lib/gstreamer-1.0 "/usr/lib/$multiarch/gstreamer-1.0" /usr/lib64/gstreamer-1.0; do
+    if [[ -f $cand/libgstcoreelements.so ]]; then
+      GST_PLUGIN_DIR=$cand
+      break
+    fi
+  done
+fi
+: "${GST_PLUGIN_DIR:?no GStreamer plugin directory found; set GST_PLUGIN_DIR}"
+[[ -f $GST_PLUGIN_DIR/libgstcoreelements.so ]] \
+  || { echo "no libgstcoreelements.so in $GST_PLUGIN_DIR" >&2; exit 1; }
+
+# The scanner sits next to the plugins on Arch but one directory deeper on
+# Debian/Ubuntu, so fall back to a search.
+if [[ -z ${GST_PLUGIN_SCANNER:-} ]]; then
+  if [[ -f $GST_PLUGIN_DIR/gst-plugin-scanner ]]; then
+    GST_PLUGIN_SCANNER=$GST_PLUGIN_DIR/gst-plugin-scanner
+  else
+    GST_PLUGIN_SCANNER=$(find /usr/lib /usr/libexec -name gst-plugin-scanner -print -quit 2>/dev/null || true)
+  fi
+fi
+: "${GST_PLUGIN_SCANNER:?no gst-plugin-scanner found; set GST_PLUGIN_SCANNER}"
+
 version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-commit=$(git rev-parse --short HEAD)
+# VCS_REF is passed by the Docker build, which copies the tree without .git.
+commit=${VCS_REF:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}
 build=target/appimage
 appdir=$build/SampleBrowser.AppDir
 out=$build/samplebrowser-${version}-${commit}-${arch}.AppImage
@@ -61,11 +91,11 @@ cp "$bin" "$appdir/usr/bin/samplebrowser"
 strip --strip-debug "$appdir/usr/bin/samplebrowser"
 
 for p in "${plugins[@]}"; do
-  src=$gst_plugin_dir/libgst$p.so
+  src=$GST_PLUGIN_DIR/libgst$p.so
   [[ -f $src ]] || { echo "missing plugin: $src" >&2; exit 1; }
   cp -L "$src" "$appdir/usr/lib/gstreamer-1.0/"
 done
-cp -L "$gst_plugin_dir/gst-plugin-scanner" "$appdir/usr/lib/gstreamer-1.0/"
+cp -L "$GST_PLUGIN_SCANNER" "$appdir/usr/lib/gstreamer-1.0/gst-plugin-scanner"
 
 # Copy the shared-library closure of the binary and the plugins into usr/lib.
 # The glibc family stays on the host: bundling libc/libm/ld-linux breaks more
@@ -113,7 +143,7 @@ if [[ ! -x $tool ]]; then
 fi
 # appimagetool is itself an AppImage; run it extracted when FUSE is unavailable.
 if ! "$tool" --version >/dev/null 2>&1; then
-  (cd "$cache" && rm -rf squashfs-root && "./$tool" --appimage-extract >/dev/null)
+  (cd "$cache" && rm -rf squashfs-root && "$tool" --appimage-extract >/dev/null)
   tool=$cache/squashfs-root/AppRun
 fi
 
