@@ -114,23 +114,26 @@ pub struct FsLibraryOptions {
 /// Requests are matched by the path as given, without canonicalisation; the composition root keys
 /// persistence separately by canonical root. One adapter serves one browse root. Dropping the
 /// adapter signals both workers to checkpoint and abandon queued work at their next directory
-/// boundary; it does not join them, so frontend shutdown never waits for kernel-hung I/O.
+/// boundary, then joins them with a bounded timeout so the index worker can persist its final
+/// checkpoint and close the SQLite connection cleanly. The timeout protects frontend shutdown
+/// from kernel-hung I/O on slow or network filesystems.
 pub struct FsLibrary {
     interactive: Sender<InteractiveRequest>,
     index: Sender<IndexRequest>,
     pending: Arc<Mutex<HashSet<PathBuf>>>,
     shared: Arc<Shared>,
+    workers: Mutex<Option<Vec<JoinHandle<()>>>>,
 }
+
+/// How long `Drop` waits for workers to finish their final checkpoint and SQLite cleanup.
+/// Beyond this, shutdown proceeds without them to avoid hanging on kernel-hung I/O.
+const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Workers {
     handles: Vec<JoinHandle<()>>,
 }
 
 impl Workers {
-    fn detach(self) {
-        drop(self.handles);
-    }
-
     #[cfg(test)]
     fn join(self) {
         for handle in self.handles {
@@ -153,7 +156,7 @@ impl FsLibrary {
         let clock: ClockHandle = Arc::new(SystemClock);
         let (library, workers) =
             Self::with_dependencies_options(sink, clock, reader, store, options);
-        workers.detach();
+        *library.workers.lock().unwrap_or_else(PoisonError::into_inner) = Some(workers.handles);
         library
     }
 
@@ -229,6 +232,7 @@ impl FsLibrary {
                 index,
                 pending,
                 shared,
+                workers: Mutex::new(None),
             },
             Workers {
                 handles: vec![interactive_worker, index_worker],
@@ -313,6 +317,51 @@ impl Drop for FsLibrary {
         self.shared.cancel.store(true, Ordering::SeqCst);
         let _ = self.interactive.send(InteractiveRequest::Shutdown);
         let _ = self.index.send(IndexRequest::Shutdown);
+
+        // Join the workers with a bounded timeout. This gives the index worker time to persist
+        // its final checkpoint (IndexState::drop) and close the SQLite connection cleanly,
+        // preventing WAL sidecar files from being left behind on SIGTERM/SIGINT. The timeout
+        // ensures shutdown never hangs indefinitely on kernel-hung I/O.
+        let handles = self
+            .workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handles) = handles {
+            join_with_timeout(handles, WORKER_JOIN_TIMEOUT);
+        }
+    }
+}
+
+/// Joins worker threads, waiting at most `timeout` for all of them to finish. Workers that do
+/// not finish within the timeout are detached (their `JoinHandle`s dropped) so shutdown can
+/// proceed. This prevents a kernel-hung filesystem read from blocking process exit indefinitely.
+fn join_with_timeout(handles: Vec<JoinHandle<()>>, timeout: Duration) {
+    let (done_tx, done_rx) = mpsc::channel();
+    let joiner = thread::Builder::new()
+        .name("sb-library-joiner".into())
+        .spawn(move || {
+            for handle in handles {
+                let _ = handle.join();
+            }
+            let _ = done_tx.send(());
+        });
+    let Ok(joiner) = joiner else {
+        return;
+    };
+    match done_rx.recv_timeout(timeout) {
+        Ok(()) => {
+            let _ = joiner.join();
+        }
+        Err(_) => {
+            // Timeout: detach the joiner (and the workers it is waiting on). Dropping the
+            // JoinHandle detaches the thread; the process may exit while workers finish.
+            drop(joiner);
+            log::warn!(
+                "library workers did not finish within {:?}; detaching them for shutdown",
+                timeout
+            );
+        }
     }
 }
 

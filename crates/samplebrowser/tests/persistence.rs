@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use common::*;
 use samplebrowser::Cli;
@@ -724,5 +725,56 @@ fn user_owned_index_directory_collision_uses_xdg_without_overwrite() {
             .next()
             .is_some(),
         "the XDG fallback database was created"
+    );
+}
+
+/// Verifies that dropping FsLibrary mid-index followed by reopening the store works cleanly.
+/// This is a smoke test for the fix that joins workers in FsLibrary::drop().
+///
+/// The root cause analysis (see sigterm-sqlite-findings.md) shows that without joining
+/// workers, the process can exit before the index worker releases the SQLite connection,
+/// leaving WAL sidecar files that cause the store to be bypassed on restart.
+#[test]
+fn fslibrary_drop_mid_index_then_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    fs::create_dir_all(&lib).unwrap();
+    for i in 0..200 {
+        let dir = lib.join(format!("dir{:03}", i));
+        fs::create_dir_all(&dir).unwrap();
+        for j in 0..20 {
+            fs::write(dir.join(format!("file{:03}.wav", j)), b"").unwrap();
+        }
+    }
+
+    let locations = locations(tmp.path());
+    let canonical = fs::canonicalize(&lib).unwrap();
+
+    // Open store, start indexing, drop mid-scan.
+    {
+        let selected = sb_index::open_stores(
+            &canonical,
+            locations.index.as_deref(),
+            locations.locks.as_deref(),
+        );
+        let store = selected.store.clone();
+        let (sink, _queue, _wake) = sb_core::event_channel();
+        let library = FsLibrary::new(sink, store.clone());
+        assert!(library.scan(&lib));
+        std::thread::sleep(Duration::from_millis(200));
+        drop(library);
+        drop(selected);
+    }
+
+    // Reopen - should succeed cleanly with the fix (workers joined, SQLite closed cleanly).
+    let selected = sb_index::open_stores(
+        &canonical,
+        locations.index.as_deref(),
+        locations.locks.as_deref(),
+    );
+    assert_eq!(
+        selected.store.persistence(),
+        IndexPersistence::RootLocal,
+        "store should reopen as RootLocal after clean FsLibrary shutdown"
     );
 }

@@ -944,6 +944,7 @@ fn a_failed_scan_send_does_not_consume_a_generation() {
         index,
         pending: Arc::new(Mutex::new(HashSet::new())),
         shared: shared.clone(),
+        workers: Mutex::new(None),
     };
 
     assert!(!library.scan(Path::new("/lib")));
