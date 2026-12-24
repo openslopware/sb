@@ -4,11 +4,21 @@
 # Xvfb with a fakesink, and check that every file got analysed (a row in the
 # index's facets table proves uridecodebin decoded it inside the bundle).
 #
-# Usage: packaging/appimage/verify-appimage.sh target/appimage/samplebrowser-*.AppImage
+# Usage: packaging/appimage/verify-appimage.sh [path/to/samplebrowser-*.AppImage]
+# With no argument, verifies the newest AppImage in target/appimage/.
 set -euo pipefail
 
-appimage=${1:?usage: verify-appimage.sh path/to/samplebrowser-*.AppImage}
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$root"
+
+if [[ $# -gt 0 ]]; then
+  appimage=$1
+else
+  appimage=$(ls -t target/appimage/samplebrowser-*.AppImage 2>/dev/null | head -1)
+  [[ -n $appimage ]] || { echo "no AppImage in target/appimage/; run make appimage first" >&2; exit 1; }
+fi
 appimage=$(readlink -f "$appimage")
+echo "verifying $appimage"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"

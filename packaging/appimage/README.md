@@ -5,9 +5,15 @@ a single AppImage under `target/appimage/`, so the app runs on a machine with no
 GStreamer installed.
 
 ```sh
+make appimage    # builds the release binary, packs the AppImage, smoke-tests it
+```
+
+Or step by step:
+
+```sh
 cargo build --release -p samplebrowser
-make appimage                     # or: packaging/appimage/make-appimage.sh
-packaging/appimage/verify-appimage.sh target/appimage/samplebrowser-*.AppImage
+packaging/appimage/make-appimage.sh
+packaging/appimage/verify-appimage.sh   # newest AppImage in target/appimage/
 ```
 
 Needs `patchelf`, `curl` and FUSE. `appimagetool` is downloaded on first use into
