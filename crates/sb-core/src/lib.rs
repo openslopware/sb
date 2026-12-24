@@ -64,6 +64,6 @@ pub use settings::{LoopUnit, SeekStep, SeekStepError, Settings};
 pub use shelf::{AddOutcome, Shelf, ShelfError, ShelfItem, ShelfName, ShelfSet};
 pub use timeline::{Frame, InvalidRegion, Region};
 pub use view::{
-    AppHandle, EntryKind, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem, PlayState,
-    SearchKind, ShelfRow, Status, TempoReading, TreeRow, ViewModel,
+    AppHandle, EntryKind, FolderTempo, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem,
+    PlayState, SearchKind, ShelfRow, Status, TempoReading, TreeRow, ViewModel,
 };

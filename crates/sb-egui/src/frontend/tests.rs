@@ -11,9 +11,9 @@ use egui::{
 };
 use sb_core::fakes::DemoApp;
 use sb_core::{
-    Action, AppHandle, Basis, EntryKind, IndexPersistence, IndexStatus, Input, Key, KeyPress,
-    ListView, Mods, Pane, ScanCoverage, Tempo, TempoMap, TempoReading, TempoSpan, TreeRow,
-    ViewModel,
+    Action, AppHandle, Basis, EntryKind, FolderTempo, IndexPersistence, IndexStatus, Input, Key,
+    KeyPress, ListView, Mods, Pane, ScanCoverage, Tempo, TempoMap, TempoReading, TempoSpan,
+    TreeRow, ViewModel,
 };
 
 use super::*;
@@ -1019,6 +1019,7 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
         "SHELVES",
         "⚠ hat_x.wav missing",
         "44.1 kHz · 24 bit · stereo · WAV",
+        "120-140 BPM · avg 130 · stddev 10",
         "demo mode: canned data",
         "play on select on",
         "play next off",
@@ -1063,6 +1064,15 @@ fn tree_row(name: &str, tempo: Option<TempoReading>, shelves: &[&str]) -> TreeRo
         shelves: shelves.iter().map(|s| (*s).into()).collect(),
         matched: None,
         tempo,
+        folder_tempo: None,
+    }
+}
+
+fn folder_row(name: &str, tempo: FolderTempo, shelves: &[&str]) -> TreeRow {
+    TreeRow {
+        kind: EntryKind::Dir,
+        folder_tempo: Some(tempo),
+        ..tree_row(name, None, shelves)
     }
 }
 
@@ -1082,6 +1092,36 @@ fn tree_with(rows: Vec<TreeRow>) -> ViewModel {
         tree: ListView { rows, cursor: None },
         ..ViewModel::default()
     }
+}
+
+#[test]
+fn folder_rows_show_indexing_and_summary_in_the_trailing_column() {
+    let mut h = Harness::showing(tree_with(vec![
+        folder_row("waiting", FolderTempo::Indexing, &[]),
+        folder_row(
+            "album",
+            FolderTempo::Summary {
+                min: 120.0,
+                max: 140.0,
+                avg: 130.0,
+                stddev: 10.0,
+            },
+            &["one shots"],
+        ),
+    ]));
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(shown.contains("indexing..."), "{shown}");
+    let summary = text_rects(&output, "120-140 BPM · avg 130 · stddev 10");
+    let badges = text_rects(&output, "⏺one shots");
+    assert_eq!(summary.len(), 1, "summary drawn once: {summary:?}");
+    assert_eq!(badges.len(), 1, "badges drawn once: {badges:?}");
+    assert!(
+        badges[0].right() <= summary[0].left(),
+        "badges at {:?} must sit left of the summary at {:?}",
+        badges[0],
+        summary[0]
+    );
 }
 
 #[test]

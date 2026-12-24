@@ -620,9 +620,11 @@ fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
     // badges. The tempo's painted rect places the badges, so the two never overlap and badge width
     // cannot move the tempo column.
     let mut right = rect.right() - 6.0;
-    if let Some(reading) = &row.tempo
-        && let Some(text) = format::file_tempo(reading)
-    {
+    let tempo = match row.kind {
+        EntryKind::File => row.tempo.as_ref().and_then(format::file_tempo),
+        EntryKind::Dir => row.folder_tempo.as_ref().map(format::folder_tempo),
+    };
+    if let Some(text) = tempo {
         let painted = painter.text(
             egui::pos2(right, rect.center().y),
             Align2::RIGHT_CENTER,

@@ -334,6 +334,26 @@ impl FakeLibrary {
         lock(&self.state).dirs.insert(dir.into(), Ok(entries));
     }
 
+    /// Adds an empty directory to its parent's listing as well as to the fake filesystem.
+    pub fn insert_empty_dir(&self, dir: impl Into<PathBuf>) {
+        let dir = dir.into();
+        let mut state = lock(&self.state);
+        state.dirs.insert(dir.clone(), Ok(Vec::new()));
+        let Some(parent) = dir.parent() else {
+            return;
+        };
+        let entries = state
+            .dirs
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| Ok(Vec::new()));
+        if let Ok(entries) = entries
+            && !entries.iter().any(|entry| entry.path == dir)
+        {
+            entries.push(entry(&dir, EntryKind::Dir));
+            entries.sort_by_key(|entry| (entry.kind == EntryKind::File, entry.name.to_lowercase()));
+        }
+    }
+
     pub fn insert_error(&self, dir: impl Into<PathBuf>, message: impl Into<String>) {
         lock(&self.state)
             .dirs
@@ -909,6 +929,7 @@ impl Analysis for FakeAnalysis {
                                 version: "1".into(),
                                 confidence: facet.confidence,
                             },
+                            priority,
                         });
                     }
                 }

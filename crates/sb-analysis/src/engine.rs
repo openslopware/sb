@@ -161,10 +161,13 @@ impl Shared {
     }
 }
 
-/// Reports a job's facet events, unless the job was cancelled.
+/// Reports a job's facet events, unless the job was cancelled. The lane lock stays held through
+/// `sink.emit`, making `cancel_background` an emission barrier: earlier events are already queued
+/// before cancellation returns, and later ones are suppressed.
 pub(crate) struct Reporter {
     shared: Arc<Shared>,
     cancel: CancelToken,
+    pub(crate) priority: Priority,
 }
 
 impl Reporter {
@@ -249,6 +252,7 @@ impl Engine {
                         let reporter = Reporter {
                             shared: shared.clone(),
                             cancel: cancel.clone(),
+                            priority: request.priority,
                         };
                         plan::run(
                             &request,

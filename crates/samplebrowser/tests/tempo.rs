@@ -11,7 +11,8 @@ use common::*;
 use samplebrowser::{Cli, Locations};
 use sb_core::conformance::{Content, FixtureSpec, Format, write_fixture};
 use sb_core::{
-    Basis, Facet, FacetFile, FacetKey, FacetKind, FacetValue, ScanCoverage, TempoReading, ViewModel,
+    Basis, Facet, FacetFile, FacetKey, FacetKind, FacetValue, FolderTempo, ScanCoverage,
+    TempoReading, ViewModel,
 };
 
 fn click_wav(path: &Path, bpm: u32, beats: u64) {
@@ -44,6 +45,15 @@ fn row_tempo<'a>(v: &'a ViewModel, name: &str) -> Option<&'a TempoReading> {
         .iter()
         .find(|row| row.name == name)?
         .tempo
+        .as_ref()
+}
+
+fn folder_tempo<'a>(v: &'a ViewModel, name: &str) -> Option<&'a FolderTempo> {
+    v.tree
+        .rows
+        .iter()
+        .find(|row| row.name == name)?
+        .folder_tempo
         .as_ref()
 }
 
@@ -196,6 +206,78 @@ fn background_index_shows_signal_and_name_tempo_in_browser_rows() {
     assert_eq!(
         stored_tempo(&relocated, &locations, "named_128bpm.wav", "filename", "1"),
         Some((Basis::Name, 128.0))
+    );
+}
+
+#[test]
+fn folder_summary_uses_the_settled_index_not_interactive_additions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    let album = lib.join("album");
+    click_wav(&album.join("z-beat_120bpm.wav"), 120, 16);
+    fs::write(album.join("a-named_140bpm.wav"), b"").unwrap();
+    let mut d = Driver::start(
+        Cli {
+            root: Some(lib.clone()),
+            export_root: None,
+            config: None,
+            reindex: false,
+        },
+        &locations(&tmp.path().join("state")),
+    );
+
+    d.wait("settled folder summary", |v| {
+        v.index_status.as_ref().is_some_and(|status| {
+            status.coverage == ScanCoverage::Complete && !status.tempo_running
+        }) && matches!(folder_tempo(v, "album"), Some(FolderTempo::Summary { .. }))
+    });
+    let before = folder_tempo(d.view(), "album").unwrap().clone();
+    match &before {
+        FolderTempo::Summary {
+            min,
+            max,
+            avg,
+            stddev,
+        } => {
+            assert!((*min - 120.0).abs() <= 0.5, "min {min}");
+            assert_eq!(*max, 140.0);
+            assert!((*avg - 130.0).abs() <= 0.5, "avg {avg}");
+            assert!((*stddev - 10.0).abs() <= 0.5, "stddev {stddev}");
+        }
+        other => panic!("expected a summary, got {other:?}"),
+    }
+    assert!(
+        !d.view()
+            .tree
+            .rows
+            .iter()
+            .find(|row| row.name == "album")
+            .unwrap()
+            .expanded,
+        "the summary must not require expanding the album"
+    );
+
+    // This file is absent from the settled index. Auditioning it produces an Interactive reading,
+    // which may appear on its file row but must not alter the index-only folder snapshot.
+    let added = "c-named_200bpm.wav";
+    fs::write(album.join(added), b"").unwrap();
+    d.tree_cursor_to(0, "album");
+    d.ch('l');
+    d.wait("added file row", |v| {
+        v.tree.rows.iter().any(|row| row.name == added)
+    });
+    d.tree_cursor_to(1, added);
+    d.wait("Interactive reading for the added file", |v| {
+        row_tempo(v, added)
+            .is_some_and(|reading| reading.tempo.basis == Basis::Name && reading.tempo.bpm == 200.0)
+            && v.now_playing
+                .as_ref()
+                .is_some_and(|np| np.path.ends_with(added))
+    });
+    assert_eq!(
+        folder_tempo(d.view(), "album"),
+        Some(&before),
+        "Interactive and not-yet-indexed readings leave the folder snapshot unchanged"
     );
 }
 

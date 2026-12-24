@@ -250,6 +250,7 @@ fn browse_audition_shelve_export_and_restore() {
     assert!(!d.view().autoplay);
     d.ch('q');
     assert!(d.app.should_quit());
+    d.app.close();
     drop(d);
 
     let mut d = Driver::start(Cli::default(), &locations);
@@ -260,7 +261,24 @@ fn browse_audition_shelve_export_and_restore() {
         [("drums".into(), 2, false), ("loops".into(), 2, true)],
         "shelves and the last-used shelf restored"
     );
-    d.wait("root listing after restart", |v| v.tree.rows.len() == 2);
+    d.wait("expanded tree and selected file after restart", |v| {
+        v.tree.rows.len() == 7
+            && v.tree.cursor.is_some_and(|cursor| {
+                v.tree.rows[cursor].depth == 1 && v.tree.rows[cursor].name == "loop.wav"
+            })
+    });
+    assert_eq!(
+        tree(&d),
+        [
+            "drums/",
+            "  kicks/",
+            "    kick.wav",
+            "    snare.wav",
+            "loops/",
+            "  kick.wav",
+            "  loop.wav"
+        ]
+    );
 }
 
 #[test]

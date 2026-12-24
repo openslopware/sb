@@ -1,4 +1,4 @@
-# sb-analysis handoff (T3a, T16)
+# sb-analysis handoff (T3a, T16, T17)
 
 The `Analysis` adapter: a pure-Rust engine over a `Registry` of decoders, stream analyzers and
 file analyzers, with the `FirstListed` policy, an LRU facet cache and an Interactive lane.
@@ -191,3 +191,14 @@ because the lanes use a `Mutex` + `Condvar`. T8 may drop it.
   provider-failure log formatting includes the file path using a genuine retryable error. Pending
   counts cover running/queued work, Interactive exclusion, failure cleanup, and preemption without
   double-counting. The targeted suite passes 51 tests.
+
+## T17: facet request priority
+
+- `Reporter` carries the running request's `Priority`, and every `FacetReady` includes it alongside
+  the existing provider provenance. Cache hits and fresh provider results therefore have the same
+  lane identity; `FacetFailed` is unchanged. The fake analyzer emits the same field, allowing app
+  tests to prove folder aggregates exclude Interactive readings.
+- A real-engine regression requests tempo in both lanes and checks every emitted event's priority.
+- `Reporter::emit` holds the lane lock through the event-sink call, making `cancel_background` an
+  emission barrier for generation fences. A gated running-Background regression proves cancellation
+  suppresses all later facet events; the targeted suite passes 53 tests.

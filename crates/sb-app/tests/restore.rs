@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use common::*;
 use sb_core::fakes::MemSessionStore;
 use sb_core::{
-    Action, AdapterEvent, IndexStatus, Key, Pane, ScanCoverage, Session, Settings, ShelfCursor,
-    ShelfRow, ShelvesSession, StoreError, TreeSession,
+    Action, AdapterEvent, IndexStatus, Key, ListView, Pane, ScanCoverage, Session, Settings,
+    ShelfCursor, ShelfRow, ShelvesSession, StoreError, TreeRow, TreeSession,
 };
 
 const LIBRARY: &[&str] = &[
@@ -28,6 +28,13 @@ const FULL_TREE: &[&str] = &[
     "synths/",
     "loop.wav",
 ];
+
+fn without_folder_tempo(mut tree: ListView<TreeRow>) -> ListView<TreeRow> {
+    for row in &mut tree.rows {
+        row.folder_tempo = None;
+    }
+    tree
+}
 
 fn tree_session(expanded: &[&str], cursor: Option<&str>) -> Session {
     Session {
@@ -208,8 +215,8 @@ fn index_events_do_not_settle_restore_or_trigger_audition() {
 
     assert!(h.tick());
     assert_eq!(
-        h.view().tree,
-        before,
+        without_folder_tempo(h.view().tree.clone()),
+        without_folder_tempo(before),
         "restore and loading rows are untouched"
     );
     assert_eq!(h.view().index_status.as_ref().unwrap().directories, 8);
@@ -247,7 +254,10 @@ fn index_status_coexists_with_a_transient_startup_warning() {
 
     assert!(h.tick());
     assert_eq!(h.status_text(), warning);
-    assert_eq!(h.view().tree, tree_before);
+    assert_eq!(
+        without_folder_tempo(h.view().tree.clone()),
+        without_folder_tempo(tree_before)
+    );
     let index = h.view().index_status.clone().unwrap();
     assert_eq!(index.coverage, ScanCoverage::Complete);
     assert_eq!(index.directories, 9);

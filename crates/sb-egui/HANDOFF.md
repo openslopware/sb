@@ -1,4 +1,4 @@
-# sb-egui handoff (T7, T12, T14, T16)
+# sb-egui handoff (T7, T12, T14, T16, T17)
 
 egui/eframe frontend. It renders `sb_core::ViewModel` and translates keyboard, pointer and
 scroll input into `sb_core::Input`. It holds no application logic and computes no positions.
@@ -185,3 +185,13 @@ move the feature into `[workspace.dependencies]`. `log` stays declared but is un
 - Tests cover signal/name/unknown/unconfident rows, badge placement and cross-row BPM alignment, the
   map-suffix regression, and the exact `BPM indexing 7/34` status with stale filename/persistence
   sections absent. The targeted sb-egui suite passes 165 tests.
+
+## T17: folder tempo rows
+
+- Directory rows use `TreeRow.folder_tempo`, independently of the file-only `TreeRow.tempo`.
+  `format::folder_tempo` renders exactly `indexing...` or `min-max BPM · avg N · stddev N`, reusing
+  the file BPM rounding. The frontend shares the existing fixed right-edge trailing slot, so folder
+  summaries and file tempos align and shelf badges remain to their left.
+- The canned demo shows a direct-child summary on `kicks`. Format tests pin both strings, and a
+  headless rendering test proves indexing/summary text and badge placement. The targeted suite
+  passes 167 tests.

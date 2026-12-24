@@ -274,6 +274,13 @@ impl Tree {
             .is_some_and(|d| matches!(d.listing, Listing::Loading))
     }
 
+    /// Whether this directory's filtered listing has arrived and contains no audio or subdirectories.
+    pub(crate) fn is_known_empty(&self, dir: &Path) -> bool {
+        self.dirs
+            .get(dir)
+            .is_some_and(|d| matches!(&d.listing, Listing::Listed(entries) if entries.is_empty()))
+    }
+
     /// Expands or collapses the directory under the cursor. Returns the directory to list when it
     /// was expanded for the first time.
     pub(crate) fn toggle(&mut self) -> Option<PathBuf> {

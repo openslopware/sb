@@ -227,6 +227,8 @@ impl IndexState {
             return;
         }
         if let Some(analysis) = &self.analysis {
+            // The emission barrier keeps older Background events ahead of this generation's status
+            // in the event channel, or suppresses them, before the app clears generation state.
             analysis.cancel_background();
         }
         self.tempo = None;

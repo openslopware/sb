@@ -527,6 +527,7 @@ impl Ctx<'_> {
                 version: info.version.clone(),
                 confidence: facet.confidence,
             },
+            priority: self.reporter.priority,
         });
     }
 }

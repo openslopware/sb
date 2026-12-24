@@ -1,7 +1,10 @@
 mod common;
 
 use common::*;
-use sb_core::{Action, AdapterEvent, AppHandle, IndexStatus, Key, Level, Pane, ScanCoverage};
+use sb_core::{
+    Action, AdapterEvent, AppHandle, EntryKind, FolderTempo, IndexStatus, Key, Level, Pane,
+    ScanCoverage,
+};
 
 const LIBRARY: &[&str] = &[
     "drums/kicks/kick_01.wav",
@@ -284,7 +287,7 @@ fn startup_scans_before_listing_the_root() {
 }
 
 #[test]
-fn index_status_events_change_only_the_dedicated_view_field() {
+fn index_status_events_update_status_and_folder_availability() {
     let mut h = setup(LIBRARY).build();
     let before = h.view().clone();
     let status = IndexStatus {
@@ -299,6 +302,11 @@ fn index_status_events_change_only_the_dedicated_view_field() {
     assert!(h.tick());
     let mut expected = before;
     expected.index_status = Some(status);
+    for row in &mut expected.tree.rows {
+        if row.kind == EntryKind::Dir {
+            row.folder_tempo = Some(FolderTempo::Indexing);
+        }
+    }
     assert_eq!(h.view(), &expected);
 }
 

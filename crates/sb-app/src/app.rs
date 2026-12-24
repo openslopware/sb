@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
-    EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, Frame, IndexSearchHit,
-    IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level, Library, ListView, Modal,
-    NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
-    SearchKind, Session, SessionStore, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow,
-    ShelfSet, ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel,
-    find_match as find,
+    EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo, Frame,
+    IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level, Library,
+    ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
+    ScanCoverage, ScrubFeel, SearchKind, Session, SessionStore, Settings, SettingsStore, ShelfItem,
+    ShelfName, ShelfRow, ShelfSet, ShelfStore, Status, StoreError, Tempo, TempoReading, TreeRow,
+    ViewModel, find_match as find,
 };
 
 use crate::hold::{self, Anchor};
@@ -171,6 +171,82 @@ impl Current {
     }
 }
 
+#[derive(Default)]
+struct FolderFileTempo {
+    readings: Vec<TempoReading>,
+    bpm: Option<f32>,
+}
+
+#[derive(Default)]
+struct FolderAggregate {
+    files: HashMap<PathBuf, FolderFileTempo>,
+    /// Displayable BPM is finite and positive, so its IEEE bits preserve numeric order.
+    bpms: BTreeMap<u32, usize>,
+    sum: f64,
+    sum_squares: f64,
+    count: usize,
+}
+
+impl FolderAggregate {
+    fn record(&mut self, path: &Path, tempo: Tempo, confidence: Option<f32>) {
+        let (previous, current) = {
+            let file = self.files.entry(path.to_path_buf()).or_default();
+            record_tempo(&mut file.readings, tempo, confidence);
+            let current = displayable_bpm(&file.readings);
+            let previous = file.bpm;
+            file.bpm = current;
+            (previous, current)
+        };
+        if previous == current {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.remove(previous);
+        }
+        if let Some(current) = current {
+            self.insert(current);
+        }
+    }
+
+    fn insert(&mut self, bpm: f32) {
+        let value = f64::from(bpm);
+        *self.bpms.entry(bpm.to_bits()).or_default() += 1;
+        self.sum += value;
+        self.sum_squares += value * value;
+        self.count += 1;
+    }
+
+    fn remove(&mut self, bpm: f32) {
+        let key = bpm.to_bits();
+        let empty = {
+            let count = self.bpms.get_mut(&key).expect("tracked folder BPM");
+            *count -= 1;
+            *count == 0
+        };
+        if empty {
+            self.bpms.remove(&key);
+        }
+        let value = f64::from(bpm);
+        self.sum -= value;
+        self.sum_squares -= value * value;
+        self.count -= 1;
+    }
+
+    fn summary(&self) -> Option<FolderTempo> {
+        let (&min, _) = self.bpms.first_key_value()?;
+        let (&max, _) = self.bpms.last_key_value()?;
+        let count = self.count as f64;
+        let avg = self.sum / count;
+        let variance = (self.sum_squares / count - avg * avg).max(0.0);
+        Some(FolderTempo::Summary {
+            min: f32::from_bits(min),
+            max: f32::from_bits(max),
+            avg: avg as f32,
+            stddev: variance.sqrt() as f32,
+        })
+    }
+}
+
 pub struct App {
     ports: Ports,
     queue: EventQueue,
@@ -191,6 +267,10 @@ pub struct App {
     /// Cleared when a newer index generation arrives, so old-generation values do not survive a
     /// rebuild. `NowPlaying.tempo` follows the current file alone.
     tempos: HashMap<PathBuf, Vec<TempoReading>>,
+    /// Background/index-only direct-child aggregates, keyed by parent path. Interactive readings
+    /// and urgent listing changes stay out of this snapshot; a newer index generation clears these
+    /// with `tempos` and the next Background enumeration rebuilds them.
+    folder_tempos: HashMap<PathBuf, FolderAggregate>,
     /// Events remain queued after the last bounded drain; keeps the view animating until they
     /// are processed.
     events_pending: bool,
@@ -207,6 +287,10 @@ pub struct App {
     current: Option<Current>,
     status: Option<Status>,
     index_status: Option<IndexStatus>,
+    /// Whether the adapter accepted the startup scan. False keeps folder rows blank when no status
+    /// will arrive; true with no status yet means the accepted index is pending and folders without
+    /// readings show `indexing...`.
+    index_supported: bool,
     quit: bool,
     view: ViewModel,
 }
@@ -244,6 +328,7 @@ impl App {
             shelf_pane,
             loop_points: HashMap::new(),
             tempos: HashMap::new(),
+            folder_tempos: HashMap::new(),
             events_pending: false,
             missing: HashSet::new(),
             focus: session.focus,
@@ -256,6 +341,7 @@ impl App {
             current: None,
             status: None,
             index_status: None,
+            index_supported: false,
             quit: false,
             view: ViewModel::default(),
         };
@@ -263,7 +349,7 @@ impl App {
             app.say(Level::Warn, warnings.join("; "));
         }
         app.clear_index_results();
-        app.ports.library.scan(&startup.root);
+        app.index_supported = app.ports.library.scan(&startup.root);
         app.ports.library.list(&startup.root);
         for dir in &restored_dirs {
             app.ports.library.list(dir);
@@ -1526,6 +1612,7 @@ impl App {
                 path,
                 value,
                 provenance,
+                priority,
             } => {
                 // Every file's tempo is recorded, not only the current file's, so tree rows can
                 // show it; `NowPlaying.tempo` keeps following the current file alone.
@@ -1535,6 +1622,14 @@ impl App {
                         tempo.clone(),
                         provenance.confidence,
                     );
+                    if priority == Priority::Background
+                        && let Some(parent) = path.parent()
+                    {
+                        self.folder_tempos
+                            .entry(parent.to_path_buf())
+                            .or_default()
+                            .record(&path, tempo.clone(), provenance.confidence);
+                    }
                 }
                 if let Some(cur) = current_for(&mut self.current, &path) {
                     match value {
@@ -1591,9 +1686,11 @@ impl App {
                     .as_ref()
                     .is_some_and(|current| status.generation > current.generation)
                 {
-                    // A newer generation rebuilds the index; readings of the old one must not
-                    // survive it.
+                    // A newer generation rebuilds the index. The adapter's cancellation barrier
+                    // orders older Background events ahead of this status or suppresses them, so
+                    // they cannot repopulate state after this clear.
                     self.tempos.clear();
+                    self.folder_tempos.clear();
                 }
                 self.index_status = Some(status);
                 self.sync_library_search(false);
@@ -1603,6 +1700,34 @@ impl App {
     }
 
     // ---- view ----
+
+    fn folder_tempo(&self, path: &Path) -> Option<FolderTempo> {
+        if self.tree.is_known_empty(path) || !self.index_supported {
+            return None;
+        }
+        if self
+            .index_status
+            .as_ref()
+            .is_some_and(|status| status.coverage == ScanCoverage::Degraded)
+        {
+            return None;
+        }
+        let summary = self
+            .folder_tempos
+            .get(path)
+            .and_then(FolderAggregate::summary);
+        if summary.is_some() {
+            return summary;
+        }
+        match self.index_status.as_ref() {
+            None => Some(FolderTempo::Indexing),
+            Some(status) => match status.coverage {
+                ScanCoverage::Building => Some(FolderTempo::Indexing),
+                ScanCoverage::Complete if status.tempo_running => Some(FolderTempo::Indexing),
+                ScanCoverage::Complete | ScanCoverage::Degraded => None,
+            },
+        }
+    }
 
     fn derive_view(&self) -> ViewModel {
         let mut badges: HashMap<&Path, Vec<String>> = HashMap::new();
@@ -1638,6 +1763,7 @@ impl App {
                             .tempos
                             .get(path)
                             .and_then(|readings| row_tempo(readings)),
+                        folder_tempo: if dir { self.folder_tempo(path) } else { None },
                     }
                 })
                 .collect(),
@@ -1841,18 +1967,30 @@ fn current_for<'a>(current: &'a mut Option<Current>, path: &Path) -> Option<&'a 
 
 /// The static row's single reading. Prefer one the frontend can display so a hidden low-confidence
 /// Signal does not mask a Name claim; if every reading is hidden, keep the Signal-first value for
-/// the frontend's existing filter.
+/// the frontend's existing filter. Non-finite and non-positive BPM values are invalid and hidden.
 fn row_tempo(readings: &[TempoReading]) -> Option<TempoReading> {
+    let valid = |reading: &&TempoReading| reading.tempo.bpm.is_finite() && reading.tempo.bpm > 0.0;
     readings
         .iter()
+        .filter(valid)
         .find(|reading| {
             reading.tempo.basis == Basis::Name
                 || reading
                     .confidence
                     .is_none_or(|confidence| confidence >= MIN_CONFIDENCE)
         })
-        .or_else(|| readings.first())
+        .or_else(|| readings.iter().find(valid))
         .cloned()
+}
+
+/// The BPM a static file row can display, used unchanged in direct-child folder aggregates.
+fn displayable_bpm(readings: &[TempoReading]) -> Option<f32> {
+    let reading = row_tempo(readings)?;
+    let bpm = reading.tempo.bpm;
+    match reading.tempo.basis {
+        Basis::Signal if reading.confidence.is_some_and(|c| c < MIN_CONFIDENCE) => None,
+        Basis::Signal | Basis::Name => Some(bpm),
+    }
 }
 
 /// Inserts or replaces the reading of `tempo.basis`, keeping the `Signal` reading first.

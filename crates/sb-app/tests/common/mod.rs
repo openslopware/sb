@@ -55,6 +55,7 @@ pub fn shelf_set(shelves: &[(&str, &[&str])]) -> ShelfSet {
 
 pub struct Setup {
     files: Vec<&'static str>,
+    empty_dirs: Vec<&'static str>,
     settings: Result<Settings, StoreError>,
     shelves: Result<ShelfSet, StoreError>,
     reply: LoadReply,
@@ -130,6 +131,7 @@ impl Library for HeldLibrary {
 pub fn setup(files: &[&'static str]) -> Setup {
     Setup {
         files: files.to_vec(),
+        empty_dirs: Vec::new(),
         settings: Ok(Settings::default()),
         shelves: Ok(ShelfSet::new()),
         reply: LoadReply::Loaded {
@@ -148,6 +150,11 @@ pub fn setup(files: &[&'static str]) -> Setup {
 }
 
 impl Setup {
+    pub fn empty_dir(mut self, rel: &'static str) -> Self {
+        self.empty_dirs.push(rel);
+        self
+    }
+
     pub fn settings(mut self, settings: Settings) -> Self {
         self.settings = Ok(settings);
         self
@@ -229,6 +236,9 @@ impl Setup {
     pub fn build(self) -> H {
         let (sink, queue, _wake) = event_channel();
         let library = FakeLibrary::with_files(sink.clone(), Path::new(ROOT), &self.files);
+        for dir in self.empty_dirs {
+            library.insert_empty_dir(path(dir));
+        }
         if let Some(message) = &self.root_error {
             library.insert_error(ROOT, message.clone());
         }

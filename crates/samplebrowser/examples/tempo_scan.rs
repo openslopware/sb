@@ -24,6 +24,7 @@ fn main() {
                     path: from,
                     value: FacetValue::Tempo(t),
                     provenance,
+                    ..
                 }) if from == path => match t.basis {
                     Basis::Signal => {
                         signal = Some((t.bpm, provenance.confidence));

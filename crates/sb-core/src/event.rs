@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use crate::analysis::{FacetKind, FacetValue, Provenance};
+use crate::analysis::{FacetKind, FacetValue, Priority, Provenance};
 use crate::index::{IndexSearchResults, IndexStatus};
 use crate::ports::ExportReport;
 use crate::shelf::ShelfName;
@@ -56,6 +56,9 @@ pub enum AdapterEvent {
         path: PathBuf,
         value: FacetValue,
         provenance: Provenance,
+        /// The request lane that produced this reading. Folder aggregates use Background/index
+        /// readings only, excluding Interactive auditions.
+        priority: Priority,
     },
     /// Every candidate provider for `kind` failed.
     FacetFailed {

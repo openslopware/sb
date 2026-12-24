@@ -8,8 +8,8 @@ use crate::input::{Action, Input, Key, KeyPress, Pane};
 use crate::ports::{Clock, SystemClock};
 use crate::timeline::Frame;
 use crate::view::{
-    AppHandle, EntryKind, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem, PlayState,
-    ShelfRow, Status, TreeRow, ViewModel,
+    AppHandle, EntryKind, FolderTempo, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem,
+    PlayState, ShelfRow, Status, TreeRow, ViewModel,
 };
 
 const RATE: u32 = 44_100;
@@ -341,6 +341,7 @@ fn tree_row(depth: u16, name: &str, kind: EntryKind, expanded: bool, shelves: &[
         shelves: shelves.iter().map(|s| (*s).into()).collect(),
         matched: None,
         tempo: None,
+        folder_tempo: None,
     }
 }
 
@@ -370,9 +371,16 @@ fn canned_view() -> ViewModel {
     let root = PathBuf::from("/home/demo/samples");
     let mut loops = tree_row(1, "loops", Dir, true, &[]);
     loops.loading = true;
+    let mut kicks = tree_row(1, "kicks", Dir, true, &[]);
+    kicks.folder_tempo = Some(FolderTempo::Summary {
+        min: 120.0,
+        max: 140.0,
+        avg: 130.0,
+        stddev: 10.0,
+    });
     let tree = vec![
         tree_row(0, "drums", Dir, true, &[]),
-        tree_row(1, "kicks", Dir, true, &[]),
+        kicks,
         tree_row(2, "kick_01.wav", File, false, &["one shots"]),
         tree_row(2, "kick_02.wav", File, false, &[]),
         tree_row(2, "kick_10.wav", File, false, &["drum loops", "one shots"]),

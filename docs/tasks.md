@@ -515,6 +515,47 @@ artwork, watchers, and multi-writer facet merging remain later decisions.
 `CARGO_TARGET_DIR=target/t16 make check` and `git diff --check` pass, LikeC4 validates and exports the
 affected views, and independent review finds no blocking/medium issues.
 
+### T17: direct-child folder tempo summaries
+
+**Owns:** coordinator `sb-core` contract, `sb-analysis`, `sb-app`, and `sb-egui` · **Depends:** T16
+
+- Carry the request `Priority` on `FacetReady`. Folder aggregates consume only Background/index
+  readings, so Interactive auditions still appear on file rows but never change folder totals.
+- Add directory-only `TreeRow.folder_tempo`: `Indexing` or min/max/arithmetic-mean/population-
+  standard-deviation BPM. Membership is the tempo event path's direct parent, which works for
+  collapsed folders and never recurses. Missing readings are excluded; each file uses the same
+  displayable Signal/Name selection and confidence
+  floor as its file row.
+- Maintain aggregates incrementally with per-file replacement handling, an ordered BPM distribution,
+  and sum/sum-of-squares for population variance. Rendering does not list directories, regroup the
+  library, decode audio, or query SQLite. New index generations clear all folder contributions.
+  `Analysis::cancel_background` is an emission barrier: the library cancels older Background work
+  before publishing the newer status, so older events are either queued ahead of that status or
+  suppressed and cannot restore cleared contributions. External file additions and changes are
+  reflected only by a later index generation; urgent listings and Interactive readings do not mutate
+  the current index snapshot.
+- A nonempty folder without a displayable direct-child reading shows `indexing...` while the scan
+  is accepted but status is pending, coverage is Building, or Complete filename coverage still has
+  tempo work running. Its first displayable Background reading makes that folder ready independently
+  and immediately exposes a live partial summary; later readings update it, and global tempo progress
+  never hides an available summary. Known empty listings stay blank. Settled folders with no
+  displayable direct-child readings, including subdirectory-only folders, show nothing; before settle,
+  a listed subdirectory-only folder can still show `indexing...` because urgent listings do not prove
+  direct-child absence in the index snapshot. Degraded and unsupported indexes also show nothing.
+- Render `indexing...` or `min-max BPM · avg N · stddev N` in the existing right-aligned trailing
+  column, with shelf badges to its left.
+
+**Tests:** direct-child-only and collapsed-folder membership, min/max/avg/stddev, same-file and
+shared-BPM replacement, population variance before and after replacement, low-confidence exclusion,
+Name fallback, invalid-BPM suppression, Interactive exclusion, independent per-folder partial readiness
+during pending/Building/tempo-running states, known-empty and subdirectory-only folders,
+Degraded/unsupported indexes, generation reset, real/fake event priority, exact formatter text,
+headless row placement beside shelf badges, and a real-composition proof that auditioning a
+not-yet-indexed file leaves the folder snapshot unchanged.
+
+**Acceptance:** affected crate suites and `CARGO_TARGET_DIR=target/t16 make check` pass, formatting
+and `git diff --check` are clean, and independent review finds no blocking/medium issues.
+
 ---
 
 ## Post-MVP backlog (not scheduled)

@@ -6,7 +6,7 @@ use common::*;
 use sb_core::fakes::PlayerCall;
 use sb_core::{
     Action, AdapterEvent, AppHandle, Basis, FacetValue, Frame, HoldWidth, Input, Key, KeyPress,
-    Mods, PlayState, Provenance, Region, Tempo,
+    Mods, PlayState, Priority, Provenance, Region, Tempo,
 };
 
 /// 80 ms at 44.1 kHz is 3 528 frames, so the loop runs 1 764 frames either side.
@@ -587,6 +587,7 @@ fn ctrl_up_and_down_resize_the_held_loop_from_its_start() {
             version: "1".into(),
             confidence: None,
         },
+        priority: Priority::Interactive,
     });
     h.player.set_position(Some(Frame(100_000)));
     h.tick();

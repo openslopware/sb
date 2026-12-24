@@ -7,6 +7,17 @@ Format: `- [ ] <crate>: <what> — <why>`
 
 ## Resolved
 
+- [x] T17, sb-core, sb-analysis, sb-app, sb-egui: directory-only `TreeRow.folder_tempo` and request
+  priority on `FacetReady` — folder rows show min/max/avg/stddev BPM for direct child audio files
+  using only index-driven Background facets. Each folder shows `indexing...` until its first
+  displayable reading, then live partial stats even while other folders or global tempo work are
+  still pending; settled folders without readings and empty folders show nothing. Interactive
+  audition readings are excluded; no recursive listing or UI-thread store query is needed.
+- [x] T17 readiness follow-up, sb-core, sb-analysis, sb-library, sb-app: document and test the
+  `Analysis::cancel_background` emission barrier — the real reporter holds the lane lock through
+  emission, and the library cancels older Background work before publishing a newer generation, so
+  cleared folder/file readings cannot be restored by a late old Background event. No event-shape
+  change or generation field is needed.
 - [x] BPM progress follow-up, sb-core, sb-analysis, sb-library, sb-egui: `Analysis::background_pending()`
   and `IndexStatus.tempo_total`/`tempo_completed` — the status bar reports settled/total tempo requests
   through the existing 250 ms throttle; failures count as settled, Interactive work is excluded, and

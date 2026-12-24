@@ -543,3 +543,50 @@ are no longer appended to BPM progress.
 - Two earlier parallel attempts hit unrelated `sb-index` lock-selection flakes. The affected tests and
   all 62 `sb-index` tests passed single-threaded, the complete workspace passed with libtest's CLI
   single-thread flag, and the final standard parallel gate also passed. No `sb-index` files changed.
+
+## Direct-child folder tempo statistics (2026-12-24)
+
+Folder rows show `min-max BPM · avg N · stddev N` for displayable direct-child audio readings.
+A nonempty folder shows exactly `indexing...` until its first displayable Background reading while an
+accepted index is pending, Building, or still running tempo work. That reading makes the folder ready
+independently and immediately exposes live partial stats; later readings update them, and global tempo
+progress never hides an available folder summary. Standard deviation is the population statistic over
+the values currently present. Membership comes from Background/index `FacetReady` paths' direct
+parents, so collapsed folders work and grandchildren never recurse. Interactive readings still appear
+on file rows but never change folder totals. Missing, low-confidence without Name fallback, and invalid
+BPM values are excluded using the file-row selection rules. Known empty listings, Degraded indexes,
+and unsupported adapters show nothing. Settled folders without direct displayable readings, including
+subdirectory-only folders, also show nothing; before settle, a listed subdirectory-only folder can
+still show `indexing...` because urgent listings do not prove direct-child absence in the index snapshot.
+
+Aggregates are scoped to an index generation and update live as Background readings arrive. The
+library calls `Analysis::cancel_background` before publishing a newer generation; the real reporter
+holds the lane lock through emission, making cancellation a barrier that queues older events ahead of
+the status or suppresses them. External file additions and changes are reflected only by a later
+generation, not by urgent listings or Interactive auditions. Per-file replacements update an ordered
+BPM distribution, sum, sum of squares, and count incrementally; rendering performs no directory
+listing, library regrouping, decoding, or SQLite query. Variance is `E[x²] - mean²`, clamped at zero.
+
+### Verification
+
+- `sb-analysis` passes 53 tests, including real-engine Interactive/Background priority tagging and
+  running-Background cancellation at the emission barrier. `sb-app` tempo integration passes 20 tests,
+  covering direct/collapsed membership, shared-BPM and same-file replacement, population variance
+  before and after replacement, confidence/Name fallback, invalid values, Interactive exclusion,
+  independent per-folder partial readiness during pending/Building/tempo-running states, readiness
+  reversing when the last displayable reading hides, listed subdirectory-only folders, other
+  availability states, and generation reset with an already-queued old reading.
+- `sb-egui` passes 167 tests, including exact `indexing...` and `120-140 BPM · avg 130 · stddev 10`
+  text and trailing-column placement beside shelf badges. The real-composition test proves a collapsed
+  folder summary after the real Background drain and proves a newly auditioned, not-yet-indexed file
+  appears on its file row without changing the folder snapshot, including stddev.
+- The final required `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t16 make check` exits 0:
+  **842 passed, 0 failed, 5 ignored** across 59 suites. Formatting and `git diff --check` are clean.
+- Independent re-review verified that the readiness, subdirectory wording, cancellation-barrier, and
+  test-gap findings were resolved; its only remaining note was the stale verification counts updated
+  above. Earlier gate attempts exposed the known unrelated `sb-index` lock-selection flake and an
+  existing cache-test emit-before-absorb race. The affected index test passed in isolation and all 62
+  passed single-threaded; the cache assertion now waits with the existing bounded `eventually` helper
+  and passed 20/20 isolated runs. The final standard parallel gate passed. No `sb-index` files changed.
+- No new release performance run was made; aggregate updates are O(log n) per Background reading and
+  summary lookup is O(1) per visible folder row.

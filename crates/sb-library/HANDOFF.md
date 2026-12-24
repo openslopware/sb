@@ -166,9 +166,11 @@ integration), `cargo fmt -p sb-core -p sb-library` is clean, and Clippy over bot
 
 - `FsLibraryOptions` carries `reindex` and an optional thread-safe `Analysis` handle. Composition
   shares one engine with the app; `FsLibrary::new` keeps the no-background-analysis default.
-- Every accepted new scan cancels older engine background work. Only zero-error `Complete`
-  publication calls `FacetStore::retain` and creates a tempo enumeration from the arena's sorted
-  root-relative files. `Building` and `Degraded` create none.
+- Every accepted new scan cancels older engine background work before publishing its status. The
+  port's emission-barrier contract orders already-emitted old events ahead of that status or
+  suppresses them, so the app's generation clear cannot be undone by late old Background work. Only
+  zero-error `Complete` publication calls `FacetStore::retain` and creates a tempo enumeration from
+  the arena's sorted root-relative files. `Building` and `Degraded` create none.
 - The index worker submits at most `TEMPO_CHUNK` (64) requests per pass and drains its request queue
   between passes. Search retains priority, urgent observations stay responsive, and a rescan drops
   the remaining enumeration. Requests use `Priority::Background`, preserving interactive preemption.

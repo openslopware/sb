@@ -156,14 +156,21 @@ pub struct ScrubFeel {
 /// Facet requests (ADR-0006/0007).
 ///
 /// For each requested kind the adapter emits one `FacetReady` per provider that produced it, each
-/// as soon as it is known and carrying that provider's provenance. Only when no provider produced
-/// the kind does it emit a single `FacetFailed`, once every candidate has failed or the selection
-/// policy picks none of the remaining ones. A new `Interactive` request supersedes earlier
+/// as soon as it is known and carrying that provider's provenance and the request's `Priority`.
+/// Only when no provider produced the kind does it emit a single `FacetFailed`, once every
+/// candidate has failed or the selection policy picks none of the remaining ones. A new
+/// `Interactive` request supersedes earlier
 /// Interactive requests (latest wins: superseded requests report nothing more), except a request
 /// identical to the one in flight, which is kept: it gets the in-flight request's later events,
 /// and runs again if there are none.
 pub trait Analysis {
     fn request(&self, path: &Path, kinds: &[FacetKind], priority: Priority);
+    /// Cancels queued and running Background work without cancelling Interactive work. This is an
+    /// emission barrier: when it returns, every event from the cancelled work is either already
+    /// queued or suppressed; later requests are unaffected. Index adapters must call it before
+    /// publishing a newer generation's status, so a consumer can clear generation-scoped readings
+    /// without a late old Background event restoring them. Events already queued retain their
+    /// channel order ahead of that newer status.
     fn cancel_background(&self);
     /// Whether no `Background` request is running or queued, including a cancellation-requested
     /// request until the worker settles it. Interactive requests do not count. This is a

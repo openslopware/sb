@@ -515,6 +515,7 @@ fn fake_analysis_reports_the_scripted_confidence() {
                 version: "1".into(),
                 confidence: Some(0.75),
             },
+            priority: Priority::Interactive,
         }]
     );
 }

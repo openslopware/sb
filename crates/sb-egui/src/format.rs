@@ -1,6 +1,6 @@
 //! Display strings derived from the view model.
 
-use sb_core::{AudioProps, Basis, HoldWidth, NowPlaying, Tempo, TempoReading};
+use sb_core::{AudioProps, Basis, FolderTempo, HoldWidth, NowPlaying, Tempo, TempoReading};
 
 /// `m:ss.mmm` for a frame count at `rate`.
 pub(crate) fn time(frames: u64, rate: u32) -> String {
@@ -125,6 +125,25 @@ pub(crate) fn file_tempo(reading: &TempoReading) -> Option<String> {
         Basis::Signal if reading.confidence.is_some_and(|c| c < MIN_CONFIDENCE) => None,
         Basis::Signal => Some(format!("{} BPM", bpm(reading.tempo.bpm))),
         Basis::Name => Some(format!("{} BPM (name)", bpm(reading.tempo.bpm))),
+    }
+}
+
+/// A direct-child folder aggregate, or the current index availability.
+pub(crate) fn folder_tempo(tempo: &FolderTempo) -> String {
+    match tempo {
+        FolderTempo::Indexing => "indexing...".into(),
+        FolderTempo::Summary {
+            min,
+            max,
+            avg,
+            stddev,
+        } => format!(
+            "{}-{} BPM · avg {} · stddev {}",
+            bpm(*min),
+            bpm(*max),
+            bpm(*avg),
+            bpm(*stddev)
+        ),
     }
 }
 
@@ -287,6 +306,20 @@ mod tests {
             "128 BPM (name)"
         );
         assert_eq!(at(&[signal], 1_000), None);
+    }
+
+    #[test]
+    fn folder_tempo_formats_indexing_and_min_max_avg_stddev() {
+        assert_eq!(folder_tempo(&FolderTempo::Indexing), "indexing...");
+        assert_eq!(
+            folder_tempo(&FolderTempo::Summary {
+                min: 120.0,
+                max: 140.0,
+                avg: 130.0,
+                stddev: 10.0,
+            }),
+            "120-140 BPM · avg 130 · stddev 10"
+        );
     }
 
     #[test]

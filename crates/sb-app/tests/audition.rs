@@ -180,6 +180,7 @@ fn facets_and_player_events_for_another_file_are_ignored() {
         path: other.clone(),
         value: FacetValue::Peaks(peaks()),
         provenance: provenance(),
+        priority: Priority::Interactive,
     });
     h.sink.emit(AdapterEvent::Loaded {
         path: other.clone(),

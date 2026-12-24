@@ -88,8 +88,25 @@ pub struct TreeRow {
     /// Byte range in `name` matching the search term.
     pub matched: Option<Range<usize>>,
     /// The file's displayable tempo reading, preferring Signal but falling back to Name when the
-    /// Signal confidence is below the frontend floor; `None` until one arrives.
+    /// Signal confidence is below the frontend floor; `None` until one arrives. Files only.
     pub tempo: Option<TempoReading>,
+    /// Direct-child tempo aggregate or current index availability. Directories only; `None` when
+    /// there is no displayable aggregate or the index is degraded.
+    pub folder_tempo: Option<FolderTempo>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FolderTempo {
+    /// The current filename or tempo index has not settled.
+    Indexing,
+    /// Minimum, maximum, arithmetic mean, and population standard deviation of displayable
+    /// direct-child file BPM readings.
+    Summary {
+        min: f32,
+        max: f32,
+        avg: f32,
+        stddev: f32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

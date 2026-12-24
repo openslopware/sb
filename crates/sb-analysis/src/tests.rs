@@ -91,6 +91,7 @@ fn seen(event: AdapterEvent) -> Seen {
             path,
             value,
             provenance,
+            ..
         } => Seen::Ready(path, value.kind(), provenance.provider),
         AdapterEvent::FacetFailed {
             path,
@@ -857,6 +858,25 @@ fn cancel_background_drops_queued_background_work() {
     assert_eq!(decoder.started(), [a]);
 }
 
+#[test]
+fn cancel_background_suppresses_running_work_after_the_barrier() {
+    let a = Path::new("/a.wav");
+    let (rig, decoder) = gated_rig(&[a]);
+
+    rig.engine.request(a, &[PEAKS], Priority::Background);
+    eventually("background decode to start", || {
+        !decoder.started().is_empty()
+    });
+    rig.engine.cancel_background();
+    decoder.open();
+
+    eventually("cancelled background cleanup", || {
+        rig.engine.background_idle()
+    });
+    assert_eq!(rig.rest(), [], "no facet event may follow the barrier");
+    assert_eq!(decoder.started(), [a]);
+}
+
 /// A real file, since cache keys include size and mtime. Removed on drop.
 struct TempFile {
     dir: PathBuf,
@@ -1581,7 +1601,9 @@ fn a_file_changed_during_a_cache_get_is_not_emitted() {
     assert_eq!(analyzer.calls().len(), 1);
     let new_stamp = FacetFile::read(&file.path, Some(&file.dir)).unwrap();
     assert!(inner.get(&old_stamp, &key).unwrap().is_some());
-    assert!(inner.get(&new_stamp, &key).unwrap().is_some());
+    eventually("the fresh facet to reach the store", || {
+        inner.get(&new_stamp, &key).unwrap().is_some()
+    });
 }
 
 #[test]
@@ -1774,6 +1796,23 @@ fn both_readings() -> Vec<(FacetKind, String, Option<f32>)> {
         (TEMPO, "detector".into(), Some(0.8)),
         (TEMPO, "name".into(), None),
     ]
+}
+
+#[test]
+fn facet_ready_carries_the_request_priority() {
+    for priority in [Priority::Interactive, Priority::Background] {
+        let path = Path::new("/a.wav");
+        let rig = tempo_rig(path, named(), detected(), Arc::new(AllListed));
+        rig.rig.engine.request(path, &[TEMPO], priority);
+        for _ in 0..2 {
+            match rig.rig.queue.recv_timeout(WAIT) {
+                Some(AdapterEvent::FacetReady {
+                    priority: actual, ..
+                }) => assert_eq!(actual, priority),
+                other => panic!("expected FacetReady, got {other:?}"),
+            }
+        }
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-# sb-app handoff (T6, T11, T14, T16)
+# sb-app handoff (T6, T11, T14, T16, T17)
 
 The application core: a synchronous state machine behind `sb_core::AppHandle`. It owns key
 resolution, seek arithmetic, the audition debounce, the shelf and export flows, and persistence
@@ -224,3 +224,34 @@ None.
   in both arrival orders, generation invalidation, same-generation tempo-completion status,
   current-file behavior, and a 600-event burst draining as 512 + 88. The zero-based status payloads `511` and `599` are asserted
   explicitly to avoid an off-by-one misreading.
+
+## T17: direct-child folder tempo
+
+- `FacetReady.priority` separates index-driven Background readings from Interactive auditions. File
+  rows keep using both; `folder_tempos` records only Background readings by direct parent path, so
+  collapsed folders work without listings and grandchildren never recurse into an ancestor.
+- Each folder stores per-file readings plus an ordered BPM distribution, sum, sum of squares, and
+  count. Same-basis replacement and Signal/Name priority update the old contribution before inserting
+  the new one; min/max/avg/population-stddev lookups do not regroup the library during `derive_view`.
+  Variance is `E[x²] - mean²`, clamped at zero. Selection matches file rows, including low-confidence
+  Signal exclusion, Name fallback, and invalid-BPM suppression. New generations clear the aggregates;
+  the adapter's cancellation emission barrier orders older Background events ahead of the newer status
+  or suppresses them. External changes are reflected only by a later index generation; urgent listings
+  and Interactive readings do not mutate the current index-only snapshot.
+- Folder state is blank for known empty listings, Degraded indexes, and unsupported adapters. Settled
+  folders without displayable direct-child readings, including subdirectory-only folders, are also
+  blank. Before settle, a listed subdirectory-only folder can still show `FolderTempo::Indexing`:
+  urgent listing contents do not prove direct-child absence in the index snapshot. Otherwise a folder
+  without a displayable reading shows `Indexing` while status is pending, Building, or Complete with
+  `tempo_running`. Its first displayable Background reading exposes a live partial summary immediately,
+  later readings update it, and global tempo progress never hides an available summary. Folders therefore
+  become ready independently within one generation.
+- Tests cover direct/collapsed membership, replacement math including shared BPM keys, population
+  standard deviation before and after replacement, confidence, Name fallback and invalid-BPM
+  suppression, Interactive exclusion, independent partial readiness during pending/Building/tempo-running
+  states, readiness reversing when the last displayable reading hides, listed subdirectory-only folders,
+  known-empty folders, generation reset with an already-queued old reading, and pending versus unsupported
+  indexes. Existing
+  restore/tree assertions now distinguish intended folder-availability changes from browser-state
+  changes. A real-composition test also proves a newly auditioned, not-yet-indexed file appears on its
+  file row without changing the folder snapshot.
