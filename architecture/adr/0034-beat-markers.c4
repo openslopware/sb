@@ -1,0 +1,10 @@
+views {
+  view adr_0034 {
+    title 'ADR-0034: beat markers from tempo-map grids, drawn with level of detail'
+    include sb.tempo, sb.analysis.engine, sb.analysis.cache, sb.indexStore, sb.app, sb.egui
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0034'
+    include sb.analysis.engine -> sb.tempo
+    autoLayout LeftRight
+  }
+}

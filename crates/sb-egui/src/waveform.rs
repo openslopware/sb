@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rangef, Rect, Stroke, StrokeKind, pos2};
 
-use sb_core::{Frame, PeakBucket, Region};
+use sb_core::{Frame, PeakBucket, Region, TempoMap};
 
 use crate::detail::Picture;
 use crate::format;
@@ -14,6 +14,9 @@ use crate::wave_view::Visible;
 const MIN_DOT_SPACING: f32 = 4.0;
 /// The minimap window's narrowest width, so a deep zoom stays visible.
 const MIN_WINDOW_WIDTH: f32 = 2.0;
+/// Beat markers (ADR-0034): a bright green rather than the theme, the same on every flavour, so
+/// the ticks read over both the wave and the spectrogram.
+pub(crate) const BEAT_COLOR: Color32 = Color32::from_rgb(0x00, 0xe6, 0x50);
 /// Low, mid and high band colours, from the Kurzgesagt palette rather than the theme, the same on
 /// every flavour (ADR-0020).
 const BAND_COLORS: [Color32; 3] = [
@@ -36,6 +39,8 @@ pub(crate) struct Colors {
     pub font: FontId,
     /// The minimap window's outline; its fill is a translucent shade of it.
     pub window: Color32,
+    /// Beat markers (ADR-0034).
+    pub beat: Color32,
 }
 
 /// Low, mid and high heights of one column, each in `0..=1`.
@@ -276,6 +281,63 @@ pub(crate) fn paint_span(
     painter.rect_filled(span, 0.0, colors.window.gamma_multiply(strength));
 }
 
+/// Markers are drawn only when at least this far apart on screen, in pixels.
+const BEAT_MIN_SPACING: f64 = 6.0;
+
+/// How many grid beats apart to draw at a beat spacing of `px_per_beat`: every beat, every
+/// fourth (bars), or none when even bars would crowd.
+fn beat_stride(px_per_beat: f64) -> u32 {
+    if px_per_beat >= BEAT_MIN_SPACING {
+        1
+    } else if px_per_beat * 4.0 >= BEAT_MIN_SPACING {
+        4
+    } else {
+        0
+    }
+}
+
+/// Beat markers (ADR-0034) with level of detail: a ruler tick at every grid beat when they fit,
+/// at every fourth beat when only those fit, and nothing when even those would crowd. Spans
+/// below the confidence floor contribute no markers. The spacing is read from the tempo under
+/// the view's centre.
+pub(crate) fn paint_beats(
+    painter: &Painter,
+    rect: Rect,
+    visible: Visible,
+    map: &TempoMap,
+    rate: u32,
+    colors: &Colors,
+) {
+    let centre = (visible.start + visible.end()) / 2.0;
+    let Some(span) = map.at(centre.max(0.0) as u64) else {
+        return;
+    };
+    let px_per_beat = f64::from(rect.width()) * span.period_frames(rate) / visible.frames;
+    let stride = beat_stride(px_per_beat);
+    if stride == 0 {
+        return;
+    }
+    let range = (visible.start.max(0.0) as u64)..(visible.end().max(0.0) as u64);
+    for beat in map.beats(range, rate, format::MIN_CONFIDENCE) {
+        if beat.index % stride != 0 {
+            continue;
+        }
+        let x = visible.x_of(beat.frame as f64, rect.left(), rect.width());
+        if !rect.x_range().contains(x) {
+            continue;
+        }
+        // A ruler along the top: short ticks for beats, longer ones for bars.
+        let depth = if stride == 1 { 0.12 } else { 0.3 };
+        painter.line_segment(
+            [
+                pos2(x, rect.top()),
+                pos2(x, rect.top() + rect.height() * depth),
+            ],
+            Stroke::new(1.0, colors.beat),
+        );
+    }
+}
+
 /// Shades `region` lightly, with a line at each end in view.
 pub(crate) fn paint_loop_points(
     painter: &Painter,
@@ -331,6 +393,16 @@ mod tests {
 
     fn db(d: f32) -> f32 {
         10f32.powf(d / 20.0)
+    }
+
+    #[test]
+    fn beat_markers_thin_out_as_they_crowd() {
+        assert_eq!(beat_stride(10.0), 1, "every beat");
+        assert_eq!(beat_stride(6.0), 1, "at the spacing floor");
+        assert_eq!(beat_stride(5.9), 4, "bars only");
+        assert_eq!(beat_stride(1.5), 4, "bars at their floor");
+        assert_eq!(beat_stride(1.4), 0, "too crowded even for bars");
+        assert_eq!(beat_stride(0.0), 0);
     }
 
     #[test]

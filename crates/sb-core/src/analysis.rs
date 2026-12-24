@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +79,25 @@ pub struct TempoSpan {
     pub bpm: f32,
     /// In `0.0..=1.0`.
     pub confidence: f32,
+    /// The span's beat grid (ADR-0034); `None` for maps without one.
+    pub beat: Option<BeatPhase>,
+}
+
+/// Where a span's beats fall (ADR-0034): the grid is `start + offset + k * period_frames`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BeatPhase {
+    /// Source frames from the span's `start` to the first grid beat at or after it.
+    pub offset: f32,
+    /// How much to trust this grid, in `0.0..=1.0`; providers fold their tempo and phase
+    /// evidence into it.
+    pub confidence: f32,
+}
+
+/// One grid beat: its source frame and its index within the span's grid, 0 at the span start.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Beat {
+    pub frame: u64,
+    pub index: u32,
 }
 
 impl TempoMap {
@@ -85,6 +105,54 @@ impl TempoMap {
     pub fn at(&self, frame: u64) -> Option<&TempoSpan> {
         let after = self.spans.partition_point(|s| s.start <= frame);
         self.spans.get(after.saturating_sub(1))
+    }
+
+    /// The grid beats inside `range` (source frames) at the source `rate`, from the spans whose
+    /// tempo and beat-grid confidences are both at least `min_confidence`. A span's grid runs to
+    /// the next span's start or to `range.end`, whichever comes first.
+    pub fn beats(&self, range: Range<u64>, rate: u32, min_confidence: f32) -> Vec<Beat> {
+        let mut beats = Vec::new();
+        for (i, span) in self.spans.iter().enumerate() {
+            let end = self
+                .spans
+                .get(i + 1)
+                .map_or(range.end, |next| next.start.min(range.end));
+            let start = span.start.max(range.start);
+            if start >= end || span.confidence < min_confidence {
+                continue;
+            }
+            let Some(beat) = span.beat else { continue };
+            if beat.confidence < min_confidence || !span.bpm.is_finite() || span.bpm <= 0.0 {
+                continue;
+            }
+            let period = span.period_frames(rate);
+            if !period.is_finite() || period <= 0.0 {
+                continue;
+            }
+            let origin = span.start as f64 + f64::from(beat.offset);
+            let mut k = ((start as f64 - origin) / period).ceil().max(0.0) as u32;
+            loop {
+                let frame = origin + f64::from(k) * period;
+                if frame >= end as f64 {
+                    break;
+                }
+                if frame >= start as f64 {
+                    beats.push(Beat {
+                        frame: frame.round() as u64,
+                        index: k,
+                    });
+                }
+                k += 1;
+            }
+        }
+        beats
+    }
+}
+
+impl TempoSpan {
+    /// The beat period in source frames at `rate`.
+    pub fn period_frames(&self, rate: u32) -> f64 {
+        60.0 * f64::from(rate) / f64::from(self.bpm)
     }
 }
 
@@ -413,6 +481,14 @@ mod tests {
             start,
             bpm,
             confidence: 1.0,
+            beat: None,
+        }
+    }
+
+    fn gridded(start: u64, bpm: f32, offset: f32, confidence: f32) -> TempoSpan {
+        TempoSpan {
+            beat: Some(BeatPhase { offset, confidence }),
+            ..span(start, bpm)
         }
     }
 
@@ -428,5 +504,69 @@ mod tests {
         assert_eq!(bpm_at(1_999), 90.0);
         assert_eq!(bpm_at(u64::MAX), 140.0);
         assert_eq!(TempoMap::default().at(0), None);
+    }
+
+    #[test]
+    fn beats_follow_each_spans_grid() {
+        // 120 BPM at 48 kHz is a 24_000-frame beat; the first span's grid starts 6_000 in.
+        let map = TempoMap {
+            spans: vec![
+                gridded(0, 120.0, 6_000.0, 1.0),
+                gridded(100_000, 120.0, 2_000.0, 1.0),
+            ],
+        };
+        let beats = map.beats(0..200_000, 48_000, 0.1);
+        let frames: Vec<u64> = beats.iter().map(|b| b.frame).collect();
+        assert_eq!(
+            frames,
+            [
+                6_000, 30_000, 54_000, 78_000, 102_000, 126_000, 150_000, 174_000, 198_000
+            ]
+        );
+        assert_eq!(beats[0].index, 0);
+        assert_eq!(beats[3].index, 3);
+        // The second span's grid restarts its indexing at its own first beat.
+        assert_eq!(beats[4].index, 0);
+        assert_eq!(beats[4].frame, 102_000);
+    }
+
+    #[test]
+    fn beats_clip_to_the_requested_range() {
+        let map = TempoMap {
+            spans: vec![gridded(0, 120.0, 6_000.0, 1.0)],
+        };
+        let frames: Vec<u64> = map
+            .beats(30_000..54_000, 48_000, 0.1)
+            .iter()
+            .map(|b| b.frame)
+            .collect();
+        assert_eq!(frames, [30_000]);
+    }
+
+    #[test]
+    fn beats_skip_spans_below_either_confidence_floor() {
+        let mut weak_tempo = gridded(0, 120.0, 0.0, 1.0);
+        weak_tempo.confidence = 0.05;
+        let mut weak_grid = gridded(100_000, 120.0, 0.0, 1.0);
+        weak_grid.beat = Some(BeatPhase {
+            offset: 0.0,
+            confidence: 0.05,
+        });
+        let mut no_grid = span(200_000, 120.0);
+        no_grid.confidence = 1.0;
+        let map = TempoMap {
+            spans: vec![
+                weak_tempo,
+                weak_grid,
+                no_grid,
+                gridded(300_000, 120.0, 0.0, 1.0),
+            ],
+        };
+        let frames: Vec<u64> = map
+            .beats(0..400_000, 48_000, 0.1)
+            .iter()
+            .map(|b| b.frame)
+            .collect();
+        assert_eq!(frames, [300_000, 324_000, 348_000, 372_000, 396_000]);
     }
 }

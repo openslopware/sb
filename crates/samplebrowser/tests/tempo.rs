@@ -187,7 +187,7 @@ fn background_index_shows_signal_and_name_tempo_in_browser_rows() {
     });
 
     drop(d);
-    let (basis, persisted) = stored_tempo(&lib, &locations, "z-beat_120bpm.wav", "tempo", "4")
+    let (basis, persisted) = stored_tempo(&lib, &locations, "z-beat_120bpm.wav", "tempo", "5")
         .expect("signal tempo persisted with the real provider key");
     assert_eq!(basis, Basis::Signal);
     assert!((persisted - 120.0).abs() <= 0.5, "persisted {persisted}");
@@ -199,7 +199,7 @@ fn background_index_shows_signal_and_name_tempo_in_browser_rows() {
     let relocated = tmp.path().join("relocated");
     fs::rename(&lib, &relocated).unwrap();
     let (basis, relocated_bpm) =
-        stored_tempo(&relocated, &locations, "z-beat_120bpm.wav", "tempo", "4")
+        stored_tempo(&relocated, &locations, "z-beat_120bpm.wav", "tempo", "5")
             .expect("the root-local facet survives relocation");
     assert_eq!(basis, Basis::Signal);
     assert!((relocated_bpm - 120.0).abs() <= 0.5);
@@ -312,7 +312,7 @@ fn low_confidence_tempo_persists_across_restarts() {
         assert_eq!(row.confidence, None, "run {run}");
         drop(d);
 
-        let facet = stored_facet(&lib, &locations, file, "tempo", "4")
+        let facet = stored_facet(&lib, &locations, file, "tempo", "5")
             .expect("low-confidence signal tempo persisted with the real provider key");
         let confidence = facet.confidence.expect("signal tempo confidence");
         assert!(confidence < 0.1, "run {run}: confidence {confidence}");

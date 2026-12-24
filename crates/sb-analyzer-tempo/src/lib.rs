@@ -18,20 +18,21 @@
 //! consumers decide whether to display them, and the analysis cache stores them like any other
 //! successful facet.
 
+mod beat;
 mod onset;
 mod period;
 mod viterbi;
 
 use sb_core::{
-    Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Basis, Channels, Cost, Facet, FacetKind,
-    FacetValue, ProviderInfo, Tempo, TempoMap, TempoSpan,
+    Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Basis, BeatPhase, Channels, Cost, Facet,
+    FacetKind, FacetValue, ProviderInfo, Tempo, TempoMap, TempoSpan,
 };
 use std::sync::Arc;
 
 use onset::{HOP, OnsetDetector};
 use period::{MAX_PERIOD, MIN_PERIOD, PERIODS, period_of};
 
-const VERSION: &str = "4";
+const VERSION: &str = "5";
 const RATE: u32 = 44_100;
 /// Detection-function samples per second.
 const ONSET_RATE: f64 = RATE as f64 / HOP as f64;
@@ -137,10 +138,24 @@ impl Analyzer for TempoAnalyzer {
         let spans = estimate
             .map
             .iter()
-            .map(|r| TempoSpan {
-                start: (r.start as f64 * source_frames_per_onset).round() as u64,
-                bpm: bpm_of(r.period) as f32,
-                confidence: r.salience as f32,
+            .map(|r| {
+                let start = (r.start as f64 * source_frames_per_onset).round() as u64;
+                let beat = r.beat.map(|grid| {
+                    let first =
+                        ((r.start as f64 + grid.offset) * source_frames_per_onset).round() as u64;
+                    BeatPhase {
+                        offset: (first - start) as f32,
+                        // Trust in the grid is trust in the tempo times trust in the phase:
+                        // noise can raise either alone, but not both.
+                        confidence: (r.salience * grid.confidence) as f32,
+                    }
+                });
+                TempoSpan {
+                    start,
+                    bpm: bpm_of(r.period) as f32,
+                    confidence: r.salience as f32,
+                    beat,
+                }
             })
             .collect();
         Ok(Facet {
@@ -165,6 +180,8 @@ struct Reading {
     start: usize,
     period: f64,
     salience: f64,
+    /// The window's beat grid, attached by [`estimate`] once all windows are read.
+    beat: Option<beat::Grid>,
 }
 
 fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
@@ -209,7 +226,11 @@ fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
     let confidence = salience(&combs, period) * stability(&likelihoods, period);
     let map_path = viterbi::decode(&likelihoods, &map_transition());
     let triple = prefers_duple.then_some(period * 1.5);
-    let map = tempo_map(&onsets, &windows, &combs, &map_path, triple);
+    let mut map = tempo_map(&onsets, &windows, &combs, &map_path, triple);
+    let spans: Vec<(usize, f64)> = map.iter().map(|r| (r.start, r.period)).collect();
+    for (reading, grid) in map.iter_mut().zip(beat::extract(&onsets, &windows, &spans)) {
+        reading.beat = Some(grid);
+    }
     Ok(Estimate {
         bpm: bpm_of(period),
         confidence,
@@ -254,6 +275,7 @@ fn tempo_map(
                 },
                 period,
                 salience: window_salience(comb, period),
+                beat: None,
             }
         })
         .collect()

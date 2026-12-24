@@ -3,7 +3,7 @@
 ## Done
 
 - `TempoAnalyzerFactory { pub snap_loops: bool }` implements `AnalyzerFactory`. `Default` has
-  `snap_loops: true`. Provider id `tempo`, version `4`, `Cost::Moderate`, produces
+  `snap_loops: true`. Provider id `tempo`, version `5`, `Cost::Moderate`, produces
   `[FacetKind::Tempo]`.
 - `TempoAnalyzer` takes `AudioSpec { rate: Some(44_100), channels: Channels::Mono }`. `process`
   streams the PCM into the onset detection function and keeps nothing else: one `f32` per
@@ -77,6 +77,19 @@ Implemented from these descriptions only. No implementation's source was read.
    `begin`. Span confidence is the window's comb output at its period. The loop snap does not
    apply to spans. On the corpus, 3 of 627 spans differ from their file's BPM by more than 2 %
    at confidence 0.1 or more.
+9. Beat grids (ADR-0034, `beat.rs`). Per window, the phase in `[0, period)` whose grid sums the
+   most thresholded onset energy (32 coarse candidates, fine search at 1/64 sample, parabolic
+   refinement), decoded in order with a continuity pass: a window keeps the previous phase
+   (wrapped into its period) when it scores within `HYSTERESIS` (10 %) of its own best, so grids
+   stay continuous across span boundaries; genuine section changes still re-anchor. Phase
+   confidence maps the score contrast above `CONTRAST_FLOOR` (2) onto `0..=1`; the emitted
+   `BeatPhase.confidence` folds span salience times phase confidence. Spans carry
+   `beat: Option<BeatPhase>` (offset in source frames from the span start to its first grid beat);
+   `TempoMap::beats` in `sb-core` yields the grid beats in a frame range. Measured on synthetic
+   click tracks: within 10 ms worst case of the true clicks, mean under 3.5 ms; on the corpus,
+   +0.29 mean onset-energy alignment above random phase on usable files, +0.04 on no-beat
+   material. Known limits: edge windows place the first/last beat up to ~1 sample off, occasionally
+   just outside the file; half/double tempo readings put markers at the wrong density.
 
 ## Constants
 
@@ -123,15 +136,17 @@ Each change below came from evidence, not from a single file.
 
 ## Tests
 
-- `tests/tempo.rs`, 17 tests through the trait with `sb_core::signals`: factory version 4 and input
+- `tests/tempo.rs`, 20 tests through the trait with `sb_core::signals`: factory version 5 and input
   spec; clean/noisy click tracks, block-size independence, loop snap, map timing/source frames and
-  duple handling; genuine too-short, silence and steady-tone errors; clicks outscore white noise.
+  duple handling; genuine too-short, silence and steady-tone errors; clicks outscore white noise;
+  beat grids land on the clicks (clean, shifted first beat) and noise grows no confident grid.
   Mixed-tempo noise and pure noise without a steady section complete below confidence 0.1 and return
-  a finite BPM plus a nonempty map instead of failing (ADR-0033). The targeted suite passes 17
-  integration tests plus the 12 unit tests below.
-- Unit tests, 12, over the pure stages: detection-function framing, silence, click placement,
+  a finite BPM plus a nonempty map instead of failing (ADR-0033). The targeted suite passes 20
+  integration tests plus the 16 unit tests below.
+- Unit tests, 16, over the pure stages: detection-function framing, silence, click placement,
   steady tones; threshold, windows, comb peak at the pulse period, prior mode, fractional
-  refinement; Viterbi path choice.
+  refinement; Viterbi path choice; beat phase recovery, offset definition, flat-stream confidence
+  and the continuity pass (`beat.rs`).
 - Measured precision on 30 s click tracks, clean and noisy: at most 0.015 BPM off.
 
 ## Corpus results

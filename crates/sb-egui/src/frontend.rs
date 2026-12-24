@@ -992,6 +992,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         text: visuals.weak_text_color(),
         font: TextStyle::Body.resolve(ui.style()),
         window: visuals.text_color(),
+        beat: waveform::BEAT_COLOR,
     };
     let (Some(np), Some(file)) = (view.now_playing.as_ref(), file) else {
         match view.now_playing {
@@ -1179,6 +1180,15 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             let picture = spectro.is_some().then_some(&pane.spectro_picture);
             waveform::paint_spectrogram(ui.painter(), rect, picture, Some(playhead), &colors);
         }
+    }
+    if let Some(rate) = file.rate
+        && let Some(map) = np
+            .tempo
+            .iter()
+            .find(|r| r.tempo.basis == Basis::Signal)
+            .and_then(|r| r.tempo.map.as_deref())
+    {
+        waveform::paint_beats(ui.painter(), rect, visible, map, rate.get(), &colors);
     }
     if let Some(points) = np.loop_region {
         waveform::paint_loop_points(ui.painter(), rect, visible, points, &colors);

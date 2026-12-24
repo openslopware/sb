@@ -1598,6 +1598,7 @@ fn a_tree_row_uses_file_bpm_without_a_live_map_suffix() {
             start: 0,
             bpm: 140.2,
             confidence: 1.0,
+            beat: None,
         }],
     }));
     let mut h = Harness::showing(tree_with(vec![tree_row("kick.wav", Some(mapped), &[])]));

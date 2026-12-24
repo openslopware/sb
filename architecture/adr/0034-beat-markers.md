@@ -1,0 +1,100 @@
+# ADR-0034: Beat markers come from beat grids inside the tempo map, drawn with level of detail
+
+- Status: accepted
+- Date: 2026-12-24
+- View: adr_0034 (`architecture/images/adr/adr_0034.png`)
+- Extends: ADR-0012 (tempo facet), ADR-0017 (tempo map), ADR-0033 (confidence caching)
+
+## Context
+
+Tempo detection gives BPM over time (ADR-0017) but never where beats fall: `TempoSpan` carries
+`start`, `bpm` and `confidence` and no phase, so the player can neither draw beat markers nor snap
+to beats. A spike (removed after measuring; numbers below) extracted per-window beat phases from
+the detection function the analyzer already keeps, with no re-decode and no new streaming state:
+
+- Synthetic click tracks (61–174 BPM, shifted first beat, noise, syncopated off-beats): grid beats
+  land within 10 ms worst case of the true clicks, mean under 3.5 ms, no systematic bias. The
+  resolution floor is about half a detection sample (11.6 ms).
+- The 76-file corpus (no phase truth exists): grids capture a mean +0.29 onset-energy alignment
+  above a random phase on the 39 usable files, against +0.04 on files whose phase score contrast
+  is below 3 (drones, noise) — the contrast separates meaningful grids from garbage.
+- Two failure modes showed up. Independent per-window argmax flips between near-equal on-beat and
+  off-beat phases (half-beat grid jumps on 12 of 39 usable files; off-beat onsets rival on-beat
+  ones in much real music). And pure noise can raise tempo confidence or phase confidence alone,
+  so gating on either one leaks markers onto noise.
+
+Snapping itself (a toggle, applied to hold/freeze first, scrubbing and loop selection later) is
+deliberately not part of this decision; it needs its own ADR once markers are seen in use.
+
+## Decision
+
+**Contract (`sb-core`)**
+
+```rust
+pub struct TempoSpan { pub start: u64, pub bpm: f32, pub confidence: f32,
+                       pub beat: Option<BeatPhase> }
+pub struct BeatPhase { pub offset: f32, pub confidence: f32 }
+pub struct Beat { pub frame: u64, pub index: u32 }
+impl TempoSpan { pub fn period_frames(&self, rate: u32) -> f64 }
+impl TempoMap { pub fn beats(&self, range: Range<u64>, rate: u32, min_confidence: f32) -> Vec<Beat> }
+```
+
+`offset` is source frames from the span's `start` to the first grid beat at or after it; the grid
+is `start + offset + k * period_frames`. `Beat.index` counts within the span's grid, 0 at the span
+start. `beats` yields only spans whose tempo and beat confidences both reach `min_confidence`.
+Grids are per span, not per file: per-window period refinement is coarse (c075's true period is
+40.05 samples against a refined 40.00), and the per-span phase absorbs the drift in steps of at
+most one sample.
+
+**Analyzer (`sb-analyzer-tempo`, provider version `5`)** — a beat stage after the tempo map:
+
+- Per window, the phase in `[0, period)` whose grid sums the most thresholded onset energy:
+  32 coarse candidates, a fine search at 1/64 sample, parabolic refinement.
+- Windows are decoded in order with a continuity pass: a window keeps the previous window's phase
+  (wrapped into its own period) when that scores within 10 % of its own best, so grids stay
+  continuous across span boundaries instead of flipping between rival phases. A genuine section
+  change still re-anchors the grid — the grid follows the music. On the spike's worst flip file
+  (c067) the maximum boundary jump fell from 218 ms to 4 ms at no accuracy cost.
+- Phase confidence maps the score contrast (best over coarse mean) above a floor of 2 onto
+  `0..=1`; the emitted `BeatPhase.confidence` folds span salience times phase confidence, so
+  noise raising either alone stays below the consumers' 0.1 floor (ADR-0033's shape: emit
+  everything with a confidence, let consumers gate).
+
+**Persistence (`sb-index`)** — tempo map blob records grow from 16 to 25 bytes (a beat tag, offset
+and confidence per span). The provider version bump to `5` makes old rows unreachable because the
+version is part of the facet key; no schema migration.
+
+**Frontend (`sb-egui`)** — `paint_beats` draws a ruler of ticks along the top of the detail wave
+(in waveform and spectrogram modes alike) from the Signal reading's map: a tick at every grid beat
+when beats are at least 6 px apart, at every fourth beat when only those fit, and nothing when
+even those would crowd. Spans below `MIN_CONFIDENCE` (0.1, the floor every tempo consumer uses)
+contribute no markers. The spacing is read from the tempo under the view's centre. The minimap
+draws no markers this iteration.
+
+## Consequences
+
+- Markers appear for every file with a confident signal tempo map, paused or playing, at any zoom;
+  the level of detail keeps them legible from whole-file overview to deep zoom.
+- Provider version `5` invalidates cached tempo facets; the background indexer re-analyzes through
+  the existing generation mechanism.
+- Known limits: edge windows place the first or last beat up to about one detection sample off,
+  occasionally just outside the file; grids re-anchor at genuine section changes; half/double
+  tempo readings (ADR-0012's known gap) put markers at the wrong density; "bars" are every fourth
+  grid beat from the span start — a density reduction, not a downbeat claim.
+- Snapping (toggle, hold/freeze first) and minimap markers are open follow-ups.
+
+## Alternatives considered
+
+- **Explicit beat lists instead of grids** — a 5-minute track at 120 BPM is 600 beats (about 5 KB
+  per file in the blob) against a few bytes of phase per span; grids also make nearest-beat
+  arithmetic trivial for the later snapping ADR.
+- **Independent per-window phase argmax** — the spike showed half-beat flips on real music; the
+  continuity pass removed them at no measured accuracy cost.
+- **Live phase extraction in the player** — the same rejection as ADR-0017's for live tempo:
+  duplicates analysis outside the engine, noisier on short windows, and needs a paused/scrubbed
+  lookup path.
+- **Span-scoped phase scoring** (fit each span's own beats instead of its window's) — fits edge
+  spans exactly but is determined by only one to four beats at slow tempos; window scoring was
+  spike-validated, and the edge wobble it leaves is documented above instead.
+- **Snapping in the same ADR** — deferred: the toggle and hold/freeze anchoring deserve their own
+  decision once markers are seen in use.

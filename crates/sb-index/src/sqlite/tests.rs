@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use sb_core::{
-    Basis, Cost, EntryKind, Facet, FacetFile, FacetKey, FacetKind, FacetValue, FileStamp,
-    IndexNode, ProviderInfo, Tempo, TempoMap, TempoSpan,
+    Basis, BeatPhase, Cost, EntryKind, Facet, FacetFile, FacetKey, FacetKind, FacetValue,
+    FileStamp, IndexNode, ProviderInfo, Tempo, TempoMap, TempoSpan,
 };
 use tempfile::TempDir;
 
@@ -1459,11 +1459,16 @@ fn tempo_facet() -> Facet {
                         start: 0,
                         bpm: 120.0,
                         confidence: 0.9,
+                        beat: Some(BeatPhase {
+                            offset: 120.5,
+                            confidence: 0.85,
+                        }),
                     },
                     TempoSpan {
                         start: 44_100,
                         bpm: 128.0,
                         confidence: 0.8,
+                        beat: None,
                     },
                 ],
             })),
@@ -1519,6 +1524,7 @@ fn invalid_tempo_dto_does_not_disable_the_store() {
             start: 1,
             bpm: 120.0,
             confidence: 0.9,
+            beat: None,
         }],
     }));
     assert!(matches!(

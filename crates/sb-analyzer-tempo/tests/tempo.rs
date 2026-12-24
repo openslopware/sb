@@ -83,7 +83,7 @@ fn factory_describes_a_mono_44k_tempo_analyzer() {
     assert!(factory.snap_loops);
     let info = factory.info();
     assert_eq!(info.id, "tempo");
-    assert_eq!(info.version, "4");
+    assert_eq!(info.version, "5");
     assert_eq!(info.cost, Cost::Moderate);
     assert_eq!(info.produces, [FacetKind::Tempo]);
     let analyzer = factory.create();
@@ -309,4 +309,90 @@ fn eighths_that_group_in_twos_and_threes_read_at_the_duple_tempo() {
             }
         }
     }
+}
+
+/// The grid beats of `map` over the whole file, and the true click frames they must match.
+fn assert_beats_on_clicks(map: &TempoMap, total: u64, clicks: &[u64]) {
+    /// Spike-measured worst case was under 10 ms; allow 15 ms.
+    const TOLERANCE: u64 = 660;
+    assert!(
+        map.spans.iter().all(|s| s.beat.is_some()),
+        "a span lost its beat grid"
+    );
+    for span in &map.spans {
+        let beat = span.beat.unwrap();
+        assert!(beat.offset >= 0.0, "negative offset {beat:?}");
+        assert!(
+            f64::from(beat.offset) < span.period_frames(RATE),
+            "offset {beat:?} outside the period"
+        );
+        assert!((0.0..=1.0).contains(&beat.confidence), "{beat:?}");
+    }
+    let beats = map.beats(0..total, RATE, 0.1);
+    // The first and last windows read the file's edges less surely (ADR-0017), and a span's
+    // period is refined coarsely, so an edge click's grid beat can fall just outside the file.
+    // Interior clicks must all be matched, and the count can differ by at most one.
+    assert!(
+        beats.len() + 1 >= clicks.len() && beats.len() <= clicks.len() + 1,
+        "beat count {} against {} clicks",
+        beats.len(),
+        clicks.len()
+    );
+    for &click in &clicks[1..clicks.len().saturating_sub(1)] {
+        let nearest = beats
+            .iter()
+            .map(|b| (b.frame as i64 - click as i64).unsigned_abs())
+            .min()
+            .unwrap();
+        assert!(
+            nearest <= TOLERANCE,
+            "click {click} unmatched (nearest {nearest} frames)"
+        );
+    }
+}
+
+#[test]
+fn click_track_grids_land_on_the_clicks() {
+    for bpm in [70.0, 120.0, 174.0] {
+        let total = frames(30.0);
+        let signal = click_track(bpm, RATE, 1, total);
+        let beat = 60.0 * f64::from(RATE) / bpm;
+        let clicks: Vec<u64> = (0..)
+            .map(|k| (k as f64 * beat).round() as u64)
+            .take_while(|&f| f < total)
+            .collect();
+        assert_beats_on_clicks(&tempo_map(&signal, RATE), total, &clicks);
+    }
+}
+
+#[test]
+fn a_shifted_click_track_recovers_its_first_beat() {
+    let bpm = 120.0;
+    let beat = 60.0 * f64::from(RATE) / bpm;
+    let prefix = (0.37 * beat).round() as u64;
+    let total = frames(30.0);
+    let track = click_track(bpm, RATE, 1, total - prefix);
+    let mut samples = vec![0.0; prefix as usize];
+    samples.extend_from_slice(&track.samples);
+    let signal = Signal {
+        samples,
+        sample_rate: RATE,
+        channels: 1,
+    };
+    let clicks: Vec<u64> = (0..)
+        .map(|k| prefix + (k as f64 * beat).round() as u64)
+        .take_while(|&f| f < total)
+        .collect();
+    assert_beats_on_clicks(&tempo_map(&signal, RATE), total, &clicks);
+}
+
+#[test]
+fn noise_has_no_confident_beat_grid() {
+    let total = frames(30.0);
+    let signal = noise(17, 0.5, RATE, 1, total);
+    let map = tempo_map(&signal, RATE);
+    assert!(
+        map.beats(0..total, RATE, 0.1).is_empty(),
+        "noise produced confident beat markers"
+    );
 }

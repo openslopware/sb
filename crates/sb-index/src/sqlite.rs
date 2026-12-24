@@ -30,9 +30,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::ffi::ErrorCode;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sb_core::{
-    Basis, EntryKind, Facet, FacetFile, FacetKey, FacetStore, FacetValue, FileStamp, IndexNode,
-    IndexPersistence, IndexSnapshotStore, IndexStoreError, LibrarySnapshot, ScanCheckpoint,
-    ScanCoverage, StoredIndex, Tempo, TempoMap, TempoSpan, validate_relative,
+    Basis, BeatPhase, EntryKind, Facet, FacetFile, FacetKey, FacetStore, FacetValue, FileStamp,
+    IndexNode, IndexPersistence, IndexSnapshotStore, IndexStoreError, LibrarySnapshot,
+    ScanCheckpoint, ScanCoverage, StoredIndex, Tempo, TempoMap, TempoSpan, validate_relative,
 };
 use sha2::{Digest, Sha256};
 

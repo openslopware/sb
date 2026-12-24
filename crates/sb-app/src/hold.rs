@@ -280,11 +280,13 @@ mod tests {
                     start: 0,
                     bpm: 120.0,
                     confidence: 0.5,
+                    beat: None,
                 },
                 TempoSpan {
                     start: 240_000,
                     bpm: 60.0,
                     confidence: 0.5,
+                    beat: None,
                 },
             ],
         };

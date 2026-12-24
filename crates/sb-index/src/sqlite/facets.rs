@@ -6,7 +6,8 @@ const FACET_TEMPO: i64 = 2;
 const BASIS_SIGNAL: i64 = 0;
 const BASIS_NAME: i64 = 1;
 const TEMPO_MAP_HEADER: usize = 4;
-const TEMPO_SPAN_BYTES: usize = 16;
+/// start (8) + bpm (4) + confidence (4) + beat tag (1) + beat offset (4) + beat confidence (4).
+const TEMPO_SPAN_BYTES: usize = 25;
 
 fn validate_key(key: &FacetKey) -> Result<(), IndexStoreError> {
     if key.provider.is_empty() || key.version.is_empty() {
@@ -50,6 +51,15 @@ fn validate_confidence(confidence: Option<f32>) -> Result<(), IndexStoreError> {
     Ok(())
 }
 
+fn validate_beat_offset(offset: f32) -> Result<(), IndexStoreError> {
+    if !offset.is_finite() || offset < 0.0 {
+        return Err(IndexStoreError::Corrupt(format!(
+            "invalid beat offset {offset}"
+        )));
+    }
+    Ok(())
+}
+
 fn basis_code(basis: Basis) -> i64 {
     match basis {
         Basis::Signal => BASIS_SIGNAL,
@@ -87,6 +97,20 @@ fn encode_tempo_map(map: Option<&TempoMap>) -> Result<Option<Vec<u8>>, IndexStor
         bytes.extend_from_slice(&span.start.to_le_bytes());
         bytes.extend_from_slice(&span.bpm.to_le_bytes());
         bytes.extend_from_slice(&span.confidence.to_le_bytes());
+        match span.beat {
+            Some(beat) => {
+                validate_beat_offset(beat.offset)?;
+                validate_confidence(Some(beat.confidence))?;
+                bytes.push(1);
+                bytes.extend_from_slice(&beat.offset.to_le_bytes());
+                bytes.extend_from_slice(&beat.confidence.to_le_bytes());
+            }
+            None => {
+                bytes.push(0);
+                bytes.extend_from_slice(&0f32.to_le_bytes());
+                bytes.extend_from_slice(&0f32.to_le_bytes());
+            }
+        }
         previous = Some(span.start);
     }
     Ok(Some(bytes))
@@ -116,6 +140,21 @@ fn decode_tempo_map(bytes: Option<Vec<u8>>) -> Result<Option<Arc<TempoMap>>, Ind
         let start = u64::from_le_bytes(chunk[..8].try_into().unwrap());
         let bpm = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
         let confidence = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
+        let beat = match chunk[16] {
+            0 => None,
+            1 => {
+                let offset = f32::from_le_bytes(chunk[17..21].try_into().unwrap());
+                let confidence = f32::from_le_bytes(chunk[21..25].try_into().unwrap());
+                validate_beat_offset(offset)?;
+                validate_confidence(Some(confidence))?;
+                Some(BeatPhase { offset, confidence })
+            }
+            other => {
+                return Err(IndexStoreError::Corrupt(format!(
+                    "unknown beat tag {other}"
+                )));
+            }
+        };
         if (index == 0 && start != 0) || previous.is_some_and(|previous| start <= previous) {
             return Err(IndexStoreError::Corrupt(
                 "tempo spans must start at zero and increase strictly".into(),
@@ -127,6 +166,7 @@ fn decode_tempo_map(bytes: Option<Vec<u8>>) -> Result<Option<Arc<TempoMap>>, Ind
             start,
             bpm,
             confidence,
+            beat,
         });
         previous = Some(start);
     }

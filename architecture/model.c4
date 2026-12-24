@@ -217,10 +217,11 @@ model {
     }
     tempo = container 'sb-analyzer-tempo' {
       #accepted
-      description 'Analyzer: BPM + confidence. Clean-room implementation from the papers (complex-domain onset detection, Davies & Plumbley comb filterbank + Viterbi tempo tracking), then snaps to a whole number of bars when the length fits a loop. Mono 44.1 kHz.'
+      description 'Analyzer: BPM + confidence + per-span beat grids. Clean-room implementation from the papers (complex-domain onset detection, Davies & Plumbley comb filterbank + Viterbi tempo tracking), then snaps to a whole number of bars when the length fits a loop. Mono 44.1 kHz.'
       technology 'Rust, rustfft, Analyzer SPI'
       link ./adr/0012-tempo-detection.md 'ADR-0012'
-      metadata { adr 'ADR-0006, ADR-0012' }
+      link ./adr/0034-beat-markers.md 'ADR-0034'
+      metadata { adr 'ADR-0006, ADR-0012, ADR-0034' }
     }
     keyDet = container 'sb-analyzer-key (post-MVP)' {
       #planned
@@ -457,6 +458,12 @@ model {
     link ./adr/0017-live-tempo-map.md 'ADR-0017'
     metadata { adr 'ADR-0017' }
   }
+  sb.egui -> sb.app 'draws beat markers from NowPlaying.tempo with level of detail' {
+    #accepted
+    technology 'ViewModel, TempoMap.beats'
+    link ./adr/0034-beat-markers.md 'ADR-0034'
+    metadata { adr 'ADR-0034' }
+  }
   sb.egui -> sb.app 'draws the minimap from NowPlaying.peaks band loudness' {
     #accepted
     technology 'ViewModel, stacked bands, own colours'
@@ -603,6 +610,19 @@ model {
     technology 'Tempo.map, source frames'
     link ./adr/0017-live-tempo-map.md 'ADR-0017'
     metadata { adr 'ADR-0017' }
+  }
+  // ADR-0034: beat grids ride inside the tempo map; the frontend draws them with level of detail.
+  sb.tempo -> sb.analysis.engine 'returns beat grids inside the tempo map' {
+    #accepted
+    technology 'TempoSpan.beat, source frames'
+    link ./adr/0034-beat-markers.md 'ADR-0034'
+    metadata { adr 'ADR-0034' }
+  }
+  sb.analysis.cache -> sb.indexStore 'persists tempo facets with beat grids' {
+    #accepted
+    technology 'FacetStore port, provider version 5'
+    link ./adr/0034-beat-markers.md 'ADR-0034'
+    metadata { adr 'ADR-0034' }
   }
   sb.analysis.engine -> sb.keyDet 'feeds f32 blocks' {
     technology 'Analyzer SPI'

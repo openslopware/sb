@@ -76,7 +76,7 @@ fn beats(n: f32) -> String {
 }
 
 /// A detected tempo, of the file or of a span, below this confidence is not shown.
-const MIN_CONFIDENCE: f32 = 0.1;
+pub(crate) const MIN_CONFIDENCE: f32 = 0.1;
 /// A live tempo within this share of the file's BPM is not shown.
 const LIVE_MIN_DIFFERENCE: f32 = 0.02;
 
@@ -280,6 +280,7 @@ mod tests {
                     start,
                     bpm,
                     confidence,
+                    beat: None,
                 })
                 .collect(),
         }));
