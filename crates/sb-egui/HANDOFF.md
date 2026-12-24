@@ -195,3 +195,36 @@ move the feature into `[workspace.dependencies]`. `log` stays declared but is un
 - The canned demo shows a direct-child summary on `kicks`. Format tests pin both strings, and a
   headless rendering test proves indexing/summary text and badge placement. The targeted suite
   passes 167 tests.
+
+## T18: folder statistic pills
+
+- `format::folder_tempo` now returns `FolderPills`: one neutral `indexing...` pill or three summary
+  segments (`min-max BPM`, `avg N`, `σ N`). `PillStyle` measures representative content once per
+  tree pass; visible rows paint right-to-left with fixed gaps and shared column widths. Text is
+  optically centered horizontally, while logical line metrics keep baselines aligned vertically.
+  Backgrounds account for tight glyph overhang, so long values expand rather than overflow. Row pitch
+  grows for large configured pill fonts. T19 extends the renderer to file BPM and shelf badges.
+- Range, average, and stddev use Sky, Green, and Peach text with translucent rounded backgrounds;
+  indexing uses Subtext0. Headless tests inspect the emitted `RectShape`s for corner radii, colors,
+  text containment, optical centering, shared baselines, cross-row alignment, badge placement,
+  sample-boundary and long-value expansion, and large-font row containment. Default-font sigma
+  coverage is pinned too.
+- `[theme]` adds `pill_font` and `pill_font_size` (built-in monospace and 10 points by default).
+  The dedicated egui family falls back to built-in monospace, not either UI family, and its size is
+  not scaled by UI `font_size`. Config parsing, system-font resolution/fallback, composition-root
+  round-trip, field-specific errors/warnings, and size independence are covered. The targeted suite
+  passes 171 tests. T19 covers the remaining file and shelf pills.
+
+## T19: file BPM and shelf tag pills
+
+- `PillStyle` also measures Signal and Name file-tempo samples. File rows paint their existing BPM
+  text as a Sky pill, preserving the confidence floor and `(name)` suffix; long values expand by the
+  same tight-mesh rules as folder stats. Signal sample widths and right edges stay aligned across
+  values and shelf badges.
+- `paint_shelf_pills` renders each tree shelf badge as an independent Blue pill instead of one joined
+  text string. Reverse painting preserves the original left-to-right visual order, fixed gaps prevent
+  overlap, and measured bounds keep every badge left of the tempo pills without moving their column.
+  The now-playing header, shelves pane, membership, and input behavior are unchanged.
+- Headless tests cover file signal/name geometry, sample boundaries, long file-BPM expansion,
+  independent badge geometry and visual ordering, badge/tempo separation, and 32-point containment
+  for folder, file, and shelf pills. The targeted suite passes 173 tests.

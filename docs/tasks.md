@@ -556,6 +556,48 @@ not-yet-indexed file leaves the folder snapshot unchanged.
 **Acceptance:** affected crate suites and `CARGO_TARGET_DIR=target/t16 make check` pass, formatting
 and `git diff --check` are clean, and independent review finds no blocking/medium issues.
 
+### T18: folder statistic pills
+
+**Owns:** `sb-egui` and the composition-root config round-trip · **Depends:** T17
+
+- Split the folder summary into three compact pills: `min-max BPM`, `avg N`, and `σ N`; keep
+  `indexing...` as one neutral pill. Use rounded, translucent palette-colored backgrounds and the
+  dedicated smaller pill font. T19 extends the same renderer to file BPM and shelf badges.
+- Align the range/average/stddev columns by measuring representative monospace content. Paint from
+  right to left with fixed gaps. Text is optically centered horizontally within each pill, while
+  logical line metrics keep baselines aligned vertically. Background height and width account for
+  tight glyph overhang, so long values expand the pill instead of spilling text. Row pitch
+  accommodates the configured pill height.
+- Add `[theme]` keys `pill_font` and `pill_font_size`. The defaults are built-in monospace and 10
+  points, independent of `font`, `mono_font`, and UI `font_size`; the pill family retains built-in
+  monospace fallbacks. Shelf-tag pill conversion is deliberately excluded and tracked as T19.
+
+**Tests:** TOML parsing and composition-root round-trip, installed/unknown family fallback, exact pill
+segments, rounded shape geometry and colors, text containment, optical centering and shared baselines,
+cross-row column alignment beside badges, sample-boundary and long-value expansion, large-font row
+containment, default-font sigma coverage, and pill-size independence from UI font scaling.
+
+**Acceptance:** affected crate suites and `CARGO_TARGET_DIR=target/t18 make check` pass, formatting
+and `git diff --check` are clean, and independent review finds no blocking/medium issues.
+
+### T19: file BPM and shelf tag pills
+
+**Owns:** `sb-egui` · **Depends:** T18
+
+- Render regular file BPM as a Sky pill with separate representative widths for Signal and Name
+  readings. Preserve the existing text, Name suffix, confidence floor, and right-aligned column.
+- Render every tree shelf badge as an independent Blue pill with measured content and fixed gaps.
+  Paint right-to-left while preserving the original visual order, and keep badges left of file or
+  folder tempo pills without moving those columns. The now-playing header and shelves pane are
+  unchanged, as are shelf membership and input behavior.
+
+**Tests:** file signal/name geometry, sample-boundary widths and right edges, badge independence and
+visual ordering, badge/tempo separation, long file-BPM expansion, and large-font containment for
+folder, file, and shelf pills.
+
+**Acceptance:** affected crate suites and `CARGO_TARGET_DIR=target/t18 make check` pass, formatting
+and `git diff --check` are clean, and independent review finds no blocking/medium issues.
+
 ---
 
 ## Post-MVP backlog (not scheduled)

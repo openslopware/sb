@@ -128,22 +128,34 @@ pub(crate) fn file_tempo(reading: &TempoReading) -> Option<String> {
     }
 }
 
+pub(crate) const PILL_INDEXING: &str = "indexing...";
+pub(crate) const PILL_RANGE_SAMPLE: &str = "000.0-000.0 BPM";
+pub(crate) const PILL_AVG_SAMPLE: &str = "avg 000.0";
+pub(crate) const PILL_STDDEV_SAMPLE: &str = "σ 000.0";
+pub(crate) const PILL_FILE_SAMPLE: &str = "000.0 BPM";
+pub(crate) const PILL_FILE_NAME_SAMPLE: &str = "000.0 BPM (name)";
+
+/// Folder statistics split into independently colored pills: range, average and stddev.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FolderPills {
+    Indexing,
+    Summary([String; 3]),
+}
+
 /// A direct-child folder aggregate, or the current index availability.
-pub(crate) fn folder_tempo(tempo: &FolderTempo) -> String {
+pub(crate) fn folder_tempo(tempo: &FolderTempo) -> FolderPills {
     match tempo {
-        FolderTempo::Indexing => "indexing...".into(),
+        FolderTempo::Indexing => FolderPills::Indexing,
         FolderTempo::Summary {
             min,
             max,
             avg,
             stddev,
-        } => format!(
-            "{}-{} BPM · avg {} · stddev {}",
-            bpm(*min),
-            bpm(*max),
-            bpm(*avg),
-            bpm(*stddev)
-        ),
+        } => FolderPills::Summary([
+            format!("{}-{} BPM", bpm(*min), bpm(*max)),
+            format!("avg {}", bpm(*avg)),
+            format!("σ {}", bpm(*stddev)),
+        ]),
     }
 }
 
@@ -309,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn folder_tempo_formats_indexing_and_min_max_avg_stddev() {
-        assert_eq!(folder_tempo(&FolderTempo::Indexing), "indexing...");
+    fn folder_tempo_formats_indexing_and_three_compact_pills() {
+        assert_eq!(folder_tempo(&FolderTempo::Indexing), FolderPills::Indexing);
         assert_eq!(
             folder_tempo(&FolderTempo::Summary {
                 min: 120.0,
@@ -318,7 +330,7 @@ mod tests {
                 avg: 130.0,
                 stddev: 10.0,
             }),
-            "120-140 BPM · avg 130 · stddev 10"
+            FolderPills::Summary(["120-140 BPM".into(), "avg 130".into(), "σ 10".into(),])
         );
     }
 

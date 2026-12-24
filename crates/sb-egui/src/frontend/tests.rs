@@ -5,9 +5,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use egui::epaint::RectShape;
 use egui::{
-    Context, Event, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
-    RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
+    Color32, Context, Event, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
+    PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
 };
 use sb_core::fakes::DemoApp;
 use sb_core::{
@@ -127,6 +128,14 @@ impl Harness {
         )
     }
 
+    fn showing_with_theme(view: ViewModel, theme: crate::Theme) -> Self {
+        let mut h = Self::showing(view);
+        h.frontend.theme = theme.clone();
+        crate::install(&h.ctx, &theme);
+        h.settle();
+        h
+    }
+
     fn run(
         app: Box<dyn AppHandle>,
         log: Rc<RefCell<Vec<Input>>>,
@@ -134,14 +143,21 @@ impl Harness {
         layout: Layout,
         zoom: Waveform,
     ) -> Self {
+        let theme = crate::Theme::default();
         let mut h = Self {
             ctx: Context::default(),
-            frontend: Frontend::new(app, Rc::new(Cell::new(layout)), Rc::new(Cell::new(zoom))),
+            frontend: Frontend::new(
+                app,
+                Rc::new(Cell::new(layout)),
+                Rc::new(Cell::new(zoom)),
+                theme.clone(),
+            ),
             log,
             time: 0.0,
             size,
             pointer: Pos2::ZERO,
         };
+        h.ctx.set_fonts(crate::fonts::definitions(&theme));
         h.settle();
         h
     }
@@ -1014,12 +1030,14 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
         "root: /home/demo/samples",
         "kick_02.wav",
         "⏺one shots",
-        "⏺drum loops ⏺one shots",
+        "⏺drum loops",
         "… loading",
         "SHELVES",
         "⚠ hat_x.wav missing",
         "44.1 kHz · 24 bit · stereo · WAV",
-        "120-140 BPM · avg 130 · stddev 10",
+        "120-140 BPM",
+        "avg 130",
+        "σ 10",
         "demo mode: canned data",
         "play on select on",
         "play next off",
@@ -1047,6 +1065,67 @@ fn text_rects(output: &FullOutput, wanted: &str) -> Vec<Rect> {
         collect(&clipped.shape, wanted, &mut out);
     }
     out
+}
+
+/// Absolute font baselines of the text shapes whose text is exactly `wanted`.
+fn text_baselines(output: &FullOutput, wanted: &str) -> Vec<f32> {
+    fn collect(shape: &Shape, wanted: &str, out: &mut Vec<f32>) {
+        match shape {
+            Shape::Text(text) if text.galley.text() == wanted => {
+                for row in &text.galley.rows {
+                    if let Some(glyph) = row.row.glyphs.first() {
+                        out.push(text.pos.y + row.pos.y + glyph.pos.y);
+                    }
+                }
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, wanted, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, wanted, &mut out);
+    }
+    out
+}
+
+fn pill_fill(index: usize) -> Color32 {
+    let theme = crate::Theme::default();
+    let names = [
+        crate::ColorName::Sky,
+        crate::ColorName::Green,
+        crate::ColorName::Peach,
+        crate::ColorName::Subtext0,
+        crate::ColorName::Blue,
+    ];
+    theme.color(names[index]).linear_multiply(0.24)
+}
+
+/// Rounded rectangle shapes painted for tempo and shelf pills, in emission order.
+fn pill_rects(output: &FullOutput) -> Vec<RectShape> {
+    fn collect(shape: &Shape, out: &mut Vec<RectShape>) {
+        match shape {
+            Shape::Rect(rect) if (0..5).any(|index| rect.fill == pill_fill(index)) => {
+                out.push(rect.clone());
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn assert_rounded(pill: &RectShape) {
+    let radius = (pill.rect.height() / 2.0).round() as u8;
+    assert!(radius > 0, "pill has no rounded corners: {pill:?}");
+    assert_eq!(pill.corner_radius.nw, radius, "{pill:?}");
+    assert_eq!(pill.corner_radius.ne, radius, "{pill:?}");
+    assert_eq!(pill.corner_radius.sw, radius, "{pill:?}");
+    assert_eq!(pill.corner_radius.se, radius, "{pill:?}");
 }
 
 /// Top edges of the text shapes whose text is exactly `wanted`.
@@ -1095,7 +1174,7 @@ fn tree_with(rows: Vec<TreeRow>) -> ViewModel {
 }
 
 #[test]
-fn folder_rows_show_indexing_and_summary_in_the_trailing_column() {
+fn folder_rows_show_rounded_colored_pills_in_the_trailing_column() {
     let mut h = Harness::showing(tree_with(vec![
         folder_row("waiting", FolderTempo::Indexing, &[]),
         folder_row(
@@ -1112,16 +1191,348 @@ fn folder_rows_show_indexing_and_summary_in_the_trailing_column() {
     let output = h.frame(vec![]);
     let shown = rendered_text(&output);
     assert!(shown.contains("indexing..."), "{shown}");
-    let summary = text_rects(&output, "120-140 BPM · avg 130 · stddev 10");
+    assert_eq!(pill_rects(&output).len(), 5, "five pills drawn");
+
+    for (text, color) in [
+        ("120-140 BPM", 0),
+        ("avg 130", 1),
+        ("σ 10", 2),
+        ("indexing...", 3),
+        ("⏺one shots", 4),
+    ] {
+        let text = text_rects(&output, text);
+        assert_eq!(text.len(), 1, "text drawn once: {text:?}");
+        let pill = pill_rects(&output)
+            .into_iter()
+            .find(|pill| pill.fill == pill_fill(color))
+            .expect("matching colored pill");
+        assert_rounded(&pill);
+        assert!(
+            pill.rect.contains_rect(text[0]),
+            "text at {:?} escapes its pill at {:?}",
+            text[0],
+            pill.rect
+        );
+        assert!(
+            (pill.rect.center().x - text[0].center().x).abs() < 0.01,
+            "text is not optically centered in its pill: {pill:?} {text:?}"
+        );
+    }
+
+    let baselines = ["120-140 BPM", "avg 130", "σ 10"].map(|text| text_baselines(&output, text)[0]);
+    assert!(
+        (baselines[0] - baselines[1]).abs() < 0.01 && (baselines[1] - baselines[2]).abs() < 0.01,
+        "descenders moved a pill baseline: {baselines:?}"
+    );
+
+    let range = pill_rects(&output)
+        .into_iter()
+        .find(|pill| pill.fill == pill_fill(0))
+        .unwrap();
     let badges = text_rects(&output, "⏺one shots");
-    assert_eq!(summary.len(), 1, "summary drawn once: {summary:?}");
     assert_eq!(badges.len(), 1, "badges drawn once: {badges:?}");
     assert!(
-        badges[0].right() <= summary[0].left(),
-        "badges at {:?} must sit left of the summary at {:?}",
+        badges[0].right() <= range.rect.left(),
+        "badges at {:?} must sit left of the pills at {:?}",
         badges[0],
-        summary[0]
+        range.rect
     );
+}
+
+#[test]
+fn folder_pill_columns_align_across_values_and_shelf_badges() {
+    let summary = |min, max, avg, stddev| FolderTempo::Summary {
+        min,
+        max,
+        avg,
+        stddev,
+    };
+    let mut h = Harness::showing(tree_with(vec![
+        folder_row("album", summary(120.0, 140.0, 130.0, 10.0), &["one shots"]),
+        folder_row("single", summary(90.0, 95.0, 92.0, 0.0), &[]),
+        folder_row("decimal", summary(83.4, 121.7, 94.1, 9.1), &["one", "two"]),
+        folder_row("sample boundary", summary(999.9, 999.9, 999.9, 999.9), &[]),
+    ]));
+    let output = h.frame(vec![]);
+
+    for color in 0..3 {
+        let mut pills = pill_rects(&output)
+            .into_iter()
+            .filter(|pill| pill.fill == pill_fill(color))
+            .collect::<Vec<_>>();
+        assert_eq!(pills.len(), 4, "one pill per row for color {color}");
+        pills.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+        let right = pills[0].rect.right();
+        let width = pills[0].rect.width();
+        for pill in &pills {
+            assert!(
+                (pill.rect.right() - right).abs() < 0.01,
+                "color {color} columns are misaligned: {pills:?}"
+            );
+            assert!(
+                (pill.rect.width() - width).abs() < 0.01,
+                "color {color} widths drifted at the sample boundary: {pills:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn long_folder_values_expand_pills_without_text_overflow() {
+    let summary = |min, max, avg, stddev| FolderTempo::Summary {
+        min,
+        max,
+        avg,
+        stddev,
+    };
+    let mut h = Harness::showing(tree_with(vec![
+        folder_row("normal", summary(120.0, 140.0, 130.0, 10.0), &[]),
+        folder_row("long", summary(1000.0, 12345.6, 100000.0, 1234.5), &[]),
+    ]));
+    let output = h.frame(vec![]);
+
+    for (color, long_text) in [(0, "1000-12345.6 BPM"), (1, "avg 100000"), (2, "σ 1234.5")] {
+        let mut pills = pill_rects(&output)
+            .into_iter()
+            .filter(|pill| pill.fill == pill_fill(color))
+            .collect::<Vec<_>>();
+        assert_eq!(pills.len(), 2);
+        pills.sort_by(|a, b| a.rect.width().total_cmp(&b.rect.width()));
+        assert!(
+            pills[0].rect.width() < pills[1].rect.width(),
+            "the long value did not expand its pill: {pills:?}"
+        );
+        let text = text_rects(&output, long_text);
+        assert_eq!(text.len(), 1, "long text drawn once: {text:?}");
+        let pill = pills
+            .iter()
+            .find(|pill| pill.rect.contains_rect(text[0]))
+            .expect("long text stays inside a pill");
+        assert_rounded(pill);
+    }
+}
+
+#[test]
+fn file_tempo_and_shelf_badges_are_independent_pills() {
+    let mut h = Harness::showing(tree_with(vec![
+        tree_row(
+            "kick.wav",
+            Some(reading(127.9, Basis::Signal)),
+            &["one", "two"],
+        ),
+        tree_row("named.wav", Some(reading(128.0, Basis::Name)), &[]),
+    ]));
+    let output = h.frame(vec![]);
+    let sky = pill_rects(&output)
+        .into_iter()
+        .filter(|pill| pill.fill == pill_fill(0))
+        .collect::<Vec<_>>();
+    assert_eq!(sky.len(), 2, "one file-tempo pill per row");
+
+    let mut by_row = sky.clone();
+    by_row.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+    assert!(
+        (by_row[0].rect.right() - by_row[1].rect.right()).abs() < 0.01,
+        "shelf badges moved the file-tempo column: {by_row:?}"
+    );
+
+    for wanted in ["127.9 BPM", "128 BPM (name)"] {
+        let text = text_rects(&output, wanted);
+        assert_eq!(text.len(), 1, "file text drawn once: {text:?}");
+        let pill = sky
+            .iter()
+            .find(|pill| pill.rect.contains_rect(text[0]))
+            .expect("file text stays inside its pill");
+        assert_rounded(pill);
+        assert!(
+            (pill.rect.center().x - text[0].center().x).abs() < 0.01,
+            "file text is not optically centered: {pill:?} {text:?}"
+        );
+    }
+
+    let signal_text = text_rects(&output, "127.9 BPM");
+    let name_text = text_rects(&output, "128 BPM (name)");
+    let signal = sky
+        .iter()
+        .find(|pill| pill.rect.contains_rect(signal_text[0]))
+        .unwrap();
+    let name = sky
+        .iter()
+        .find(|pill| pill.rect.contains_rect(name_text[0]))
+        .unwrap();
+    assert!(
+        name.rect.width() > signal.rect.width(),
+        "the name-basis sample did not widen its pill"
+    );
+
+    let blue = pill_rects(&output)
+        .into_iter()
+        .filter(|pill| pill.fill == pill_fill(4))
+        .collect::<Vec<_>>();
+    assert_eq!(blue.len(), 2, "each shelf badge gets its own pill");
+    for pill in &blue {
+        assert_rounded(pill);
+    }
+    let one_text = text_rects(&output, "⏺one");
+    let two_text = text_rects(&output, "⏺two");
+    let one = blue
+        .iter()
+        .find(|pill| pill.rect.contains_rect(one_text[0]))
+        .expect("first badge stays inside its pill");
+    let two = blue
+        .iter()
+        .find(|pill| pill.rect.contains_rect(two_text[0]))
+        .expect("second badge stays inside its pill");
+    assert!(
+        one.rect.left() < two.rect.left() && one.rect.right() <= two.rect.left(),
+        "badges changed visual order or overlap: {blue:?}"
+    );
+    assert!(
+        two.rect.right() <= signal.rect.left(),
+        "badge pills must remain left of file tempo: {blue:?} {signal:?}"
+    );
+}
+
+#[test]
+fn long_file_tempo_expands_its_pill_without_text_overflow() {
+    let mut h = Harness::showing(tree_with(vec![
+        tree_row("normal.wav", Some(reading(120.0, Basis::Signal)), &[]),
+        tree_row("long.wav", Some(reading(12345.6, Basis::Signal)), &[]),
+    ]));
+    let output = h.frame(vec![]);
+    let mut pills = pill_rects(&output)
+        .into_iter()
+        .filter(|pill| pill.fill == pill_fill(0))
+        .collect::<Vec<_>>();
+    assert_eq!(pills.len(), 2);
+    pills.sort_by(|a, b| a.rect.width().total_cmp(&b.rect.width()));
+    assert!(
+        pills[0].rect.width() < pills[1].rect.width(),
+        "long file BPM did not expand its pill: {pills:?}"
+    );
+
+    for wanted in ["120 BPM", "12345.6 BPM"] {
+        let text = text_rects(&output, wanted);
+        assert_eq!(text.len(), 1);
+        let pill = pills
+            .iter()
+            .find(|pill| pill.rect.contains_rect(text[0]))
+            .expect("file BPM stays inside its pill");
+        assert_rounded(pill);
+    }
+}
+
+#[test]
+fn pill_font_size_is_independent_of_the_ui_font_size() {
+    let view = tree_with(vec![folder_row(
+        "album",
+        FolderTempo::Summary {
+            min: 120.0,
+            max: 140.0,
+            avg: 130.0,
+            stddev: 10.0,
+        },
+        &[],
+    )]);
+    let render = |theme: crate::Theme| {
+        let mut h = Harness::showing_with_theme(view.clone(), theme);
+        let output = h.frame(vec![]);
+        pill_rects(&output)
+            .into_iter()
+            .find(|pill| pill.fill == pill_fill(0))
+            .expect("range pill")
+            .rect
+    };
+    let mut default = Harness::showing(view.clone());
+    let default_output = default.frame(vec![]);
+    let default_height = pill_rects(&default_output)
+        .into_iter()
+        .find(|pill| pill.fill == pill_fill(0))
+        .unwrap()
+        .rect
+        .height();
+
+    let small = crate::FontSize::try_from(7.0).unwrap();
+    let small_rect = render(crate::Theme {
+        pill_font_size: small,
+        ..crate::Theme::default()
+    });
+    let large_ui_rect = render(crate::Theme {
+        font_size: Some(crate::FontSize::try_from(24.0).unwrap()),
+        pill_font_size: small,
+        ..crate::Theme::default()
+    });
+    assert!(small_rect.height() < default_height);
+    assert_eq!(
+        small_rect.height(),
+        large_ui_rect.height(),
+        "the 24-point UI font rescaled the 7-point pills"
+    );
+}
+
+#[test]
+fn large_pill_font_grows_row_pitch_without_clipping() {
+    let mut h = Harness::showing_with_theme(
+        tree_with(vec![
+            folder_row(
+                "album",
+                FolderTempo::Summary {
+                    min: 120.0,
+                    max: 140.0,
+                    avg: 130.0,
+                    stddev: 10.0,
+                },
+                &[],
+            ),
+            tree_row(
+                "kick.wav",
+                Some(reading(127.9, Basis::Signal)),
+                &["one shots"],
+            ),
+        ]),
+        crate::Theme {
+            pill_font_size: crate::FontSize::try_from(32.0).unwrap(),
+            ..crate::Theme::default()
+        },
+    );
+    let output = h.frame(vec![]);
+    let row = h.rect(row_id(Pane::Tree, 0));
+    assert!(row.height() > 32.0, "row pitch did not grow: {row:?}");
+
+    for (text, color) in [("120-140 BPM", 0), ("avg 130", 1), ("σ 10", 2)] {
+        let text = text_rects(&output, text);
+        let pill = pill_rects(&output)
+            .into_iter()
+            .find(|pill| pill.fill == pill_fill(color) && pill.rect.contains_rect(text[0]))
+            .expect("matching pill");
+        assert!(
+            row.contains_rect(pill.rect),
+            "pill at {:?} escapes its row at {:?}",
+            pill.rect,
+            row
+        );
+        assert!(pill.rect.contains_rect(text[0]), "text is clipped");
+    }
+
+    let file_row = h.rect(row_id(Pane::Tree, 1));
+    assert!(
+        file_row.height() > 32.0,
+        "file row pitch did not grow: {file_row:?}"
+    );
+    for (wanted, color) in [("127.9 BPM", 0), ("⏺one shots", 4)] {
+        let text = text_rects(&output, wanted);
+        let pill = pill_rects(&output)
+            .into_iter()
+            .find(|pill| pill.fill == pill_fill(color) && pill.rect.contains_rect(text[0]))
+            .expect("file or shelf pill");
+        assert!(
+            file_row.contains_rect(pill.rect),
+            "pill at {:?} escapes its file row at {:?}",
+            pill.rect,
+            file_row
+        );
+        assert!(pill.rect.contains_rect(text[0]), "text is clipped");
+    }
 }
 
 #[test]
@@ -1147,7 +1558,7 @@ fn a_tree_row_shows_its_tempo_right_aligned_after_the_shelf_badges() {
 }
 
 #[test]
-fn tempo_right_edges_align_regardless_of_shelf_badges() {
+fn file_pill_edges_and_widths_align_regardless_of_shelf_badges() {
     let mut h = Harness::showing(tree_with(vec![
         tree_row(
             "kick.wav",
@@ -1155,14 +1566,28 @@ fn tempo_right_edges_align_regardless_of_shelf_badges() {
             &["one shots"],
         ),
         tree_row("snare.wav", Some(reading(127.9, Basis::Signal)), &[]),
+        tree_row("short.wav", Some(reading(90.0, Basis::Signal)), &[]),
+        tree_row("boundary.wav", Some(reading(999.9, Basis::Signal)), &[]),
     ]));
     let output = h.frame(vec![]);
-    let tempo = text_rects(&output, "127.9 BPM");
-    assert_eq!(tempo.len(), 2, "tempo drawn on both rows: {tempo:?}");
-    assert!(
-        (tempo[0].right() - tempo[1].right()).abs() < 0.01,
-        "badge width moved the tempo column: {tempo:?}"
-    );
+    let mut pills = pill_rects(&output)
+        .into_iter()
+        .filter(|pill| pill.fill == pill_fill(0))
+        .collect::<Vec<_>>();
+    assert_eq!(pills.len(), 4, "one file pill per row: {pills:?}");
+    pills.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+    let right = pills[0].rect.right();
+    let width = pills[0].rect.width();
+    for pill in &pills {
+        assert!(
+            (pill.rect.right() - right).abs() < 0.01,
+            "badge width moved the file-tempo column: {pills:?}"
+        );
+        assert!(
+            (pill.rect.width() - width).abs() < 0.01,
+            "file-tempo sample widths drifted: {pills:?}"
+        );
+    }
 }
 
 #[test]
@@ -1204,7 +1629,7 @@ fn a_tree_row_without_a_tempo_draws_none() {
     ]));
     let shown = rendered_text(&h.frame(vec![]));
     assert!(!shown.contains("BPM"), "no tempo drawn: {shown}");
-    // The badges still render as before.
+    // Shelf badges still render when the file has no tempo.
     assert!(shown.contains("⏺one shots"), "badges kept: {shown}");
 }
 
@@ -1514,6 +1939,8 @@ fn repaints_continuously_only_while_animating() {
 #[test]
 fn every_glyph_is_in_the_default_fonts() {
     let ctx = Context::default();
+    let theme = crate::Theme::default();
+    ctx.set_fonts(crate::fonts::definitions(&theme));
     ctx.run_ui(RawInput::default(), |_| {})
         .textures_delta
         .clear();
@@ -1521,6 +1948,12 @@ fn every_glyph_is_in_the_default_fonts() {
         assert!(
             ctx.fonts_mut(|f| f.has_glyphs(&FontId::proportional(14.0), g)),
             "missing glyph {g:?}"
+        );
+    }
+    for glyph in ["σ", glyph::SHELF_BADGE] {
+        assert!(
+            ctx.fonts_mut(|f| f.has_glyphs(&theme.pill_font_id(), glyph)),
+            "the default pill monospace chain lacks {glyph:?}"
         );
     }
 }

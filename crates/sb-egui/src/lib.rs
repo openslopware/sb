@@ -63,6 +63,7 @@ pub fn run(
                 app,
                 shared_layout,
                 shared_zoom,
+                theme,
             )))
         }),
     )?;

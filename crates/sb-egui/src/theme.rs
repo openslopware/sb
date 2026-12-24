@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use egui::{Color32, Stroke, Style, Visuals};
+use egui::{Color32, FontFamily, FontId, Stroke, Style, Visuals};
 use serde::Deserialize;
 
 /// A Catppuccin flavour.
@@ -142,6 +142,8 @@ impl Palette {
 }
 
 pub(crate) const PALETTE_JSON: &str = include_str!("../assets/catppuccin-palette.json");
+pub(crate) const PILL_FONT_FAMILY: &str = "samplebrowser-pill";
+const DEFAULT_PILL_FONT_SIZE: f32 = 10.0;
 
 static VENDORED: LazyLock<[Palette; 4]> = LazyLock::new(|| {
     #[derive(Deserialize)]
@@ -219,6 +221,21 @@ impl TryFrom<f32> for FontSize {
     }
 }
 
+fn deserialize_pill_font_size<'de, D>(deserializer: D) -> Result<Option<FontSize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f32>::deserialize(deserializer)?
+        .map(|size| {
+            FontSize::try_from(size).map_err(|_| {
+                serde::de::Error::custom(format!(
+                    "invalid pill_font_size {size}: expected a positive number"
+                ))
+            })
+        })
+        .transpose()
+}
+
 /// The `[theme]` table as written. Every field is optional.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -228,6 +245,9 @@ struct ThemeConfig {
     font: Option<String>,
     mono_font: Option<String>,
     font_size: Option<FontSize>,
+    pill_font: Option<String>,
+    #[serde(deserialize_with = "deserialize_pill_font_size")]
+    pill_font_size: Option<FontSize>,
     colors: BTreeMap<ColorName, Hex>,
 }
 
@@ -248,6 +268,11 @@ pub struct Theme {
     pub mono_font: Option<String>,
     /// Body text size; the other text styles keep egui's ratios to it. `None` = egui's sizes.
     pub font_size: Option<FontSize>,
+    /// A system font family for compact pills; `None` = built-in monospace, independently of
+    /// `font` and `mono_font`.
+    pub pill_font: Option<String>,
+    /// Pill text size in points. This is fixed rather than scaled with the UI's `font_size`.
+    pub pill_font_size: FontSize,
 }
 
 impl Default for Theme {
@@ -268,6 +293,10 @@ impl From<ThemeConfig> for Theme {
             font: config.font,
             mono_font: config.mono_font,
             font_size: config.font_size,
+            pill_font: config.pill_font,
+            pill_font_size: config
+                .pill_font_size
+                .unwrap_or(FontSize(DEFAULT_PILL_FONT_SIZE)),
         }
     }
 }
@@ -275,6 +304,13 @@ impl From<ThemeConfig> for Theme {
 impl Theme {
     pub fn color(&self, name: ColorName) -> Color32 {
         self.palette.get(name)
+    }
+
+    pub(crate) fn pill_font_id(&self) -> FontId {
+        FontId::new(
+            self.pill_font_size.get(),
+            FontFamily::Name(PILL_FONT_FAMILY.into()),
+        )
     }
 
     /// Sets visuals and text sizes.
@@ -393,6 +429,12 @@ mod tests {
             (None, None)
         );
         assert_eq!(theme.font_size, None);
+        assert_eq!(theme.pill_font, None);
+        assert_eq!(theme.pill_font_size.get(), 10.0);
+        assert_eq!(
+            theme.pill_font_id().family,
+            FontFamily::Name(PILL_FONT_FAMILY.into())
+        );
     }
 
     #[test]
@@ -404,6 +446,8 @@ accent = "peach"
 font = "Inter"
 mono_font = "JetBrains Mono"
 font_size = 14.0
+pill_font = "IBM Plex Mono"
+pill_font_size = 9.0
 [colors]
 blue = "#010203"
 base = "#FFFFFF"
@@ -415,6 +459,9 @@ base = "#FFFFFF"
         assert_eq!(theme.font.as_deref(), Some("Inter"));
         assert_eq!(theme.mono_font.as_deref(), Some("JetBrains Mono"));
         assert_eq!(theme.font_size, Some(FontSize(14.0)));
+        assert_eq!(theme.pill_font.as_deref(), Some("IBM Plex Mono"));
+        assert_eq!(theme.pill_font_size, FontSize(9.0));
+        assert_eq!(theme.pill_font_id().size, 9.0);
         assert_eq!(theme.color(ColorName::Blue), Color32::from_rgb(1, 2, 3));
         assert_eq!(theme.color(ColorName::Base), Color32::WHITE);
         assert_eq!(theme.color(ColorName::Text), latte.get(ColorName::Text));
@@ -433,6 +480,7 @@ base = "#FFFFFF"
             ("font_size = 0.0", "invalid font_size 0"),
             ("font_size = -3.0", "invalid font_size -3"),
             ("font_size = nan", "invalid font_size NaN"),
+            ("pill_font_size = 0.0", "invalid pill_font_size 0"),
             ("fnot = \"Inter\"", "unknown field `fnot`"),
         ] {
             let message = err(text);
@@ -485,6 +533,11 @@ base = "#FFFFFF"
         assert_eq!(
             heading,
             Style::default().text_styles[&egui::TextStyle::Heading].size * 2.0
+        );
+        assert_eq!(
+            theme.pill_font_id().size,
+            10.0,
+            "UI font scaling leaves the pill size independent"
         );
     }
 }

@@ -6,9 +6,9 @@ use egui::{
     Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, TouchPhase, Ui, ViewportCommand, vec2,
 };
 use sb_core::{
-    Action, AppHandle, EntryKind, IndexPersistence, IndexStatus, Input, Level, ListView, Modal,
-    NowPlaying, Pane, Peaks, PickerItem, PlayState, Region, ScanCoverage, SearchKind, ShelfRow,
-    TreeRow, ViewModel,
+    Action, AppHandle, Basis, EntryKind, FolderTempo, IndexPersistence, IndexStatus, Input, Level,
+    ListView, Modal, NowPlaying, Pane, Peaks, PickerItem, PlayState, Region, ScanCoverage,
+    SearchKind, ShelfRow, TreeRow, ViewModel,
 };
 
 use std::cell::Cell;
@@ -25,7 +25,7 @@ use crate::playhead::{Playhead, Reading, SNAP_SECONDS};
 use crate::spectrogram::{SpectroCache, SpectroPicture};
 use crate::wave_view::{Extent, Visible, WaveView, Zoom};
 use crate::waveform::{self, Columns, Stack};
-use crate::{Layout, WaveMode, Waveform};
+use crate::{ColorName, Layout, Theme, WaveMode, Waveform};
 
 /// How long the view takes to return to following the playhead after a scrub.
 const RELEASE_GLIDE_SECONDS: f64 = 0.25;
@@ -64,6 +64,10 @@ const MINIMAP_GAP: f32 = 4.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 const INDEX_STATUS_MAX_WIDTH: f32 = 520.0;
+const PILL_GAP: f32 = 4.0;
+const PILL_PAD_X: f32 = 6.0;
+const PILL_PAD_Y: f32 = 2.0;
+const PILL_COLORS: [ColorName; 3] = [ColorName::Sky, ColorName::Green, ColorName::Peach];
 /// Waveform keys the frontend handles itself, appended to the core's help rows.
 const WAVE_HELP: [(&str, &str); 7] = [
     ("+ / =", "zoom waveform in"),
@@ -93,6 +97,8 @@ pub(crate) struct ListScroll {
     followed: Option<usize>,
     offset: f32,
     viewport: f32,
+    /// Minimum row height requested by the pane's painter.
+    min_pitch: f32,
 }
 
 impl ListScroll {
@@ -143,6 +149,7 @@ pub(crate) fn follow_offset(
 
 pub(crate) struct Frontend {
     pub(crate) app: Box<dyn AppHandle>,
+    theme: Theme,
     /// Shared with `run`, which hands the final value to the caller after the window closes.
     pub(crate) layout: Rc<Cell<Layout>>,
     /// Shared with `run` like `layout`.
@@ -307,10 +314,12 @@ impl Frontend {
         app: Box<dyn AppHandle>,
         layout: Rc<Cell<Layout>>,
         zoom: Rc<Cell<Waveform>>,
+        theme: Theme,
     ) -> Self {
         let minimap_height = layout.get().minimap_height;
         Self {
             app,
+            theme,
             layout,
             waveform: WaveformPane {
                 view: WaveView::new(zoom.get()),
@@ -465,7 +474,9 @@ impl Frontend {
             .default_size(300.0)
             .show(ui, |ui| shelves_pane(ui, view, &mut self.shelves, &mut out));
         let pitch = CentralPanel::default()
-            .show(ui, |ui| tree_pane(ui, view, &mut self.tree, &mut out))
+            .show(ui, |ui| {
+                tree_pane(ui, &self.theme, view, &mut self.tree, &mut out)
+            })
             .inner;
         modals(ui, view);
 
@@ -528,7 +539,7 @@ fn list<T>(
     out: &mut Vec<Input>,
     paint_row: impl Fn(&Ui, Rect, &T, Color32),
 ) -> f32 {
-    let pitch = ui.text_style_height(&TextStyle::Body) + 4.0;
+    let pitch = (ui.text_style_height(&TextStyle::Body) + 4.0).max(scroll.min_pitch);
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = ScrollArea::vertical().id_salt(pane).auto_shrink(false);
     if let Some(offset) = scroll.target(rows.cursor, rows.rows.len(), pitch) {
@@ -566,7 +577,71 @@ fn list<T>(
     pitch
 }
 
-fn tree_pane(ui: &mut Ui, view: &ViewModel, scroll: &mut ListScroll, out: &mut Vec<Input>) -> f32 {
+fn pill_height(galley: &egui::Galley, min_height: f32) -> f32 {
+    let logical_y = galley.rect.center().y;
+    let mesh = galley.mesh_bounds;
+    let half_height = (min_height / 2.0)
+        .max(logical_y - mesh.top() + PILL_PAD_Y)
+        .max(mesh.bottom() - logical_y + PILL_PAD_Y)
+        .max(galley.rect.height() / 2.0 + PILL_PAD_Y);
+    half_height * 2.0
+}
+
+#[derive(Clone)]
+struct PillStyle {
+    theme: Theme,
+    font: FontId,
+    widths: [f32; 3],
+    indexing_width: f32,
+    file_width: f32,
+    file_name_width: f32,
+    height: f32,
+}
+
+impl PillStyle {
+    fn new(ui: &Ui, theme: &Theme) -> Self {
+        let painter = ui.painter();
+        let font = theme.pill_font_id();
+        let measure =
+            |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+        let samples = [
+            measure(format::PILL_RANGE_SAMPLE),
+            measure(format::PILL_AVG_SAMPLE),
+            measure(format::PILL_STDDEV_SAMPLE),
+            measure(format::PILL_INDEXING),
+            measure(format::PILL_FILE_SAMPLE),
+            measure(format::PILL_FILE_NAME_SAMPLE),
+        ];
+        let height = samples.iter().fold(0.0_f32, |height, sample| {
+            height.max(pill_height(sample, 0.0))
+        });
+        Self {
+            theme: theme.clone(),
+            font,
+            widths: [
+                samples[0].mesh_bounds.width() + 2.0 * PILL_PAD_X,
+                samples[1].mesh_bounds.width() + 2.0 * PILL_PAD_X,
+                samples[2].mesh_bounds.width() + 2.0 * PILL_PAD_X,
+            ],
+            indexing_width: samples[3].mesh_bounds.width() + 2.0 * PILL_PAD_X,
+            file_width: samples[4].mesh_bounds.width() + 2.0 * PILL_PAD_X,
+            file_name_width: samples[5].mesh_bounds.width() + 2.0 * PILL_PAD_X,
+            height,
+        }
+    }
+
+    fn min_pitch(&self) -> f32 {
+        self.height + 2.0
+    }
+}
+
+fn tree_pane(
+    ui: &mut Ui,
+    theme: &Theme,
+    view: &ViewModel,
+    scroll: &mut ListScroll,
+    out: &mut Vec<Input>,
+) -> f32 {
     let focused = view.focus == Pane::Tree;
     pane_frame(ui, focused)
         .show(ui, |ui| {
@@ -574,6 +649,8 @@ fn tree_pane(ui: &mut Ui, view: &ViewModel, scroll: &mut ListScroll, out: &mut V
             if view.tree.rows.is_empty() {
                 ui.weak("No directories or audio files here.");
             }
+            let pills = PillStyle::new(ui, theme);
+            scroll.min_pitch = pills.min_pitch();
             list(
                 ui,
                 Pane::Tree,
@@ -581,13 +658,15 @@ fn tree_pane(ui: &mut Ui, view: &ViewModel, scroll: &mut ListScroll, out: &mut V
                 focused,
                 scroll,
                 out,
-                paint_tree_row,
+                move |ui, rect, row, color| {
+                    paint_tree_row(ui, &pills, rect, row, color);
+                },
             )
         })
         .inner
 }
 
-fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
+fn paint_tree_row(ui: &Ui, pills: &PillStyle, rect: Rect, row: &TreeRow, color: Color32) {
     let font = TextStyle::Body.resolve(ui.style());
     let left = rect.left() + 4.0 + INDENT * f32::from(row.depth);
     let marker = match (row.kind, row.expanded) {
@@ -616,45 +695,119 @@ fn paint_tree_row(ui: &Ui, rect: Rect, row: &TreeRow, color: Color32) {
             ui.visuals().weak_text_color(),
         );
     }
-    // Trailing content is right-aligned at the row's edge: the tempo, and before it the shelf
-    // badges. The tempo's painted rect places the badges, so the two never overlap and badge width
-    // cannot move the tempo column.
+    // Tempo pills are right-aligned at the row's edge, with independent shelf-badge pills before
+    // them. Their measured bounds place the badges without moving the tempo column.
     let mut right = rect.right() - 6.0;
-    let tempo = match row.kind {
-        EntryKind::File => row.tempo.as_ref().and_then(format::file_tempo),
-        EntryKind::Dir => row.folder_tempo.as_ref().map(format::folder_tempo),
-    };
-    if let Some(text) = tempo {
-        let painted = painter.text(
-            egui::pos2(right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            text,
-            font.clone(),
-            ui.visuals().weak_text_color(),
-        );
-        right = painted.left() - 8.0;
+    match row.kind {
+        EntryKind::File => {
+            if let Some(reading) = &row.tempo
+                && let Some(text) = format::file_tempo(reading)
+            {
+                let min_width = match reading.tempo.basis {
+                    Basis::Signal => pills.file_width,
+                    Basis::Name => pills.file_name_width,
+                };
+                right = paint_pill(ui, pills, rect, right, min_width, &text, ColorName::Sky) - 8.0;
+            }
+        }
+        EntryKind::Dir => {
+            if let Some(tempo) = &row.folder_tempo {
+                right = paint_folder_pills(ui, pills, rect, tempo, right) - 8.0;
+            }
+        }
     }
     if !row.shelves.is_empty() {
-        let badges = row
-            .shelves
-            .iter()
-            .map(|s| {
-                format!(
-                    "{}{}",
-                    glyph::SHELF_BADGE,
-                    format::abbreviate(s, BADGE_CHARS)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        painter.text(
-            egui::pos2(right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            badges,
-            FontId::proportional(font.size * 0.85),
-            ui.visuals().hyperlink_color,
-        );
+        paint_shelf_pills(ui, pills, rect, &row.shelves, right);
     }
+}
+
+fn paint_shelf_pills(
+    ui: &Ui,
+    style: &PillStyle,
+    clip: Rect,
+    shelves: &[String],
+    mut right: f32,
+) -> f32 {
+    for (index, shelf) in shelves.iter().enumerate().rev() {
+        let badge = format!(
+            "{}{}",
+            glyph::SHELF_BADGE,
+            format::abbreviate(shelf, BADGE_CHARS)
+        );
+        right = paint_pill(ui, style, clip, right, 0.0, &badge, ColorName::Blue);
+        if index > 0 {
+            right -= PILL_GAP;
+        }
+    }
+    right
+}
+
+fn paint_folder_pills(
+    ui: &Ui,
+    style: &PillStyle,
+    clip: Rect,
+    tempo: &FolderTempo,
+    right: f32,
+) -> f32 {
+    match format::folder_tempo(tempo) {
+        format::FolderPills::Indexing => paint_pill(
+            ui,
+            style,
+            clip,
+            right,
+            style.indexing_width,
+            format::PILL_INDEXING,
+            ColorName::Subtext0,
+        ),
+        format::FolderPills::Summary(texts) => {
+            let mut left = right;
+            for index in (0..3).rev() {
+                left = paint_pill(
+                    ui,
+                    style,
+                    clip,
+                    left,
+                    style.widths[index],
+                    &texts[index],
+                    PILL_COLORS[index],
+                );
+                if index > 0 {
+                    left -= PILL_GAP;
+                }
+            }
+            left
+        }
+    }
+}
+
+fn paint_pill(
+    ui: &Ui,
+    style: &PillStyle,
+    clip: Rect,
+    right: f32,
+    min_width: f32,
+    text: &str,
+    color_name: ColorName,
+) -> f32 {
+    let color = style.theme.color(color_name);
+    let painter = ui.painter_at(clip);
+    let galley = painter.layout_no_wrap(text.to_owned(), style.font.clone(), color);
+    let bounds = galley.mesh_bounds;
+    let width = min_width.max(bounds.width() + 2.0 * PILL_PAD_X);
+    let height = pill_height(&galley, style.height);
+    let rect = Rect::from_min_size(
+        egui::pos2(right - width, clip.center().y - height / 2.0),
+        egui::vec2(width, height),
+    );
+    painter.rect_filled(rect, rect.height() / 2.0, color.linear_multiply(0.24));
+    // Optical centering uses tight bounds horizontally, but logical line metrics vertically so
+    // descenders do not move one pill's baseline away from the others.
+    let text_pos = egui::pos2(
+        rect.center().x - bounds.center().x,
+        rect.center().y - galley.rect.center().y,
+    );
+    painter.galley(text_pos, galley, color);
+    rect.left()
 }
 
 /// The row name, with the search match inverted in the accent and underlined so it still shows

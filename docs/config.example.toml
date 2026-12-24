@@ -31,6 +31,8 @@ accent = "mauve"             # any palette colour name: focus frame, cursor row,
 font = "JetBrains Mono"      # a family name from `fc-list : family` (case-insensitive); omit for the built-in font
 mono_font = "JetBrains Mono" # timecodes and key names; omit for the built-in monospace
 font_size = 14.0             # body text in points; omit for egui's default (13)
+pill_font = "JetBrains Mono" # folder-stat pills; omit for built-in monospace, independent of UI fonts
+pill_font_size = 10.0        # pill text in points; fixed and not scaled by font_size
 
 # Optional overrides of single palette colours, by name, as "#rrggbb".
 [theme.colors]

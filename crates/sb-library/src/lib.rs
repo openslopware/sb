@@ -156,7 +156,10 @@ impl FsLibrary {
         let clock: ClockHandle = Arc::new(SystemClock);
         let (library, workers) =
             Self::with_dependencies_options(sink, clock, reader, store, options);
-        *library.workers.lock().unwrap_or_else(PoisonError::into_inner) = Some(workers.handles);
+        *library
+            .workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(workers.handles);
         library
     }
 

@@ -590,3 +590,61 @@ listing, library regrouping, decoding, or SQLite query. Variance is `E[x²] - me
   and passed 20/20 isolated runs. The final standard parallel gate passed. No `sb-index` files changed.
 - No new release performance run was made; aggregate updates are O(log n) per Background reading and
   summary lookup is O(1) per visible folder row.
+
+## Folder statistic pills (2026-12-24)
+
+Folder summaries now render as three compact rounded pills—`min-max BPM`, `avg N`, and `σ N`—with
+Sky, Green, and Peach text over translucent palette backgrounds. `indexing...` remains one neutral
+pill. Representative monospace measurements align the three columns; text is optically centered
+horizontally and uses logical line metrics for shared vertical baselines. Tight mesh bounds and
+overhang-aware height keep long values and descenders inside the pills, while row pitch grows for
+large configured fonts. T19 extends the same renderer to file BPM and shelf badges.
+
+`[theme]` adds `pill_font` and `pill_font_size`, defaulting to built-in monospace and 10 points.
+They are independent of `font`, `mono_font`, and UI `font_size`. Missing families name the config key
+and fall back to the appropriate built-in chain, and invalid pill sizes name `pill_font_size`.
+
+### Verification
+
+- `sb-egui` passes 171 tests. Headless shape checks cover rounded geometry, colors, optical
+  centering, shared baselines, text containment, column right edges and widths, badge placement,
+  exact-sample and long-value expansion, 32-point row containment, and default-font sigma coverage.
+  Font resolution/fallback, field-specific config errors, and UI/pill size independence are covered.
+- The composition-root config suite passes 7 tests, including preservation of both new keys and the
+  surrounding hand-edited `[theme]` table.
+- The final required `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t18 make check` exits 0:
+  **847 passed, 0 failed, 5 ignored** across 59 suites. Formatting and `git diff --check` are clean.
+- Three independent review rounds report no remaining findings. They prompted logical-baseline
+  alignment, field-specific diagnostics, large-font and sigma coverage, and direct width assertions
+  that close the leftmost-column sample-drift blind spot. Clippy argument-count findings were fixed
+  structurally without suppressions.
+- No release performance run was made. Representative font metrics are measured once per tree pass,
+  and row virtualization still paints only visible rows. The current rustfmt also required one
+  mechanical line wrap in `crates/sb-library/src/lib.rs`; it has no behavioral effect.
+
+## File BPM and shelf badge pills (2026-12-24)
+
+Regular file-row BPM now uses the shared rounded pill renderer with Sky text and a translucent
+background. Separate representative widths cover Signal (`000.0 BPM`) and Name (`000.0 BPM (name)`)
+readings while preserving the existing confidence floor, suffix, and right-aligned tempo column.
+Every tree shelf badge is an independent Blue pill; right-to-left painting preserves the original
+left-to-right visual order, fixed gaps prevent overlap, and measured bounds keep badges left of the
+file or folder tempo pills without moving those columns. The now-playing header, shelves pane,
+shelf membership, and input behavior are unchanged.
+
+### Verification
+
+- `sb-egui` passes 173 tests. Headless shape checks cover Signal/Name geometry, sample-boundary
+  widths and right edges, long file-BPM expansion, independent badge geometry and visual ordering,
+  badge/tempo separation, mixed-row pill identity, default-font sigma and badge-glyph coverage, and
+  32-point containment for folder, file, and shelf pills.
+- The final required `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/t18 make check` exits 0:
+  **849 passed, 0 failed, 5 ignored** across 59 suites. Formatting and `git diff --check` are clean.
+- Two earlier parallel attempts hit the known unrelated `sb-index` lock-selection flake. Both
+  affected tests passed individually, all 62 `sb-index` tests passed single-threaded, and the final
+  standard parallel gate passed. No `sb-index` files changed.
+- Independent review finally reports “No concrete findings remain.” Its last two low test findings
+  were resolved by disambiguating mixed-row Sky pills by both fill and contained text and by pinning
+  the shelf-badge glyph in the dedicated pill font.
+- No release performance run was made. Representative font metrics are measured once per tree pass,
+  and row virtualization still paints only visible rows.

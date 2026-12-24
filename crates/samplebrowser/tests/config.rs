@@ -18,6 +18,8 @@ loop = true
 [theme]
 accent = "teal" # easier on the eyes
 font_size = 15.0
+pill_font = "JetBrains Mono"
+pill_font_size = 9.0
 "#;
 
 #[test]
@@ -55,6 +57,8 @@ fn config_flag_feeds_settings_and_theme_and_saves_keep_the_theme() {
     let theme = load_theme(&cli.config_path(&locations));
     assert_eq!(theme.accent, ColorName::Teal);
     assert_eq!(theme.font_size.map(|s| s.get()), Some(15.0));
+    assert_eq!(theme.pill_font.as_deref(), Some("JetBrains Mono"));
+    assert_eq!(theme.pill_font_size.get(), 9.0);
 
     let mut d = Driver::start(cli, &locations);
     assert!(!d.view().autoplay, "autoplay = false from --config");
@@ -72,7 +76,9 @@ fn config_flag_feeds_settings_and_theme_and_saves_keep_the_theme() {
         "{saved}"
     );
     assert!(
-        saved.ends_with("[theme]\naccent = \"teal\" # easier on the eyes\nfont_size = 15.0\n"),
+        saved.ends_with(
+            "[theme]\naccent = \"teal\" # easier on the eyes\nfont_size = 15.0\npill_font = \"JetBrains Mono\"\npill_font_size = 9.0\n"
+        ),
         "{saved}"
     );
     assert!(
