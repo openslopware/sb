@@ -1,10 +1,23 @@
 # Build AppImages for a release and attach them to the GitHub release.
 #
-# Triggered by pushing a tag matching v* (e.g. `git tag v0.2.0 && git push origin
-# v0.2.0`), or manually from the Actions tab by naming an existing tag. Each
-# baseline is built with `make appimage-docker` (which smoke-tests the bundle
-# inside the image build), then the release job creates the release if it does not
-# exist yet and uploads the AppImages as downloadable release assets.
+# Two ways to run it:
+#
+# 1. Automated (recommended): Actions -> release-appimage -> Run workflow, enter
+#    `version: 0.2.2`. The prepare job bumps the workspace version in Cargo.toml
+#    (every crate inherits it), refreshes Cargo.lock, commits and pushes the bump
+#    to the branch the workflow was dispatched from, then the matrix builds the
+#    AppImages from that commit and the release job creates the tag v0.2.2 and the
+#    release with the AppImages attached. Artifact filenames and the tag agree
+#    because the tagged commit carries the bumped version.
+#
+# 2. Manual: bump locally with packaging/release/bump-version.sh, commit, then
+#    `git tag v0.2.2 && git push origin v0.2.2`. The tag push triggers this
+#    workflow, which builds from the tag and attaches the AppImages to the release
+#    (creating it if needed). A warning is printed if the tag and Cargo.toml
+#    disagree. `Run workflow` with `tag: v0.2.2` rebuilds an existing tag.
+#
+# The bump and the build live in one workflow because a tag pushed with
+# GITHUB_TOKEN does not trigger other workflows.
 name: release-appimage
 
 on:
@@ -12,17 +25,81 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Version to release, X.Y.Z (e.g. 0.2.2). Bumps Cargo.toml, commits, tags and builds. Leave empty to rebuild an existing tag.'
+        required: false
+        type: string
       tag:
-        description: 'Existing tag to build and release (e.g. v0.2.0)'
-        required: true
+        description: 'Existing tag to rebuild (used when version is empty)'
+        required: false
         type: string
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Resolve ref (or bump the version)
+    runs-on: ubuntu-latest
+    # contents: write is only exercised on the dispatch+version path, which pushes
+    # the bump commit; the tag paths only read.
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the ref, or bump the version and push it
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_VERSION" ]]; then
+            if [[ -n $(git ls-remote --tags origin "refs/tags/v$INPUT_VERSION") ]]; then
+              echo "tag v$INPUT_VERSION already exists; refusing to overwrite" >&2
+              exit 1
+            fi
+            # cargo metadata refreshes Cargo.lock and needs no system libraries,
+            # but it does need the pinned toolchain.
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain 1.100 >/dev/null
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+            packaging/release/bump-version.sh "$INPUT_VERSION"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "Bump version to $INPUT_VERSION"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+            sha=$(git rev-parse HEAD)
+            {
+              echo "ref=$sha"
+              echo "sha=$sha"
+              echo "tag=v$INPUT_VERSION"
+            } >> "$GITHUB_OUTPUT"
+          else
+            tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+            if [[ -z "$tag" ]]; then
+              echo "provide either version or tag" >&2
+              exit 1
+            fi
+            {
+              echo "ref=$tag"
+              echo "sha=$(git rev-parse "$tag^{commit}")"
+              echo "tag=$tag"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
   appimage:
     name: ubuntu${{ matrix.ubuntu }}
+    needs: prepare
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -31,7 +108,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Warn if the manifest version does not match the tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          v=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          if [[ "$v" != "${TAG#v}" ]]; then
+            echo "::warning::Cargo.toml version $v does not match tag $TAG; artifact filenames will show $v. Dispatch with a version input to bump automatically."
+          fi
 
       - name: Build, pack and smoke-test the AppImage
         run: make appimage-docker UBUNTU=${{ matrix.ubuntu }}
@@ -46,7 +132,7 @@ jobs:
 
   release:
     name: Attach AppImages to the release
-    needs: appimage
+    needs: [prepare, appimage]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -60,12 +146,14 @@ jobs:
       - name: Create the release if needed and upload the AppImages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
           REPO: ${{ github.repository }}
         # --repo everywhere: this job has no git checkout, and without it gh tries
         # to infer the repository from git remotes and fails with
-        # "fatal: not a git repository".
+        # "fatal: not a git repository". --target pins a newly created tag to the
+        # exact commit that was built.
         run: |
           gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$REPO" --title "$TAG" --generate-notes
+            || gh release create "$TAG" --repo "$REPO" --target "$SHA" --title "$TAG" --generate-notes
           gh release upload "$TAG" --repo "$REPO" dist/*.AppImage --clobber

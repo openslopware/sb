@@ -74,18 +74,28 @@ build is smoke-tested inside the image build:
   three baselines in parallel and attaches the AppImages to the workflow run as
   artifacts (14 days retention; download from the Actions tab). Scheduled runs
   use the default branch.
-- `release-appimage.yml` — on pushing a tag matching `v*`, or manually with an
-  existing tag name. Builds all baselines, then creates the GitHub release if it
-  does not exist (with generated notes) and uploads the AppImages as release
-  assets, so users can download them from the release page:
+- `release-appimage.yml` — cuts a release and attaches the AppImages as release
+  assets. Two ways to run it:
+  - **Automated:** Actions → release-appimage → Run workflow with
+    `version: 0.2.2`. The prepare job runs `packaging/release/bump-version.sh`
+    (one line in the root `Cargo.toml` — every crate inherits
+    `version.workspace = true` — plus a `Cargo.lock` refresh via
+    `cargo metadata`), commits and pushes the bump to the dispatched branch, then
+    the matrix builds from that commit and the release job creates the tag
+    `v0.2.2` and the release. Tag and artifact filenames agree because the tagged
+    commit carries the bumped version. The push needs the branch to accept pushes
+    from the workflow token; if `master` is branch-protected, use the manual path.
+  - **Manual:** `packaging/release/bump-version.sh 0.2.2`, commit, then
+    `git tag v0.2.2 && git push origin v0.2.2` — the tag push triggers the same
+    workflow. Dispatching with `tag: v0.2.2` rebuilds an existing tag. A warning
+    is printed when the tag and `Cargo.toml` disagree.
 
-  ```sh
-  git tag v0.2.0 && git push origin v0.2.0
-  ```
-
-  Re-running the workflow on the same tag overwrites the assets (`--clobber`).
-  The release job needs `contents: write`, which the workflow grants only to that
-  job. To publish nightlies to users as well, point the nightly workflow at a
+  The bump and the build live in one workflow because a tag pushed with
+  `GITHUB_TOKEN` does not trigger other workflows. `gh` is always called with
+  `--repo` because the release job has no git checkout, and a newly created tag is
+  pinned with `--target` to the exact commit that was built. Re-running overwrites
+  assets (`--clobber`); only the prepare (bump path) and release jobs get
+  `contents: write`. To publish nightlies to users as well, point the nightly workflow at a
   rolling pre-release (e.g. tag `nightly`) the same way — that publishes
   unreviewed code automatically, so it is deliberately not enabled.
 
