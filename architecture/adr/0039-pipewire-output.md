@@ -1,0 +1,89 @@
+# ADR-0039: Rust-native playback output through PipeWire, GStreamer output as fallback
+
+- Status: proposed
+- Date: 2026-12-25
+- View: adr_0039 (`architecture/images/adr/adr_0039.png`)
+- Extends: ADR-0009 (in-memory deck), ADR-0038 (shared decode crate), ADR-0003
+
+## Context
+
+Decode and probe are rust-native primary since ADR-0038 (symphonia backend/probe, Gst
+fallbacks). The remaining GStreamer role with no rust-native counterpart is playback
+**output**: `appsrc ! audioconvert ! audioresample ! <sink>`, the position clock queries,
+and the flush/EOS bus messages in `sb-audio`.
+
+Requirements, decided 2026-12-25:
+
+1. A rust-native playback output engine, with the GStreamer output as fallback.
+2. Eventually a build with **no GStreamer references at all** — the build system must
+   support it (cargo features), not just the code.
+3. **PipeWire with tight latency control**: quantum/buffer negotiation and latency
+   reporting must be accessible, not hidden behind an abstraction.
+4. C libraries are acceptable (libpipewire); GStreamer references are not, in the
+   gst-free build.
+
+The `Player` port guarantees (ADR-0008/0009) must survive any output engine: sample-exact
+seeks, gapless loops and loop changes, latency-compensated `position()`, `PlaybackEnded`
+timing, and every call returning immediately.
+
+## Decision
+
+1. **An output-engine seam inside `sb-audio`.** The deck pump already pushes f32 blocks
+   and the worker already handles output messages; the seam formalizes this as an output
+   trait (accept blocks, report heard frames, flush). Two engines implement it:
+   `PipeWireOutput` (primary) and `GstOutput` (the current pipeline, fallback). Selection
+   mirrors the decode chain: primary first, fallback when the primary fails to initialise.
+2. **pipewire-rs** (`pipewire` + `libspa-sys` crates, libpipewire 1.6 dev present in this
+   environment) as the PipeWire client: a stream with F32 interleaved at the deck's rate
+   and channel count, SPA buffers/quantum params for latency control, and the pull-based
+   `on_process` callback filling buffers from the deck's feed cursor — the callback *is*
+   today's `need-data` pump, so the 10 ms blocks / ~20 ms lead become explicit quantum and
+   buffer params. `RT_PROCESS` for realtime processing.
+3. **Build structure for gst-free builds**: cargo features. `sb-audio` gains
+   `pipewire-output` and `gst-output` (both default); `sb-decode` gains a `gst` feature
+   (default) gating `GstBackend`/`GstProbe`; the binary composes whichever engines are
+   compiled and feature-gates its `gst::init()`. A build with the gst features disabled
+   has no GStreamer references; it still links libpipewire (accepted) and libc.
+4. **Latency control**: quantum and buffer sizes become explicit stream params (today they
+   are implicit in appsrc's lead), and `position()` compensation reads PipeWire's
+   time/latency params instead of the gst clock query.
+
+## Consequences
+
+- `sb-audio` gains an output-engine seam; the deck/feed/worker machinery is already
+  output-agnostic (pump pushes blocks, worker handles messages) and stays.
+- New C dependency: libpipewire (accepted). A gst-free build still links libpipewire.
+- Testing: the conformance/player tests currently render through a gst capture sink. A
+  PipeWire output needs either a running PipeWire daemon (binaries and dev files are
+  present in this environment) or a fake output engine on the new seam for headless
+  tests — decided in the feasibility spike.
+- Packaging: PipeWire is normally a user session service the app connects to, not a
+  bundled library; gst-free builds drop the bundled gst plugins (packaging already
+  follows `sb_core::AUDIO_EXTENSIONS`).
+
+## Open implementation questions (feasibility spike before acceptance)
+
+1. **Seek/flush semantics**: the gst appsrc flush drops queued audio instantly. PipeWire
+   queues buffers server-side — can queued buffers be retracted on seek
+   (`pw_stream_flush` / deactivate-reactivate), or must the design accept up to one
+   buffer of pre-seek audio? This determines whether the sample-exact seek guarantee
+   survives unchanged.
+2. **Headless testing**: can a PipeWire daemon run in this environment (session bus,
+   dummy sink) for the capture-based tests, or do tests use a fake output engine on the
+   new seam?
+3. **Heard-frames query**: which PipeWire time/latency params yield the heard frame for
+   `position()` compensation, matching today's clock-query behaviour.
+4. **Defaults**: quantum/buffer values and the mapping of today's 10 ms block / 20 ms
+   lead onto stream params.
+
+## Alternatives considered
+
+- **cpal** — rejected for this requirement: `BufferSize::Fixed` is a request the PipeWire
+  server quantum can override (confirmed by issue reports), and cpal exposes no quantum or
+  latency params. Remains a candidate for a future cross-platform output engine.
+- **jack via pipewire-jack** — an extra compatibility layer between the app and PipeWire;
+  native stream params preferred.
+- **alsa-rs via pipewire-alsa** — the bridge translates ALSA period sizes to server
+  quanta; requests may not be honored.
+- **rodio / portaudio-rs / sdl2** — playback-only or coarse latency control; not appropriate.
+- **A pure-Rust PipeWire protocol implementation** — not realistic.

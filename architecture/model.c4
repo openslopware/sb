@@ -13,6 +13,11 @@ model {
     technology 'local filesystem'
   }
 
+  pipewire = external 'PipeWire' {
+    description 'User session audio server; the rust-native output engine connects to it via pipewire-rs (libpipewire 1.6)'
+    technology 'libpipewire 1.6'
+  }
+
   symph = external 'symphonia + rubato' {
     description 'Pure-Rust demux/decode (symphonia 0.5) and resampling (rubato 0.15) behind the symphonia backend'
     technology 'symphonia, rubato'
@@ -637,7 +642,16 @@ model {
     link ./adr/0028-portable-root-local-index.md 'ADR-0028'
     metadata { adr 'ADR-0028' }
   }
-  sb.audio -> gst 'decodes into memory, feeds output'
+  sb.audio -> pipewire 'output via pipewire-rs (primary)' {
+    #proposed
+    link ./adr/0039-pipewire-output.md 'ADR-0039'
+    metadata { adr 'ADR-0039' }
+  }
+  sb.audio -> gst 'output fallback; position clock' {
+    #proposed
+    link ./adr/0039-pipewire-output.md 'ADR-0039'
+    metadata { adr 'ADR-0039' }
+  }
   sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
   sb.analysis.cache -> sb.indexStore 'persists tempo facets' {
     #proposed

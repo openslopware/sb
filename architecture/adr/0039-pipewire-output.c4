@@ -1,0 +1,8 @@
+views {
+  view adr_0039 {
+    title 'ADR-0039: rust-native output via PipeWire, GStreamer output as fallback'
+    include sb.audio, sb.decode, sb.core, gst, symph, pipewire
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0039'
+  }
+}
