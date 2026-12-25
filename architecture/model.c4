@@ -292,6 +292,14 @@ model {
     }
   }
 
+  player = system 'samplebrowser player' {
+    #proposed
+    description 'Separate OS process, N instances; own GUI, transport, decode, audio output; headless preview mode for audition. Informally "deck".'
+    technology 'OS process'
+    link ./adr/0037-player-process-boundary.md 'ADR-0037'
+    metadata { adr 'ADR-0037' }
+  }
+
   // Runtime interactions
   user -> sb.egui 'navigates, auditions, seeks, shelves' {
     technology 'keyboard, touchpad, mouse'
@@ -514,6 +522,18 @@ model {
     technology 'toml_edit, atomic write'
     link ./adr/0036-ui-state-shared-store.md 'ADR-0036'
     metadata { adr 'ADR-0036' }
+  }
+  sb -> player 'queue path + facets' {
+    #proposed
+    technology 'IPC'
+    link ./adr/0037-player-process-boundary.md 'ADR-0037'
+    metadata { adr 'ADR-0037' }
+  }
+  player -> sb 'status + metadata requests' {
+    #proposed
+    technology 'IPC'
+    link ./adr/0037-player-process-boundary.md 'ADR-0037'
+    metadata { adr 'ADR-0037' }
   }
   sb.app -> sb.export 'starts shelf export' {
     technology 'Exporter port'

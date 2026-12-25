@@ -1,0 +1,19 @@
+views {
+  view adr_0037 {
+    title 'ADR-0037: library queues paths; players own GUI, transport and sound'
+    include user, sb, player
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0037'
+  }
+
+  dynamic view adr_0037_flow {
+    title 'ADR-0037 workflow: browse, queue, play, metadata on need'
+    user -> sb 'browses library, picks a player'
+    sb -> player 'queue: path (play now)'
+    player -> sb 'state: busy; loaded(path, frames, rate)'
+    player -> sb 'metadata request: peaks, tempo (on need)'
+    sb -> player 'facets (from index/cache)'
+    player -> sb 'ended(path)'
+    sb -> player 'queue: next path (play next)'
+  }
+}
