@@ -116,3 +116,41 @@ and the conformance kit proves the API shape is implementable over symphonia.
   `check_decoder` and the full workspace suite pass unchanged. The output caps are now built in
   `sb-audio` (F32LE interleaved, rate, channels) instead of taken from the decoder's appsink.
 - **Phase 2 (symphonia backend)**: not started; spike evidence above.
+
+## Re-evaluation (2026-12-25, symphonia-first)
+
+New measurements correct part of the spike evidence above: the spike ran with
+`FormatOptions::default()`, whose `enable_gapless` defaults to **false**. With
+`enable_gapless: true`:
+
+- **The MP3 gap is closed by the flag.** Impulse offset 0, 44100/44100 frames, gapless-adjusted
+  estimate 44100 — full parity with the Gst backend; no LAME-tag parsing needed in the backend.
+- **Ogg Vorbis**: impulse offset 0; the estimate becomes granule-exact (44100 — the last Ogg
+  page granule measures 44100), but whole-decode delivery still over-delivers (44224). The
+  backend must cap native delivery at the gapless-aware `n_frames`. GStreamer delivers 44101
+  (one over the granule); the documented tolerance is +0..+1 vs source, so the granule-exact
+  44100 is within tolerance.
+- **Bit-exactness verified**: decoded WAV16 / WAV-float / AIFF16 / FLAC16 samples match the
+  sb-core fixture signals with zero mismatches (max abs diff 0), so the playback bit-for-bit
+  tests can pass on a symphonia backend.
+- `check_decoder` still passes with the flag on.
+
+### Phase 2 plan (decided 2026-12-25)
+
+1. `SymphoniaBackend` in `sb-decode` behind the existing `Backend` trait: the spike decode loop
+   + `enable_gapless: true` + codec/error mapping + cancel; native delivery capped at the
+   gapless-aware `n_frames` (fixes the Vorbis tail; no-op for exact formats).
+2. Multi-spec fan-out: one native decode, per-spec mono mean (the Gst backend's exact formula)
+   and rubato resampling with EOS hold-back/trim-pad, so resampled streams span exactly
+   `round(source_frames × rate / source_rate)` frames.
+3. Provider wiring: `Engine::symphonia()` (new provider id) registered **first**, the Gst engine
+   second as fallback — the analysis engine already tries the next decoder on failure, which
+   covers Opus; `sb-audio` gains the same primary/fallback chain (fallback only when the primary
+   fails before its first block, so a half-opened output is never switched).
+4. Verification gates: sb-decode conformance + lossy tolerance table + bit-exactness test +
+   resampled-length test against the symphonia engine; sb-audio's full suite (bit-for-bit
+   player tests) with symphonia primary; an Opus file test proving the Gst fallback.
+
+Scope decisions: ogg support means **Ogg Vorbis**; Opus-in-Ogg rides the Gst fallback (no
+vendored-libopus backend now). Playback **output** remains GStreamer (appsrc → sink); a
+rust-native output (cpal & co.) is a separate decision, not part of this plan.
