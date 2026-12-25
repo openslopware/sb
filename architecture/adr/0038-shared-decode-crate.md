@@ -1,0 +1,107 @@
+# ADR-0038: One shared decode crate behind playback and analysis
+
+- Status: accepted
+- Date: 2026-12-25
+- View: adr_0038 (`architecture/images/adr/adr_0038.png`)
+- Amends: ADR-0003 (consequence), ADR-0007 (crate table, dependency rule)
+
+## Context
+
+Playback and analysis decode independently (ADR-0003), and today they also *implement*
+decoding independently: `sb-audio` runs its own `uridecodebin ! audioconvert ! appsink`
+pipeline per load (native rate/channels, streaming into the `Deck`), while `sb-decode-gst`
+runs its own `uridecodebin ! tee !` per-`AudioSpec` pipeline with `audioresample` branches.
+The two share no code — ADR-0003 lists that as a deliberate consequence ("so two agents can
+build them in parallel").
+
+That separation now costs us: any alternative decode backend — in particular the pure-Rust
+symphonia decoder under discussion — would have to be written twice, once per consumer. At
+the same time ADR-0037 (proposed) wants the player process to shed GStreamer, and static
+AppImage packaging favours pure-Rust decoding.
+
+The two consumers' needs overlap on a common denominator — path → stream of native-rate f32
+blocks + props (rate, channels, frame estimate) + cancel + error/codec mapping + format
+sniffing — and differ on everything built on top: multi-spec fan-out, range decodes and
+resampling (analysis) versus streaming append into the `Deck` with early playback start
+(playback; seeks happen over decoded memory, never in the decoder).
+
+Forces: behavior parity must be provable (the conformance kits `check_player` and
+`check_decoder` guard both adapters); the support-crate dependency rule (mvp-spec §10,
+ADR-0007) already has precedent for shared libraries (`sb-proc`, `sb-index`); the extraction
+must not force a backend switch.
+
+## Decision
+
+1. **A new support crate `sb-decode`** (depends only on `sb-core`, like `sb-proc`) owns all
+   file→PCM decoding, exposing one streaming API shaped like the `Decoder` port:
+   `decode(path, specs, range, sink, cancel) -> Result<AudioProps, DecodeError>`, plus cheap
+   `can_decode` sniffing and codec identification.
+2. **Backends are pluggable inside the crate.** The GStreamer backend comes first — today's
+   `sb-decode-gst` decoder/probe code moved verbatim, a behavior-preserving extraction. The
+   pure-Rust symphonia backend (with rubato resampling) follows behind the same API,
+   folding the planned `sb-decode-symphonia` (ADR-0007) into a backend rather than a
+   separate crate.
+3. **`sb-audio` decodes through `sb-decode`** with `specs = [NATIVE]`, `range = None` and a
+   sink that appends to the `Deck`; its output pipeline (appsrc → sink) stays in `sb-audio`.
+4. **`sb-decode` implements the `sb-core` `Decoder` port** for the analysis engine;
+   `sb-decode-gst` is retired once the extraction is proven by the conformance kits.
+5. **Extraction lands before any backend switch.** `check_player`, `check_decoder` and the
+   bit-exact port tests must pass unchanged at every step.
+
+## Consequences
+
+- ADR-0003's *contract* is unchanged — playback and analysis still decode each file
+  independently, share no runtime state, and their backends remain replaceable. Its
+  "share no code beyond backend initialisation" *consequence* is amended: the two
+  workstreams now couple on one crate's API, which is the real cost of this decision.
+- mvp-spec §10 and ADR-0007's amended dependency rule gain `sb-decode` as a designated
+  support crate; ADR-0007's crate table row for `sb-decode-symphonia` is amended accordingly.
+- ADR-0037 benefits directly: the player process can drop GStreamer for decoding (audio
+  output remains a separate decision).
+- Resampling for non-native specs moves behind the shared API: the Gst backend keeps
+  `audioresample`; the symphonia backend must reproduce the exact-length guarantees in Rust.
+
+## Spike evidence (2026-12-25, worktree `vibe/symphonia-spike`, `spike/` crate)
+
+Measured with symphonia 0.5.5 + rubato 0.15 against the sb-core conformance kit and the
+same fixtures GStreamer was measured on (full output: `spike/RESULTS.md` on the spike
+branch):
+
+- **Lossless parity: PASS.** `check_decoder` passes in full — WAV16, WAV float, AIFF16 and
+  FLAC16 whole and range decodes, mono + native in one decode, begin-before-blocks, cancel.
+  AIFF is supported (symphonia 0.5.5 `aiff` feature). Impulse positions and frame counts are
+  exact.
+- **MP3 gapless: GAP.** Impulse lands at +1105 frames (the LAME encoder delay) and the decode
+  delivers 46080 frames for a 44100-frame source; GStreamer measures offset 0 / 44100.
+  symphonia 0.5.5 does not trim priming/padding from the LAME tag — the backend must parse
+  the Xing/LAME header and trim itself.
+- **Ogg Vorbis: offset exact, length needs trim.** Impulse at offset 0 (matches GStreamer),
+  but 44224 frames delivered vs GStreamer's 44101 — the final partial packet is not trimmed
+  to the granule position. Backend must trim the tail.
+- **Estimates exist up front** (`n_frames` on codec params) for every format including Opus,
+  but lossy estimates are raw container counts (MP3 46080, Vorbis 44224), not
+  gapless-adjusted like GStreamer's; AIFF's estimate is 2 frames off. Begin props may carry
+  estimates per the port contract, so this is acceptable with documentation.
+- **Seek is packet-granular, not sample-accurate.** `SeekMode::Accurate` lands before the
+  target on every format (WAV 21888 vs 22051; FLAC 20480; MP3 20736; Vorbis 22016, whose
+  first packet decodes 0 frames). Range-exact delivery requires decode-and-trim by packet
+  timestamp in the backend (or decode-from-start, as the spike's decoder does).
+- **Opus: confirmed gap.** The Ogg demuxer finds the stream and its params, but no decoder is
+  registered ("unsupported codec").
+- **rubato does not hit exact lengths natively.** 44100→48000 gives 47963 (single chunk) or
+  49004 (1024-frame chunks) vs the required 48000; similar over/undershoot at other ratios.
+  The backend must trim or zero-pad at EOS — the same hold-back/trim strategy the Gst
+  backend uses with `audioresample`.
+
+None of the gaps block the shared-crate decision: all are backend-internal compensation work,
+and the conformance kit proves the API shape is implementable over symphonia.
+
+## Alternatives considered
+
+- **Status quo: separate implementations** — every new backend is written twice; rejected.
+- **Thin native-only shared core** — forces resampling into the consumers, so even the
+  GStreamer backend would change behavior (it uses `audioresample` today); no
+  behavior-preserving extraction is possible; rejected.
+- **symphonia crate for analysis only (ADR-0007 as written)** — keeps the duplication for
+  playback; retained as the fallback if the spike shows parity gaps that cannot be
+  compensated behind the shared API.

@@ -179,12 +179,20 @@ model {
       link ./adr/0007-composable-providers.md 'ADR-0007'
       metadata { adr 'ADR-0007' }
     }
+    decode = container 'sb-decode (support crate)' {
+      #accepted
+      description 'Shared decode support crate: one streaming decode API (path, specs, range, sink, cancel -> AudioProps) with pluggable backends. Gst backend first (code moved from sb-decode-gst), pure-Rust symphonia backend next. Used by sb-audio and the analysis Decoder provider.'
+      technology 'Rust; gstreamer-rs + symphonia backends'
+      link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+      metadata { adr 'ADR-0038' }
+    }
     decodeSym = container 'sb-decode-symphonia (optional)' {
-      #planned
-      description 'Pure-Rust Decoder fallback; resamples with rubato'
+      #deprecated
+      description 'Pure-Rust Decoder fallback; resamples with rubato. Superseded by ADR-0038: symphonia becomes a backend inside sb-decode.'
       technology 'symphonia, rubato'
       link ./adr/0007-composable-providers.md 'ADR-0007'
-      metadata { adr 'ADR-0007' }
+      link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+      metadata { adr 'ADR-0007, ADR-0038' }
     }
     proc = container 'sb-proc (post-MVP)' {
       #planned
@@ -805,6 +813,31 @@ model {
   sb.analysis -[depends]-> sb.core 'implements Analysis'
   sb.decodeGst -[depends]-> sb.core 'implements Decoder, FileAnalyzer'
   sb.decodeSym -[depends]-> sb.core 'implements Decoder'
+  sb.decode -[depends]-> sb.core 'implements Decoder, support crate' {
+    #accepted
+    link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    metadata { adr 'ADR-0038' }
+  }
+  sb.audio -[depends]-> sb.decode 'decodes through (specs = [NATIVE])' {
+    #accepted
+    link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    metadata { adr 'ADR-0038' }
+  }
+  sb.decodeGst -[depends]-> sb.decode 'Gst backend code moves in' {
+    #accepted
+    link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    metadata { adr 'ADR-0038' }
+  }
+  sb.decodeSym -[depends]-> sb.decode 'folds in as symphonia backend' {
+    #accepted
+    link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    metadata { adr 'ADR-0038' }
+  }
+  sb.decode -> gst 'Gst backend: uridecodebin, Discoverer' {
+    #accepted
+    link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    metadata { adr 'ADR-0038' }
+  }
   sb.proc -[depends]-> sb.core 'support crate'
   sb.toolKey -[depends]-> sb.core 'implements FileAnalyzer'
   sb.toolKey -[depends]-> sb.proc 'uses'
@@ -827,6 +860,11 @@ model {
   sb.bin -[depends]-> sb.analysis 'wires'
   sb.bin -[depends]-> sb.peaks 'registers analyzer'
   sb.bin -[depends]-> sb.decodeGst 'registers decoder, probe'
+  sb.bin -[depends]-> sb.decode 'registers decoder, probe' {
+    #accepted
+    link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    metadata { adr 'ADR-0038' }
+  }
   sb.bin -[depends]-> sb.shelves 'wires'
   sb.bin -[depends]-> sb.export 'wires'
 }

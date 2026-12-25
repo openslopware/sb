@@ -1,0 +1,8 @@
+views {
+  view adr_0038 {
+    title 'ADR-0038: one shared decode crate behind playback and analysis'
+    include sb.audio, sb.decodeGst, sb.decodeSym, sb.decode, sb.bin, sb.core, gst
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0038'
+  }
+}

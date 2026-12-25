@@ -1,7 +1,8 @@
 # ADR-0003: Playback and analysis decode independently
 
 - Status: accepted; MVP implementation note amended by ADR-0009 (the player renders from its
-  own in-memory decode instead of `playbin3`)
+  own in-memory decode instead of `playbin3`); "share no code" consequence amended by ADR-0038
+  (playback and analysis decode through the shared `sb-decode` support crate)
 - Date: 2026-12-20
 - View: adr_0003 (`architecture/images/adr/adr_0003.png`)
 
