@@ -1,0 +1,11 @@
+[package]
+name = "sb-spike-symphonia"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+sb-core = { path = "../crates/sb-core", features = ["conformance"] }
+symphonia = { version = "0.5", features = ["all"] }
+rubato = "0.15"
