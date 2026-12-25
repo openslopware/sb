@@ -97,6 +97,9 @@ impl Locations {
 
 fn analysis_registry() -> Registry {
     Registry::builder()
+        // ADR-0038 phase 2: the pure-Rust backend first, GStreamer as the fallback (the engine
+        // tries the next decoder on failure — that is what covers Opus and any symphonia gap).
+        .decoder(Arc::new(DecodeEngine::symphonia()))
         .decoder(Arc::new(DecodeEngine::gst()))
         .file_analyzer(Arc::new(GstProbe::new()))
         .file_analyzer(Arc::new(FileNameTempo))

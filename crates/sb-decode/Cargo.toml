@@ -12,6 +12,10 @@ gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-audio.workspace = true
 gstreamer-pbutils.workspace = true
+rubato.workspace = true
+symphonia = { workspace = true, features = [
+    "aac", "adpcm", "alac", "aiff", "flac", "isomp4", "mp1", "mp2", "mp3", "ogg", "pcm", "vorbis", "wav",
+] }
 
 [dev-dependencies]
 sb-core = { workspace = true, features = ["conformance"] }

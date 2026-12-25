@@ -159,7 +159,9 @@ pub(crate) struct Worker {
     deck: Arc<Mutex<Deck>>,
     gate: Arc<Gate>,
     output: Output,
-    engine: Engine,
+    /// Decode backends, tried in order (ADR-0038 phase 2: pure Rust first, GStreamer fallback).
+    primary: Engine,
+    fallback: Engine,
     phase: Phase,
     /// Sequence number of the last command handled.
     seq: u64,
@@ -174,7 +176,8 @@ impl Worker {
         deck: Arc<Mutex<Deck>>,
         gate: Arc<Gate>,
         output: Output,
-        engine: Engine,
+        primary: Engine,
+        fallback: Engine,
     ) -> Self {
         Self {
             rx,
@@ -182,7 +185,8 @@ impl Worker {
             deck,
             gate,
             output,
-            engine,
+            primary,
+            fallback,
             phase: Phase::Idle,
             seq: 0,
             tail_watch: None,
@@ -312,7 +316,8 @@ impl Worker {
             self.deck.clone(),
             self.output.src.clone(),
             self.tx.clone(),
-            &self.engine,
+            &self.primary,
+            &self.fallback,
         ) {
             Ok(handle) => {
                 self.phase = Phase::Opening(Opening {

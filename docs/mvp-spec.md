@@ -266,7 +266,7 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `sb-index` | root-local/XDG/volatile snapshot stores, SQLite, locks and migrations (T15) | `sb-core` |
 | `sb-audio` | `Player` adapter (in-memory decode, ADR-0009) | `sb-core` |
 | `sb-analysis` | `Analysis` adapter, pure Rust: registry, staged planner, `FirstListed` policy, facet cache, fan-out | `sb-core` |
-| `sb-decode` | shared decode support crate (ADR-0038): `Engine` over pluggable backends; Gst backend (one decode, tee + appsink per `AudioSpec`) and `GstProbe` (Discoverer → `Properties`) | `sb-core` |
+| `sb-decode` | shared decode support crate (ADR-0038): `Engine` over pluggable backends — pure-Rust symphonia backend (primary) + Gst backend (fallback; one decode, tee + appsink per `AudioSpec`) and `GstProbe` (Discoverer → `Properties`) | `sb-core` |
 | `sb-analyzer-peaks` | `Analyzer` plugin: waveform min/max buckets, pure Rust | `sb-core` |
 | `sb-stores` | `ShelfStore` + `SettingsStore` + `StateStore` adapters (formerly `sb-shelves`) | `sb-core` |
 | `sb-export` | `Exporter` adapter | `sb-core` |

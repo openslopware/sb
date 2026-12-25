@@ -11,8 +11,15 @@ The shared decode support crate behind playback and analysis (ADR-0038). One str
   requested `AudioSpec` from a single decode. `GstProbe: FileAnalyzer` produces the `Properties`
   facet through GStreamer's Discoverer without decoding. Both call `gst::init()` lazily, which is
   idempotent. The crate keeps no other global state.
-- A pure-Rust symphonia backend plugs in behind `Backend` next (spike evidence in ADR-0038);
-  Opus remains a gap there.
+- `SymphoniaBackend` (landed, ADR-0038 phase 2): pure Rust, symphonia 0.5 demux/decode +
+  rubato 0.15 resampling, `enable_gapless: true`. Lossless decodes are bit-identical to the
+  stored signal; MP3 reaches full gapless parity through the flag alone; Ogg Vorbis delivery is
+  capped at the granule-exact `n_frames` (GStreamer delivers one frame over the granule; both
+  inside the documented +0..=+1 tolerance). Resampled specs hold back one rubato output block
+  and trim/zero-pad it at EOS to exactly `round(source_frames × rate / source_rate)`.
+  Opus has no symphonia decoder: the decode fails `Unsupported` before the first block, which
+  is the signal that engages the Gst fallback (analysis registry order; sb-audio's
+  primary/fallback chain).
 
 ## Design
 
@@ -102,7 +109,21 @@ number. `GstAudioDecoder` already clips its output.
   files; a pre-cancelled token; the provider info.
 - `src/codec.rs` unit tests. The caps table, including MP3-in-WAV, MP2 and WavPack → `Other`.
 
-## Known gaps
+## Known gaps (symphonia backend)
+
+- AIFF `n_frames`: symphonia 0.5.5 derives it from the raw SSND chunk length, which includes
+  the 8 offset/blockSize bytes, over-reporting by `8 / block_size` frames. The backend reads
+  the COMM chunk's `numSampleFrames` directly for the estimate (what GStreamer's aiffparse
+  reports); decoded audio was always exact.
+- Resampled delivery trusts the container length for its EOS target; a container that
+  under-reports its length (e.g. CBR MP3 without a Xing tag) can truncate a resampled stream
+  early. Lossless containers are exact and conformance-checked.
+- Rubato's EOS trim bounds cumulative rounding drift to under one output block at the 1024-frame
+  chunk size; larger drift would leave a resampled stream slightly long (documented, untested).
+- Range decodes run from frame 0 to EOF (same documented gap as the Gst backend).
+- Opus: no decoder (fallback engages); AIFF-C, WavPack, Musepack: not enabled.
+
+## Known gaps (Gst backend)
 
 - Range decodes always run from frame 0 to EOF and drop frames outside the range (ADR-0008 point 6
   allows this). A long file with a short range pays for the whole decode. A sample-exact seek is a

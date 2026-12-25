@@ -13,6 +13,11 @@ model {
     technology 'local filesystem'
   }
 
+  symph = external 'symphonia + rubato' {
+    description 'Pure-Rust demux/decode (symphonia 0.5) and resampling (rubato 0.15) behind the symphonia backend'
+    technology 'symphonia, rubato'
+  }
+
   gst = external 'GStreamer' {
     description 'Decoding, resampling and audio output (gstreamer 1.28, gstreamer-rs)'
     technology 'GStreamer 1.x'
@@ -182,14 +187,14 @@ model {
     }
     decode = container 'sb-decode (support crate)' {
       #accepted
-      description 'Shared decode support crate: one streaming decode API (path, specs, range, sink, cancel -> AudioProps) with pluggable backends. Gst backend first (code moved from sb-decode-gst), pure-Rust symphonia backend next. Used by sb-audio and the analysis Decoder provider.'
+      description 'Shared decode support crate: one streaming decode API (path, specs, range, sink, cancel -> AudioProps) with pluggable backends. Landed: Gst backend and pure-Rust symphonia backend (primary, Gst fallback). Used by sb-audio and the analysis Decoder provider.'
       technology 'Rust; gstreamer-rs + symphonia backends'
       link ./adr/0038-shared-decode-crate.md 'ADR-0038'
       metadata { adr 'ADR-0038' }
     }
     decodeSym = container 'sb-decode-symphonia (optional)' {
       #deprecated
-      description 'Pure-Rust Decoder fallback; resamples with rubato. Superseded by ADR-0038: symphonia becomes a backend inside sb-decode.'
+      description 'Superseded by ADR-0038: symphonia landed as a backend inside sb-decode (phase 2); no separate crate.'
       technology 'symphonia, rubato'
       link ./adr/0007-composable-providers.md 'ADR-0007'
       link ./adr/0038-shared-decode-crate.md 'ADR-0038'
@@ -823,6 +828,11 @@ model {
     metadata { adr 'ADR-0038' }
   }
   sb.decodeSym -[depends]-> sb.decode 'folds in as symphonia backend' {
+    #accepted
+    link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    metadata { adr 'ADR-0038' }
+  }
+  sb.decode -> symph 'symphonia backend (primary)' {
     #accepted
     link ./adr/0038-shared-decode-crate.md 'ADR-0038'
     metadata { adr 'ADR-0038' }

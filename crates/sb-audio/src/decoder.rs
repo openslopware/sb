@@ -36,32 +36,42 @@ impl Drop for DecoderHandle {
     }
 }
 
-/// Starts decoding `path` at the source rate and channel count into the deck. `DecoderFormat`
-/// and `DecoderDone` report progress to the worker, tagged with `generation`.
+/// Starts decoding `path` at the source rate and channel count into the deck, trying `primary`
+/// first and `fallback` when the primary fails before its first block (ADR-0038 phase 2: the
+/// pure-Rust backend leads, GStreamer covers its gaps such as Opus). A failure after the first
+/// block is reported as-is: the worker may already have opened the output on that format.
+/// `DecoderFormat` and `DecoderDone` report progress to the worker, tagged with `generation`.
 pub(crate) fn start(
     path: &Path,
     generation: u64,
     deck: Arc<Mutex<Deck>>,
     src: gst_app::AppSrc,
     tx: Sender<Msg>,
-    engine: &sb_decode::Engine,
+    primary: &sb_decode::Engine,
+    fallback: &sb_decode::Engine,
 ) -> Result<DecoderHandle, String> {
     let cancel = CancelToken::new();
     let token = cancel.clone();
     let path: PathBuf = path.to_owned();
-    let engine = engine.clone();
+    let primary = primary.clone();
+    let fallback = fallback.clone();
     let thread = std::thread::Builder::new()
         .name("sb-audio-decode".into())
         .spawn(move || {
-            let mut sink = DeckSink {
-                generation,
-                deck,
-                src,
-                tx: tx.clone(),
-                rate: 0,
-                channels: 0,
+            let mut sink = DeckSink::new(generation, deck.clone(), src.clone(), tx.clone());
+            let first = primary.decode(&path, &[AudioSpec::NATIVE], None, &mut sink, &token);
+            let result = match first {
+                Err(e) if !matches!(e, DecodeError::Cancelled) && !sink.begun => {
+                    log::warn!(
+                        "{}: primary decoder failed ({e}); trying the fallback",
+                        path.display()
+                    );
+                    let mut sink = DeckSink::new(generation, deck, src, tx.clone());
+                    fallback.decode(&path, &[AudioSpec::NATIVE], None, &mut sink, &token)
+                }
+                other => other,
             };
-            match engine.decode(&path, &[AudioSpec::NATIVE], None, &mut sink, &token) {
+            match result {
                 Ok(_) => {
                     let _ = tx.send(Msg::DecoderDone {
                         generation,
@@ -93,10 +103,27 @@ struct DeckSink {
     tx: Sender<Msg>,
     rate: u32,
     channels: u16,
+    /// `begin` was called: the worker may have opened the output on this format.
+    begun: bool,
+}
+
+impl DeckSink {
+    fn new(generation: u64, deck: Arc<Mutex<Deck>>, src: gst_app::AppSrc, tx: Sender<Msg>) -> Self {
+        Self {
+            generation,
+            deck,
+            src,
+            tx,
+            rate: 0,
+            channels: 0,
+            begun: false,
+        }
+    }
 }
 
 impl BlockSink for DeckSink {
     fn begin(&mut self, props: &AudioProps) {
+        self.begun = true;
         self.rate = props.sample_rate;
         self.channels = props.channels;
         let _ = self.tx.send(Msg::DecoderFormat {

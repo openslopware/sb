@@ -639,3 +639,67 @@ fn lossy_files_play_and_their_impulse_offset_is_reported() {
         );
     }
 }
+
+/// Opus has no symphonia decoder, so this file can only play through the Gst fallback
+/// (ADR-0038 phase 2). Opus decodes at 48 kHz regardless of the source rate, so the impulse
+/// at 22051/44100 s lands near frame 24001 at 48 kHz.
+#[test]
+fn opus_files_play_through_the_gstreamer_fallback() {
+    use std::process::{Command, Stdio};
+    let dir = FixtureDir::new().unwrap();
+    let f = fixture(
+        &dir,
+        "opus-source",
+        Format::Wav16,
+        44_100,
+        2,
+        44_100,
+        Content::Impulse { at: 22_051 },
+    );
+    let opus = f.path.with_extension("opus");
+    let encoded = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&f.path)
+        .args(["-c:a", "libopus"])
+        .arg(&opus)
+        .stdin(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !encoded {
+        eprintln!("skipping: ffmpeg cannot encode libopus");
+        return;
+    }
+    let mut rig = Rig::new();
+    rig.player.load(&opus, true);
+    let loaded = rig.wait_loaded(&opus);
+    let AdapterEvent::Loaded {
+        frames,
+        sample_rate,
+        ..
+    } = loaded
+    else {
+        panic!("opus must load through the fallback, got {loaded:?}");
+    };
+    assert_eq!(sample_rate, 48_000, "opus decodes at 48 kHz");
+    rig.wait_event("PlaybackEnded", |e| {
+        matches!(e, AdapterEvent::PlaybackEnded { .. })
+    });
+    rig.pump();
+    let peak = rig
+        .captured
+        .chunks(2)
+        .enumerate()
+        .max_by(|a, b| a.1[0].abs().total_cmp(&b.1[0].abs()))
+        .map(|(i, _)| i as i64)
+        .unwrap();
+    let rendered = rig.captured.len() / 2;
+    eprintln!("opus: {frames:?}; rendered {rendered} frames; impulse at {peak}");
+    assert!(
+        (peak - 24_001).abs() <= 64,
+        "opus impulse at {peak}, expected near 24001 (priming removed)"
+    );
+    assert!(
+        (rendered as i64 - 48_000).abs() <= 256,
+        "opus rendered {rendered} frames, expected near 48000"
+    );
+}

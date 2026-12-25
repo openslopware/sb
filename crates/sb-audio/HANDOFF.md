@@ -20,9 +20,10 @@ decodes into memory first and feeds one long-lived output pipeline from a cursor
 
 - **Decode**, one per `load` (ADR-0038): a `sb-decode` call on its own thread
   (`decoder.rs`), `specs = [AudioSpec::NATIVE]`, no range — F32LE interleaved at the source
-  rate and channel count, decoded as fast as it can into the deck. The Gst backend runs
-  `uridecodebin ! tee ! audioconvert ! appsink` internally; a pure-Rust backend plugs in
-  behind the same API without touching this crate.
+  rate and channel count, decoded as fast as it can into the deck. Since phase 2 the primary
+  backend is the pure-Rust `SymphoniaBackend`, with the Gst backend as fallback when the
+  primary fails before its first block (Opus and any symphonia gap); a failure after the
+  first block is reported as-is, since the worker may have opened the output on that format.
 - **Output**, long-lived: `appsrc ! audioconvert ! audioresample ! <sink>` (`pipeline.rs`).
   A feed cursor into the decoded samples pushes 10 ms blocks and keeps about 20 ms queued in
   `appsrc`. Playback starts as soon as the first decoded buffers exist. It does not wait for

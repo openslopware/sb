@@ -12,12 +12,14 @@
 mod codec;
 mod gst_backend;
 mod probe;
+mod symphonia_backend;
 
 use std::path::Path;
 use std::sync::Arc;
 
 pub use gst_backend::GstBackend;
 pub use probe::GstProbe;
+pub use symphonia_backend::SymphoniaBackend;
 
 use gstreamer as gst;
 use sb_core::{
@@ -87,6 +89,21 @@ impl Engine {
             Arc::new(GstBackend::new()),
             ProviderInfo {
                 id: "gst-decoder".into(),
+                version: "1".into(),
+                produces: Vec::new(),
+                cost: Cost::Moderate,
+            },
+        )
+    }
+
+    /// The pure-Rust symphonia backend (ADR-0038 phase 2). A new provider identity: its output
+    /// can differ from the Gst backend by a frame on lossy formats, so cache keys must not
+    /// collide with `gst-decoder`.
+    pub fn symphonia() -> Self {
+        Self::new(
+            Arc::new(SymphoniaBackend::new()),
+            ProviderInfo {
+                id: "symphonia-decoder".into(),
                 version: "1".into(),
                 produces: Vec::new(),
                 cost: Cost::Moderate,

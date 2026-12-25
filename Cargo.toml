@@ -38,6 +38,8 @@ gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
 gstreamer-audio = "0.25.4"
 gstreamer-pbutils = "0.25.4"
+rubato = "0.15.0"
+symphonia = { version = "0.5.5", default-features = false }
 eframe = "0.38.1"
 # Bundles the symbol glyphs the UI draws (play state, tree markers, warnings), so they never
 # depend on which system fonts are installed.

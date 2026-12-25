@@ -89,6 +89,7 @@ impl GstPlayer {
             deck.clone(),
             gate.clone(),
             output,
+            sb_decode::Engine::symphonia(),
             sb_decode::Engine::gst(),
         );
         let worker = std::thread::Builder::new()

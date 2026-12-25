@@ -115,7 +115,22 @@ and the conformance kit proves the API shape is implementable over symphonia.
   thread (`sb-audio/src/decoder.rs`), cancelling and joining on replacement. `check_player`,
   `check_decoder` and the full workspace suite pass unchanged. The output caps are now built in
   `sb-audio` (F32LE interleaved, rate, channels) instead of taken from the decoder's appsink.
-- **Phase 2 (symphonia backend)**: not started; spike evidence above.
+- **Phase 2 (symphonia backend) landed 2026-12-25** on branch `vibe/symphonia-backend`:
+  `SymphoniaBackend` behind `Backend` with `enable_gapless: true` (MP3 reaches full parity
+  through the flag alone), Vorbis native delivery capped at the granule-exact `n_frames`,
+  multi-spec fan-out with rubato EOS hold-back/trim to exact
+  `round(source_frames × rate / source_rate)` lengths, and an AIFF estimate fix (the backend
+  reads COMM `numSampleFrames`; symphonia 0.5.5 over-reports from the SSND length by
+  `8 / block_size` frames). Wiring: the analysis registry registers `Engine::symphonia()`
+  first and `Engine::gst()` second (the engine falls back on failure — Opus covered);
+  sb-audio decodes symphonia-primary with Gst fallback when the primary fails before its
+  first block. Verification: the sb-decode symphonia suite (conformance, lossy tolerance,
+  bit-exactness, resampled exactness, props, broken files, opus-unsupported) and the full
+  sb-audio suite with symphonia primary (bit-for-bit player tests, lossy offsets, an Opus
+  fallback test) — all green. Known limitations are documented in `crates/sb-decode/HANDOFF.md`
+  (container-length trust for resampled EOS targets, rubato drift bound, decode-to-EOF ranges).
+  Unrelated pre-existing flake: sb-index selection lock tests are timing-sensitive under full
+  parallel workspace load (reproduces on master).
 
 ## Re-evaluation (2026-12-25, symphonia-first)
 
