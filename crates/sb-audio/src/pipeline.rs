@@ -1,26 +1,19 @@
-//! The two GStreamer pipelines: a short-lived decoder per load that fills the deck, and one
-//! long-lived output fed from the deck.
+//! The output pipeline: one long-lived `appsrc ! audioconvert ! audioresample ! <sink>` fed from
+//! the deck. The decode stage lives in `decoder.rs` (a `sb-decode` call per load, ADR-0038).
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+#[cfg(feature = "test-capture")]
 use gstreamer_audio as gst_audio;
 
 use crate::deck::{self, Deck};
 use crate::time::ns_to_frames;
 use crate::worker::Msg;
-
-fn f32_interleaved() -> gst::Caps {
-    gst::Caps::builder("audio/x-raw")
-        .field("format", "F32LE")
-        .field("layout", "interleaved")
-        .build()
-}
 
 fn element(factory: &str) -> Result<gst::Element, String> {
     gst::ElementFactory::make(factory)
@@ -29,6 +22,7 @@ fn element(factory: &str) -> Result<gst::Element, String> {
 }
 
 /// Interleaved `f32` samples of one sample, clipped to its segment as audio sinks do.
+#[cfg(feature = "test-capture")]
 pub(crate) fn clipped_samples(sample: &gst::Sample) -> Option<(gst_audio::AudioInfo, Vec<f32>)> {
     let info = gst_audio::AudioInfo::from_caps(sample.caps()?).ok()?;
     let buffer = sample.buffer_owned()?;
@@ -44,133 +38,6 @@ pub(crate) fn clipped_samples(sample: &gst::Sample) -> Option<(gst_audio::AudioI
         .map(|b| f32::from_le_bytes(*b))
         .collect();
     Some((info, samples))
-}
-
-/// `uridecodebin ! audioconvert ! appsink`, decoding as fast as possible into the deck.
-/// Dropping it stops its threads.
-pub(crate) struct Decoder {
-    pipeline: gst::Pipeline,
-    sink: gst_app::AppSink,
-}
-
-impl Decoder {
-    pub fn open(
-        path: &Path,
-        generation: u64,
-        deck: Arc<Mutex<Deck>>,
-        src: gst_app::AppSrc,
-        tx: Sender<Msg>,
-    ) -> Result<Self, String> {
-        let uri =
-            gst::glib::filename_to_uri(path, None).map_err(|e| format!("not a local path: {e}"))?;
-        let pipeline = gst::Pipeline::new();
-        let source = gst::ElementFactory::make("uridecodebin")
-            .property("uri", uri.as_str())
-            .build()
-            .map_err(|e| format!("cannot create uridecodebin: {e}"))?;
-        let convert = element("audioconvert")?;
-        let sink = gst_app::AppSink::builder()
-            .caps(&f32_interleaved())
-            .sync(false)
-            .build();
-        pipeline
-            .add_many([&source, &convert, sink.upcast_ref()])
-            .and_then(|()| convert.link(&sink))
-            .map_err(|e| format!("cannot build the decoder: {e}"))?;
-
-        let convert_sink = convert
-            .static_pad("sink")
-            .expect("audioconvert has a sink pad");
-        let link_target = convert_sink.clone();
-        source.connect_pad_added(move |_, pad| {
-            let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-            let audio = caps
-                .structure(0)
-                .is_some_and(|s| s.name().starts_with("audio/"));
-            if audio && !link_target.is_linked() {
-                let _ = pad.link(&link_target);
-            }
-        });
-        // Without an audio pad the appsink never prerolls and the load would hang.
-        source.connect_no_more_pads(move |source| {
-            if !convert_sink.is_linked() {
-                let message =
-                    gst::message::Error::builder(gst::StreamError::WrongType, "no audio stream")
-                        .src(source)
-                        .build();
-                let _ = source.post_message(message);
-            }
-        });
-
-        sink.set_callbacks(
-            gst_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Flushing)?;
-                    let Some((info, samples)) = clipped_samples(&sample) else {
-                        return Ok(gst::FlowSuccess::Ok);
-                    };
-                    let mut deck = deck::lock(&deck);
-                    if deck.generation != generation {
-                        return Err(gst::FlowError::Flushing);
-                    }
-                    let channels = u16::try_from(info.channels()).unwrap_or(u16::MAX);
-                    deck.append(info.rate(), channels, samples.into_iter());
-                    if deck.live {
-                        deck.pump(&src);
-                    }
-                    Ok(gst::FlowSuccess::Ok)
-                })
-                .build(),
-        );
-
-        // A state change that fails synchronously posts its reason first; keep it for the error.
-        let first_error = Arc::new(Mutex::new(None::<String>));
-        let seen = first_error.clone();
-        pipeline
-            .bus()
-            .expect("a pipeline has a bus")
-            .set_sync_handler(move |_, message| {
-                if let gst::MessageView::Error(e) = message.view() {
-                    seen.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get_or_insert_with(|| e.error().to_string());
-                }
-                let _ = tx.send(Msg::Decoder {
-                    generation,
-                    message: message.clone(),
-                });
-                gst::BusSyncReply::Drop
-            });
-
-        let decoder = Self { pipeline, sink };
-        if decoder.pipeline.set_state(gst::State::Playing).is_err() {
-            let reason = first_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            return Err(reason.unwrap_or_else(|| "cannot start decoding".into()));
-        }
-        Ok(decoder)
-    }
-
-    /// The decoded format, once prerolled.
-    pub fn info(&self) -> Option<gst_audio::AudioInfo> {
-        let caps = self.sink.static_pad("sink")?.current_caps()?;
-        gst_audio::AudioInfo::from_caps(&caps).ok()
-    }
-
-    /// The decoder's length estimate in frames. Exact for PCM containers; for lossy formats
-    /// it may disagree with the decoded count, which wins once decoding completes.
-    pub fn estimated_frames(&self, rate: u32) -> Option<u64> {
-        let duration = self.pipeline.query_duration::<gst::ClockTime>()?;
-        Some(ns_to_frames(duration.nseconds(), rate))
-    }
-}
-
-impl Drop for Decoder {
-    fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
-    }
 }
 
 /// `appsrc ! audioconvert ! audioresample ! <sink>`. The output timeline counts from 0 at every
@@ -249,12 +116,8 @@ impl Output {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn start(&self, info: &gst_audio::AudioInfo, lead_bytes: u64, play: bool) -> bool {
-        // The decoder's appsink already fixed F32LE interleaved, so its format is the output's.
-        let Ok(caps) = info.to_caps() else {
-            return false;
-        };
-        self.src.set_caps(Some(&caps));
+    pub fn start(&self, caps: &gst::Caps, lead_bytes: u64, play: bool) -> bool {
+        self.src.set_caps(Some(caps));
         self.src.set_max_bytes(lead_bytes.max(1));
         self.set_playing(play)
     }

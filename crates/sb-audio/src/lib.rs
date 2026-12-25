@@ -1,14 +1,16 @@
 //! GStreamer adapter for the [`Player`] port (T2, ADR-0003, ADR-0008).
 //!
-//! Each `load` decodes the file into memory with its own pipeline, and one long-lived output
-//! pipeline is fed from that memory by a cursor the adapter controls. Seeks, loop wraps and loop
-//! changes are therefore decisions about which decoded frame is pushed next. They are
-//! sample-exact by construction and take effect about 20 ms ahead of the sink, without
-//! interrupting playback. `HANDOFF.md` shows why demuxer segment seeks cannot do that.
+//! Each `load` decodes the file into memory through `sb-decode` (ADR-0038) on its own thread,
+//! and one long-lived output pipeline is fed from that memory by a cursor the adapter controls.
+//! Seeks, loop wraps and loop changes are therefore decisions about which decoded frame is
+//! pushed next. They are sample-exact by construction and take effect about 20 ms ahead of the
+//! sink, without interrupting playback. `HANDOFF.md` shows why demuxer segment seeks cannot do
+//! that.
 //!
 //! The audio sink is `autoaudiosink`, or the `gst-launch` description in `SB_AUDIO_SINK` (for
 //! example `fakesink sync=true` to run headless).
 
+mod decoder;
 mod deck;
 mod pipeline;
 mod time;
@@ -81,7 +83,14 @@ impl GstPlayer {
         let gate = Arc::new(Gate::new(events));
         let output = Output::new(sink, deck.clone(), tx.clone()).map_err(InitError)?;
         let pipeline = output.pipeline.clone();
-        let worker = Worker::new(rx, tx.clone(), deck.clone(), gate.clone(), output);
+        let worker = Worker::new(
+            rx,
+            tx.clone(),
+            deck.clone(),
+            gate.clone(),
+            output,
+            sb_decode::Engine::gst(),
+        );
         let worker = std::thread::Builder::new()
             .name("sb-audio".into())
             .spawn(move || worker.run())

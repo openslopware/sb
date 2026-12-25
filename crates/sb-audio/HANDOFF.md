@@ -16,14 +16,17 @@
 
 tasks.md sketched one `playbin3` with segment seeks. That design cannot toggle a loop while
 playing (evidence below), which is the MVP's main loop use (spec §6). The adapter therefore
-uses two pipelines:
+decodes into memory first and feeds one long-lived output pipeline from a cursor:
 
-- **Decoder**, one per `load`: `uridecodebin ! audioconvert ! appsink` (F32LE interleaved,
-  native rate and channels, `sync=false`). It decodes as fast as it can into memory. Buffers are
-  clipped to their segment, as audio sinks do.
-- **Output**, long-lived: `appsrc ! audioconvert ! audioresample ! <sink>`. A feed cursor into
-  the decoded samples pushes 10 ms blocks and keeps about 20 ms queued in `appsrc`. Playback
-  starts as soon as the first decoded buffers exist. It does not wait for the whole decode.
+- **Decode**, one per `load` (ADR-0038): a `sb-decode` call on its own thread
+  (`decoder.rs`), `specs = [AudioSpec::NATIVE]`, no range — F32LE interleaved at the source
+  rate and channel count, decoded as fast as it can into the deck. The Gst backend runs
+  `uridecodebin ! tee ! audioconvert ! appsink` internally; a pure-Rust backend plugs in
+  behind the same API without touching this crate.
+- **Output**, long-lived: `appsrc ! audioconvert ! audioresample ! <sink>` (`pipeline.rs`).
+  A feed cursor into the decoded samples pushes 10 ms blocks and keeps about 20 ms queued in
+  `appsrc`. Playback starts as soon as the first decoded buffers exist. It does not wait for
+  the whole decode.
 
 Seeks, loop wraps and loop changes are all decisions about which decoded frame is pushed next.
 They are exact by construction, and no GStreamer seek precision is involved.
@@ -52,14 +55,15 @@ They are exact by construction, and no GStreamer seek precision is involved.
 - **Caller thread.** It runs the `Player` methods. It writes only the playhead (on `load`,
   `seek` and `stop`), tagged with a command sequence number, and sends a message. `position()`
   reads the playhead and, when `Rolling`, queries the output pipeline.
-- **Worker thread.** It owns both pipelines and the `Phase` state machine. Commands and bus
-  messages from both pipelines arrive on one channel, so they are handled in posting order.
+- **Worker thread.** It owns the output pipeline, the decode handles and the `Phase` state
+  machine. Commands and messages arrive on one channel, so they are handled in posting order.
   - Output messages carry an epoch, which is bumped after each READY.
-  - Decoder messages carry the load generation.
+  - Decode messages (`DecoderFormat`, `DecoderDone`) carry the load generation.
   - The worker overwrites the playhead only when the caller has written nothing newer than the
     commands the worker has handled.
-- **Decoder streaming thread.** It appends samples to the deck (checking the generation) and
-  pumps.
+- **Decode thread** (one per load, `decoder.rs`). It runs the `sb-decode` call; its `BlockSink`
+  appends samples to the deck (checking the generation) and pumps. Dropping the handle cancels
+  the decode and joins the thread before the deck is reset.
 - **`appsrc` streaming thread.** It pumps on `need-data`. On `seek-data` it moves the feed to
   the flush target, while `appsrc` is flushing and its task is stopped.
 
@@ -69,12 +73,12 @@ Every pump pushes while holding the deck lock, so buffers leave in cursor order.
 ## How each `Player` guarantee is met
 
 - **`load` replaces the file, clears the loop, never reports a replaced file.** The output goes
-  to READY, which joins its threads. Then the epoch is bumped, the old decoder goes to NULL and
-  the deck is reset. Events pass through `Gate`. Tests: the conformance replace check, and the
-  50-file load storm, after which only the last file's events appear.
+  to READY, which joins its threads. Then the epoch is bumped, the old decode is cancelled and
+  its thread joined, and the deck is reset. Events pass through `Gate`. Tests: the conformance
+  replace check, and the 50-file load storm, after which only the last file's events appear.
 - **`Loaded { frames, sample_rate }` once ready.** It is emitted on the output's first preroll.
-  `frames` is the decoded count if decoding has finished by then, otherwise the decoder's
-  duration estimate. It is exact for WAV, AIFF and FLAC; see Lossy formats for the one
+  `frames` is the decoded count if decoding has finished by then, otherwise the decode's
+  duration estimate (the `begin` props, a container duration query). It is exact for WAV, AIFF and FLAC; see Lossy formats for the one
   exception.
 - **Paused after `load(_, false)`.** The output prerolls paused at frame 0.
 - **`seek` is sample-exact, clamps, keeps the play state.** The worker sets the deck's flush
@@ -189,8 +193,8 @@ All 8 consecutive full runs passed, as did 4 concurrent runs of `player.rs`.
   trip is exact.
 - **`new` returns `Result<GstPlayer, InitError>`.** GStreamer may be missing, or
   `SB_AUDIO_SINK` may be invalid. T8 can show that instead of panicking.
-- **"Stale bus messages for a previous URI are dropped"** is implemented with per-load decoder
-  pipelines, the output epoch, and `Gate`. There are no URI comparisons.
+- **"Stale bus messages for a previous URI are dropped"** is implemented with per-load decode
+  threads tagged by generation, the output epoch, and `Gate`. There are no URI comparisons.
 
 ## Known gaps and risks
 

@@ -1,6 +1,6 @@
-//! The worker thread: owns both pipelines and the lifecycle state machine. Commands and bus
-//! messages arrive on one channel and are handled in order, so a message posted before a
-//! state change is always handled before anything that change causes.
+//! The worker thread: owns the output pipeline, the decode handles and the lifecycle state
+//! machine. Commands and messages arrive on one channel and are handled in order, so a message
+//! posted before a state change is always handled before anything that change causes.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use sb_core::{AdapterEvent, EventSink, Frame, Region, ScrubFeel};
+use sb_decode::Engine;
 
+use crate::decoder::{self, DecoderHandle};
 use crate::deck::{self, Deck, Feed, Playhead};
-use crate::pipeline::{Decoder, Output};
+use crate::pipeline::Output;
 
 /// How often the worker checks whether the tail of the file has been heard.
 const TAIL_POLL: Duration = Duration::from_millis(5);
@@ -29,9 +31,17 @@ pub(crate) enum Msg {
         seq: u64,
         command: Command,
     },
-    Decoder {
+    /// The decode produced its format (its first `begin`): rate, channels, length estimate.
+    DecoderFormat {
         generation: u64,
-        message: gst::Message,
+        rate: u32,
+        channels: u16,
+        estimate: Option<u64>,
+    },
+    /// The decode finished: `Ok`, or the error to report as `PlayerError`.
+    DecoderDone {
+        generation: u64,
+        result: Result<(), String>,
     },
     Output {
         epoch: u64,
@@ -109,7 +119,7 @@ enum Phase {
 
 struct Opening {
     track: Track,
-    decoder: Decoder,
+    decoder: DecoderHandle,
     play: bool,
     seek: Option<Frame>,
 }
@@ -117,7 +127,7 @@ struct Opening {
 struct Open {
     track: Track,
     /// Dropped once decoding completes.
-    decoder: Option<Decoder>,
+    decoder: Option<DecoderHandle>,
     rate: u32,
     estimate: Option<u64>,
     playing: bool,
@@ -149,6 +159,7 @@ pub(crate) struct Worker {
     deck: Arc<Mutex<Deck>>,
     gate: Arc<Gate>,
     output: Output,
+    engine: Engine,
     phase: Phase,
     /// Sequence number of the last command handled.
     seq: u64,
@@ -163,6 +174,7 @@ impl Worker {
         deck: Arc<Mutex<Deck>>,
         gate: Arc<Gate>,
         output: Output,
+        engine: Engine,
     ) -> Self {
         Self {
             rx,
@@ -170,6 +182,7 @@ impl Worker {
             deck,
             gate,
             output,
+            engine,
             phase: Phase::Idle,
             seq: 0,
             tail_watch: None,
@@ -205,10 +218,16 @@ impl Worker {
                     self.seq = seq;
                     self.command(command);
                 }
-                Some(Msg::Decoder {
+                Some(Msg::DecoderFormat {
                     generation,
-                    message,
-                }) => self.decoder_message(generation, &message),
+                    rate,
+                    channels,
+                    estimate,
+                }) => self.decoder_format(generation, rate, channels, estimate),
+                Some(Msg::DecoderDone {
+                    generation,
+                    result,
+                }) => self.decoder_done(generation, result),
                 Some(Msg::Output { epoch, message }) if epoch == self.output.epoch() => {
                     self.output_message(&message);
                 }
@@ -283,21 +302,22 @@ impl Worker {
 
     fn load(&mut self, track: Track, play: bool) {
         self.output.stop();
-        // Dropping the old decoder stops its threads before the deck changes hands.
+        // Dropping the old phase cancels and joins its decode thread before the deck changes hands.
         self.phase = Phase::Idle;
         self.tail_watch = None;
         self.deck().reset(track.generation);
-        match Decoder::open(
+        match decoder::start(
             &track.path,
             track.generation,
             self.deck.clone(),
             self.output.src.clone(),
             self.tx.clone(),
+            &self.engine,
         ) {
-            Ok(decoder) => {
+            Ok(handle) => {
                 self.phase = Phase::Opening(Opening {
                     track,
-                    decoder,
+                    decoder: handle,
                     play,
                     seek: None,
                 });
@@ -329,59 +349,72 @@ impl Worker {
         );
     }
 
-    fn decoder_message(&mut self, generation: u64, message: &gst::Message) {
+    /// The decode produced its format: start the output on it.
+    fn decoder_format(&mut self, generation: u64, rate: u32, channels: u16, estimate: Option<u64>) {
         if self.current_track().map(|t| t.generation) != Some(generation) {
             return;
         }
-        match message.view() {
-            gst::MessageView::AsyncDone(_) if matches!(self.phase, Phase::Opening(_)) => {
-                self.open();
-            }
-            gst::MessageView::Eos(_) => {
+        if !matches!(self.phase, Phase::Opening(_)) {
+            return;
+        }
+        self.open(rate, channels, estimate);
+    }
+
+    /// The decode finished: mark the PCM complete, or report the failure.
+    fn decoder_done(&mut self, generation: u64, result: Result<(), String>) {
+        if self.current_track().map(|t| t.generation) != Some(generation) {
+            return;
+        }
+        match result {
+            Ok(()) => {
                 let mut deck = self.deck();
                 deck.pcm.finish();
                 if deck.live {
                     deck.pump(&self.output.src);
                 }
+                // Dropped after the deck guard: joining the decode thread must not deadlock
+                // against a sink waiting for the deck lock.
                 drop(deck);
                 if let Phase::Open(open) = &mut self.phase {
                     open.decoder = None;
                 }
             }
-            gst::MessageView::Error(e) => {
-                let track = self.current_track().cloned().expect("checked above");
-                self.fail(&track, &e.error().to_string());
+            Err(reason) => {
+                if let Some(track) = self.current_track().cloned() {
+                    self.fail(&track, &reason);
+                }
             }
-            _ => {}
         }
     }
 
-    /// The decoder has prerolled: its format and length estimate are known, so start the output.
-    fn open(&mut self) {
+    /// The decode produced its format and length estimate, so start the output.
+    fn open(&mut self, rate: u32, channels: u16, estimate: Option<u64>) {
         let Phase::Opening(opening) = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return;
         };
-        let Some(info) = opening.decoder.info() else {
-            return self.fail(&opening.track, "the decoder produced no audio format");
-        };
-        let estimate = opening.decoder.estimated_frames(info.rate());
+        // The decode delivers F32LE interleaved at the source rate and channel count.
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "F32LE")
+            .field("layout", "interleaved")
+            .field("rate", rate as i32)
+            .field("channels", i32::from(channels))
+            .build();
         let lead_bytes = {
             let mut deck = self.deck();
-            // An empty file never delivers a buffer to fix the format.
-            let channels = u16::try_from(info.channels()).unwrap_or(u16::MAX);
-            deck.append(info.rate(), channels, std::iter::empty());
+            // An empty file never delivers a block to fix the format.
+            deck.append(rate, channels, std::iter::empty());
             let length = deck.length(estimate);
             let start = opening.seek.map_or(0, |f| clamp(f, length).0);
             deck.feed = Feed::at(start);
             deck.lead_bytes()
         };
-        if !self.output.start(&info, lead_bytes, opening.play) {
+        if !self.output.start(&caps, lead_bytes, opening.play) {
             return self.fail(&opening.track, "the audio output refused the stream");
         }
         self.phase = Phase::Open(Open {
             track: opening.track,
             decoder: Some(opening.decoder),
-            rate: info.rate(),
+            rate,
             estimate,
             playing: opening.play,
             announced: false,

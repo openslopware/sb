@@ -12,6 +12,7 @@ test-capture = ["sb-core/conformance"]
 
 [dependencies]
 sb-core.workspace = true
+sb-decode.workspace = true
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-audio.workspace = true

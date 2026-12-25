@@ -1,10 +1,18 @@
-# sb-decode-gst handoff (T3c)
+# sb-decode handoff (T3c, ADR-0038)
 
-Two providers for the analysis engine. `GstDecoder: Decoder` turns a file into one PCM stream per
-requested `AudioSpec` from a single decode. `GstProbe: FileAnalyzer` produces the `Properties`
-facet through GStreamer's Discoverer without decoding. Both construct infallibly
-(`GstDecoder::new()`, `GstProbe::new()` / `with_timeout`) and call `gst::init()` lazily, which is
-idempotent. The crate keeps no other global state.
+The shared decode support crate behind playback and analysis (ADR-0038). One streaming API,
+`decode(path, specs, range, sink, cancel) -> AudioProps`, with pluggable backends:
+
+- `Engine` wraps a `Backend` plus the provider identity and implements the `sb_core` `Decoder`
+  port for the analysis engine (`Engine::gst()` keeps the `gst-decoder`/`1` identity, so facet
+  cache keys and provider lists are unchanged). `sb-audio` calls `Engine::decode` directly with
+  `specs = [AudioSpec::NATIVE]` and no range, on its own decode thread (`sb-audio/src/decoder.rs`).
+- `GstBackend` (was `sb-decode-gst`'s `GstDecoder`) turns a file into one PCM stream per
+  requested `AudioSpec` from a single decode. `GstProbe: FileAnalyzer` produces the `Properties`
+  facet through GStreamer's Discoverer without decoding. Both call `gst::init()` lazily, which is
+  idempotent. The crate keeps no other global state.
+- A pure-Rust symphonia backend plugs in behind `Backend` next (spike evidence in ADR-0038);
+  Opus remains a gap there.
 
 ## Design
 
@@ -13,7 +21,7 @@ uridecodebin ─pad-added─▶ tee ─┬─ queue ! audioconvert ! audioresamp
                                └─ queue ! audioconvert ! audioresample ! appsink(F32LE, rate R)        one per distinct rate
 ```
 
-Data shapes, all in `src/decoder.rs`:
+Data shapes, all in `src/gst_backend.rs`:
 
 - `Branch { rate, consumers: Vec<(spec index, Channels)>, position, window, held, eos }`. Specs
   are grouped by rate, so specs that differ only in channels share a branch. Branch 0 always runs

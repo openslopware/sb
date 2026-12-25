@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use sb_core::conformance::{Content, FixtureDir, FixtureSpec, Format};
 use sb_core::{AudioProps, CancelToken, Codec, Cost, Facet, FacetKind, FacetValue, FileAnalyzer};
-use sb_decode_gst::GstProbe;
+use sb_decode::GstProbe;
 
 fn probe(path: &Path) -> Result<AudioProps, String> {
     let facets = GstProbe::new().analyze(path, &CancelToken::new())?;

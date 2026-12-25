@@ -3512,7 +3512,7 @@ dependencies = [
  "sb-app",
  "sb-audio",
  "sb-core",
- "sb-decode-gst",
+ "sb-decode",
  "sb-egui",
  "sb-export",
  "sb-extract-filename",
@@ -3567,6 +3567,7 @@ dependencies = [
  "gstreamer-audio",
  "log",
  "sb-core",
+ "sb-decode",
 ]
 
 [[package]]
@@ -3583,7 +3584,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "sb-decode-gst"
+name = "sb-decode"
 version = "0.3.0"
 dependencies = [
  "gstreamer",

@@ -115,7 +115,7 @@ build is smoke-tested inside the image build:
   (in the user's cache, never in the read-only bundle) and `LD_LIBRARY_PATH`.
 
 The plugin list in `make-appimage.sh` covers the elements `sb-audio` and
-`sb-decode-gst` create and one decoder per extension in `sb-library`'s
+`sb-decode` create and one decoder per extension in `sb-library`'s
 `AUDIO_EXTENSIONS`: wav, aiff, flac, mp3, ogg/vorbis, opus.
 
 ## m4a is not bundled by default

@@ -19,7 +19,7 @@ Tested with sb-core fakes only (25 tests). No new dependencies.
 
 ```rust
 let registry = Registry::builder()
-    .decoder(Arc::new(GstDecoder::new()))
+    .decoder(Arc::new(sb_decode::Engine::gst()))
     .file_analyzer(Arc::new(GstProbe::new()))          // cost Cheap: runs before the decode
     .analyzer(Arc::new(PeaksAnalyzerFactory { buckets }))
     .providers(FacetKind::Properties, ["gst-probe"])   // ids as returned by info().id

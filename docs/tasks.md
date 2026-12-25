@@ -35,7 +35,7 @@ Phase 2 (1 agent)             T8 composition root, end-to-end, acceptance
 + stub `lib.rs` of every crate, `crates/sb-core/**`.
 
 - Cargo workspace (edition 2024, resolver 3) with crates under `crates/`: `sb-core`, `sb-app`,
-  `sb-egui`, `sb-library`, `sb-audio`, `sb-analysis`, `sb-decode-gst`, `sb-analyzer-peaks`,
+  `sb-egui`, `sb-library`, `sb-audio`, `sb-analysis`, `sb-decode`, `sb-analyzer-peaks`,
   `sb-shelves`, `sb-export`, `samplebrowser`.
   Every crate compiles as a stub, so Phase 1 agents never touch workspace files.
 - `[workspace.dependencies]` pre-declares: `crossbeam-channel`, `log`, `env_logger`, `thiserror`,
@@ -145,11 +145,11 @@ facets before stage 2.
 
 ---
 
-## T3c: `sb-decode-gst`, GStreamer `Decoder` and properties probe
+## T3c: `sb-decode`, GStreamer `Decoder` and properties probe (renamed from `sb-decode-gst` by ADR-0038)
 
-**Owns:** `crates/sb-decode-gst/**` · **Depends:** T0
+**Owns:** `crates/sb-decode/**` · **Depends:** T0
 
-- `GstDecoder: Decoder`: `uridecodebin ! tee`, one `queue ! audioconvert ! audioresample !
+- `Engine` (Gst backend): `Decoder`: `uridecodebin ! tee`, one `queue ! audioconvert ! audioresample !
   capsfilter(F32LE, rate/channels per spec) ! appsink` branch per requested `AudioSpec`; pushes
   blocks into the `BlockSink` with the spec index; checks the `CancelToken` between buffers and
   tears the pipeline down on cancel; `can_decode` by extension. Honour `range` (seek to
@@ -279,7 +279,7 @@ the UI is checked manually through the demo. Verify on Wayland that a touchpad p
 **Owns:** `crates/samplebrowser/**`, workspace `Cargo.toml` changes, `docs/` updates · **Depends:** T1–T7
 
 - CLI (clap) per spec §9; `env_logger` with `default_filter_or`; `gst::init()` once; build the
-  `event_channel()` → `EventSink` to every adapter, `EventQueue` to `App`, `WakeSlot` to the frontend; build the analysis `Registry` (`GstDecoder`, `GstProbe`,
+  `event_channel()` → `EventSink` to every adapter, `EventQueue` to `App`, `WakeSlot` to the frontend; build the analysis `Registry` (`sb-decode` `Engine`, `GstProbe`,
   `PeaksAnalyzerFactory`; lists `Properties: [gst-probe]`, `Peaks: [peaks]`) with `FirstListed`; load the stores (corrupt → warning status, still start);
   construct `App`; `sb_egui::run`.
 - Fold any per-crate extra dependencies into `[workspace.dependencies]`; resolve

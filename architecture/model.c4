@@ -173,11 +173,12 @@ model {
     }
 
     decodeGst = container 'sb-decode-gst' {
-      #accepted
-      description 'GstDecoder: uridecodebin, tee + appsink per AudioSpec, one decode for all specs. GstProbe: FileAnalyzer producing Properties via Discoverer.'
+      #deprecated
+      description 'Retired by ADR-0038: code moved into sb-decode as the Gst backend; sb-audio and the analysis engine decode through sb-decode.'
       technology 'gstreamer-rs'
       link ./adr/0007-composable-providers.md 'ADR-0007'
-      metadata { adr 'ADR-0007' }
+      link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+      metadata { adr 'ADR-0007, ADR-0038' }
     }
     decode = container 'sb-decode (support crate)' {
       #accepted
@@ -648,7 +649,7 @@ model {
   sb.analysis.engine -> sb.analysis.policy 'select(kind, candidates, known) per stage' {
     technology 'SelectionPolicy'
   }
-  sb.analysis.engine -> sb.decodeGst 'decode(path, specs, sink); probe' {
+  sb.analysis.engine -> sb.decode 'decode(path, specs, sink); probe' {
     technology 'Decoder, FileAnalyzer'
   }
   sb.analysis.engine -> sb.decodeSym 'fallback decode' {
@@ -660,7 +661,6 @@ model {
   sb.analysis.engine -> sb.toolKey 'analyze(path)' {
     technology 'FileAnalyzer'
   }
-  sb.decodeGst -> gst 'uridecodebin, Discoverer'
   sb.toolKey -> sb.proc 'argv template, parser'
   sb.proc -> tools 'spawns; PCM on stdin; parses stdout'
   sb.analysis.engine -> sb.peaks 'feeds f32 blocks' {
@@ -811,7 +811,6 @@ model {
   }
   sb.audio -[depends]-> sb.core 'implements Player'
   sb.analysis -[depends]-> sb.core 'implements Analysis'
-  sb.decodeGst -[depends]-> sb.core 'implements Decoder, FileAnalyzer'
   sb.decodeSym -[depends]-> sb.core 'implements Decoder'
   sb.decode -[depends]-> sb.core 'implements Decoder, support crate' {
     #accepted
@@ -819,11 +818,6 @@ model {
     metadata { adr 'ADR-0038' }
   }
   sb.audio -[depends]-> sb.decode 'decodes through (specs = [NATIVE])' {
-    #accepted
-    link ./adr/0038-shared-decode-crate.md 'ADR-0038'
-    metadata { adr 'ADR-0038' }
-  }
-  sb.decodeGst -[depends]-> sb.decode 'Gst backend code moves in' {
     #accepted
     link ./adr/0038-shared-decode-crate.md 'ADR-0038'
     metadata { adr 'ADR-0038' }
@@ -859,7 +853,6 @@ model {
   sb.bin -[depends]-> sb.audio 'wires'
   sb.bin -[depends]-> sb.analysis 'wires'
   sb.bin -[depends]-> sb.peaks 'registers analyzer'
-  sb.bin -[depends]-> sb.decodeGst 'registers decoder, probe'
   sb.bin -[depends]-> sb.decode 'registers decoder, probe' {
     #accepted
     link ./adr/0038-shared-decode-crate.md 'ADR-0038'

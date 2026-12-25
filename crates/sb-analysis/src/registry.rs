@@ -32,7 +32,7 @@ pub(crate) struct DecoderEntry {
 ///
 /// ```ignore
 /// let registry = Registry::builder()
-///     .decoder(Arc::new(GstDecoder::new()))
+///     .decoder(Arc::new(sb_decode::Engine::gst()))
 ///     .file_analyzer(Arc::new(GstProbe::new()))
 ///     .analyzer(Arc::new(PeaksAnalyzerFactory { buckets: 2048 }))
 ///     .providers(FacetKind::Properties, ["gst-probe"])

@@ -266,15 +266,15 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `sb-index` | root-local/XDG/volatile snapshot stores, SQLite, locks and migrations (T15) | `sb-core` |
 | `sb-audio` | `Player` adapter (in-memory decode, ADR-0009) | `sb-core` |
 | `sb-analysis` | `Analysis` adapter, pure Rust: registry, staged planner, `FirstListed` policy, facet cache, fan-out | `sb-core` |
-| `sb-decode-gst` | `GstDecoder` (one decode, tee + appsink per `AudioSpec`) and `GstProbe` (Discoverer → `Properties`) | `sb-core` |
+| `sb-decode` | shared decode support crate (ADR-0038): `Engine` over pluggable backends; Gst backend (one decode, tee + appsink per `AudioSpec`) and `GstProbe` (Discoverer → `Properties`) | `sb-core` |
 | `sb-analyzer-peaks` | `Analyzer` plugin: waveform min/max buckets, pure Rust | `sb-core` |
 | `sb-stores` | `ShelfStore` + `SettingsStore` + `StateStore` adapters (formerly `sb-shelves`) | `sb-core` |
 | `sb-export` | `Exporter` adapter | `sb-core` |
 | `samplebrowser` | binary, composition root | all |
 
 Rule: **no crate other than `samplebrowser` depends on more than `sb-core`**, except on designated
-*support crates* that themselves depend only on `sb-core` (`sb-index` from T15; `sb-proc` later, see
-ADR-0007). Dev-dependencies are excepted. This is what lets each crate be one agent's task and
+*support crates* that themselves depend only on `sb-core` (`sb-index` from T15; `sb-decode` from
+ADR-0038; `sb-proc` later, see ADR-0007). Dev-dependencies are excepted. This is what lets each crate be one agent's task and
 keeps the UI and the GStreamer backend swappable.
 
 ### 10.1 Contract sketch (`sb-core`), frozen in Phase 0

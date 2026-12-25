@@ -1,5 +1,5 @@
 [package]
-name = "sb-decode-gst"
+name = "sb-decode"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

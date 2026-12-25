@@ -105,3 +105,14 @@ and the conformance kit proves the API shape is implementable over symphonia.
 - **symphonia crate for analysis only (ADR-0007 as written)** — keeps the duplication for
   playback; retained as the fallback if the spike shows parity gaps that cannot be
   compensated behind the shared API.
+
+## Implementation status
+
+- **Phase 1 (extraction) landed 2026-12-25** on branch `vibe/symphonia-spike`: `sb-decode` with
+  the `Backend` trait, `Engine` (implements the `Decoder` port, keeps the `gst-decoder`/`1` and
+  `gst-probe`/`1` identities) and the `GstBackend` (code moved from `sb-decode-gst`, which is
+  retired); `sb-audio` decodes through `Engine::decode` with `specs = [NATIVE]` on a per-load
+  thread (`sb-audio/src/decoder.rs`), cancelling and joining on replacement. `check_player`,
+  `check_decoder` and the full workspace suite pass unchanged. The output caps are now built in
+  `sb-audio` (F32LE interleaved, rate, channels) instead of taken from the decoder's appsink.
+- **Phase 2 (symphonia backend)**: not started; spike evidence above.

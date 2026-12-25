@@ -16,7 +16,7 @@ use sb_core::{
     SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, StoreError,
     SystemClock,
 };
-use sb_decode_gst::{GstDecoder, GstProbe};
+use sb_decode::{Engine as DecodeEngine, GstProbe};
 use sb_egui::Theme;
 use sb_export::FsExporter;
 use sb_extract_filename::FileNameTempo;
@@ -97,7 +97,7 @@ impl Locations {
 
 fn analysis_registry() -> Registry {
     Registry::builder()
-        .decoder(Arc::new(GstDecoder::new()))
+        .decoder(Arc::new(DecodeEngine::gst()))
         .file_analyzer(Arc::new(GstProbe::new()))
         .file_analyzer(Arc::new(FileNameTempo))
         .analyzer(Arc::new(PeaksAnalyzerFactory {

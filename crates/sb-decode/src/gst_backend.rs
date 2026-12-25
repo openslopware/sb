@@ -1,6 +1,7 @@
-//! `uridecodebin ! tee`, then one `queue ! audioconvert ! audioresample ! appsink` branch per
-//! distinct output rate. Channel layout (native or mono) is applied in Rust, so specs that differ
-//! only in channels share a branch.
+//! The GStreamer backend: `uridecodebin ! tee`, then one
+//! `queue ! audioconvert ! audioresample ! appsink` branch per distinct output rate. Channel
+//! layout (native or mono) is applied in Rust, so specs that differ only in channels share a
+//! branch.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
@@ -12,41 +13,32 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_audio as gst_audio;
 use sb_core::{
-    AudioProps, AudioSpec, BlockSink, CancelToken, Channels, Codec, Cost, DecodeError, Decoder,
-    ProviderInfo, Region,
+    AudioProps, AudioSpec, BlockSink, CancelToken, Channels, Codec, DecodeError, Region,
 };
 
 use crate::codec::{bit_depth, codec_of};
+use crate::Backend;
 
 /// How often the decode loop wakes to check the cancel token when no data arrives.
 const POLL: Duration = Duration::from_millis(10);
 /// Buffers in flight between the streaming threads and the calling thread.
 const CHANNEL_CAPACITY: usize = 64;
 
-/// The GStreamer [`Decoder`]. Stateless; every `decode` runs its own short-lived pipeline.
+/// The GStreamer [`Backend`]. Stateless; every `decode` runs its own short-lived pipeline.
 ///
 /// Frames are counted from the first sample GStreamer's decoders output; they remove priming
 /// themselves (measured offsets in `HANDOFF.md`). A range decode always runs
 /// from frame 0 and drops frames outside the range, so the returned `frames` is an exact count.
 #[derive(Clone, Debug, Default)]
-pub struct GstDecoder;
+pub struct GstBackend;
 
-impl GstDecoder {
+impl GstBackend {
     pub fn new() -> Self {
         Self
     }
 }
 
-impl Decoder for GstDecoder {
-    fn info(&self) -> ProviderInfo {
-        ProviderInfo {
-            id: "gst-decoder".into(),
-            version: "1".into(),
-            produces: Vec::new(),
-            cost: Cost::Moderate,
-        }
-    }
-
+impl Backend for GstBackend {
     fn can_decode(&self, path: &Path) -> bool {
         crate::has_supported_extension(path)
     }

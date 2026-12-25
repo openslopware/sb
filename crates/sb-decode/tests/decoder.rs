@@ -9,7 +9,7 @@ use sb_core::conformance::{
 use sb_core::{
     AudioProps, AudioSpec, BlockSink, CancelToken, Channels, Codec, DecodeError, Decoder,
 };
-use sb_decode_gst::GstDecoder;
+use sb_decode::Engine;
 
 #[derive(Default)]
 struct Collect {
@@ -32,7 +32,7 @@ impl BlockSink for Collect {
 
 fn decode(path: &Path, specs: &[AudioSpec]) -> (Result<AudioProps, DecodeError>, Collect) {
     let mut sink = Collect::default();
-    let result = GstDecoder::new().decode(path, specs, None, &mut sink, &CancelToken::new());
+    let result = Engine::gst().decode(path, specs, None, &mut sink, &CancelToken::new());
     (result, sink)
 }
 
@@ -58,7 +58,7 @@ fn wav(
 
 #[test]
 fn passes_the_conformance_kit() {
-    check_decoder(&GstDecoder::new()).unwrap_or_else(|e| panic!("{e}"));
+    check_decoder(&Engine::gst()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// `(impulse offset, decoded length - source length)` allowed per lossy format, in frames.
@@ -74,7 +74,7 @@ fn lossy_tolerance(format: Format) -> (i64, i64) {
 
 #[test]
 fn lossy_formats_stay_within_their_documented_tolerance() {
-    let offsets = measure_lossy_offsets(&GstDecoder::new()).unwrap_or_else(|e| panic!("{e}"));
+    let offsets = measure_lossy_offsets(&Engine::gst()).unwrap_or_else(|e| panic!("{e}"));
     for o in &offsets {
         eprintln!(
             "{:?}: impulse expected at {}, found {:?}; decoded {} of {} frames",
@@ -195,7 +195,7 @@ fn cancel_from_another_thread_stops_promptly() {
         inner: Collect::default(),
         started: Some(tx),
     };
-    let result = GstDecoder::new().decode(
+    let result = Engine::gst().decode(
         &fixture.path,
         &[AudioSpec::NATIVE],
         None,
@@ -247,7 +247,7 @@ fn broken_files_fail_without_panicking() {
 
 #[test]
 fn can_decode_by_extension_case_insensitively() {
-    let decoder = GstDecoder::new();
+    let decoder = Engine::gst();
     for name in [
         "a.wav", "a.WAVE", "a.aif", "a.AIFF", "a.flac", "a.mp3", "a.ogg", "a.oga", "a.opus",
         "a.M4A",

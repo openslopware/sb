@@ -17,7 +17,7 @@ sb-library = { path = "crates/sb-library" }
 sb-index = { path = "crates/sb-index" }
 sb-audio = { path = "crates/sb-audio" }
 sb-analysis = { path = "crates/sb-analysis" }
-sb-decode-gst = { path = "crates/sb-decode-gst" }
+sb-decode = { path = "crates/sb-decode" }
 sb-analyzer-peaks = { path = "crates/sb-analyzer-peaks" }
 sb-analyzer-tempo = { path = "crates/sb-analyzer-tempo" }
 sb-extract-filename = { path = "crates/sb-extract-filename" }
