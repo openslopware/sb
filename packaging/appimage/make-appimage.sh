@@ -83,7 +83,7 @@ plugins=(
   coreelements app playback typefindfunctions
   audioconvert audioresample audiorate audioparsers autodetect volume
   alsa pulseaudio pipewire
-  wavparse aiff flac mpg123 id3demux ogg vorbis opus opusparse
+  wavparse aiff flac mpg123 id3demux ogg vorbis
 )
 (( with_libav )) && plugins+=(isomp4 libav)
 

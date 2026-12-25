@@ -37,9 +37,12 @@ T15's post-MVP persistent filename snapshot is described in §8; it does not inc
 
 ## 2. Supported files
 
-- Extensions (case-insensitive): `wav, wave, aif, aiff, flac, mp3, ogg, oga, opus, m4a`.
-- Everything the decoder and player adapters can handle plays (both are GStreamer-based in the
-  MVP; see ADR-0003, ADR-0007). Files that fail to decode show an error in the status
+- Extensions (case-insensitive): `wav, wave, aif, aiff, flac, mp3, ogg, oga, m4a` — the single
+  definition is `sb_core::AUDIO_EXTENSIONS` (opus dropped 2026-12-25: not a common
+  music-sample format, no pure-Rust decoder).
+- Everything the decoder and player adapters can handle plays (decode is symphonia-primary
+  with a GStreamer fallback since ADR-0038; see ADR-0003, ADR-0007). Files that fail to decode
+  show an error in the status
   line and are skipped by auditioning, without crashing.
 - Hidden entries (`.` prefix) are not shown. Symlinked files are followed; symlinked
   directories are not.

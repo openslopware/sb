@@ -19,13 +19,14 @@ use sb_core::{
     AudioProps, AudioSpec, BlockSink, CancelToken, Channels, Codec, DecodeError, Region,
 };
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, CodecType, DecoderOptions};
+use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use crate::symphonia_common::{frames_estimate, map_codec, sample_bit_depth};
 use crate::{Backend, has_supported_extension};
 
 /// Input frames per rubato `process` call. The EOS trim bounds rubato's cumulative rounding
@@ -41,28 +42,6 @@ pub struct SymphoniaBackend;
 impl SymphoniaBackend {
     pub fn new() -> Self {
         Self
-    }
-}
-
-fn map_codec(id: CodecType, path: &Path) -> Codec {
-    use symphonia::core::codecs::*;
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match id {
-        CODEC_TYPE_FLAC => Codec::Flac,
-        CODEC_TYPE_MP3 => Codec::Mp3,
-        CODEC_TYPE_VORBIS => Codec::Vorbis,
-        CODEC_TYPE_OPUS => Codec::Opus,
-        CODEC_TYPE_AAC => Codec::Aac,
-        CODEC_TYPE_ALAC => Codec::Alac,
-        CODEC_TYPE_MP1 => Codec::Other("mp1".into()),
-        CODEC_TYPE_MP2 => Codec::Other("mp2".into()),
-        _ if ext == "aif" || ext == "aiff" => Codec::Aiff,
-        _ if ext == "wav" => Codec::Wav,
-        _ => Codec::Other(format!("{id:?}")),
     }
 }
 
@@ -262,37 +241,6 @@ fn scale(frame: u64, rate: u32, src_rate: u32) -> u64 {
     ((num + den / 2) / den) as u64
 }
 
-/// The AIFF COMM chunk's `numSampleFrames`, the authoritative frame count (what GStreamer's
-/// aiffparse reports). symphonia 0.5.5 instead derives `n_frames` from the raw SSND chunk
-/// length, which includes the 8 offset/blockSize bytes, over-reporting by `8 / block_size`
-/// frames; the decoded audio itself is exact. Returns `None` when the header cannot be parsed.
-fn aiff_comm_frames(path: &Path) -> Option<u64> {
-    use std::io::Read;
-    let mut f = File::open(path).ok()?;
-    let mut header = [0u8; 12];
-    f.read_exact(&mut header).ok()?;
-    if &header[0..4] != b"FORM" || &header[8..12] != b"AIFF" {
-        return None;
-    }
-    // Walk chunks (id + big-endian length, padded to even) within a bounded header region.
-    let mut buf = [0u8; 8];
-    for _ in 0..64 {
-        f.read_exact(&mut buf).ok()?;
-        let len = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as u64;
-        if &buf[0..4] == b"COMM" {
-            let mut comm = [0u8; 6];
-            f.read_exact(&mut comm).ok()?;
-            let frames = u32::from_be_bytes([comm[2], comm[3], comm[4], comm[5]]);
-            return (frames > 0).then_some(u64::from(frames));
-        }
-        // Skip this chunk's body plus its even-alignment pad byte.
-        let skip = len + (len & 1);
-        let mut limited = (&mut f).take(skip);
-        std::io::copy(&mut limited, &mut std::io::sink()).ok()?;
-    }
-    None
-}
-
 impl Backend for SymphoniaBackend {
     fn can_decode(&self, path: &Path) -> bool {
         has_supported_extension(path)
@@ -362,17 +310,8 @@ impl Backend for SymphoniaBackend {
         };
 
         let codec = map_codec(codec_id, path);
-        // AIFF: prefer the COMM chunk's authoritative frame count over symphonia's SSND-derived
-        // n_frames (see aiff_comm_frames); fall back to n_frames when unparseable or zero.
-        let n_frames = if codec == Codec::Aiff {
-            aiff_comm_frames(path).or(n_frames)
-        } else {
-            n_frames
-        };
-        let bit_depth = match codec {
-            Codec::Wav | Codec::Aiff | Codec::Flac | Codec::Alac => bits.and_then(|b| u16::try_from(b).ok()),
-            _ => None,
-        };
+        let n_frames = frames_estimate(&codec, path, n_frames);
+        let bit_depth = sample_bit_depth(&codec, bits);
         let props = AudioProps {
             sample_rate: src_rate,
             channels: src_channels as u16,

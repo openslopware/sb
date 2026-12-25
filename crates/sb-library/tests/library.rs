@@ -131,13 +131,13 @@ fn scan_statuses(root: &Path) -> Vec<IndexStatus> {
 fn shows_directories_and_audio_files_by_case_insensitive_extension() {
     let tmp = TempDir::new().unwrap();
     let audio = [
-        "a.wav", "b.WAVE", "c.aif", "d.AIFF", "e.flac", "f.Mp3", "g.ogg", "h.oga", "i.opus",
-        "j.m4a",
+        "a.wav", "b.WAVE", "c.aif", "d.AIFF", "e.flac", "f.Mp3", "g.ogg", "h.oga", "j.m4a",
     ];
     touch(tmp.path(), &audio);
     touch(
         tmp.path(),
-        &["notes.txt", "cover.jpg", "noext", "wav", "x.wav.bak"],
+        // i.opus: opus is no longer treated as audio (dropped from AUDIO_EXTENSIONS).
+        &["notes.txt", "cover.jpg", "noext", "wav", "x.wav.bak", "i.opus"],
     );
     mkdirs(tmp.path(), &["kits", "empty.wav.d"]);
 

@@ -11,6 +11,13 @@ The shared decode support crate behind playback and analysis (ADR-0038). One str
   requested `AudioSpec` from a single decode. `GstProbe: FileAnalyzer` produces the `Properties`
   facet through GStreamer's Discoverer without decoding. Both call `gst::init()` lazily, which is
   idempotent. The crate keeps no other global state.
+- `SymphoniaProbe` (landed, ADR-0038 phase 2): the pure-Rust `Properties` provider — symphonia
+  header probe with `enable_gapless`, sharing `map_codec` / `aiff_comm_frames` /
+  `frames_estimate` / `sample_bit_depth` with the backend via `symphonia_common.rs`. Header-only
+  and interruptible between steps (no uninterruptible Discoverer call). Registered first in the
+  analysis registry with `GstProbe` as fallback (`["symphonia-probe", "gst-probe"]`); new
+  provider id, so facet cache keys do not collide. Lossy `frames` estimates are gapless-adjusted
+  rather than raw container duration.
 - `SymphoniaBackend` (landed, ADR-0038 phase 2): pure Rust, symphonia 0.5 demux/decode +
   rubato 0.15 resampling, `enable_gapless: true`. Lossless decodes are bit-identical to the
   stored signal; MP3 reaches full gapless parity through the flag alone; Ogg Vorbis delivery is
@@ -108,6 +115,13 @@ number. `GstAudioDecoder` already clips its output.
   Vorbis codecs and bit depths; Opus and AAC/M4A when ffmpeg can encode them; broken and missing
   files; a pre-cancelled token; the provider info.
 - `src/codec.rs` unit tests. The caps table, including MP3-in-WAV, MP2 and WavPack → `Other`.
+
+## Extension list
+
+`sb_core::AUDIO_EXTENSIONS` is the single definition (listing, `can_decode`, packaging).
+Opus was dropped from it on 2026-12-25: opus files are no longer listed as audio, probed or
+decoded through the normal paths. The Gst caps table and `Codec::Opus` remain for direct probes
+of opus files, and the fallback chain still covers non-opus symphonia gaps.
 
 ## Known gaps (symphonia backend)
 

@@ -5,9 +5,6 @@ use std::path::{Path, PathBuf};
 
 use sb_core::{DirEntry, EntryKind, FileStamp};
 
-const AUDIO_EXTENSIONS: &[&str] = &[
-    "wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "oga", "opus", "m4a",
-];
 pub(crate) const INDEX_DIRECTORY: &str = ".samplebrowser";
 
 /// Names used for display and search are derived from, but never replace, the raw OS name.
@@ -157,7 +154,7 @@ fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            AUDIO_EXTENSIONS
+            sb_core::AUDIO_EXTENSIONS
                 .iter()
                 .any(|audio| ext.eq_ignore_ascii_case(audio))
         })

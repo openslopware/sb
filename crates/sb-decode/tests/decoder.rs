@@ -249,12 +249,11 @@ fn broken_files_fail_without_panicking() {
 fn can_decode_by_extension_case_insensitively() {
     let decoder = Engine::gst();
     for name in [
-        "a.wav", "a.WAVE", "a.aif", "a.AIFF", "a.flac", "a.mp3", "a.ogg", "a.oga", "a.opus",
-        "a.M4A",
+        "a.wav", "a.WAVE", "a.aif", "a.AIFF", "a.flac", "a.mp3", "a.ogg", "a.oga", "a.M4A",
     ] {
         assert!(decoder.can_decode(Path::new(name)), "{name}");
     }
-    for name in ["a.txt", "a", "wav", "a.wav.bak", "a.mid"] {
+    for name in ["a.txt", "a", "wav", "a.wav.bak", "a.mid", "a.opus"] {
         assert!(!decoder.can_decode(Path::new(name)), "{name}");
     }
 }

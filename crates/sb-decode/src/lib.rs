@@ -13,6 +13,8 @@ mod codec;
 mod gst_backend;
 mod probe;
 mod symphonia_backend;
+mod symphonia_common;
+mod symphonia_probe;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,21 +22,17 @@ use std::sync::Arc;
 pub use gst_backend::GstBackend;
 pub use probe::GstProbe;
 pub use symphonia_backend::SymphoniaBackend;
+pub use symphonia_probe::SymphoniaProbe;
 
 use gstreamer as gst;
 use sb_core::{
     AudioProps, AudioSpec, BlockSink, CancelToken, Cost, DecodeError, Decoder, ProviderInfo, Region,
 };
 
-/// File extensions every backend accepts, lowercase (spec §2).
-pub const EXTENSIONS: &[&str] = &[
-    "wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "oga", "opus", "m4a",
-];
-
 pub(crate) fn has_supported_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        .is_some_and(|e| sb_core::AUDIO_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
 pub(crate) fn init() -> Result<(), String> {

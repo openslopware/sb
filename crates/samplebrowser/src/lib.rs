@@ -16,7 +16,7 @@ use sb_core::{
     SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, StoreError,
     SystemClock,
 };
-use sb_decode::{Engine as DecodeEngine, GstProbe};
+use sb_decode::{Engine as DecodeEngine, GstProbe, SymphoniaProbe};
 use sb_egui::Theme;
 use sb_export::FsExporter;
 use sb_extract_filename::FileNameTempo;
@@ -101,13 +101,16 @@ fn analysis_registry() -> Registry {
         // tries the next decoder on failure — that is what covers Opus and any symphonia gap).
         .decoder(Arc::new(DecodeEngine::symphonia()))
         .decoder(Arc::new(DecodeEngine::gst()))
+        // Properties: pure-Rust probe first, Discoverer as the fallback (the policy re-ask on
+        // failure picks the next provider, same as decoders).
+        .file_analyzer(Arc::new(SymphoniaProbe::new()))
         .file_analyzer(Arc::new(GstProbe::new()))
         .file_analyzer(Arc::new(FileNameTempo))
         .analyzer(Arc::new(PeaksAnalyzerFactory {
             buckets: PEAK_BUCKETS,
         }))
         .analyzer(Arc::new(TempoAnalyzerFactory::default()))
-        .providers(FacetKind::Properties, ["gst-probe"])
+        .providers(FacetKind::Properties, ["symphonia-probe", "gst-probe"])
         .providers(FacetKind::Peaks, ["peaks"])
         .providers(FacetKind::Tempo, ["tempo", "filename"])
         .build()
@@ -118,7 +121,7 @@ fn analysis_policy() -> Arc<dyn SelectionPolicy> {
     Arc::new(ByKind::new(FirstListed).with(FacetKind::Tempo, AllListed))
 }
 
-/// The analysis engine: `gst-probe` for properties, `peaks` for the waveform, and for tempo both
+/// The analysis engine: `symphonia-probe` for properties (gst-probe fallback), `peaks` for the waveform, and for tempo both
 /// `filename` and `tempo`, so the name's claim and the detected value both reach the app.
 pub fn analysis(sink: EventSink) -> Engine {
     Engine::new(sink, analysis_registry(), analysis_policy())

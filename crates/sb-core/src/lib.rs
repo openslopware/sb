@@ -35,6 +35,14 @@ pub mod timeline;
 pub mod view;
 pub mod vinyl;
 
+/// Audio file extensions the application treats as sound files, lowercase, matched
+/// case-insensitively (spec §2). The single definition shared by listing, decoding and
+/// packaging. Opus is deliberately excluded: not a common music-sample format, and no
+/// pure-Rust decoder backs it.
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "oga", "m4a",
+];
+
 #[cfg(feature = "conformance")]
 pub mod conformance;
 #[cfg(feature = "fakes")]

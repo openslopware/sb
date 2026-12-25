@@ -187,7 +187,7 @@ model {
     }
     decode = container 'sb-decode (support crate)' {
       #accepted
-      description 'Shared decode support crate: one streaming decode API (path, specs, range, sink, cancel -> AudioProps) with pluggable backends. Landed: Gst backend and pure-Rust symphonia backend (primary, Gst fallback). Used by sb-audio and the analysis Decoder provider.'
+      description 'Shared decode support crate: one streaming decode API (path, specs, range, sink, cancel -> AudioProps) with pluggable backends. Landed: Gst and pure-Rust symphonia backends (symphonia primary, Gst fallback) plus symphonia/Gst probes. Used by sb-audio and the analysis Decoder/FileAnalyzer providers.'
       technology 'Rust; gstreamer-rs + symphonia backends'
       link ./adr/0038-shared-decode-crate.md 'ADR-0038'
       metadata { adr 'ADR-0038' }

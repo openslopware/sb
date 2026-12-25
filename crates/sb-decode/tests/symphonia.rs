@@ -192,7 +192,8 @@ fn broken_files_fail_without_panicking() {
 fn opus_is_unsupported_so_the_fallback_engages() {
     use std::process::{Command, Stdio};
     let dir = tempfile::tempdir().unwrap();
-    let fixture = wav(&FixtureDir::new().unwrap(), "opus-source", 44_100, 2, 44_100);
+    let fixtures = FixtureDir::new().unwrap();
+    let fixture = wav(&fixtures, "opus-source", 44_100, 2, 44_100);
     let out = dir.path().join("a.opus");
     let encoded = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-i"])

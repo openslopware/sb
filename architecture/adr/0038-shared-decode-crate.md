@@ -131,6 +131,13 @@ and the conformance kit proves the API shape is implementable over symphonia.
   (container-length trust for resampled EOS targets, rubato drift bound, decode-to-EOF ranges).
   Unrelated pre-existing flake: sb-index selection lock tests are timing-sensitive under full
   parallel workspace load (reproduces on master).
+- **Probe + extension-list consolidation landed 2026-12-25** on the same branch:
+  `SymphoniaProbe` (pure-Rust `Properties` provider, header-only, sharing the backend's format
+  knowledge via `symphonia_common.rs`) registered first with `GstProbe` as fallback; the
+  audio-extension list moved to `sb_core::AUDIO_EXTENSIONS` as the single definition for
+  listing, `can_decode` and packaging, with **opus dropped** (opus files are no longer listed,
+  probed or decoded through the normal paths; the Gst caps table and `Codec::Opus` remain for
+  direct probes).
 
 ## Re-evaluation (2026-12-25, symphonia-first)
 
