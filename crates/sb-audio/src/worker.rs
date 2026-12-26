@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "gst-output")]
 use gstreamer as gst;
 use sb_core::{AdapterEvent, EventSink, Frame, Region, ScrubFeel};
 use sb_decode::Engine;
@@ -43,16 +44,20 @@ pub(crate) enum Msg {
         generation: u64,
         result: Result<(), String>,
     },
+    /// A Gst bus message from the output pipeline (feature `gst-output`).
+    #[cfg(feature = "gst-output")]
     Output {
         epoch: u64,
         message: gst::Message,
     },
     /// The PipeWire output applied a flush (or started streaming): completes the opening
     /// or a seek flush like the gst ASYNC_DONE.
+    #[cfg(feature = "pipewire-output")]
     Flushed {
         epoch: u64,
     },
     /// The PipeWire output failed mid-session.
+    #[cfg(feature = "pipewire-output")]
     OutputError {
         epoch: u64,
         reason: String,
@@ -169,9 +174,10 @@ pub(crate) struct Worker {
     deck: Arc<Mutex<Deck>>,
     gate: Arc<Gate>,
     output: Box<dyn OutputEngine>,
-    /// Decode backends, tried in order (ADR-0038 phase 2: pure Rust first, GStreamer fallback).
+    /// Decode backends, tried in order (ADR-0038 phase 2: pure Rust first, GStreamer fallback
+    /// when compiled in).
     primary: Engine,
-    fallback: Engine,
+    fallback: Option<Engine>,
     phase: Phase,
     /// Sequence number of the last command handled.
     seq: u64,
@@ -187,7 +193,7 @@ impl Worker {
         gate: Arc<Gate>,
         output: Box<dyn OutputEngine>,
         primary: Engine,
-        fallback: Engine,
+        fallback: Option<Engine>,
     ) -> Self {
         Self {
             rx,
@@ -242,21 +248,21 @@ impl Worker {
                     generation,
                     result,
                 }) => self.decoder_done(generation, result),
+                #[cfg(feature = "gst-output")]
                 Some(Msg::Output { epoch, message }) if epoch == self.output.epoch() => {
                     self.output_message(&message);
                 }
+                #[cfg(feature = "pipewire-output")]
                 Some(Msg::Flushed { epoch }) if epoch == self.output.epoch() => {
                     self.flush_done();
                 }
+                #[cfg(feature = "pipewire-output")]
                 Some(Msg::OutputError { epoch, reason }) if epoch == self.output.epoch() => {
                     if let Some(track) = self.current_track().cloned() {
                         self.fail(&track, &format!("audio output: {reason}"));
                     }
                 }
-                Some(
-                    Msg::Output { .. } | Msg::Flushed { .. } | Msg::OutputError { .. } | Msg::Tail,
-                )
-                | None => {}
+                Some(_) | None => {}
             }
             self.check_tail();
             self.settle_playhead();
@@ -335,10 +341,10 @@ impl Worker {
             &track.path,
             track.generation,
             self.deck.clone(),
-            self.output.decoder_src(),
+            self.output.decoder_output(),
             self.tx.clone(),
             &self.primary,
-            &self.fallback,
+            self.fallback.as_ref(),
         ) {
             Ok(handle) => {
                 self.phase = Phase::Opening(Opening {
@@ -444,6 +450,7 @@ impl Worker {
         });
     }
 
+    #[cfg(feature = "gst-output")]
     fn output_message(&mut self, message: &gst::Message) {
         match message.view() {
             gst::MessageView::AsyncDone(_) => self.flush_done(),

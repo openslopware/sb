@@ -6,14 +6,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use gstreamer_app as gst_app;
 use sb_core::{AudioProps, AudioSpec, BlockSink, CancelToken, DecodeError};
 
 use crate::deck::{self, Deck};
-use crate::pipeline::AppSrcBlockOutput;
+use crate::output::DecoderOutput;
 use crate::worker::Msg;
 
 /// A running decode: cancel + join on drop.
@@ -42,35 +41,41 @@ impl Drop for DecoderHandle {
 /// pure-Rust backend leads, GStreamer covers its gaps such as Opus). A failure after the first
 /// block is reported as-is: the worker may already have opened the output on that format.
 /// `DecoderFormat` and `DecoderDone` report progress to the worker, tagged with `generation`.
-/// `src` is the appsrc the decode thread pumps into; `None` when the output engine pumps
-/// itself (PipeWire), and the decode thread only appends.
+/// `out` is the block sink the decode thread pumps into after each append; `None` when the
+/// output engine pumps itself (PipeWire), and the decode thread only appends.
 pub(crate) fn start(
     path: &Path,
     generation: u64,
     deck: Arc<Mutex<Deck>>,
-    src: Option<gst_app::AppSrc>,
+    out: Option<DecoderOutput>,
     tx: Sender<Msg>,
     primary: &sb_decode::Engine,
-    fallback: &sb_decode::Engine,
+    fallback: Option<&sb_decode::Engine>,
 ) -> Result<DecoderHandle, String> {
     let cancel = CancelToken::new();
     let token = cancel.clone();
     let path: PathBuf = path.to_owned();
     let primary = primary.clone();
-    let fallback = fallback.clone();
+    let fallback = fallback.cloned();
     let thread = std::thread::Builder::new()
         .name("sb-audio-decode".into())
         .spawn(move || {
-            let mut sink = DeckSink::new(generation, deck.clone(), src.clone(), tx.clone());
+            let mut sink = DeckSink::new(generation, deck.clone(), out.clone(), tx.clone());
             let first = primary.decode(&path, &[AudioSpec::NATIVE], None, &mut sink, &token);
             let result = match first {
-                Err(e) if !matches!(e, DecodeError::Cancelled) && !sink.begun => {
+                Err(e)
+                    if !matches!(e, DecodeError::Cancelled)
+                        && !sink.begun
+                        && fallback.is_some() =>
+                {
                     log::warn!(
                         "{}: primary decoder failed ({e}); trying the fallback",
                         path.display()
                     );
-                    let mut sink = DeckSink::new(generation, deck, src, tx.clone());
-                    fallback.decode(&path, &[AudioSpec::NATIVE], None, &mut sink, &token)
+                    let mut sink = DeckSink::new(generation, deck, out, tx.clone());
+                    fallback
+                        .expect("checked above")
+                        .decode(&path, &[AudioSpec::NATIVE], None, &mut sink, &token)
                 }
                 other => other,
             };
@@ -104,7 +109,7 @@ struct DeckSink {
     deck: Arc<Mutex<Deck>>,
     /// The block sink pumped into after each append; `None` when the output engine pumps
     /// itself from its own thread.
-    out: Option<AppSrcBlockOutput>,
+    out: Option<DecoderOutput>,
     tx: Sender<Msg>,
     rate: u32,
     channels: u16,
@@ -116,13 +121,13 @@ impl DeckSink {
     fn new(
         generation: u64,
         deck: Arc<Mutex<Deck>>,
-        src: Option<gst_app::AppSrc>,
+        out: Option<DecoderOutput>,
         tx: Sender<Msg>,
     ) -> Self {
         Self {
             generation,
             deck,
-            out: src.map(AppSrcBlockOutput::new),
+            out,
             tx,
             rate: 0,
             channels: 0,
@@ -154,9 +159,10 @@ impl BlockSink for DeckSink {
         }
         deck.append(self.rate, self.channels, data.iter().copied());
         if deck.live
-            && let Some(out) = &mut self.out
+            && let Some(out) = &self.out
         {
-            deck.pump(out);
+            let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+            deck.pump(&mut *out);
         }
     }
 }

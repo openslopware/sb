@@ -1,5 +1,6 @@
 //! `GstPlayer::new` honours `SB_AUDIO_SINK`. Its own test binary, because the variable is
-//! process-wide.
+//! process-wide. Pins `SB_AUDIO_OUTPUT=gst`: the variable selects the GStreamer engine
+//! explicitly, since the unset default prefers PipeWire when compiled in.
 
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,8 @@ use sb_core::{AdapterEvent, Player, event_channel};
 #[test]
 fn plays_through_the_sink_named_by_sb_audio_sink() {
     // SAFETY: the only test in this binary; no other thread reads the environment.
+    unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "gst") };
+    // SAFETY: as above.
     unsafe { std::env::set_var("SB_AUDIO_SINK", "no-such-element-xyz") };
     let (sink, _queue, _wake) = event_channel();
     assert!(

@@ -24,14 +24,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use gstreamer_app as gst_app;
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
 use spa::pod::Pod;
 
 use crate::deck::{self, Deck};
-use crate::output::{BlockOutput, OutputEngine};
+use crate::output::{BlockOutput, DecoderOutput, OutputEngine};
 use crate::worker::Msg;
 
 /// How often the output thread polls its command channel and refreshes the heard frames.
@@ -180,7 +179,7 @@ impl OutputEngine for PipeWireOutput {
     }
 
     /// None: the decoder thread only appends; the process callback pumps.
-    fn decoder_src(&self) -> Option<gst_app::AppSrc> {
+    fn decoder_output(&self) -> Option<DecoderOutput> {
         None
     }
 

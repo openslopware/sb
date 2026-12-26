@@ -38,6 +38,7 @@ fn run(mut cli: Cli) -> Result<(), String> {
     // and saves its UI slices through it, and the adapter debounces the disk writes.
     let state = Arc::new(TomlStateStore::new(&locations.state));
 
+    #[cfg(feature = "gst-output")]
     gstreamer::init().map_err(|e| format!("GStreamer is not available: {e}"))?;
     let (sink, queue, wake) = sb_core::event_channel();
     let player =

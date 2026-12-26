@@ -13,7 +13,7 @@ use gstreamer_app as gst_app;
 use gstreamer_audio as gst_audio;
 
 use crate::deck::{self, Deck};
-use crate::output::{BlockOutput, OutputEngine};
+use crate::output::{BlockOutput, DecoderOutput, OutputEngine};
 use crate::time::{frames_to_ns, ns_to_frames};
 use crate::worker::Msg;
 
@@ -170,8 +170,10 @@ impl OutputEngine for GstOutput {
         Some(&mut self.block)
     }
 
-    fn decoder_src(&self) -> Option<gst_app::AppSrc> {
-        Some(self.src.clone())
+    fn decoder_output(&self) -> Option<DecoderOutput> {
+        Some(Arc::new(Mutex::new(AppSrcBlockOutput::new(
+            self.src.clone(),
+        ))))
     }
 
     fn end_of_stream(&mut self) -> bool {

@@ -1,9 +1,10 @@
 //! The output-engine seam (ADR-0039): the deck pumps blocks into a [`BlockOutput`], and
 //! output engines (GstOutput, PipeWireOutput) implement it plus the worker-facing
 //! [`OutputEngine`] operations. Keeping this seam output-agnostic lets the deck, feed and
-//! worker machinery stay unchanged when the output engine changes.
+//! worker machinery stay unchanged when the output engine changes, and lets a build compile
+//! any subset of the engines.
 
-use gstreamer_app as gst_app;
+use std::sync::{Arc, Mutex};
 
 /// The sink side of the seam: what the deck pumps blocks into.
 pub(crate) trait BlockOutput {
@@ -20,9 +21,13 @@ pub(crate) trait BlockOutput {
     fn push_block(&mut self, out_frame: u64, frames: u64, rate: u32, samples: &[f32]) -> bool;
 }
 
+/// The decoder thread's handle to an engine's block sink: shared and lockable, and
+/// cloneable because a fallback decode builds a second sink around the same output.
+pub(crate) type DecoderOutput = Arc<Mutex<dyn BlockOutput + Send>>;
+
 /// The worker-facing side of the seam: the operations the worker needs whatever the
 /// engine. An engine that pumps from its own output thread returns `None` from
-/// [`OutputEngine::block_output`] and [`OutputEngine::decoder_src`]; every pump then
+/// [`OutputEngine::block_output`] and [`OutputEngine::decoder_output`]; every pump then
 /// happens in the engine's own thread. `Send` because the worker owns the engine on its
 /// own thread.
 pub(crate) trait OutputEngine: Send {
@@ -45,12 +50,13 @@ pub(crate) trait OutputEngine: Send {
     /// Bumped by `stop`, so every output message from before is recognisably stale.
     fn epoch(&self) -> u64;
 
-    /// The block sink for worker- and decoder-thread pumps; `None` when the engine pumps
-    /// only from its own thread.
+    /// The block sink for worker-thread pumps; `None` when the engine pumps only from its
+    /// own thread.
     fn block_output(&mut self) -> Option<&mut dyn BlockOutput>;
 
-    /// The appsrc decoder-thread pumps push into; `None` when the engine pumps itself.
-    fn decoder_src(&self) -> Option<gst_app::AppSrc>;
+    /// The block sink the decoder thread pumps into after each append; `None` when the
+    /// engine pumps only from its own thread.
+    fn decoder_output(&self) -> Option<DecoderOutput>;
 
     /// Signals the end of the feed. Returns true when playback completion arrives as an
     /// output message (the Gst Eos); false when the engine reports heard frames only and

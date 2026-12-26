@@ -3,14 +3,18 @@
 //!
 //! [`Engine`] implements the `sb_core` [`Decoder`] port for the analysis engine and exposes the
 //! same call directly for `sb-audio`, which decodes with `specs = [AudioSpec::NATIVE]` into its
-//! deck. Backends plug in behind [`Backend`]: the GStreamer backend ([`GstBackend`]) is the
-//! current one; a pure-Rust symphonia backend follows behind the same API.
+//! deck. Backends plug in behind [`Backend`]: the pure-Rust symphonia backend is always
+//! compiled; the GStreamer backend ([`GstBackend`]) and probe ([`GstProbe`]) sit behind the
+//! `gst` feature (default), so a build without it has no GStreamer references.
 //!
 //! GStreamer is initialised lazily on first use (`gst::init` is idempotent); the crate keeps no
 //! other global state.
 
+#[cfg(feature = "gst")]
 mod codec;
+#[cfg(feature = "gst")]
 mod gst_backend;
+#[cfg(feature = "gst")]
 mod probe;
 mod symphonia_backend;
 mod symphonia_common;
@@ -19,11 +23,14 @@ mod symphonia_probe;
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(feature = "gst")]
 pub use gst_backend::GstBackend;
+#[cfg(feature = "gst")]
 pub use probe::GstProbe;
 pub use symphonia_backend::SymphoniaBackend;
 pub use symphonia_probe::SymphoniaProbe;
 
+#[cfg(feature = "gst")]
 use gstreamer as gst;
 use sb_core::{
     AudioProps, AudioSpec, BlockSink, CancelToken, Cost, DecodeError, Decoder, ProviderInfo, Region,
@@ -35,10 +42,12 @@ pub(crate) fn has_supported_extension(path: &Path) -> bool {
         .is_some_and(|e| sb_core::AUDIO_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
+#[cfg(feature = "gst")]
 pub(crate) fn init() -> Result<(), String> {
     gst::init().map_err(|e| format!("GStreamer init failed: {e}"))
 }
 
+#[cfg(feature = "gst")]
 pub(crate) fn file_uri(path: &Path) -> Result<String, String> {
     let absolute = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
     gst::glib::filename_to_uri(&absolute, None)
@@ -47,6 +56,7 @@ pub(crate) fn file_uri(path: &Path) -> Result<String, String> {
 }
 
 /// Nanoseconds to source frames, rounded to nearest.
+#[cfg(feature = "gst")]
 pub(crate) fn frames_from_ns(ns: u64, rate: u32) -> u64 {
     ((u128::from(ns) * u128::from(rate) + 500_000_000) / 1_000_000_000) as u64
 }
@@ -81,7 +91,8 @@ impl Engine {
     }
 
     /// The GStreamer backend, keeping the provider identity `sb-decode-gst` used, so facet
-    /// cache keys and provider lists keep working.
+    /// cache keys and provider lists keep working. Compiled only with the `gst` feature.
+    #[cfg(feature = "gst")]
     pub fn gst() -> Self {
         Self::new(
             Arc::new(GstBackend::new()),

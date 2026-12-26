@@ -1,54 +1,65 @@
-//! GStreamer adapter for the [`Player`] port (T2, ADR-0003, ADR-0008).
+//! Audio output for the [`Player`] port (T2, ADR-0003, ADR-0008, ADR-0039).
 //!
 //! Each `load` decodes the file into memory through `sb-decode` (ADR-0038) on its own thread,
-//! and one long-lived output pipeline is fed from that memory by a cursor the adapter controls.
+//! and one long-lived output engine is fed from that memory by a cursor the adapter controls.
 //! Seeks, loop wraps and loop changes are therefore decisions about which decoded frame is
 //! pushed next. They are sample-exact by construction and take effect about 20 ms ahead of the
 //! sink, without interrupting playback. `HANDOFF.md` shows why demuxer segment seeks cannot do
 //! that.
 //!
-//! The audio sink is `autoaudiosink`, or the `gst-launch` description in `SB_AUDIO_SINK` (for
-//! example `fakesink sync=true` to run headless). The output engine is GStreamer unless
-//! `SB_AUDIO_OUTPUT=pipewire` selects the rust-native PipeWire engine (ADR-0039), which
-//! falls back to GStreamer when the session daemon is unreachable.
+//! The output engine is selected by `SB_AUDIO_OUTPUT` (ADR-0039): `pipewire` for the
+//! rust-native PipeWire engine, `gst` for the GStreamer pipeline (`autoaudiosink`, or the
+//! `gst-launch` description in `SB_AUDIO_SINK`, for example `fakesink sync=true` to run
+//! headless). Unset or `auto` prefers PipeWire when compiled in, falling back to GStreamer
+//! when the session daemon is unreachable. Each engine sits behind its cargo feature
+//! (`pipewire-output`, `gst-output`), so a build can compile either one alone.
 
 mod decoder;
 mod deck;
 mod output;
+#[cfg(feature = "pipewire-output")]
 mod pipewire_output;
+#[cfg(feature = "gst-output")]
 mod pipeline;
+#[cfg(feature = "gst-output")]
 mod time;
 mod worker;
 
-#[cfg(feature = "test-capture")]
+#[cfg(all(feature = "test-capture", feature = "gst-output"))]
 mod capture;
 
 use std::fmt;
 use std::path::Path;
+#[cfg(feature = "pipewire-output")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+#[cfg(feature = "gst-output")]
 use gstreamer as gst;
+#[cfg(feature = "gst-output")]
 use gstreamer::prelude::*;
 use sb_core::{EventSink, Frame, Pcm, Player, Region, ScrubFeel};
-
-#[cfg(feature = "test-capture")]
+#[cfg(all(feature = "test-capture", feature = "gst-output"))]
 pub use capture::Capture;
 
 use deck::{Deck, Playhead};
 use output::OutputEngine;
+#[cfg(feature = "pipewire-output")]
 use pipewire_output::PipeWireOutput;
+#[cfg(feature = "gst-output")]
 use pipeline::GstOutput;
+#[cfg(feature = "gst-output")]
 use time::ns_to_frames;
 use worker::{Command, Gate, Msg, Worker};
 
 /// The output sink used when `SB_AUDIO_SINK` is unset.
+#[cfg(feature = "gst-output")]
 pub const DEFAULT_SINK: &str = "autoaudiosink";
 
-/// GStreamer could not be initialised or the output pipeline could not be built.
+/// An output engine could not be initialised or the output pipeline could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitError(String);
 
@@ -76,30 +87,34 @@ pub struct GstPlayer {
 /// Where `position()` reads the heard output frame from.
 enum PositionSource {
     /// The Gst pipeline clock.
+    #[cfg(feature = "gst-output")]
     Gst(gst::Pipeline),
-    /// The PipeWire engine's published heard frames.
-    PipeWire(Arc<AtomicU64>),
+    /// An engine's published heard frames (PipeWire).
+    #[cfg(feature = "pipewire-output")]
+    Heard(Arc<AtomicU64>),
 }
 
 impl GstPlayer {
-    /// Plays through the PipeWire engine when `SB_AUDIO_OUTPUT=pipewire` (falling back to
-    /// GStreamer when the daemon is unreachable), else to `autoaudiosink` or the sink
-    /// described by `SB_AUDIO_SINK`.
+    /// Plays through the output engine `SB_AUDIO_OUTPUT` selects: `pipewire` for the
+    /// rust-native PipeWire engine (falling back to GStreamer when the daemon is
+    /// unreachable), `gst` for the GStreamer pipeline, `auto` (the default when unset) for
+    /// PipeWire when compiled in, else GStreamer.
     pub fn new(events: EventSink) -> Result<Self, InitError> {
-        init()?;
-        if std::env::var("SB_AUDIO_OUTPUT").as_deref() == Ok("pipewire") {
-            match Self::with_pipewire(events.clone()) {
-                Ok(player) => return Ok(player),
-                Err(e) => log::warn!("{e}; falling back to the GStreamer output"),
-            }
+        let choice = std::env::var("SB_AUDIO_OUTPUT").unwrap_or_else(|_| "auto".to_owned());
+        match choice.as_str() {
+            "gst" => gst_player(events),
+            "pipewire" => pipewire_player(events.clone()).or_else(|e| {
+                log::warn!("{e}; falling back to the GStreamer output");
+                gst_player(events)
+            }),
+            "auto" => auto_player(events),
+            other => Err(InitError(format!(
+                "unknown SB_AUDIO_OUTPUT {other:?}; expected auto, gst or pipewire"
+            ))),
         }
-        let description =
-            std::env::var("SB_AUDIO_SINK").unwrap_or_else(|_| DEFAULT_SINK.to_owned());
-        let sink = gst::parse::bin_from_description(&description, true)
-            .map_err(|e| InitError(format!("SB_AUDIO_SINK {description:?}: {e}")))?;
-        Self::with_sink(events, sink.upcast())
     }
 
+    #[cfg(feature = "gst-output")]
     fn with_sink(events: EventSink, sink: gst::Element) -> Result<Self, InitError> {
         let (tx, rx) = mpsc::channel();
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
@@ -109,12 +124,13 @@ impl GstPlayer {
         Self::spawn(rx, tx, deck, gate, Box::new(output), position)
     }
 
+    #[cfg(feature = "pipewire-output")]
     fn with_pipewire(events: EventSink) -> Result<Self, InitError> {
         let (tx, rx) = mpsc::channel();
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
         let gate = Arc::new(Gate::new(events));
         let output = PipeWireOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
-        let position = PositionSource::PipeWire(output.heard());
+        let position = PositionSource::Heard(output.heard());
         Self::spawn(rx, tx, deck, gate, Box::new(output), position)
     }
 
@@ -133,7 +149,7 @@ impl GstPlayer {
             gate.clone(),
             output,
             sb_decode::Engine::symphonia(),
-            sb_decode::Engine::gst(),
+            fallback_engine(),
         );
         let worker = std::thread::Builder::new()
             .name("sb-audio".into())
@@ -168,6 +184,71 @@ impl GstPlayer {
     }
 }
 
+/// The GStreamer output: `autoaudiosink` or the `SB_AUDIO_SINK` description.
+#[cfg(feature = "gst-output")]
+fn gst_player(events: EventSink) -> Result<GstPlayer, InitError> {
+    init()?;
+    let description = std::env::var("SB_AUDIO_SINK").unwrap_or_else(|_| DEFAULT_SINK.to_owned());
+    let sink = gst::parse::bin_from_description(&description, true)
+        .map_err(|e| InitError(format!("SB_AUDIO_SINK {description:?}: {e}")))?;
+    GstPlayer::with_sink(events, sink.upcast())
+}
+
+#[cfg(not(feature = "gst-output"))]
+fn gst_player(_events: EventSink) -> Result<GstPlayer, InitError> {
+    Err(InitError(
+        "the GStreamer output is not compiled in (feature gst-output)".to_owned(),
+    ))
+}
+
+/// The PipeWire output; Err when the session daemon is unreachable, so the caller can fall
+/// back to another engine.
+#[cfg(feature = "pipewire-output")]
+fn pipewire_player(events: EventSink) -> Result<GstPlayer, InitError> {
+    GstPlayer::with_pipewire(events)
+}
+
+#[cfg(not(feature = "pipewire-output"))]
+fn pipewire_player(_events: EventSink) -> Result<GstPlayer, InitError> {
+    Err(InitError(
+        "the PipeWire output is not compiled in (feature pipewire-output)".to_owned(),
+    ))
+}
+
+/// The `auto` selection: PipeWire primary when compiled in (GStreamer fallback on init
+/// failure), GStreamer when that is the only engine compiled in.
+fn auto_player(events: EventSink) -> Result<GstPlayer, InitError> {
+    let candidates: &[fn(EventSink) -> Result<GstPlayer, InitError>] = &[
+        #[cfg(feature = "pipewire-output")]
+        pipewire_player,
+        #[cfg(feature = "gst-output")]
+        gst_player,
+    ];
+    let mut last_err = None;
+    for construct in candidates {
+        match construct(events.clone()) {
+            Ok(player) => return Ok(player),
+            Err(e) => {
+                log::warn!("{e}; falling back to the next output engine");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| InitError("no output engine is compiled in".to_owned())))
+}
+
+/// The decode fallback behind the symphonia primary: the Gst backend when compiled in.
+#[cfg(feature = "gst-output")]
+fn fallback_engine() -> Option<sb_decode::Engine> {
+    Some(sb_decode::Engine::gst())
+}
+
+#[cfg(not(feature = "gst-output"))]
+fn fallback_engine() -> Option<sb_decode::Engine> {
+    None
+}
+
+#[cfg(feature = "gst-output")]
 fn init() -> Result<(), InitError> {
     gst::init().map_err(|e| InitError(format!("GStreamer: {e}")))
 }
@@ -241,19 +322,21 @@ impl Player for GstPlayer {
     }
 
     fn position(&self) -> Option<Frame> {
-        let (playhead, rate) = {
-            let deck = deck::lock(&self.deck);
-            (deck.playhead, deck.pcm.rate)
-        };
+        let playhead = deck::lock(&self.deck).playhead;
         match playhead {
             Playhead::Unloaded => None,
             Playhead::Exact(frame) => Some(frame),
             Playhead::Rolling => {
                 let out = match &self.position {
-                    PositionSource::Gst(pipeline) => pipeline
-                        .query_position::<gst::ClockTime>()
-                        .map_or(0, |t| ns_to_frames(t.nseconds(), rate)),
-                    PositionSource::PipeWire(heard) => heard.load(Ordering::Relaxed),
+                    #[cfg(feature = "gst-output")]
+                    PositionSource::Gst(pipeline) => {
+                        let rate = deck::lock(&self.deck).pcm.rate;
+                        pipeline
+                            .query_position::<gst::ClockTime>()
+                            .map_or(0, |t| ns_to_frames(t.nseconds(), rate))
+                    }
+                    #[cfg(feature = "pipewire-output")]
+                    PositionSource::Heard(heard) => heard.load(Ordering::Relaxed),
                 };
                 Some(Frame(deck::lock(&self.deck).source_frame(out)))
             }

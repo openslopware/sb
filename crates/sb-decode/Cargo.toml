@@ -6,12 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["gst"]
+# The GStreamer backend and probe: GstBackend, GstProbe and the caps codec table.
+gst = [
+    "dep:gstreamer",
+    "dep:gstreamer-app",
+    "dep:gstreamer-audio",
+    "dep:gstreamer-pbutils",
+]
+
 [dependencies]
 sb-core.workspace = true
-gstreamer.workspace = true
-gstreamer-app.workspace = true
-gstreamer-audio.workspace = true
-gstreamer-pbutils.workspace = true
+gstreamer = { workspace = true, optional = true }
+gstreamer-app = { workspace = true, optional = true }
+gstreamer-audio = { workspace = true, optional = true }
+gstreamer-pbutils = { workspace = true, optional = true }
 rubato.workspace = true
 symphonia = { workspace = true, features = [
     "aac", "adpcm", "alac", "aiff", "flac", "isomp4", "mp1", "mp2", "mp3", "ogg", "pcm", "vorbis", "wav",
@@ -21,3 +31,11 @@ symphonia = { workspace = true, features = [
 sb-core = { workspace = true, features = ["conformance"] }
 hound.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "decoder"
+required-features = ["gst"]
+
+[[test]]
+name = "probe"
+required-features = ["gst"]
