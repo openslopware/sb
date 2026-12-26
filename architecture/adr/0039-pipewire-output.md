@@ -120,3 +120,32 @@ timing, and every call returning immediately.
   quanta; requests may not be honored.
 - **rodio / portaudio-rs / sdl2** — playback-only or coarse latency control; not appropriate.
 - **A pure-Rust PipeWire protocol implementation** — not realistic.
+
+## Status note — build structure and headless test engine landed (2026-12-26)
+
+Recorded after the increment that followed the PipeWireOutput engine; the decision text
+above is unchanged.
+
+- **Decision 3 (gst-free build structure) — landed.** `sb-audio` has `gst-output` and
+  `pipewire-output` (both default) plus `fake-output`; `sb-decode` has `gst` (default);
+  the binary forwards `gst-output`/`pipewire-output` and gates `gst::init()` and the Gst
+  decoder/probe registration. Workspace deps on `sb-audio`/`sb-decode` use
+  `default-features = false` so `--no-default-features` really drops GStreamer. Verified:
+  `cargo build -p samplebrowser --no-default-features --features pipewire-output` compiles
+  clean, `cargo tree` lists no gstreamer crates, and `ldd` shows no libgst* (only
+  libpipewire/libc).
+- **Runtime selection — landed as decided.** `SB_AUDIO_OUTPUT` unset or `auto` prefers
+  PipeWire when compiled in (GStreamer fallback on init failure), else GStreamer; the
+  explicit `gst|pipewire|fake` override wins.
+- **Headless testing (open question 2) — answered by option A.** A fake output engine on
+  the seam (`sb-audio/src/fake_output.rs`, feature `fake-output`) queues pushed blocks like
+  the appsrc and plays them in real time on a render thread, with gst-like flush semantics
+  (timeline restart at 0, queue dropped, deck flush target applied). The whole player
+  suite and the player conformance kit pass on it unchanged, so the test Rig defaults to it
+  (`SB_AUDIO_OUTPUT=fake` forced once per test process; `=gst` keeps the suite on the gst
+  capture). Live-daemon tests sit behind `SB_PIPEWIRE_TEST=1`
+  (`tests/pipewire_live.rs`, verified against the session daemon). The gst-free test run
+  (`cargo test -p sb-audio --no-default-features --features pipewire-output,fake-output,test-capture`)
+  is green; only the opus fallback test and the `SB_AUDIO_SINK` test are gst-only.
+- **Still open:** buffer-count negotiation (`SPA_PARAM_Buffers`) for tight latency control
+  (decision 4) — deliberately out of scope for this increment.
