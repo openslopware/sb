@@ -416,6 +416,7 @@ fn canned_view() -> ViewModel {
             name: "kick_02.wav".into(),
             state: PlayState::Paused,
             position: Frame(0),
+            rate: 1.0,
             frames: Some(FRAMES),
             sample_rate: Some(RATE),
             properties: Some(AudioProps {

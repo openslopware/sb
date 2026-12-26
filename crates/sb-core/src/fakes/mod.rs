@@ -675,6 +675,7 @@ pub enum PlayerCall {
         feel: ScrubFeel,
     },
     ScrubEnd(Duration),
+    SetRate(f32),
 }
 
 /// What [`FakePlayer`] emits when a file is loaded.
@@ -827,6 +828,10 @@ impl Player for FakePlayer {
 
     fn scrub_end(&mut self, spin_up: Duration) {
         drop(self.record(PlayerCall::ScrubEnd(spin_up)));
+    }
+
+    fn set_rate(&mut self, rate: f32) {
+        drop(self.record(PlayerCall::SetRate(rate)));
     }
 
     fn position(&self) -> Option<Frame> {

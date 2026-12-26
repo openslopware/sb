@@ -440,6 +440,12 @@ model {
   sb.app -> sb.audio 'load / play / pause / seek' {
     technology 'Player port'
   }
+  sb.app -> sb.audio 'set_rate(rate): manual playback speed, pitch follows' {
+    #proposed
+    technology 'Player port'
+    link ./adr/0040-manual-playback-rate.md 'ADR-0040'
+    metadata { adr 'ADR-0040' }
+  }
   sb.app -> sb.analysis.engine 'requests facets (kinds, priority)' {
     technology 'Analysis port'
   }

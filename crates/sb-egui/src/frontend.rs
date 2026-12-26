@@ -59,6 +59,9 @@ const WAVEFORM_MIN_HEIGHT: f32 = 48.0;
 const MINIMAP_MIN_HEIGHT: f32 = *Layout::MINIMAP_HEIGHTS.start();
 /// Between the waveform and the minimap; dragging it resizes the minimap.
 const MINIMAP_GAP: f32 = 4.0;
+/// The strip reserved at the right edge of the waveform pane for the rate fader
+/// (ADR-0040): the gap plus the fader column's width.
+const RATE_FADER_STRIP: f32 = 66.0;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 const INDEX_STATUS_MAX_WIDTH: f32 = 520.0;
@@ -216,6 +219,8 @@ struct WaveformPane {
     minimap: Minimap,
     /// The minimap height the user set, kept while a short pane draws it shorter.
     minimap_height: f32,
+    /// The rate fader's range switch (ADR-0040): false is ±25%, true is ±50%.
+    rate_wide: bool,
 }
 
 /// The whole-file strip under a zoomed waveform.
@@ -959,7 +964,8 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             rate: format::sample_rate(np).and_then(NonZeroU32::new),
         })
     });
-    let width = ui.available_width();
+    // Reserve the right-edge strip for the rate fader (ADR-0040).
+    let width = (ui.available_width() - RATE_FADER_STRIP).max(160.0);
     let mut zooms = Vec::new();
     let mut nudge = 0.0;
     for key in std::mem::take(&mut pane.keys) {
@@ -1032,8 +1038,10 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     let reading = Reading {
         frame: np.position.0 as f64,
         rate: f64::from(np.sample_rate.unwrap_or(1)),
+        // The drawn playhead advances at the manual rate (ADR-0040) while playing, so it
+        // stays with the heard audio; the scrubbing override below still draws it as read.
         speed: if np.state == PlayState::Playing {
-            1.0
+            f64::from(np.rate)
         } else {
             0.0
         },
@@ -1249,6 +1257,130 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         let x = waveform::window(visible, total.get() as f64, strip.left(), strip.width());
         waveform::paint_window(ui.painter(), strip, x, &colors);
     }
+
+    // The manual rate fader (ADR-0040), mimicking a Technics 1210 pitch fader: a
+    // vertical slider in the reserved strip to the right of the waveforms. As on the
+    // 1210, the top of the travel is slower and the bottom (toward the user) is
+    // faster, with a center detent at 1.00x, a range switch above and a reset
+    // button below. The travel is linear in pitch percent, as on the 1210: the
+    // range switch toggles it between ±25% and ±50% around 1.00x, so 1.00x sits
+    // exactly centered. Above the slider: the recomputed BPM (source tempo at the
+    // playhead times the rate).
+    let gap = 8.0;
+    let strip_w = RATE_FADER_STRIP - gap;
+    let x0 = area.right() + gap;
+    let (top, bottom) = (area.top(), area.bottom());
+    let row_h = ui.text_style_height(&TextStyle::Small) + 2.0;
+    let button_h = row_h + 6.0;
+    // The rail is exactly slider-width and centered in the strip; the layout
+    // alone does not center it reliably.
+    let center_x = x0 + strip_w / 2.0;
+    let rail_half = 12.0;
+    let track = Rect::from_min_max(
+        egui::pos2(center_x - rail_half, top + button_h + row_h + 4.0),
+        egui::pos2(center_x + rail_half, bottom - button_h - 4.0),
+    );
+    if track.height() < 24.0 {
+        // The pane is too short for the fader; leave the strip empty. Drag the
+        // pane divider to give it room; the layout is remembered.
+        return;
+    }
+    // The range switch, above the fader as the reset is below it: toggles the
+    // travel between ±25% and ±50% around 1.00x.
+    let range_rect = Rect::from_min_max(
+        egui::pos2(x0 + 4.0, top),
+        egui::pos2(x0 + strip_w - 4.0, top + button_h),
+    );
+    let label = format!("±{}%", if pane.rate_wide { 50 } else { 25 });
+    if ui
+        .place(
+            range_rect,
+            egui::Button::new(egui::RichText::new(label).small()),
+        )
+        .clicked()
+    {
+        pane.rate_wide = !pane.rate_wide;
+    }
+    let pct = if pane.rate_wide { 0.5 } else { 0.25 };
+    // Linear in pitch percent, as on the 1210: t = 0 at the bottom is 1 + pct
+    // (faster), t = 1 at the top is 1 - pct (slower), t = 0.5 is exactly 1.00x.
+    let mut t = (0.5 - (f64::from(np.rate) - 1.0) / (2.0 * pct)).clamp(0.0, 1.0);
+    // A child ui at the track rect, not `put`: the fader must not advance the
+    // cursor or grow the panel. A vertical slider's length is `spacing.slider_width`,
+    // not the available height, so set it to the track height to fill the strip.
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(track).layout(
+        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+    ));
+    child.spacing_mut().slider_width = track.height();
+    let response = child.add(
+        egui::Slider::new(&mut t, 0.0..=1.0)
+            .vertical()
+            .show_value(false),
+    );
+    // Scrolling over the fader moves the handle with the content; up is slower.
+    if response.hovered() {
+        let delta = ui.input(|i| i.smooth_scroll_delta.y);
+        if delta != 0.0 {
+            t = (t + f64::from(delta) * 0.0015).clamp(0.0, 1.0);
+        }
+    }
+    // The center detent: snap to exactly 1.00x near the middle of the travel.
+    if (t - 0.5).abs() < 0.008 {
+        t = 0.5;
+    }
+    let rate = ((1.0 + (0.5 - t) * 2.0 * pct) * 1000.0).round() / 1000.0;
+    if rate != f64::from(np.rate) {
+        out.push(Input::Action(Action::SetRate(rate as f32)));
+    }
+    // The factor shows as a tooltip only while the handle is being dragged.
+    if response.dragged() {
+        response.show_tooltip_text(format!("{rate:.2}x"));
+    }
+    // The reset button, below the fader as on the 1210: back to exactly 1.00x.
+    let reset_rect = Rect::from_min_max(
+        egui::pos2(x0 + 4.0, bottom - button_h),
+        egui::pos2(x0 + strip_w - 4.0, bottom),
+    );
+    if ui
+        .place(
+            reset_rect,
+            egui::Button::new(egui::RichText::new("reset").small()),
+        )
+        .clicked()
+        && np.rate != 1.0
+    {
+        out.push(Input::Action(Action::SetRate(1.0)));
+    }
+    let painter = ui.painter();
+    let weak = ui.visuals().weak_text_color();
+    let strong = ui.visuals().text_color();
+    let small = TextStyle::Small.resolve(ui.style());
+    let text = |y: f32, s: String, color: Color32| {
+        painter.text(
+            egui::pos2(center_x, y),
+            Align2::CENTER_CENTER,
+            s,
+            small.clone(),
+            color,
+        );
+    };
+    // The recomputed BPM: the source tempo at the playhead times the rate.
+    if let Some(bpm) = format::source_bpm(&np.tempo, position.max(0.0) as u64) {
+        text(
+            top + button_h + row_h / 2.0,
+            format!("{:.1} BPM", bpm * rate as f32),
+            strong,
+        );
+    }
+    // The center detent's tick, where 1.00x sits.
+    let mid_y = track.center().y;
+    painter.line_segment(
+        [
+            egui::pos2(track.left() - 5.0, mid_y),
+            egui::pos2(track.right() + 5.0, mid_y),
+        ],
+        Stroke::new(1.0, weak),
+    );
 }
 
 fn chip(ui: &mut Ui, text: RichText) {

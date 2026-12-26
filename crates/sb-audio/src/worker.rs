@@ -79,6 +79,7 @@ pub(crate) enum Command {
     Stop,
     Seek(Frame),
     SetLoop(Option<Region>),
+    SetRate(f32),
     Hold {
         region: Region,
         from: Frame,
@@ -298,6 +299,7 @@ impl Worker {
                 }
                 Command::Seek(to) => opening.seek = Some(to),
                 Command::SetLoop(region) => deck::lock(&self.deck).loop_region = region,
+                Command::SetRate(rate) => deck::lock(&self.deck).set_rate(f64::from(rate)),
                 Command::Hold {
                     region,
                     from,
@@ -306,7 +308,8 @@ impl Worker {
                     opening.play = true;
                     let mut deck = deck::lock(&self.deck);
                     if let Some(to) = opening.seek {
-                        deck.feed = Feed::at(to.0);
+                        let speed = deck.rate();
+                        deck.feed = Feed::at(to.0, speed);
                     }
                     deck.start_hold(region, from, crossfade);
                     opening.seek = Some(Frame(deck.feed.cursor()));
@@ -437,7 +440,8 @@ impl Worker {
             deck.append(rate, channels, std::iter::empty());
             let length = deck.length(estimate);
             let start = opening.seek.map_or(0, |f| clamp(f, length).0);
-            deck.feed = Feed::at(start);
+            let speed = deck.rate();
+            deck.feed = Feed::at(start, speed);
             deck.lead_bytes()
         };
         if !self.output.start(rate, channels, lead_bytes, opening.play) {
@@ -621,6 +625,7 @@ impl Open {
             }
             Command::Seek(to) => self.seek(to, output, deck),
             Command::SetLoop(region) => self.set_loop(region, output, deck),
+            Command::SetRate(rate) => deck::lock(deck).set_rate(f64::from(rate)),
             Command::Hold {
                 region,
                 from,

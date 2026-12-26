@@ -126,6 +126,9 @@ struct Current {
     path: PathBuf,
     media: Media,
     transport: Transport,
+    /// The manual playback rate (ADR-0040); 1.0 is normal speed. The player resets its
+    /// rate per load, so this mirrors that.
+    rate: f32,
     position: Frame,
     /// Target of seeks issued since the last tick; flushed as one `Player::seek`.
     pending_seek: Option<Frame>,
@@ -400,6 +403,7 @@ impl App {
             | Action::SeekByWidthFraction(_)
             | Action::SeekLines(_) => self.seek(&action),
             Action::ScrubHold(f) => self.scrub_hold(f),
+            Action::SetRate(rate) => self.set_rate(rate),
             Action::HoldFromPlayhead => self.hold_from_playhead(),
             Action::NudgeHold(f) => self.nudge_hold(f),
             Action::LoopHeld => self.loop_held(),
@@ -527,6 +531,7 @@ impl App {
             | Action::RubberTo(_)
             | Action::RubberBy(_)
             | Action::RubberRelease
+            | Action::SetRate(_)
             | Action::SearchConfirm => {}
         }
     }
@@ -702,6 +707,7 @@ impl App {
             } else {
                 Transport::Paused
             },
+            rate: 1.0,
             position: Frame(0),
             pending_seek: None,
             pending_hold: None,
@@ -830,6 +836,18 @@ impl App {
         cur.landing = None;
         cur.position = Frame(0);
         cur.transport = Transport::Stopped;
+    }
+
+    /// Sets the manual playback rate (ADR-0040): source frames per output frame, pitch
+    /// following speed. Clamped to the range the `Player` port accepts; forwarded at once
+    /// so the heard audio and the drawn playhead stay together.
+    fn set_rate(&mut self, rate: f32) {
+        let rate = rate.clamp(0.25, 4.0);
+        let Some(cur) = self.playable() else {
+            return;
+        };
+        cur.rate = rate;
+        self.ports.player.set_rate(rate);
     }
 
     fn set_transport(&mut self, transport: Transport) {
@@ -2152,6 +2170,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
             Transport::Playing | Transport::Stopped | Transport::Ended => PlayState::Stopped,
         },
         position: cur.rubber_at.or(cur.pending_seek).unwrap_or(cur.position),
+        rate: cur.rate,
         frames,
         sample_rate,
         properties: cur.properties.clone(),

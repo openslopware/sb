@@ -135,6 +135,13 @@ pub trait Player {
     fn release(&mut self);
     fn scrub(&mut self, target: Frame, velocity: f32, feel: ScrubFeel);
     fn scrub_end(&mut self, spin_up: Duration);
+    /// Sets the manual playback rate (ADR-0040): source frames consumed per output
+    /// frame. 1.0 is normal speed, 0.5 half speed (double duration), 2.0 double
+    /// speed. Pitch follows speed, as on a turntable — the same semantics `scrub`
+    /// documents. The read position stays continuous across a change, so it is
+    /// click-free. Clamps to 0.25..=4.0. While scrubbing, the rate is suspended
+    /// and `scrub_end` resumes it. Every call returns immediately.
+    fn set_rate(&mut self, rate: f32);
     fn position(&self) -> Option<Frame>;
     fn pcm(&self) -> Option<Pcm>;
 }

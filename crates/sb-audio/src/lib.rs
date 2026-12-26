@@ -469,6 +469,10 @@ impl Player for GstPlayer {
         self.send(Command::ScrubEnd(spin_up), None);
     }
 
+    fn set_rate(&mut self, rate: f32) {
+        self.send(Command::SetRate(rate), None);
+    }
+
     fn position(&self) -> Option<Frame> {
         let playhead = deck::lock(&self.deck).playhead;
         match playhead {

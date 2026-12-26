@@ -208,6 +208,31 @@ fn impulse_at(captured: &[f32], ch: usize) -> Vec<usize> {
         .collect()
 }
 
+/// The output frame of the loudest captured sample on channel 0.
+fn peak_at(captured: &[f32], ch: usize) -> usize {
+    captured
+        .chunks(ch)
+        .enumerate()
+        .max_by(|a, b| a.1[0].abs().total_cmp(&b.1[0].abs()))
+        .map(|(i, _)| i)
+        .expect("non-empty capture")
+}
+
+/// Loads `path` paused, sets the manual rate and restarts the timeline at frame 0 with a
+/// seek, then plays. The seek's flush applies `Feed::at(0, rate)`, so every read lands on
+/// the rate's sublattice from frame 0 no matter how much preroll the paused output pushed
+/// at the old rate before the commands were handled.
+fn play_from_zero_at_rate(rig: &mut Rig, path: &Path, rate: f32) {
+    rig.player.load(path, false);
+    rig.player.set_rate(rate);
+    rig.player.seek(Frame(0));
+    rig.wait_loaded(path);
+    rig.settle(Duration::from_millis(50));
+    rig.pump();
+    rig.captured.clear();
+    rig.player.play();
+}
+
 #[test]
 fn loaded_reports_the_source_length_and_rate() {
     let dir = FixtureDir::new().unwrap();
@@ -721,5 +746,105 @@ fn opus_files_play_through_the_gstreamer_fallback() {
     assert!(
         (rendered as i64 - 48_000).abs() <= 256,
         "opus rendered {rendered} frames, expected near 48000"
+    );
+}
+
+#[test]
+fn double_rate_halves_the_render_and_the_impulse_frame() {
+    let dir = FixtureDir::new().unwrap();
+    // An even-frame impulse: at exactly 2x from frame 0 the deck's point sampling
+    // (ADR-0040) reads every other source frame, so an odd-frame impulse falls between
+    // the reads and is not heard at all.
+    let f = fixture(
+        &dir,
+        "impulse-even",
+        Format::WavF32,
+        44_100,
+        2,
+        44_100,
+        Content::Impulse { at: 30_000 },
+    );
+    let mut rig = Rig::new();
+    play_from_zero_at_rate(&mut rig, &f.path, 2.0);
+    rig.wait_event("PlaybackEnded", |e| {
+        matches!(e, AdapterEvent::PlaybackEnded { .. })
+    });
+    rig.pump();
+    let rendered = rig.captured.len() / 2;
+    assert!(
+        (rendered as i64 - 22_050).abs() <= 64,
+        "rendered {rendered} frames, expected about half of 44100"
+    );
+    let peak = peak_at(&rig.captured, 2);
+    assert!(
+        (peak as i64 - 15_000).abs() <= 64,
+        "impulse heard at output frame {peak}, expected near 15000"
+    );
+}
+
+#[test]
+fn half_rate_doubles_the_render_and_the_impulse_frame() {
+    let dir = FixtureDir::new().unwrap();
+    let f = impulse(&dir);
+    let mut rig = Rig::new();
+    play_from_zero_at_rate(&mut rig, &f.path, 0.5);
+    rig.wait_event("PlaybackEnded", |e| {
+        matches!(e, AdapterEvent::PlaybackEnded { .. })
+    });
+    rig.pump();
+    let rendered = rig.captured.len() / 2;
+    assert!(
+        (rendered as i64 - 88_200).abs() <= 128,
+        "rendered {rendered} frames, expected about double 44100"
+    );
+    let peak = peak_at(&rig.captured, 2);
+    assert!(
+        (peak as i64 - 60_002).abs() <= 64,
+        "impulse heard at output frame {peak}, expected near 60002"
+    );
+}
+
+#[test]
+fn position_advances_at_the_set_rate() {
+    let dir = FixtureDir::new().unwrap();
+    let f = impulse(&dir);
+    let mut rig = Rig::new();
+    play_from_zero_at_rate(&mut rig, &f.path, 2.0);
+    rig.wait_frames(4_000, 2);
+    let out = (rig.captured.len() / 2) as u64;
+    let position = rig.player.position().expect("loaded").0;
+    // The heard output frames map back to source frames at 2x; the heard counter runs
+    // ahead of the capture by up to the output's queued lead.
+    assert!(
+        position >= 2 * out - 64 && position <= 2 * out + 4_000,
+        "position {position} after {out} rendered output frames at 2x"
+    );
+}
+
+#[test]
+fn returning_to_normal_rate_mid_play_keeps_the_render_continuous() {
+    let dir = FixtureDir::new().unwrap();
+    let f = impulse(&dir);
+    let mut rig = Rig::new();
+    play_from_zero_at_rate(&mut rig, &f.path, 2.0);
+    rig.wait_frames(2_000, 2);
+    rig.player.set_rate(1.0);
+    // Frames keep coming across the change.
+    rig.wait_frames(8_000, 2);
+    rig.wait_event("PlaybackEnded", |e| {
+        matches!(e, AdapterEvent::PlaybackEnded { .. })
+    });
+    rig.pump();
+    let rendered = rig.captured.len() / 2;
+    // A short 2x head and then 1x: between a pure 2x render (22050) and a pure 1x (44100).
+    assert!(
+        rendered > 24_000 && rendered < 43_500,
+        "rendered {rendered} frames across the rate change"
+    );
+    // The 1x segment reads every source frame, so the impulse is heard exactly once.
+    assert_eq!(
+        impulse_at(&rig.captured, 2).len(),
+        1,
+        "the impulse is heard exactly once at 1x"
     );
 }

@@ -37,8 +37,8 @@ struct Drawn {
 pub(crate) struct Reading {
     pub frame: f64,
     pub rate: f64,
-    /// Source frames per second of output relative to `rate`: 1 at normal playback, 0 when
-    /// nothing plays.
+    /// Source frames per second of output relative to `rate`: the manual playback rate
+    /// (ADR-0040) while playing, 0 when nothing plays.
     pub speed: f64,
     pub total: f64,
 }
@@ -137,6 +137,30 @@ mod tests {
             drawn = head.at(path, playing(t * RATE + late), t);
         }
         assert!((drawn - (10.0 * RATE + late)).abs() < 0.002 * RATE);
+    }
+
+    #[test]
+    fn the_playhead_advances_at_the_manual_rate() {
+        let path = Path::new("/a.flac");
+        let mut head = Playhead::default();
+        let at_double_rate = |frame: f64| Reading {
+            speed: 2.0,
+            ..playing(frame)
+        };
+        head.at(path, at_double_rate(0.0), 0.0);
+        let mut prev = 0.0;
+        for n in 1..600 {
+            let t = n as f64 * FRAME;
+            let heard = t * RATE * 2.0;
+            let drawn = head.at(path, at_double_rate(heard), t);
+            let speed = (drawn - prev) / (FRAME * RATE);
+            assert!(
+                (speed - 2.0).abs() <= 2.0 * MAX_CORRECTION + 1e-9,
+                "frame {n}: speed {speed}"
+            );
+            assert!((drawn - heard).abs() < 0.016 * RATE, "frame {n}");
+            prev = drawn;
+        }
     }
 
     #[test]

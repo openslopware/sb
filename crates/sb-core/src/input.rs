@@ -117,6 +117,9 @@ pub enum Action {
     },
     /// Click or drag in the waveform; `0.0..=1.0` of the file, clamped by the core.
     SeekToFraction(f64),
+    /// Manual playback rate (ADR-0040): source frames per output frame, pitch
+    /// follows speed. Sent by the rate control; the app clamps and forwards it.
+    SetRate(f32),
     /// The pointer is held on the waveform at this fraction of the file: loop around it
     /// (ADR-0025). A loop that takes in the playhead leaves it
     /// where it is; else playback starts at the pointer. Sent on press and on every pointer move while held.

@@ -1,0 +1,8 @@
+views {
+  view adr_0040 {
+    title 'ADR-0040: manual playback rate (varispeed); pitch correction and beat sync reserved'
+    include user, sb.app, sb.audio, sb.core, sb.egui
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0040'
+  }
+}

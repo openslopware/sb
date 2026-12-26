@@ -258,6 +258,8 @@ struct RefState {
     /// As `fade`: the loop start fading back out after a release within a wrap crossfade.
     unwrap: Option<(i64, u64, u64)>,
     vinyl: Option<Vinyl>,
+    /// The manual playback rate (ADR-0040); stored clamped, not yet rendered.
+    rate: f32,
     fault: Fault,
 }
 
@@ -285,6 +287,7 @@ impl RefPlayer {
                 fade: None,
                 unwrap: None,
                 vinyl: None,
+                rate: 1.0,
                 fault,
             })));
             (Box::new(p.clone()), Box::new(p))
@@ -424,6 +427,11 @@ impl Player for RefPlayer {
         if let Some(v) = s.vinyl.as_mut() {
             v.end((spin_up.as_secs_f64() * f64::from(rate)).round() as u64);
         }
+    }
+
+    fn set_rate(&mut self, rate: f32) {
+        // Conformance-kit rate scenarios are pending (ADR-0040 review checkpoint).
+        self.0.lock().unwrap().rate = rate.clamp(0.25, 4.0);
     }
 
     fn position(&self) -> Option<Frame> {

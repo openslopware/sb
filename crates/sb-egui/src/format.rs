@@ -119,6 +119,20 @@ pub(crate) fn tempo(readings: &[TempoReading], at: u64) -> Option<String> {
     }
 }
 
+/// The source tempo being heard at source frame `at`: the confident Signal reading's
+/// tempo-map span there (ADR-0017), else its global BPM, else the Name reading's BPM.
+/// Multiplied by the playback rate, this is the recomputed BPM the rate fader shows
+/// (ADR-0040).
+pub(crate) fn source_bpm(readings: &[TempoReading], at: u64) -> Option<f32> {
+    let reading = |basis| readings.iter().find(|r| r.tempo.basis == basis);
+    match reading(Basis::Signal) {
+        Some(r) if !r.confidence.is_some_and(|c| c < MIN_CONFIDENCE) => {
+            Some(live(&r.tempo, at).unwrap_or(r.tempo.bpm))
+        }
+        _ => reading(Basis::Name).map(|r| r.tempo.bpm),
+    }
+}
+
 /// One file's tempo for a static browser row, without a playhead-dependent map span.
 pub(crate) fn file_tempo(reading: &TempoReading) -> Option<String> {
     match reading.tempo.basis {
@@ -227,6 +241,7 @@ mod tests {
             name: "x.wav".into(),
             state: PlayState::Playing,
             position: Frame(position),
+            rate: 1.0,
             frames,
             sample_rate: rate,
             properties: None,

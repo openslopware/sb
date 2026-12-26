@@ -5,7 +5,8 @@
 //! Writers, all under the one `Mutex<Deck>`:
 //! - the decoder's streaming thread appends samples and pumps;
 //! - the output's `appsrc` thread pumps on `need-data` and applies flush targets on `seek-data`;
-//! - the worker resets the deck per load, sets the loop region, flush targets and format;
+//! - the worker resets the deck per load, sets the loop region, flush targets, format and the
+//!   manual rate (ADR-0040);
 //! - the caller writes the playhead (`load`, `seek`, `stop`) so `position()` is right at once.
 
 use std::collections::VecDeque;
@@ -13,7 +14,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use sb_core::vinyl::{Extent, Vinyl, equal_power as gains};
+use sb_core::vinyl::{Extent, Vinyl, interpolate};
 use sb_core::{Frame, Pcm, Region, ScrubFeel};
 
 use crate::output::BlockOutput;
@@ -22,6 +23,17 @@ use crate::worker::Msg;
 /// Spans kept for mapping output frames back to source frames. Only the last few hundred
 /// milliseconds of output are ever asked about; this bounds memory for tiny loop regions.
 const MAX_SPANS: usize = 4_096;
+
+/// Tolerance for fractional read positions against whole-frame boundaries
+/// (ADR-0040): float error in the fractional carry stays far below this.
+const FRAME_EPS: f64 = 1e-6;
+
+/// Equal-power crossfade gains at a fractional `k` of `len` source frames;
+/// bit-identical to `vinyl::equal_power` at whole `k` (ADR-0040).
+fn gains_at(k: f64, len: u64) -> (f32, f32) {
+    let theta = std::f32::consts::FRAC_PI_2 * (k as f32 + 0.5) / len as f32;
+    (theta.cos(), theta.sin())
+}
 
 pub(crate) fn lock(deck: &Mutex<Deck>) -> MutexGuard<'_, Deck> {
     deck.lock().unwrap_or_else(PoisonError::into_inner)
@@ -107,22 +119,10 @@ impl Decoded {
         chunk[offset * ch + channel]
     }
 
-    /// The interleaved samples of frames `[from, to)`, which must have been decoded.
-    fn slices(&self, from: u64, to: u64) -> impl Iterator<Item = &[f32]> {
-        let ch = usize::from(self.channels);
-        let (from, to) = (from as usize, to as usize);
-        let tail_index = self.full.len();
-        (from / CHUNK_FRAMES..to.div_ceil(CHUNK_FRAMES)).map(move |index| {
-            let chunk: &[f32] = if index == tail_index {
-                &self.tail
-            } else {
-                &self.full[index]
-            };
-            let base = index * CHUNK_FRAMES;
-            let start = from.saturating_sub(base) * ch;
-            let end = (to - base).min(CHUNK_FRAMES) * ch;
-            &chunk[start..end]
-        })
+    /// Sample `channel` at a fractional `frame`, Catmull-Rom interpolated (exact
+    /// at whole frames); silence outside the decoded frames (ADR-0040).
+    fn sample_at(&self, frame: f64, channel: usize) -> f32 {
+        interpolate(|f| self.sample(f, channel), frame)
     }
 
     /// `None` until the first decoded frame, unless decoding completed with none.
@@ -174,20 +174,27 @@ pub(crate) enum FeedState {
 #[derive(Debug)]
 pub(crate) struct Feed {
     cursor: u64,
+    /// The fractional part of the read position beyond `cursor` (ADR-0040): the
+    /// exact position is `cursor + frac`, so region logic stays in whole frames.
+    frac: f64,
+    /// The speed new spans record (ADR-0040): the manual playback rate.
+    speed: f64,
     out: u64,
     spans: VecDeque<Span>,
     pub state: FeedState,
 }
 
 impl Feed {
-    pub fn at(src: u64) -> Self {
+    pub fn at(src: u64, speed: f64) -> Self {
         Self {
             cursor: src,
+            frac: 0.0,
+            speed,
             out: 0,
             spans: VecDeque::from([Span {
                 out: 0,
                 src: src as f64,
-                speed: 1.0,
+                speed,
             }]),
             state: FeedState::Running,
         }
@@ -206,7 +213,21 @@ impl Feed {
 
     fn jump(&mut self, src: u64) {
         self.cursor = src;
-        self.span(src as f64, 1.0);
+        self.frac = 0.0;
+        self.span(src as f64, self.speed);
+    }
+
+    /// Advances the read position by `source_frames`, keeping `cursor` whole.
+    fn advance(&mut self, source_frames: f64) {
+        let total = self.frac + source_frames;
+        let whole = total.floor();
+        self.cursor += whole as u64;
+        self.frac = total - whole;
+    }
+
+    /// The exact read position: `cursor` plus its fractional part.
+    fn position(&self) -> f64 {
+        self.cursor as f64 + self.frac
     }
 
     fn span(&mut self, src: f64, speed: f64) {
@@ -240,6 +261,7 @@ impl Feed {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Push(u64),
     Wrap(u64),
@@ -287,9 +309,10 @@ fn moved_cursor(old: Option<Hold>, new: Hold, cursor: u64) -> u64 {
 #[derive(Clone, Copy, Debug)]
 struct Fade {
     /// Source frame of the outgoing stream at fade frame 0; it continues linearly. Negative is
-    /// silence before the file.
-    from: i64,
-    done: u64,
+    /// silence before the file. Fractional under a manual rate (ADR-0040).
+    from: f64,
+    /// Source frames into the fade; advances at the playback rate per output frame.
+    done: f64,
     len: u64,
 }
 
@@ -334,7 +357,7 @@ impl Deck {
             fade: None,
             unwrap: None,
             vinyl: None,
-            feed: Feed::at(0),
+            feed: Feed::at(0, 1.0),
             flush_target: None,
             live: false,
             lead_bytes: 0,
@@ -352,7 +375,7 @@ impl Deck {
         self.end_hold();
         self.unwrap = None;
         self.vinyl = None;
-        self.feed = Feed::at(0);
+        self.feed = Feed::at(0, 1.0);
         self.flush_target = None;
         self.live = false;
     }
@@ -367,7 +390,7 @@ impl Deck {
     /// running fade or wrap crossfade.
     pub fn start_hold(&mut self, region: Region, from: Frame, crossfade: u64) {
         if self.vinyl.take().is_some() {
-            // Back to 1x for the position mapping.
+            // Back to the set rate for the position mapping.
             self.feed.jump(self.feed.cursor);
         }
         let hold = Hold::new(region, from, crossfade);
@@ -442,8 +465,8 @@ impl Deck {
         let left = end - cursor;
         // The loop start's stream is at `start - left` now, `left` frames into the mirrored fade.
         Some(Fade {
-            from: start as i64 - 2 * left as i64,
-            done: left,
+            from: start as f64 - 2.0 * left as f64,
+            done: left as f64,
             len,
         })
     }
@@ -476,10 +499,31 @@ impl Deck {
         self.vinyl.is_some()
     }
 
+    /// Sets the manual playback rate (ADR-0040), clamped to 0.25..=4.0; pitch
+    /// follows speed. Records a position-mapping span at the current output
+    /// frame, unless a scrub is running — the vinyl owns the mapping then, and
+    /// the rate applies from the scrub's end.
+    pub fn set_rate(&mut self, rate: f64) {
+        let rate = rate.clamp(0.25, 4.0);
+        if rate == self.feed.speed {
+            return;
+        }
+        self.feed.speed = rate;
+        if self.vinyl.is_none() {
+            let pos = self.feed.position();
+            self.feed.span(pos, rate);
+        }
+    }
+
+    /// The manual playback rate (ADR-0040); 1.0 when unset.
+    pub fn rate(&self) -> f64 {
+        self.feed.speed
+    }
+
     fn cross_to(&mut self, to: u64, len: u64) {
         self.fade = (len > 0).then_some(Fade {
-            from: self.feed.cursor as i64,
-            done: 0,
+            from: self.feed.position(),
+            done: 0.0,
             len,
         });
         self.unwrap = None;
@@ -535,7 +579,8 @@ impl Deck {
     /// Called from `seek-data`, while `appsrc` is flushing and its streaming thread is stopped.
     pub fn apply_flush(&mut self) {
         if let Some(target) = self.flush_target.take() {
-            self.feed = Feed::at(target);
+            let speed = self.feed.speed;
+            self.feed = Feed::at(target, speed);
             self.fade = None;
             self.unwrap = None;
             if let Some(hold) = self.pending_hold.take() {
@@ -589,7 +634,8 @@ impl Deck {
     fn next_step(&self) -> Step {
         let available = self.pcm.frames();
         let end_of_file = self.pcm.complete.then_some(available);
-        let cursor = self.feed.cursor;
+        let pos = self.feed.position();
+        let rate = self.feed.speed;
         if self.vinyl.is_some() {
             return if available == 0 {
                 Step::Wait
@@ -599,28 +645,34 @@ impl Deck {
         }
         if let Some(hold) = self.hold {
             let end = self.hold_end(hold);
-            if cursor == end && hold.start < end {
-                return Step::Wrap(hold.start);
-            }
-            if cursor < hold.start || cursor > end {
+            // Outside the region — before its start or past its end (a seek lands
+            // here) — crossfade into it; within FRAME_EPS of the end counts as at it.
+            if pos < hold.start as f64 || pos > end as f64 + FRAME_EPS {
                 return Step::Enter(hold.from.min(end));
             }
             let upto = end.min(available);
-            return if upto <= cursor {
-                Step::Wait
-            } else {
-                Step::Push((upto - cursor).min(self.block_frames))
-            };
+            let remaining = upto as f64 - pos;
+            if remaining < rate {
+                // Less than one output frame of source left before `upto`: at the
+                // hold's end (decoded) wrap now rather than read past it; at the
+                // decode frontier wait for more audio.
+                return if upto == end && hold.start < end && remaining > -FRAME_EPS {
+                    Step::Wrap(hold.start)
+                } else {
+                    Step::Wait
+                };
+            }
+            return Step::Push(((remaining / rate).floor() as u64).min(self.block_frames));
         }
         let limit = match self.loop_region {
             // A cursor past the region (a seek beyond it) plays to the end of the file first.
-            Some(r) if cursor <= r.end().0 => {
+            Some(r) if pos <= r.end().0 as f64 + FRAME_EPS => {
                 Some(end_of_file.map_or(r.end().0, |n| n.min(r.end().0)))
             }
             _ => end_of_file,
         };
         if let Some(limit) = limit
-            && cursor >= limit
+            && pos >= limit as f64 - FRAME_EPS
         {
             return match self.loop_region {
                 Some(r) if end_of_file.is_none_or(|n| r.start().0 < n) => Step::Wrap(r.start().0),
@@ -628,11 +680,22 @@ impl Deck {
             };
         }
         let upto = limit.unwrap_or(u64::MAX).min(available);
-        if upto <= cursor {
-            Step::Wait
-        } else {
-            Step::Push((upto - cursor).min(self.block_frames))
+        let remaining = upto as f64 - pos;
+        if remaining < rate {
+            // Within one output frame of `upto`: at a hard limit (the file end or
+            // a loop end already decoded) treat it as reached rather than read
+            // past it; at the decode frontier wait for more audio.
+            if limit.is_some_and(|l| upto == l) && remaining > -FRAME_EPS {
+                return match self.loop_region {
+                    Some(r) if end_of_file.is_none_or(|n| r.start().0 < n) => {
+                        Step::Wrap(r.start().0)
+                    }
+                    _ => Step::End,
+                };
+            }
+            return Step::Wait;
         }
+        Step::Push(((remaining / rate).floor() as u64).min(self.block_frames))
     }
 
     /// The hold's end, cut to the file once its length is known.
@@ -652,48 +715,52 @@ impl Deck {
     }
 
     /// Like `push`, with the hold's wrap crossfade and the running fades mixed in.
+    /// Positions are fractional (ADR-0040): output frame `i` reads the source at
+    /// `position + i * rate`; at rate 1.0 on a whole frame this is bit-identical
+    /// to reading whole frames.
     fn push_mixed(&mut self, out: &mut dyn BlockOutput, frames: u64) -> bool {
         let ch = usize::from(self.pcm.channels);
-        let cursor = self.feed.cursor;
+        let rate = self.feed.speed;
+        let pos = self.feed.position();
         let wrap = self.hold.map(|h| self.wrap(h));
         let mut samples = Vec::with_capacity(frames as usize * ch);
         for i in 0..frames {
-            let frame = cursor + i;
+            let src = pos + i as f64 * rate;
             for j in 0..ch {
-                let mut v = self.pcm.sample(frame as i64, j);
+                let mut v = self.pcm.sample_at(src, j);
                 if let Some((start, end, len)) = wrap
                     && len > 0
-                    && frame >= end - len
+                    && src >= (end - len) as f64
                 {
-                    let k = frame - (end - len);
-                    let (out, inc) = gains(k, len);
-                    v = out * v + inc * self.pcm.sample(start as i64 - len as i64 + k as i64, j);
+                    let k = src - (end - len) as f64;
+                    let (out_gain, inc) = gains_at(k, len);
+                    v = out_gain * v + inc * self.pcm.sample_at(start as f64 - len as f64 + k, j);
                 }
                 for fade in [self.unwrap, self.fade].into_iter().flatten() {
-                    let k = fade.done + i;
-                    if k < fade.len {
-                        let (out, inc) = gains(k, fade.len);
-                        v = out * self.pcm.sample(fade.from + k as i64, j) + inc * v;
+                    let k = fade.done + i as f64 * rate;
+                    if k < fade.len as f64 {
+                        let (out_gain, inc) = gains_at(k, fade.len);
+                        v = out_gain * self.pcm.sample_at(fade.from + k, j) + inc * v;
                     }
                 }
                 samples.push(v);
             }
         }
-        if !self.push_samples(out, frames, &samples) {
+        if !self.push_samples(out, frames, &samples, frames as f64 * rate) {
             return false;
         }
-        if let Some(fade) = self.unwrap.as_mut() {
-            fade.done += frames;
-            if fade.done >= fade.len {
-                self.unwrap = None;
-            }
+        for fade in [self.unwrap.as_mut(), self.fade.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            fade.done += frames as f64 * rate;
         }
-        if let Some(fade) = self.fade.as_mut() {
-            fade.done += frames;
-            if fade.done >= fade.len {
-                self.fade = None;
-                self.place_pending_hold();
-            }
+        if self.unwrap.as_ref().is_some_and(|f| f.done >= f.len as f64) {
+            self.unwrap = None;
+        }
+        if self.fade.as_ref().is_some_and(|f| f.done >= f.len as f64) {
+            self.fade = None;
+            self.place_pending_hold();
         }
         true
     }
@@ -730,7 +797,7 @@ impl Deck {
         if let Some(start) = first {
             let speed = (vinyl.position() - start) / n as f64;
             self.feed.span(start, speed);
-            if !self.push_samples(out, n, &samples) {
+            if !self.push_samples(out, n, &samples, 0.0) {
                 self.vinyl = Some(vinyl);
                 return false;
             }
@@ -739,6 +806,7 @@ impl Deck {
             Some(frame) => self.feed.jump(frame),
             None => {
                 self.feed.cursor = vinyl.position().round().max(0.0) as u64;
+                self.feed.frac = 0.0;
                 self.vinyl = Some(vinyl);
             }
         }
@@ -751,23 +819,36 @@ impl Deck {
         self.cross_to(to, hold.crossfade);
     }
 
+    /// Pushes `frames` output frames read at the manual rate (ADR-0040): output
+    /// frame `i` reads the source at `position + i * rate`, interpolated. At
+    /// rate 1.0 on a whole frame this is bit-identical to reading whole frames.
     fn push(&mut self, out: &mut dyn BlockOutput, frames: u64) -> bool {
-        let cursor = self.feed.cursor;
-        let samples: Vec<f32> = self
-            .pcm
-            .slices(cursor, cursor + frames)
-            .flatten()
-            .copied()
-            .collect();
-        self.push_samples(out, frames, &samples)
+        let ch = usize::from(self.pcm.channels);
+        let rate = self.feed.speed;
+        let pos = self.feed.position();
+        let mut samples = Vec::with_capacity(frames as usize * ch);
+        for i in 0..frames {
+            let src = pos + i as f64 * rate;
+            for j in 0..ch {
+                samples.push(self.pcm.sample_at(src, j));
+            }
+        }
+        self.push_samples(out, frames, &samples, frames as f64 * rate)
     }
 
-    /// Pushes `frames` frames of interleaved `samples` and advances the cursor past them.
-    fn push_samples(&mut self, out: &mut dyn BlockOutput, frames: u64, samples: &[f32]) -> bool {
+    /// Pushes `frames` output frames of interleaved `samples`, advancing the read
+    /// position by `advance` source frames and the output timeline by `frames`.
+    fn push_samples(
+        &mut self,
+        out: &mut dyn BlockOutput,
+        frames: u64,
+        samples: &[f32],
+        advance: f64,
+    ) -> bool {
         if !out.push_block(self.feed.out, frames, self.pcm.rate, samples) {
             return false;
         }
-        self.feed.cursor += frames;
+        self.feed.advance(advance);
         self.feed.out += frames;
         true
     }
@@ -776,6 +857,7 @@ impl Deck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sb_core::vinyl::equal_power as gains;
 
     fn hold(start: u64, end: u64) -> Hold {
         let region = Region::new(Frame(start), Frame(end)).expect("valid");
@@ -817,8 +899,8 @@ mod tests {
         deck.release();
         assert_eq!(deck.feed.cursor, 193);
         let fade = deck.unwrap.expect("fading out");
-        assert_eq!(fade.from + fade.done as i64, 93);
-        let (bleed, _) = gains(fade.done, fade.len);
+        assert_eq!(fade.from + fade.done, 93.0);
+        let (bleed, _) = gains_at(fade.done, fade.len);
         let (_, before) = gains(2, 10);
         assert!((bleed - before).abs() < 1e-6, "{bleed} vs {before}");
     }
@@ -901,5 +983,63 @@ mod tests {
             assert!((out * out + inc * inc - 1.0).abs() < 1e-6);
         }
         assert!(gains(0, 8).0 > 0.99 && gains(7, 8).1 > 0.99);
+    }
+
+    #[test]
+    fn a_fractional_advance_keeps_the_cursor_whole() {
+        let mut feed = Feed::at(10, 1.0);
+        feed.advance(0.5);
+        feed.advance(0.5);
+        assert_eq!((feed.cursor, feed.frac), (11, 0.0));
+        feed.advance(2.25);
+        assert_eq!((feed.cursor, feed.frac), (13, 0.25));
+        assert_eq!(feed.position(), 13.25);
+    }
+
+    #[test]
+    fn a_rate_change_records_a_span_at_the_current_position() {
+        let mut deck = Deck::new(std::sync::mpsc::channel().0);
+        deck.feed.advance(100.0);
+        deck.feed.out = 100;
+        deck.set_rate(2.0);
+        assert_eq!(deck.rate(), 2.0);
+        // 100 output frames pushed since: the new span maps them at speed 2.
+        deck.feed.out = 200;
+        assert_eq!(deck.source_frame(100), 100);
+        assert_eq!(deck.source_frame(150), 200);
+        // Before the change, the initial speed-1 span still maps.
+        assert_eq!(deck.source_frame(50), 50);
+    }
+
+    #[test]
+    fn the_rate_clamps_to_the_supported_range() {
+        let mut deck = Deck::new(std::sync::mpsc::channel().0);
+        deck.set_rate(10.0);
+        assert_eq!(deck.rate(), 4.0);
+        deck.set_rate(0.1);
+        assert_eq!(deck.rate(), 0.25);
+    }
+
+    #[test]
+    fn a_sample_at_a_whole_frame_is_the_sample() {
+        let mut deck = Deck::new(std::sync::mpsc::channel().0);
+        deck.append(44_100, 1, [0.25, 0.5, 0.75].into_iter());
+        assert_eq!(deck.pcm.sample_at(1.0, 0), 0.5);
+        let mid = deck.pcm.sample_at(1.5, 0);
+        assert!(mid > 0.5 && mid < 0.75, "interpolated, got {mid}");
+    }
+
+    #[test]
+    fn next_step_at_a_rate_pushes_output_frames_within_the_source() {
+        let mut deck = Deck::new(std::sync::mpsc::channel().0);
+        deck.append(44_100, 1, vec![0.0; 1_000].into_iter());
+        deck.pcm.finish();
+        deck.set_rate(2.0);
+        deck.feed.jump(490);
+        deck.loop_region = Some(Region::new(Frame(0), Frame(500)).expect("valid"));
+        // 10 source frames left at rate 2: 5 output frames, then the wrap.
+        assert_eq!(deck.next_step(), Step::Push(5));
+        deck.feed.advance(10.0);
+        assert_eq!(deck.next_step(), Step::Wrap(0));
     }
 }

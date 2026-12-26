@@ -138,6 +138,9 @@ pub struct NowPlaying {
     pub name: String,
     pub state: PlayState,
     pub position: Frame,
+    /// The manual playback rate (ADR-0040); 1.0 when unset. While playing, the
+    /// position moves at this speed.
+    pub rate: f32,
     /// From the player once loaded; `None` until then (or if the player cannot tell).
     pub frames: Option<u64>,
     pub sample_rate: Option<u32>,
