@@ -852,7 +852,11 @@ fn the_playhead_stays_put_while_scrolling_past_the_end() {
 /// A 1 s file at 44.1 kHz with a confident 600 BPM span covering the first half and an
 /// unconfident span with a garbage fast tempo covering the second half; the playhead sits in the
 /// unconfident half. `overall_confidence` is the file-level tempo confidence.
-fn unconfident_gap_view(grid_mode: bool, overall_confidence: Option<f32>) -> ViewModel {
+fn unconfident_gap_view(
+    grid_mode: bool,
+    overall_confidence: Option<f32>,
+    offbeat: bool,
+) -> ViewModel {
     let mut signal = reading(600.0, Basis::Signal);
     signal.confidence = overall_confidence;
     signal.tempo.map = Some(Arc::new(TempoMap {
@@ -896,6 +900,7 @@ fn unconfident_gap_view(grid_mode: bool, overall_confidence: Option<f32>) -> Vie
             scrubbing: false,
         }),
         grid_mode,
+        offbeat,
         ..ViewModel::default()
     }
 }
@@ -904,7 +909,7 @@ fn unconfident_gap_view(grid_mode: bool, overall_confidence: Option<f32>) -> Vie
 fn beat_markers_survive_the_playhead_entering_an_unconfident_section() {
     // Reading the marker spacing from the span under the playhead used to hide every marker at
     // once; each span is now thinned by its own tempo.
-    let mut h = Harness::showing(unconfident_gap_view(false, None));
+    let mut h = Harness::showing(unconfident_gap_view(false, None, false));
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let output = h.frame(vec![]);
     // The playhead sits in the unconfident span; the confident span's three in-view beats draw.
@@ -917,7 +922,7 @@ fn beat_markers_survive_the_playhead_entering_an_unconfident_section() {
 
 #[test]
 fn grid_mode_extrapolates_markers_into_unconfident_spans() {
-    let mut h = Harness::showing(unconfident_gap_view(true, Some(1.0)));
+    let mut h = Harness::showing(unconfident_gap_view(true, Some(1.0), false));
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let output = h.frame(vec![]);
     let ticks = beat_tick_marks(&output, wave);
@@ -938,7 +943,7 @@ fn grid_mode_extrapolates_markers_into_unconfident_spans() {
 #[test]
 fn grid_mode_requires_overall_track_confidence() {
     for confidence in [None, Some(0.05)] {
-        let mut h = Harness::showing(unconfident_gap_view(true, confidence));
+        let mut h = Harness::showing(unconfident_gap_view(true, confidence, false));
         let wave = h.rect(Id::unique(WAVEFORM_ID));
         let output = h.frame(vec![]);
         assert_eq!(
@@ -948,13 +953,46 @@ fn grid_mode_requires_overall_track_confidence() {
         );
     }
     // And the toggle itself off means no extrapolation even with full confidence.
-    let mut h = Harness::showing(unconfident_gap_view(false, Some(1.0)));
+    let mut h = Harness::showing(unconfident_gap_view(false, Some(1.0), false));
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let output = h.frame(vec![]);
     assert_eq!(
         beat_ticks(&output, wave),
         3,
         "grid mode off: no extrapolation"
+    );
+}
+
+/// The source frame a screen x maps to, for a whole-file view centred on `position`.
+fn frame_at_x(x: f32, wave: Rect, position: u64, total: u64) -> u64 {
+    let start = position as f64 - total as f64 / 2.0;
+    (start + f64::from(x - wave.left()) / f64::from(wave.width()) * total as f64).round() as u64
+}
+
+#[test]
+fn offbeat_shifts_beat_markers_by_half_a_beat() {
+    // The confident 600 BPM span's in-view beats sit at 8_820, 13_230, 17_640 frames; the
+    // offbeat toggle moves every grid half a period (2_205 frames) later.
+    let tick_frames = |offbeat: bool| {
+        let mut h = Harness::showing(unconfident_gap_view(false, None, offbeat));
+        let wave = h.rect(Id::unique(WAVEFORM_ID));
+        let output = h.frame(vec![]);
+        beat_tick_marks(&output, wave)
+            .iter()
+            .map(|(x, _)| frame_at_x(*x, wave, 30_000, 44_100))
+            .collect::<Vec<_>>()
+    };
+    let plain = tick_frames(false);
+    let shifted = tick_frames(true);
+    assert_eq!(plain, [8_820, 13_230, 17_640], "unshifted beats: {plain:?}");
+    assert_eq!(
+        shifted.len(),
+        plain.len(),
+        "same beats, shifted: {shifted:?}"
+    );
+    assert!(
+        shifted.iter().zip(&plain).all(|(s, p)| *s == p + 2_205),
+        "every marker moved half a beat (2_205 frames): {plain:?} -> {shifted:?}"
     );
 }
 
@@ -1662,6 +1700,7 @@ fn status_bar_buttons_dispatch_their_actions_on_click() {
     for (name, action) in [
         ("loop", Action::ToggleLoop),
         ("grid", Action::ToggleGridMode),
+        ("offbeat", Action::ToggleOffbeat),
         ("play next", Action::TogglePlayNext),
         ("play on select", Action::ToggleAutoplay),
         ("hold", Action::CycleHoldWidth),
@@ -1675,6 +1714,7 @@ fn status_bar_buttons_dispatch_their_actions_on_click() {
     assert!(h.view().looping);
     assert!(!h.view().autoplay);
     assert!(h.view().grid_mode);
+    assert!(h.view().offbeat);
 }
 
 #[test]
@@ -1711,6 +1751,34 @@ fn status_buttons_are_dim_when_off_and_colored_when_on() {
             .any(|pill| pill.rect.contains_rect(text[0])),
         "loop button did not light up"
     );
+}
+
+#[test]
+fn status_pills_show_tooltips_on_hover() {
+    let mut h = Harness::new();
+    for (name, hint) in [
+        ("hold", "click or b to cycle"),
+        ("loop", "loop points (L)"),
+        ("grid", "extrapolate beat markers"),
+        ("offbeat", "half a beat"),
+        ("play next", "shift+A"),
+        ("play on select", "as soon as you select it (a)"),
+    ] {
+        h.move_to(h.rect(status_button_id(name)).center());
+        // Past egui's 0.5 s tooltip delay, with the pointer still and no recent click. The
+        // tooltip opens on the first frame and paints on the next.
+        h.time += 0.6;
+        h.frame(vec![]);
+        let shown = rendered_text(&h.frame(vec![]));
+        assert!(
+            shown.contains(hint),
+            "{name} tooltip missing {hint:?} in:\n{shown}"
+        );
+        // Move away so the next hover starts without a recently shown tooltip.
+        h.move_to(pos2(5.0, 5.0));
+        h.time += 0.3;
+        h.frame(vec![]);
+    }
 }
 
 /// Bounding rects of the text shapes whose text is exactly `wanted`.

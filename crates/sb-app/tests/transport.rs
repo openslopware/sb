@@ -454,6 +454,21 @@ fn m_toggles_grid_mode_and_saves_it() {
 }
 
 #[test]
+fn o_toggles_offbeat_and_saves_it() {
+    let mut h = playing(Settings::default());
+    assert!(!h.view().offbeat);
+    let base = h.settings_store.save_count();
+    h.ch('o');
+    h.tick();
+    assert!(h.view().offbeat);
+    assert_eq!(h.settings_store.save_count(), base + 1);
+    assert_eq!(h.player.take_calls(), [], "no player call");
+    h.ch('o');
+    h.tick();
+    assert!(!h.view().offbeat);
+}
+
+#[test]
 fn the_loop_is_reapplied_after_each_load() {
     let mut h = setup(FILES)
         .settings(Settings {

@@ -28,6 +28,9 @@ pub struct Settings {
     /// Grid mode (ADR-0034 amendment): extrapolate beat grids into spans below the confidence
     /// floor, for tracks whose overall tempo confidence reaches the floor.
     pub grid_mode: bool,
+    /// Offbeat (ADR-0034 amendment): shift every beat grid by half a beat, for tracks whose
+    /// detected grid lands on the offbeat (ska, dub).
+    pub offbeat: bool,
     pub audition_debounce_ms: u64,
     /// Audition the file under the restored cursor on start.
     pub audition_restored: bool,
@@ -73,6 +76,7 @@ impl Default for Settings {
             looping: false,
             play_next: false,
             grid_mode: false,
+            offbeat: false,
             audition_debounce_ms: 80,
             audition_restored: false,
             scrub_loop_unit: LoopUnit::Ms,
@@ -293,6 +297,7 @@ mod tests {
         assert!(!s.looping);
         assert!(!s.play_next);
         assert!(!s.grid_mode);
+        assert!(!s.offbeat);
         assert_eq!(s.audition_debounce(), Duration::from_millis(80));
         assert!(!s.audition_restored);
         assert_eq!(s.export_root, None);
@@ -328,6 +333,7 @@ mod tests {
             looping: true,
             play_next: true,
             grid_mode: true,
+            offbeat: true,
             audition_debounce_ms: 120,
             audition_restored: true,
             scrub_loop_unit: LoopUnit::Beats,

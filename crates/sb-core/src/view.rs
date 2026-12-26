@@ -46,6 +46,8 @@ pub struct ViewModel {
     /// Grid mode (ADR-0034 amendment): beat markers are extrapolated into spans below the
     /// confidence floor when the track's overall tempo confidence reaches the floor.
     pub grid_mode: bool,
+    /// Offbeat (ADR-0034 amendment): every beat grid is shifted by half a beat.
+    pub offbeat: bool,
     /// The width a held pointer loops (ADR-0025).
     pub hold: HoldWidth,
     /// The view changes continuously (the playhead while playing), so the frontend should keep

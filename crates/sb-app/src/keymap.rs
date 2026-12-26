@@ -200,6 +200,12 @@ impl Default for Keymap {
             ToggleGridMode,
             "toggle beat grid extrapolation",
         );
+        bind(
+            Global,
+            &[ch('o')],
+            ToggleOffbeat,
+            "toggle offbeat grid shift (half a beat)",
+        );
         bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");
         bind(Global, &[ch('?')], ToggleHelp, "help");
         bind(Global, &[ch('q'), ctrl(Key::Char('q'))], Quit, "quit");

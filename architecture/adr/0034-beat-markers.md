@@ -1,7 +1,8 @@
 # ADR-0034: Beat markers come from beat grids inside the tempo map, drawn with level of detail
 
 - Status: accepted; amended 2026-12-26 (per-section level of detail, thinning by powers of four,
-  and grid mode extrapolating into unconfident spans — see Amendments)
+  and grid mode extrapolating into unconfident spans, plus an offbeat half-beat
+  shift — see Amendments)
 - Date: 2026-12-24
 - View: adr_0034 (`architecture/images/adr/adr_0034.png`)
 - Extends: ADR-0012 (tempo facet), ADR-0017 (tempo map), ADR-0033 (confidence caching)
@@ -128,3 +129,13 @@ It applies only when the track's overall tempo confidence reaches the floor; con
 keep their own grids and their own per-section thinning either way. The extrapolation derives
 from the stored tempo map, so it needs no re-analysis, no facet version bump and no cache
 invalidation. Extrapolated beats carry indices re-based from the first beat in range.
+
+## Amendment (2026-12-26): offbeat toggle shifts every grid by half a beat
+
+For tracks whose detected grid lands on the offbeat (ska, dub), an `offbeat` setting (`o` key,
+status-bar pill) shifts every grid by half a beat. The shift is applied where beats are
+generated (`TempoMap::for_each_beat`), per span period, so confident and grid-mode-extrapolated
+grids shift together and any future consumer (the deferred snapping ADR) inherits it. Beat
+indices became absolute `i64` grid indices — negative when a shifted or backward-extended grid
+reaches before its origin — so thinning phases stay stable while the view scrolls. The measured
+facets are untouched: no re-analysis, no cache invalidation.

@@ -480,6 +480,10 @@ impl App {
                 self.settings.grid_mode = !self.settings.grid_mode;
                 self.save_settings();
             }
+            Action::ToggleOffbeat => {
+                self.settings.offbeat = !self.settings.offbeat;
+                self.save_settings();
+            }
             Action::CycleHoldWidth => {
                 hold::cycle(&mut self.settings);
                 self.hold_width_changed();
@@ -2039,6 +2043,7 @@ impl App {
             looping: self.settings.looping,
             play_next: self.settings.play_next,
             grid_mode: self.settings.grid_mode,
+            offbeat: self.settings.offbeat,
             hold: hold::width(
                 &self.settings,
                 self.current.as_ref().map_or(&[], |c| &c.tempo),

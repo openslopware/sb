@@ -299,19 +299,29 @@ fn beat_stride(px_per_beat: f64) -> u32 {
     stride
 }
 
+/// Beat marker modes (ADR-0034 amendments): grid mode extrapolates grids into spans below the
+/// confidence floor; offbeat shifts every grid by half a beat.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct BeatModes {
+    pub extrapolate: bool,
+    /// In beats; 0.5 for the offbeat toggle.
+    pub phase_shift: f64,
+}
+
 /// Beat markers (ADR-0034) with per-section level of detail: each confident span is thinned by
 /// its own tempo — a ruler tick at every grid beat when they fit, then every fourth beat (bars),
 /// every 4 bars, 16 bars and so on, by powers of four — so one section's crowding never hides or
 /// over-densifies another's markers, and a section's markers stay the same as the playhead moves
 /// through other sections. Spans below the confidence floor contribute no markers unless
-/// `extrapolate` is set (grid mode), in which case they inherit the nearest confident span's grid.
+/// `modes.extrapolate` is set (grid mode), in which case they inherit the nearest confident
+/// span's grid. `modes.phase_shift` moves every grid by that many beats (the offbeat toggle).
 pub(crate) fn paint_beats(
     painter: &Painter,
     rect: Rect,
     visible: Visible,
     map: &TempoMap,
     rate: u32,
-    extrapolate: bool,
+    modes: BeatModes,
     colors: &Colors,
 ) {
     let range = (visible.start.max(0.0) as u64)..(visible.end().max(0.0) as u64);
@@ -319,12 +329,13 @@ pub(crate) fn paint_beats(
         range,
         rate,
         format::MIN_CONFIDENCE,
-        extrapolate,
+        modes.extrapolate,
+        modes.phase_shift,
         |span, beat| {
             // Each span is thinned by its own tempo (ADR-0034, amendment 2026-12-26).
             let px_per_beat = f64::from(rect.width()) * span.period_frames(rate) / visible.frames;
             let stride = beat_stride(px_per_beat);
-            if stride == 0 || beat.index % stride != 0 {
+            if stride == 0 || beat.index % i64::from(stride) != 0 {
                 return;
             }
             let x = visible.x_of(beat.frame as f64, rect.left(), rect.width());

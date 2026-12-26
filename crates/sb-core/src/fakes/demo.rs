@@ -250,6 +250,7 @@ impl DemoApp {
             Action::ToggleLoop => self.view.looping = !self.view.looping,
             Action::ToggleAutoplay => self.view.autoplay = !self.view.autoplay,
             Action::ToggleGridMode => self.view.grid_mode = !self.view.grid_mode,
+            Action::ToggleOffbeat => self.view.offbeat = !self.view.offbeat,
             Action::OpenShelfPicker => {
                 self.view.modal = Some(Modal::ShelfPicker {
                     filter: String::new(),
@@ -485,6 +486,7 @@ fn canned_view() -> ViewModel {
         looping: false,
         play_next: false,
         grid_mode: false,
+        offbeat: false,
         hold: HoldWidth::default(),
         animating: false,
     }

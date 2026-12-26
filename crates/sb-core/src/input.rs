@@ -114,6 +114,9 @@ pub enum Action {
     /// Grid mode (ADR-0034 amendment): extrapolate beat grids into spans below the confidence
     /// floor, for tracks whose overall tempo confidence reaches the floor.
     ToggleGridMode,
+    /// Offbeat (ADR-0034 amendment): shift every beat grid by half a beat, for tracks whose
+    /// detected grid lands on the offbeat (ska, dub).
+    ToggleOffbeat,
     SeekStep {
         forward: bool,
         large: bool,

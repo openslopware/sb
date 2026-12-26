@@ -1390,15 +1390,12 @@ fn transport(
             && reading
                 .confidence
                 .is_some_and(|c| c >= format::MIN_CONFIDENCE);
-        waveform::paint_beats(
-            ui.painter(),
-            rect,
-            visible,
-            map,
-            rate.get(),
+        // The offbeat toggle shifts every grid by half a beat (ADR-0034 amendment).
+        let modes = waveform::BeatModes {
             extrapolate,
-            &colors,
-        );
+            phase_shift: if view.offbeat { 0.5 } else { 0.0 },
+        };
+        waveform::paint_beats(ui.painter(), rect, visible, map, rate.get(), modes, &colors);
     }
     if let Some(points) = np.loop_region {
         waveform::paint_loop_points(ui.painter(), rect, visible, points, &colors);
@@ -1577,12 +1574,30 @@ pub(crate) fn status_button_id(name: &'static str) -> Id {
     Id::unique(("status-bar", name))
 }
 
+/// Brief hover descriptions for the status pills, with their key hints. Like `WAVE_HELP`, these
+/// name the current bindings; if bindings become user settings (ADR-0041), the hints must follow.
+fn pill_tooltip(name: &str) -> &'static str {
+    match name {
+        "hold" => "Hold loop width — click or b to cycle ms, beats and bars; ctrl+up/down steps",
+        "loop" => "Loop mode — repeat the file's loop points (L)",
+        "grid" => {
+            "Grid mode — extrapolate beat markers into low-confidence sections (m); only for tracks with a confident overall tempo"
+        }
+        "offbeat" => {
+            "Offbeat — shift every beat grid by half a beat, for offbeat detections like Ska or Reggae (o)"
+        }
+        "play next" => "Play the next file when this one ends (shift+A)",
+        "play on select" => "Play a file as soon as you select it (a)",
+        _ => "",
+    }
+}
+
 /// A status-bar button painted as a pill: dim while `on` is false, colored while true, both
 /// brightening under the pointer. Clicking dispatches `action`.
 fn pill_button(
     ui: &mut Ui,
     pills: &PillStyle,
-    id: Id,
+    name: &'static str,
     text: &str,
     on: bool,
     action: Action,
@@ -1600,7 +1615,8 @@ fn pill_button(
     let width = galley.mesh_bounds.width() + 2.0 * PILL_PAD_X;
     let height = pill_height(&galley, pills.height);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let response = ui.interact(rect, id, Sense::click());
+    let response = ui.interact(rect, status_button_id(name), Sense::click());
+    let response = response.on_hover_text(pill_tooltip(name));
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -1627,7 +1643,7 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             pill_button(
                 ui,
                 &pills,
-                status_button_id("hold"),
+                "hold",
                 &format::hold_width(view.hold),
                 true,
                 Action::CycleHoldWidth,
@@ -1636,7 +1652,7 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             pill_button(
                 ui,
                 &pills,
-                status_button_id("loop"),
+                "loop",
                 "loop",
                 view.looping,
                 Action::ToggleLoop,
@@ -1645,7 +1661,7 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             pill_button(
                 ui,
                 &pills,
-                status_button_id("grid"),
+                "grid",
                 "grid",
                 view.grid_mode,
                 Action::ToggleGridMode,
@@ -1654,7 +1670,16 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             pill_button(
                 ui,
                 &pills,
-                status_button_id("play next"),
+                "offbeat",
+                "offbeat",
+                view.offbeat,
+                Action::ToggleOffbeat,
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                "play next",
                 "play next",
                 view.play_next,
                 Action::TogglePlayNext,
@@ -1663,7 +1688,7 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             pill_button(
                 ui,
                 &pills,
-                status_button_id("play on select"),
+                "play on select",
                 "play on select",
                 view.autoplay,
                 Action::ToggleAutoplay,
