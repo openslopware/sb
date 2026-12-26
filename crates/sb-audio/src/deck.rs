@@ -13,12 +13,10 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use gstreamer as gst;
-use gstreamer_app as gst_app;
 use sb_core::vinyl::{Extent, Vinyl, equal_power as gains};
 use sb_core::{Frame, Pcm, Region, ScrubFeel};
 
-use crate::time::frames_to_ns;
+use crate::output::BlockOutput;
 use crate::worker::Msg;
 
 /// Spans kept for mapping output frames back to source frames. Only the last few hundred
@@ -548,19 +546,19 @@ impl Deck {
 
     /// Tops up `appsrc` to the lead. Pushes in cursor order because every caller holds the
     /// deck lock across the push; a refused push (flushing, stopped) leaves the cursor alone.
-    pub fn pump(&mut self, src: &gst_app::AppSrc) {
+    pub fn pump(&mut self, out: &mut dyn BlockOutput) {
         if self.pcm.channels == 0 {
             return;
         }
-        while self.feed.state == FeedState::Running && src.current_level_bytes() < self.lead_bytes {
+        while self.feed.state == FeedState::Running && out.level_bytes() < self.lead_bytes {
             match self.next_step() {
                 Step::Push(frames) => {
                     let pushed = if self.vinyl.is_some() {
-                        self.push_scrubbed(src, frames)
+                        self.push_scrubbed(out, frames)
                     } else if self.hold.is_some() || self.fade.is_some() || self.unwrap.is_some() {
-                        self.push_mixed(src, frames)
+                        self.push_mixed(out, frames)
                     } else {
-                        self.push(src, frames)
+                        self.push(out, frames)
                     };
                     if !pushed {
                         return;
@@ -651,7 +649,7 @@ impl Deck {
     }
 
     /// Like `push`, with the hold's wrap crossfade and the running fades mixed in.
-    fn push_mixed(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
+    fn push_mixed(&mut self, out: &mut dyn BlockOutput, frames: u64) -> bool {
         let ch = usize::from(self.pcm.channels);
         let cursor = self.feed.cursor;
         let wrap = self.hold.map(|h| self.wrap(h));
@@ -678,7 +676,7 @@ impl Deck {
                 samples.push(v);
             }
         }
-        if !self.push_samples(src, frames, &samples) {
+        if !self.push_samples(out, frames, &samples) {
             return false;
         }
         if let Some(fade) = self.unwrap.as_mut() {
@@ -699,7 +697,7 @@ impl Deck {
 
     /// Pushes up to `frames` frames read along the vinyl's path. Ends the scrub at the frame its
     /// spin-up completes, so normal playback continues from a whole frame.
-    fn push_scrubbed(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
+    fn push_scrubbed(&mut self, out: &mut dyn BlockOutput, frames: u64) -> bool {
         let ch = usize::from(self.pcm.channels);
         let extent = Extent {
             decoded: self.pcm.frames(),
@@ -729,7 +727,7 @@ impl Deck {
         if let Some(start) = first {
             let speed = (vinyl.position() - start) / n as f64;
             self.feed.span(start, speed);
-            if !self.push_samples(src, n, &samples) {
+            if !self.push_samples(out, n, &samples) {
                 self.vinyl = Some(vinyl);
                 return false;
             }
@@ -750,7 +748,7 @@ impl Deck {
         self.cross_to(to, hold.crossfade);
     }
 
-    fn push(&mut self, src: &gst_app::AppSrc, frames: u64) -> bool {
+    fn push(&mut self, out: &mut dyn BlockOutput, frames: u64) -> bool {
         let cursor = self.feed.cursor;
         let samples: Vec<f32> = self
             .pcm
@@ -758,28 +756,12 @@ impl Deck {
             .flatten()
             .copied()
             .collect();
-        self.push_samples(src, frames, &samples)
+        self.push_samples(out, frames, &samples)
     }
 
     /// Pushes `frames` frames of interleaved `samples` and advances the cursor past them.
-    fn push_samples(&mut self, src: &gst_app::AppSrc, frames: u64, samples: &[f32]) -> bool {
-        let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for sample in samples {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        let mut buffer = gst::Buffer::from_mut_slice(bytes);
-        {
-            let buffer = buffer.get_mut().expect("a fresh buffer is writable");
-            let out = self.feed.out;
-            let pts = frames_to_ns(out, self.pcm.rate);
-            buffer.set_pts(gst::ClockTime::from_nseconds(pts));
-            buffer.set_duration(gst::ClockTime::from_nseconds(
-                frames_to_ns(out + frames, self.pcm.rate) - pts,
-            ));
-            buffer.set_offset(out);
-            buffer.set_offset_end(out + frames);
-        }
-        if src.push_buffer(buffer).is_err() {
+    fn push_samples(&mut self, out: &mut dyn BlockOutput, frames: u64, samples: &[f32]) -> bool {
+        if !out.push_block(self.feed.out, frames, self.pcm.rate, samples) {
             return false;
         }
         self.feed.cursor += frames;

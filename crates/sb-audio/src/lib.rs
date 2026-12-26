@@ -12,6 +12,7 @@
 
 mod decoder;
 mod deck;
+mod output;
 mod pipeline;
 mod time;
 mod worker;

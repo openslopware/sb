@@ -12,7 +12,8 @@ use gstreamer_app as gst_app;
 use gstreamer_audio as gst_audio;
 
 use crate::deck::{self, Deck};
-use crate::time::ns_to_frames;
+use crate::output::BlockOutput;
+use crate::time::{frames_to_ns, ns_to_frames};
 use crate::worker::Msg;
 
 fn element(factory: &str) -> Result<gst::Element, String> {
@@ -75,7 +76,7 @@ impl Output {
                 .need_data(move |src, _| {
                     let mut deck = deck::lock(&feed_deck);
                     deck.live = true;
-                    deck.pump(src);
+                    deck.pump(&mut AppSrcBlockOutput::new(src));
                 })
                 .seek_data(move |_, _| {
                     deck::lock(&deck).apply_flush();
@@ -116,10 +117,22 @@ impl Output {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn start(&self, caps: &gst::Caps, lead_bytes: u64, play: bool) -> bool {
-        self.src.set_caps(Some(caps));
+    pub fn start(&self, rate: u32, channels: u16, lead_bytes: u64, play: bool) -> bool {
+        // The decode delivers F32LE interleaved at the source rate and channel count.
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "F32LE")
+            .field("layout", "interleaved")
+            .field("rate", rate as i32)
+            .field("channels", i32::from(channels))
+            .build();
+        self.src.set_caps(Some(&caps));
         self.src.set_max_bytes(lead_bytes.max(1));
         self.set_playing(play)
+    }
+
+    /// The block sink the deck pumps into (ADR-0039 seam).
+    pub fn block_output(&self) -> AppSrcBlockOutput<'_> {
+        AppSrcBlockOutput::new(&self.src)
     }
 
     pub fn set_playing(&self, play: bool) -> bool {
@@ -154,5 +167,42 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+/// The Gst output's block sink: wraps the appsrc (ADR-0039 seam). Owns the gst buffer
+/// construction (pts/duration/offset on the output timeline) that used to live in the deck.
+pub(crate) struct AppSrcBlockOutput<'a> {
+    src: &'a gst_app::AppSrc,
+}
+
+impl<'a> AppSrcBlockOutput<'a> {
+    pub(crate) fn new(src: &'a gst_app::AppSrc) -> Self {
+        Self { src }
+    }
+}
+
+impl BlockOutput for AppSrcBlockOutput<'_> {
+    fn level_bytes(&self) -> u64 {
+        self.src.current_level_bytes()
+    }
+
+    fn push_block(&mut self, out_frame: u64, frames: u64, rate: u32, samples: &[f32]) -> bool {
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut buffer = gst::Buffer::from_mut_slice(bytes);
+        {
+            let buffer = buffer.get_mut().expect("a fresh buffer is writable");
+            let pts = frames_to_ns(out_frame, rate);
+            buffer.set_pts(gst::ClockTime::from_nseconds(pts));
+            buffer.set_duration(gst::ClockTime::from_nseconds(
+                frames_to_ns(out_frame + frames, rate) - pts,
+            ));
+            buffer.set_offset(out_frame);
+            buffer.set_offset_end(out_frame + frames);
+        }
+        self.src.push_buffer(buffer).is_ok()
     }
 }

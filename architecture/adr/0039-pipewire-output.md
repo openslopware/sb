@@ -1,6 +1,6 @@
 # ADR-0039: Rust-native playback output through PipeWire, GStreamer output as fallback
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-25
 - View: adr_0039 (`architecture/images/adr/adr_0039.png`)
 - Extends: ADR-0009 (in-memory deck), ADR-0038 (shared decode crate), ADR-0003
@@ -47,6 +47,16 @@ timing, and every call returning immediately.
 4. **Latency control**: quantum and buffer sizes become explicit stream params (today they
    are implicit in appsrc's lead), and `position()` compensation reads PipeWire's
    time/latency params instead of the gst clock query.
+5. **Seek design (from the measured spike findings)**: seeks are feed-cursor moves with a
+   bounded lead drain, or crossfades — `stream.flush()` is **not** used for seeks: the
+   epoch-correlated monitor recording showed it does not retract queued audio and produces
+   an audible discontinuity pop. The deck's cursor-owned seek model (ADR-0009) carries over
+   unchanged; only the output timeline restart changes mechanism.
+6. **Threading**: pipewire-rs 0.10 types are entirely `!Send`/`!Sync`, so `PipeWireOutput`
+   lives on a dedicated output thread running its mainloop. The worker and caller threads
+   communicate with it via messages and atomics (`heard_frames` published for
+   `position()`); decoder-thread pumps route through the output engine rather than touching
+   the stream directly.
 
 ## Consequences
 
@@ -61,20 +71,20 @@ timing, and every call returning immediately.
   bundled library; gst-free builds drop the bundled gst plugins (packaging already
   follows `sb_core::AUDIO_EXTENSIONS`).
 
-## Open implementation questions (feasibility spike before acceptance)
+## Implementation questions — status after the spike
 
-1. **Seek/flush semantics**: the gst appsrc flush drops queued audio instantly. PipeWire
-   queues buffers server-side — can queued buffers be retracted on seek
-   (`pw_stream_flush` / deactivate-reactivate), or must the design accept up to one
-   buffer of pre-seek audio? This determines whether the sample-exact seek guarantee
-   survives unchanged.
-2. **Headless testing**: can a PipeWire daemon run in this environment (session bus,
-   dummy sink) for the capture-based tests, or do tests use a fake output engine on the
-   new seam?
-3. **Heard-frames query**: which PipeWire time/latency params yield the heard frame for
-   `position()` compensation, matching today's clock-query behaviour.
-4. **Defaults**: quantum/buffer values and the mapping of today's 10 ms block / 20 ms
-   lead onto stream params.
+1. **Seek/flush semantics — answered** (decision 5 above): flush does not retract and
+   pops; seeks are cursor moves with bounded lead drain or crossfades.
+2. **Headless testing — partially answered**: the live session plus monitor recording
+   (parecord on the sink monitor) works as a verification harness; spawning an isolated
+   daemon for automated tests is still open. A fake output engine on the seam remains
+   the fallback plan for headless CI.
+3. **Heard-frames query — answered**: `heard ≈ ticks − delay` (`queued` reads 0 with the
+   MAP_BUFFERS pull model); published via atomics from the output thread.
+4. **Defaults — partially answered**: the requested quantum is honored, but buffers
+   negotiate at ~48 quanta, so buffer-count negotiation (`SPA_PARAM_Buffers` via
+   `update_params`) is the dominant lever; a hand-rolled pod stalled negotiation and
+   needs a proper pod builder.
 
 ## Spike findings (preliminary, 2026-12-25 — see spike/PIPEWIRE_SPIKE.md)
 

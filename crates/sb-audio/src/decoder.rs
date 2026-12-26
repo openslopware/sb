@@ -13,6 +13,7 @@ use gstreamer_app as gst_app;
 use sb_core::{AudioProps, AudioSpec, BlockSink, CancelToken, DecodeError};
 
 use crate::deck::{self, Deck};
+use crate::pipeline::AppSrcBlockOutput;
 use crate::worker::Msg;
 
 /// A running decode: cancel + join on drop.
@@ -144,7 +145,7 @@ impl BlockSink for DeckSink {
         }
         deck.append(self.rate, self.channels, data.iter().copied());
         if deck.live {
-            deck.pump(&self.src);
+            deck.pump(&mut AppSrcBlockOutput::new(&self.src));
         }
     }
 }

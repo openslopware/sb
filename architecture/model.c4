@@ -643,12 +643,12 @@ model {
     metadata { adr 'ADR-0028' }
   }
   sb.audio -> pipewire 'output via pipewire-rs (primary)' {
-    #proposed
+    #accepted
     link ./adr/0039-pipewire-output.md 'ADR-0039'
     metadata { adr 'ADR-0039' }
   }
   sb.audio -> gst 'output fallback; position clock' {
-    #proposed
+    #accepted
     link ./adr/0039-pipewire-output.md 'ADR-0039'
     metadata { adr 'ADR-0039' }
   }

@@ -375,7 +375,7 @@ impl Worker {
                 let mut deck = self.deck();
                 deck.pcm.finish();
                 if deck.live {
-                    deck.pump(&self.output.src);
+                    deck.pump(&mut self.output.block_output());
                 }
                 // Dropped after the deck guard: joining the decode thread must not deadlock
                 // against a sink waiting for the deck lock.
@@ -397,13 +397,6 @@ impl Worker {
         let Phase::Opening(opening) = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return;
         };
-        // The decode delivers F32LE interleaved at the source rate and channel count.
-        let caps = gst::Caps::builder("audio/x-raw")
-            .field("format", "F32LE")
-            .field("layout", "interleaved")
-            .field("rate", rate as i32)
-            .field("channels", i32::from(channels))
-            .build();
         let lead_bytes = {
             let mut deck = self.deck();
             // An empty file never delivers a block to fix the format.
@@ -413,7 +406,7 @@ impl Worker {
             deck.feed = Feed::at(start);
             deck.lead_bytes()
         };
-        if !self.output.start(&caps, lead_bytes, opening.play) {
+        if !self.output.start(rate, channels, lead_bytes, opening.play) {
             return self.fail(&opening.track, "the audio output refused the stream");
         }
         self.phase = Phase::Open(Open {
@@ -587,7 +580,7 @@ impl Open {
             Command::Release => {
                 let mut d = deck::lock(deck);
                 if d.release() {
-                    d.pump(&output.src);
+                    d.pump(&mut output.block_output());
                     drop(d);
                     self.playing = true;
                     output.set_playing(true);
@@ -628,13 +621,13 @@ impl Open {
                 if !self.playing || heard < out_end {
                     let mut d = deck::lock(deck);
                     d.feed.state = deck::FeedState::Running;
-                    d.pump(&output.src);
+                    d.pump(&mut output.block_output());
                 } else {
                     self.seek(restart, output, deck);
                 }
             }
             (End::Draining | End::Ended, _) => self.seek(restart, output, deck),
-            (End::Feeding, None) => deck::lock(deck).pump(&output.src),
+            (End::Feeding, None) => deck::lock(deck).pump(&mut output.block_output()),
         }
     }
 
