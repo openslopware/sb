@@ -6,8 +6,10 @@
 //! (command timer, state changes, process) is dispatched on that thread's mainloop —
 //! RT_PROCESS is deliberately not set, as it would move the process callback to the
 //! realtime data thread. The worker reaches the engine through a command channel; the
-//! thread publishes the heard output frames through an atomic (read by `position()` and
-//! the worker's tail watch) and posts `Msg::Flushed` and `Msg::OutputError` back.
+//! thread publishes the heard output frames through two atomics: the raw counter (read by
+//! the worker's tail watch) and the wall-clock-interpolated playhead (read by
+//! `position()`, smooth between the negotiated ~256 ms process-callback boundaries) —
+//! and posts `Msg::Flushed` and `Msg::OutputError` back.
 //!
 //! All pumping happens in the stream's process callback — the pull model: the server
 //! dequeues a buffer and the callback fills it from the deck — so worker-side and
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::properties::properties;
@@ -67,6 +69,8 @@ struct Shared {
     epoch: u64,
     /// Bytes per frame of the current stream's format.
     stride: usize,
+    /// Frame rate of the current stream, for the wall-clock playhead estimate.
+    rate: u32,
     playing: bool,
     /// A Flush command is waiting for the next process-callback boundary.
     flush_pending: bool,
@@ -76,8 +80,27 @@ struct Shared {
     heard: u64,
     /// Absolute heard (ticks - delay) at the last refresh, to integrate deltas.
     last_abs: i64,
+    /// Wall-clock anchor of the playhead estimate: while playing, the published position
+    /// is `anchor_heard` plus the frames elapsed since `anchor`.
+    anchor: Instant,
+    anchor_heard: u64,
     /// Samples of a block split at a buffer boundary, written first into the next buffer.
     pending: Vec<f32>,
+}
+
+/// The playhead the UI reads: the heard counter plus the wall-clock time since the last
+/// process-callback boundary, frozen while paused. The negotiated buffering can hold ~256 ms
+/// between callbacks (ADR-0039 spike), so the raw counter alone would step the playhead in
+/// quarter-second jumps; the estimate interpolates like the gst clock query does. Clamped to
+/// half a second of run-ahead so a late callback cannot run the estimate away. Like the fake
+/// engine's `due`, but the raw counter stays authoritative for the worker's tail watch.
+fn due(s: &Shared) -> u64 {
+    if !s.playing || s.rate == 0 {
+        return s.anchor_heard;
+    }
+    let elapsed = s.anchor.elapsed().as_secs_f64() * f64::from(s.rate);
+    s.anchor_heard
+        .saturating_add((elapsed as u64).min(u64::from(s.rate) / 2))
 }
 
 /// The stream and its listener, dropped listener-first so no callback outlives the
@@ -92,6 +115,8 @@ type StreamSlot = (
 pub(crate) struct PipeWireOutput {
     tx: Option<Sender<Command>>,
     heard: Arc<AtomicU64>,
+    /// The smoothed playhead `position()` reads; `heard` stays raw for the tail watch.
+    position: Arc<AtomicU64>,
     epoch: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
@@ -103,18 +128,21 @@ impl PipeWireOutput {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (init_tx, init_rx) = std::sync::mpsc::channel();
         let heard = Arc::new(AtomicU64::new(0));
+        let position = Arc::new(AtomicU64::new(0));
         let epoch = Arc::new(AtomicU64::new(0));
         let thread = {
             let heard = heard.clone();
+            let position = position.clone();
             std::thread::Builder::new()
                 .name("sb-audio-pipewire".into())
-                .spawn(move || output_thread(cmd_rx, init_tx, deck, tx, heard))
+                .spawn(move || output_thread(cmd_rx, init_tx, deck, tx, heard, position))
                 .map_err(|e| format!("cannot start the PipeWire output thread: {e}"))?
         };
         match init_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 tx: Some(cmd_tx),
                 heard,
+                position,
                 epoch,
                 thread: Some(thread),
             }),
@@ -129,9 +157,10 @@ impl PipeWireOutput {
         }
     }
 
-    /// The heard frames `position()` reads (output-timeline frames).
-    pub fn heard(&self) -> Arc<AtomicU64> {
-        self.heard.clone()
+    /// The smoothed playhead `position()` reads (output-timeline frames): the heard
+    /// counter interpolated with the wall clock between process-callback boundaries.
+    pub fn position(&self) -> Arc<AtomicU64> {
+        self.position.clone()
     }
 
     fn send(&self, command: Command) -> bool {
@@ -143,6 +172,7 @@ impl OutputEngine for PipeWireOutput {
     fn start(&mut self, rate: u32, channels: u16, lead_bytes: u64, play: bool) -> bool {
         let epoch = self.epoch.load(Ordering::SeqCst);
         self.heard.store(0, Ordering::Relaxed);
+        self.position.store(0, Ordering::Relaxed);
         self.send(Command::Start {
             epoch,
             rate,
@@ -209,6 +239,7 @@ fn output_thread(
     deck: Arc<Mutex<Deck>>,
     tx: Sender<Msg>,
     heard: Arc<AtomicU64>,
+    position: Arc<AtomicU64>,
 ) {
     pw::init();
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
@@ -243,11 +274,14 @@ fn output_thread(
     let shared = Rc::new(RefCell::new(Shared {
         epoch: 0,
         stride: 0,
+        rate: 0,
         playing: false,
         flush_pending: false,
         announced: false,
         heard: 0,
         last_abs: 0,
+        anchor: Instant::now(),
+        anchor_heard: 0,
         pending: Vec::new(),
     }));
     let slot: Rc<RefCell<Option<StreamSlot>>> = Rc::new(RefCell::new(None));
@@ -259,11 +293,12 @@ fn output_thread(
         let deck = deck.clone();
         let tx = tx.clone();
         let heard = heard.clone();
+        let position = position.clone();
         mainloop.loop_().add_timer(move |_expirations| {
             loop {
                 match cmd.try_recv() {
                     Ok(command) => {
-                        handle_command(command, core, &shared, &slot, &deck, &tx, &heard)
+                        handle_command(command, core, &shared, &slot, &deck, &tx, &heard, &position)
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -275,7 +310,7 @@ fn output_thread(
                 }
             }
             if let Some((_, stream)) = &*slot.borrow() {
-                refresh_heard(stream, &shared, &heard);
+                refresh_heard(stream, &shared, &heard, &position);
             }
         })
     };
@@ -295,6 +330,7 @@ fn handle_command(
     deck: &Arc<Mutex<Deck>>,
     tx: &Sender<Msg>,
     heard: &Arc<AtomicU64>,
+    position: &Arc<AtomicU64>,
 ) {
     match command {
         Command::Start {
@@ -309,18 +345,22 @@ fn handle_command(
                 let mut s = shared.borrow_mut();
                 s.epoch = epoch;
                 s.stride = 4 * usize::from(channels);
+                s.rate = rate;
                 s.playing = play;
                 s.flush_pending = false;
                 s.announced = false;
                 s.heard = 0;
                 s.last_abs = 0;
+                s.anchor = Instant::now();
+                s.anchor_heard = 0;
                 s.pending.clear();
             }
             heard.store(0, Ordering::Relaxed);
+            position.store(0, Ordering::Relaxed);
             log::debug!(
                 "PipeWire start: {rate} Hz, {channels} ch, lead {lead_bytes} B, play={play}"
             );
-            match open_stream(core, rate, channels, shared, deck, tx, heard) {
+            match open_stream(core, rate, channels, shared, deck, tx, heard, position) {
                 Ok(stream) => *slot.borrow_mut() = Some(stream),
                 Err(reason) => {
                     log::warn!("PipeWire output: {reason}");
@@ -350,6 +390,7 @@ fn open_stream(
     deck: &Arc<Mutex<Deck>>,
     tx: &Sender<Msg>,
     heard: &Arc<AtomicU64>,
+    position: &Arc<AtomicU64>,
 ) -> Result<StreamSlot, String> {
     let quantum = std::env::var("SB_PIPEWIRE_QUANTUM")
         .ok()
@@ -374,6 +415,7 @@ fn open_stream(
         let process_deck = deck.clone();
         let process_tx = tx.clone();
         let process_heard = heard.clone();
+        let process_position = position.clone();
         stream
             .add_local_listener_with_user_data(shared.clone())
             .state_changed(
@@ -396,7 +438,14 @@ fn open_stream(
                 },
             )
             .process(move |stream, s: &mut Rc<RefCell<Shared>>| {
-                process(stream, s, &process_deck, &process_tx, &process_heard);
+                process(
+                    stream,
+                    s,
+                    &process_deck,
+                    &process_tx,
+                    &process_heard,
+                    &process_position,
+                );
             })
             .register()
             .map_err(|e| format!("cannot register the stream listener: {e}"))?
@@ -471,6 +520,7 @@ fn process(
     deck: &Arc<Mutex<Deck>>,
     tx: &Sender<Msg>,
     heard: &Arc<AtomicU64>,
+    position: &Arc<AtomicU64>,
 ) {
     // A pending flush is applied at this buffer boundary: the feed jumps to its target
     // and the heard timeline restarts. Already-queued old audio plays out, bounded by the
@@ -483,8 +533,11 @@ fn process(
             s.pending.clear();
             s.heard = 0;
             s.last_abs = abs;
+            s.anchor = Instant::now();
+            s.anchor_heard = 0;
         }
         heard.store(0, Ordering::Relaxed);
+        position.store(0, Ordering::Relaxed);
         deck::lock(deck).apply_flush();
         let epoch = shared.borrow().epoch;
         let _ = tx.send(Msg::Flushed { epoch });
@@ -543,24 +596,39 @@ fn process(
     *chunk.stride_mut() = stride as i32;
     *chunk.size_mut() = capacity as u32;
 
-    refresh_heard(stream, shared, heard);
+    refresh_heard(stream, shared, heard, position);
     announce(shared, tx);
 }
 
-/// Integrates the stream clock into the published heard frames. Called from the poll
-/// timer and the process callback, both on the output thread. While paused the published
-/// frames freeze; the absolute clock keeps tracking so a resume continues seamlessly.
-fn refresh_heard(stream: &pw::stream::Stream, shared: &Rc<RefCell<Shared>>, heard: &Arc<AtomicU64>) {
+/// Integrates the stream clock into the published heard frames and the smoothed playhead.
+/// Called from the poll timer and the process callback, both on the output thread. While
+/// paused the published frames freeze; the absolute clock keeps tracking so a resume
+/// continues seamlessly. The raw counter stays authoritative for the worker's tail watch;
+/// the playhead atomic additionally interpolates the wall clock between callback
+/// boundaries (see `due`).
+fn refresh_heard(
+    stream: &pw::stream::Stream,
+    shared: &Rc<RefCell<Shared>>,
+    heard: &Arc<AtomicU64>,
+    position: &Arc<AtomicU64>,
+) {
     let Ok(t) = stream.time() else {
         return;
     };
     let abs = t.ticks() as i64 - t.delay();
     let mut s = shared.borrow_mut();
-    if s.playing {
-        s.heard = s.heard.saturating_add((abs - s.last_abs).max(0) as u64);
+    if abs != s.last_abs {
+        if s.playing {
+            s.heard = s.heard.saturating_add((abs - s.last_abs).max(0) as u64);
+        }
+        s.last_abs = abs;
+        // A new process-callback boundary: re-anchor the wall-clock estimate at the
+        // raw counter, which is exact here.
+        s.anchor = Instant::now();
+        s.anchor_heard = s.heard;
     }
-    s.last_abs = abs;
     heard.store(s.heard, Ordering::Relaxed);
+    position.store(due(&s), Ordering::Relaxed);
 }
 
 /// Writes interleaved f32 samples as little-endian bytes.

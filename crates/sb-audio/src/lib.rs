@@ -91,7 +91,8 @@ enum PositionSource {
     /// The Gst pipeline clock.
     #[cfg(feature = "gst-output")]
     Gst(gst::Pipeline),
-    /// An engine's published heard frames (PipeWire, fake).
+    /// An engine's published playhead (PipeWire, fake): heard frames, interpolated with
+    /// the wall clock between the engine's updates.
     #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
     Heard(Arc<AtomicU64>),
 }
@@ -134,7 +135,7 @@ impl GstPlayer {
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
         let gate = Arc::new(Gate::new(events));
         let output = PipeWireOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
-        let position = PositionSource::Heard(output.heard());
+        let position = PositionSource::Heard(output.position());
         Self::spawn(rx, tx, deck, gate, Box::new(output), position)
     }
 

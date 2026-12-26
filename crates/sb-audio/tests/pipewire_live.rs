@@ -55,6 +55,12 @@ fn plays_through_the_session_daemon() {
     let started = Instant::now();
     let mut events: Vec<AdapterEvent> = Vec::new();
     let mut phase = Phase::Playing;
+    // Playhead smoothness watch: while playing, the position must keep advancing in small
+    // steps. The negotiated buffering alone used to freeze it for ~256 ms at a time
+    // (ADR-0039 spike); the engine now interpolates the wall clock between process-callback
+    // boundaries, so a long freeze means a regression. The watch starts at the first
+    // nonzero position, so stream startup latency is not counted.
+    let mut watch: Option<(u64, Instant)> = None;
     loop {
         assert!(started.elapsed() < TIMEOUT, "timed out; events: {events:?}");
         if let Some(e) = queue.recv_timeout(Duration::from_millis(20)) {
@@ -68,6 +74,20 @@ fn plays_through_the_session_daemon() {
             panic!("player error: {e:?}");
         }
         let position = player.position().map_or(0, |f| f.0);
+        if matches!(phase, Phase::Playing | Phase::Resumed) && position > 0 {
+            match watch {
+                Some((last, at)) if position == last => {
+                    assert!(
+                        at.elapsed() < Duration::from_millis(200),
+                        "playhead frozen for {:?} at {position} frames while playing",
+                        at.elapsed()
+                    );
+                }
+                _ => watch = Some((position, Instant::now())),
+            }
+        } else {
+            watch = None;
+        }
         phase = match phase {
             Phase::Playing if position >= 24_000 => {
                 player.pause();
