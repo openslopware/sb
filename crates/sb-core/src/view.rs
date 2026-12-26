@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::analysis::{AudioProps, Peaks, Tempo};
 use crate::index::IndexStatus;
-use crate::input::{Input, Pane};
+use crate::input::{Input, Pane, TempoSource};
 use crate::pcm::Pcm;
 use crate::timeline::{Frame, Region};
 
@@ -195,6 +195,35 @@ pub struct TempoReading {
     pub confidence: Option<f32>,
 }
 
+/// The live input's reading and history in the tempo dialog (ADR-0044).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveTempo {
+    /// The current detected tempo; `None` until the first reading arrives.
+    pub bpm: Option<f32>,
+    /// The current reading's confidence in `0.0..=1.0`.
+    pub confidence: Option<f32>,
+    /// Capture-waveform buckets, oldest first, covering the last ~30 s at the
+    /// adapter's event rate.
+    pub wave: Arc<[LivePeak]>,
+    /// Detected tempo readings, oldest first, covering the last ~30 s.
+    pub history: Arc<[LiveTempoPoint]>,
+}
+
+/// One capture-waveform bucket of the live input (ADR-0044).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LivePeak {
+    pub min: f32,
+    pub max: f32,
+}
+
+/// One detected tempo reading in the dialog's history (ADR-0044).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LiveTempoPoint {
+    /// The reading's age in seconds when the view was derived.
+    pub age: f32,
+    pub bpm: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Modal {
     /// The search prompt with the text typed so far and the search it drives (ADR-0030).
@@ -210,21 +239,30 @@ pub enum Modal {
         yes: String,
         no: String,
     },
-    /// The tap-tempo modal (ADR-0043): matching the loaded track's rate to a
-    /// tapped external beat. Playback continues while it is open.
+    /// The tempo dialog (ADR-0043, extended by ADR-0044): matching the loaded
+    /// track's rate to an external beat — tapped, or detected on the live input.
+    /// Playback continues while it is open.
     TapTempo {
+        /// The active tempo source (ADR-0044).
+        source: TempoSource,
         /// Taps recorded in the current series; the opening key press does not count.
         taps: usize,
-        /// The estimated external tempo, once two taps span an interval.
+        /// The estimated external tempo, once two taps span an interval (tap source).
         tapped_bpm: Option<f32>,
+        /// The live input's reading and history (live sources); `None` in tap mode.
+        live: Option<LiveTempo>,
         /// The loaded track's source tempo at the playhead, when one is usable.
         track_bpm: Option<f32>,
-        /// The rate Enter applies: tapped ÷ track, clamped to the port range.
-        /// `None` when no estimate or no track tempo exists — Enter then closes
-        /// without applying.
+        /// The rate Enter applies (tap and live sources) or already tracks
+        /// (live-apply): source ÷ track, clamped to the port range. `None` when no
+        /// estimate or no track tempo exists — Enter then closes without applying.
         rate: Option<f32>,
+        /// A domain notice, such as the live input failing to start (ADR-0044).
+        notice: Option<String>,
         /// Labels of the tap key, e.g. `t`.
         tap: String,
+        /// Labels of the mode-toggle key, e.g. `l` (ADR-0044).
+        live_key: String,
         /// Labels of the apply key, e.g. `Enter`.
         apply: String,
         /// Labels of the cancel key, e.g. `Esc`.

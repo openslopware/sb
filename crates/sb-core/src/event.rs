@@ -75,6 +75,20 @@ pub enum AdapterEvent {
         shelf: ShelfName,
         report: ExportReport,
     },
+    /// A capture-waveform bucket of the live input (ADR-0044): the min and max of the
+    /// captured samples since the previous bucket. Emitted only while the live input is
+    /// started, at a bounded rate.
+    LiveInputLevel {
+        min: f32,
+        max: f32,
+    },
+    /// A detected tempo reading of the live input (ADR-0044). `confidence` is the
+    /// estimator's in 0.0..=1.0; readings arrive at any confidence and presentation
+    /// filters them (ADR-0033 semantics).
+    LiveInputTempo {
+        bpm: f32,
+        confidence: f32,
+    },
     /// The host asked the app to quit, for example by a termination signal. The core quits as
     /// it does for `Action::Quit`.
     QuitRequested,

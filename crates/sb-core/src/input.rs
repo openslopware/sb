@@ -87,6 +87,15 @@ pub enum Pane {
     Shelves,
 }
 
+/// The tempo source of the tempo dialog (ADR-0044): a tapped beat, the live input
+/// detecting and displaying, or the live input auto-applying the matching rate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TempoSource {
+    Tap,
+    Live,
+    LiveApply,
+}
+
 /// Semantic commands: the keymap's output, and direct input from pointer devices.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -134,6 +143,12 @@ pub enum Action {
     /// Closes the tap-tempo modal and applies the matching rate to the loaded
     /// track (ADR-0043); without a computable rate it closes without applying.
     ApplyTapTempo,
+    /// Switches the tempo dialog to this source (ADR-0044). Sent by the mode
+    /// selector (pointer input) and by keys that mean one specific source.
+    SelectTempoSource(TempoSource),
+    /// The mode-toggle key of the tempo dialog (ADR-0044): the app advances the
+    /// source tap → live → live-apply → live.
+    ToggleLiveTempo,
     /// The pointer is held on the waveform at this fraction of the file: loop around it
     /// (ADR-0025). A loop that takes in the playhead leaves it
     /// where it is; else playback starts at the pointer. Sent on press and on every pointer move while held.

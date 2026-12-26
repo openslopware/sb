@@ -14,7 +14,7 @@ use sb_core::fakes::{DemoApp, MemStateStore};
 use sb_core::{
     Action, AppHandle, Basis, BeatPhase, EntryKind, FolderTempo, Frame, IndexPersistence,
     IndexStatus, Input, Key, KeyPress, ListView, Mods, NowPlaying, Pane, PlayState, ScanCoverage,
-    StateKey, Tempo, TempoMap, TempoReading, TempoSpan, TreeRow, ViewModel,
+    StateKey, Tempo, TempoMap, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel,
 };
 
 use super::*;
@@ -3880,11 +3880,15 @@ impl AppHandle for TapTempoApp {
         match key.key {
             Key::Char('t') if !open => {
                 self.view.modal = Some(Modal::TapTempo {
+                    source: TempoSource::Tap,
                     taps: 0,
                     tapped_bpm: None,
+                    live: None,
                     track_bpm: Some(120.0),
                     rate: None,
+                    notice: None,
                     tap: "t".into(),
+                    live_key: "l".into(),
                     apply: "Enter".into(),
                     cancel: "Esc".into(),
                 });

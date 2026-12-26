@@ -1333,6 +1333,8 @@ fn event_path(event: &AdapterEvent) -> Option<&Path> {
         | AdapterEvent::ExportDone { .. }
         | AdapterEvent::IndexStatusChanged { .. }
         | AdapterEvent::IndexSearched { .. }
+        | AdapterEvent::LiveInputLevel { .. }
+        | AdapterEvent::LiveInputTempo { .. }
         | AdapterEvent::QuitRequested => None,
     }
 }

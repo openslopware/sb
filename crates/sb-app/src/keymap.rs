@@ -318,6 +318,12 @@ impl Default for Keymap {
         );
         bind(
             Context::TapTempo,
+            &[ch('l')],
+            Action::ToggleLiveTempo,
+            "live input: detect the beat on the default input device",
+        );
+        bind(
+            Context::TapTempo,
             &[plain(Key::Enter)],
             Action::ApplyTapTempo,
             "apply the matching rate",
@@ -436,6 +442,10 @@ mod tests {
         assert_eq!(
             map.resolve(&[Context::TapTempo], plain(Key::Esc)),
             Some(Action::Cancel)
+        );
+        assert_eq!(
+            map.resolve(&[Context::TapTempo], ch('l')),
+            Some(Action::ToggleLiveTempo)
         );
         assert_eq!(
             map.resolve(&[Context::Tree], ch('t')),

@@ -30,8 +30,8 @@ use crate::index::{
 };
 use crate::pcm::Pcm;
 use crate::ports::{
-    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, Player, ScrubFeel, SettingsStore,
-    ShelfStore, StoreError,
+    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, LiveInput, Player, ScrubFeel,
+    SettingsStore, ShelfStore, StoreError,
 };
 use crate::search::find as find_match;
 use crate::settings::Settings;
@@ -840,6 +840,67 @@ impl Player for FakePlayer {
 
     fn pcm(&self) -> Option<Pcm> {
         lock(&self.state).pcm.clone()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveInputCall {
+    Start,
+    Stop,
+}
+
+/// `LiveInput` that records calls and scripts the start result. It emits nothing by
+/// itself: tests emit `LiveInputLevel` / `LiveInputTempo` through their own sink clone.
+#[derive(Clone)]
+pub struct FakeLiveInput {
+    state: Arc<Mutex<LiveInputState>>,
+}
+
+struct LiveInputState {
+    calls: Vec<LiveInputCall>,
+    start_result: Result<(), String>,
+}
+
+impl FakeLiveInput {
+    /// Starts succeeding until scripted otherwise.
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(LiveInputState {
+                calls: Vec::new(),
+                start_result: Ok(()),
+            })),
+        }
+    }
+
+    pub fn set_start_result(&self, result: Result<(), String>) {
+        lock(&self.state).start_result = result;
+    }
+
+    pub fn calls(&self) -> Vec<LiveInputCall> {
+        lock(&self.state).calls.clone()
+    }
+
+    /// Returns and clears the recorded calls.
+    pub fn take_calls(&self) -> Vec<LiveInputCall> {
+        std::mem::take(&mut lock(&self.state).calls)
+    }
+}
+
+impl Default for FakeLiveInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveInput for FakeLiveInput {
+    fn start(&mut self) -> Result<(), String> {
+        let mut state = lock(&self.state);
+        state.calls.push(LiveInputCall::Start);
+        state.start_result.clone()
+    }
+
+    fn stop(&mut self) {
+        lock(&self.state).calls.push(LiveInputCall::Stop);
     }
 }
 

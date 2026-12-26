@@ -2009,11 +2009,15 @@ fn modals(ui: &Ui, theme: &Theme, view: &ViewModel) {
         // Drawn in the status line, so the highlighted tree stays in view undimmed.
         Some(Modal::Search { .. }) => {}
         Some(Modal::TapTempo {
+            source: _,
             taps,
             tapped_bpm,
+            live: _,
             track_bpm,
             rate,
+            notice: _,
             tap,
+            live_key: _,
             apply,
             cancel,
         }) => {

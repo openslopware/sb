@@ -11,7 +11,7 @@ use sb_core::{
     ListView, MAX_RATE, MIN_RATE, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority,
     Region, ScanCoverage, ScrubFeel, SearchKind, Session, Settings, SettingsStore, ShelfItem,
     ShelfName, ShelfRow, ShelfSet, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt,
-    Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel, find_match as find,
+    Status, StoreError, Tempo, TempoReading, TempoSource, TreeRow, ViewModel, find_match as find,
 };
 
 use crate::hold::{self, Anchor};
@@ -556,6 +556,8 @@ impl App {
             | Action::SetRate(_)
             | Action::TapTempo
             | Action::ApplyTapTempo
+            | Action::SelectTempoSource(_)
+            | Action::ToggleLiveTempo
             | Action::SearchConfirm => {}
         }
     }
@@ -1954,6 +1956,9 @@ impl App {
                 self.sync_library_search(false);
             }
             AdapterEvent::QuitRequested => self.apply(Action::Quit),
+            // Live-input events are consumed only while a live tempo source is
+            // active (ADR-0044); no live mode exists yet.
+            AdapterEvent::LiveInputLevel { .. } | AdapterEvent::LiveInputTempo { .. } => {}
         }
     }
 
@@ -2078,11 +2083,17 @@ impl App {
                     .zip(track_bpm)
                     .map(|(tapped, track)| tap_tempo::matching_rate(tapped, track));
                 Some(Modal::TapTempo {
+                    source: TempoSource::Tap,
                     taps: taps.len(),
                     tapped_bpm,
+                    live: None,
                     track_bpm,
                     rate,
+                    notice: None,
                     tap: self.keymap.keys(Context::TapTempo, &[Action::TapTempo]),
+                    live_key: self
+                        .keymap
+                        .keys(Context::TapTempo, &[Action::ToggleLiveTempo]),
                     apply: self
                         .keymap
                         .keys(Context::TapTempo, &[Action::ApplyTapTempo]),
