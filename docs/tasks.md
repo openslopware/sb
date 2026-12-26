@@ -610,7 +610,11 @@ extraction, `sb-decode-symphonia`, a smarter `SelectionPolicy` driven by earlier
 lines · rebindable keymap from config · shelf rename · multiple roots ·
 favourites/ratings · ADR-0008 follow-ups: loop-point and region editing (zoomed waveform with
 range peaks, frame-nudge keys), region/loop export via `Decoder(range)` → `Encoder`
-(`sb-encode-wav` with `smpl` loop chunk), shelf items with regions.
+(`sb-encode-wav` with `smpl` loop chunk), shelf items with regions · minimap section colouring:
+colour-code song sections by dominant frequency content (low/mid/high band energy aggregated
+between beat boundaries from the tempo map), quantized to beats, instead of the current
+global floor/percentile normalization in `band_heights()` which silences quiet intros on
+otherwise loud tracks.
 
 ### Architectural debt
 
