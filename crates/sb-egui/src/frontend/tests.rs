@@ -1043,6 +1043,118 @@ fn beat_markers_persist_at_whole_file_zoom_where_bars_would_crowd() {
     );
 }
 
+/// A harness over `view` with a transport pane tall enough for the rate fader to draw.
+fn fader_harness(view: ViewModel) -> Harness {
+    Harness::run(
+        Box::new(Fixed(view)),
+        Rc::default(),
+        vec2(1200.0, 800.0),
+        store_with(
+            Layout {
+                waveform_pane_height: 300.0,
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+    )
+}
+
+#[test]
+fn the_rate_fader_bpm_is_a_sky_pill() {
+    // Rate 1.2x recomputes the 120 BPM source tempo to 144.0 BPM above the fader, while the
+    // transport pill keeps the source tempo — so the slider text is unique.
+    let signal = reading(120.0, Basis::Signal);
+    let view = ViewModel {
+        now_playing: Some(NowPlaying {
+            path: PathBuf::from("/x.wav"),
+            name: "x.wav".into(),
+            state: PlayState::Paused,
+            position: Frame(0),
+            rate: 1.2,
+            frames: Some(44_100),
+            sample_rate: Some(44_100),
+            properties: None,
+            peaks: None,
+            tempo: vec![signal],
+            pcm: None,
+            hold: None,
+            loop_region: None,
+            hand: None,
+            scrubbing: false,
+        }),
+        ..ViewModel::default()
+    };
+    let mut h = fader_harness(view);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    let text = text_rects(&output, "144.0 BPM");
+    assert_eq!(text.len(), 1, "recomputed BPM shown once: {text:?}");
+    let pill = rects_with_fill(&output, pill_fill(0))
+        .into_iter()
+        .find(|pill| pill.rect.contains_rect(text[0]) && pill.rect.left() > wave.right())
+        .expect("the slider BPM is a sky pill in the fader strip");
+    assert!(
+        pill.rect.right() <= wave.right() + RATE_FADER_STRIP,
+        "the larger BPM pill still fits the fader strip: {pill:?} vs wave {wave:?}"
+    );
+}
+
+#[test]
+fn the_range_switch_sits_next_to_reset_below_the_fader() {
+    let view = ViewModel {
+        now_playing: Some(NowPlaying {
+            path: PathBuf::from("/x.wav"),
+            name: "x.wav".into(),
+            state: PlayState::Paused,
+            position: Frame(0),
+            rate: 1.0,
+            frames: Some(44_100),
+            sample_rate: Some(44_100),
+            properties: None,
+            peaks: None,
+            tempo: Vec::new(),
+            pcm: None,
+            hold: None,
+            loop_region: None,
+            hand: None,
+            scrubbing: false,
+        }),
+        ..ViewModel::default()
+    };
+    let mut h = fader_harness(view);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    let range = text_rects(&output, "±25%");
+    let reset = text_rects(&output, "RST");
+    assert_eq!(range.len(), 1, "range switch drawn once");
+    assert_eq!(reset.len(), 1, "reset drawn once");
+    let (range, reset) = (range[0], reset[0]);
+    assert!(
+        (range.bottom() - reset.bottom()).abs() < 1.0,
+        "same bottom row: {range:?} vs {reset:?}"
+    );
+    assert!(
+        range.right() < reset.left(),
+        "range switch left of reset, side by side: {range:?} vs {reset:?}"
+    );
+    assert!(
+        range.left() > wave.right() && reset.right() > wave.right(),
+        "both in the fader strip right of the waveform"
+    );
+    assert!(
+        reset.bottom() > wave.bottom() - 40.0,
+        "the row sits at the bottom of the strip: {reset:?} vs wave {wave:?}"
+    );
+    // Clicking the range switch still toggles the travel.
+    h.click(range.center());
+    let output = h.frame(vec![]);
+    assert_eq!(
+        text_rects(&output, "±50%").len(),
+        1,
+        "range switch toggles to ±50%"
+    );
+}
+
 /// A 60 s file at 44.1 kHz whose first half is a confident 60 BPM section and whose second half
 /// is a confident 600 BPM section, with the playhead at `position_s` seconds.
 fn two_tempo_sections_view(position_s: f64) -> ViewModel {
@@ -1675,14 +1787,15 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
         "24 bit",
         "stereo",
         "WAV",
-        "120-140 BPM",
-        "avg 130",
-        "σ 10",
+        "120.0-140.0 BPM",
+        "avg 130.0",
+        "σ 10.0",
         "demo mode: canned data",
         "play on select",
         "play next",
         "loop",
         "grid",
+        "offbeat",
         "hold 80 ms",
     ] {
         assert!(
@@ -1940,9 +2053,9 @@ fn folder_rows_show_rounded_colored_pills_in_the_trailing_column() {
     assert_eq!(pill_rects(&output).len(), 5, "five pills drawn");
 
     for (text, color) in [
-        ("120-140 BPM", 0),
-        ("avg 130", 1),
-        ("σ 10", 2),
+        ("120.0-140.0 BPM", 0),
+        ("avg 130.0", 1),
+        ("σ 10.0", 2),
         ("indexing...", 3),
         ("⏺one shots", 4),
     ] {
@@ -1965,7 +2078,8 @@ fn folder_rows_show_rounded_colored_pills_in_the_trailing_column() {
         );
     }
 
-    let baselines = ["120-140 BPM", "avg 130", "σ 10"].map(|text| text_baselines(&output, text)[0]);
+    let baselines =
+        ["120.0-140.0 BPM", "avg 130.0", "σ 10.0"].map(|text| text_baselines(&output, text)[0]);
     assert!(
         (baselines[0] - baselines[1]).abs() < 0.01 && (baselines[1] - baselines[2]).abs() < 0.01,
         "descenders moved a pill baseline: {baselines:?}"
@@ -2037,7 +2151,11 @@ fn long_folder_values_expand_pills_without_text_overflow() {
     ]));
     let output = h.frame(vec![]);
 
-    for (color, long_text) in [(0, "1000-12345.6 BPM"), (1, "avg 100000"), (2, "σ 1234.5")] {
+    for (color, long_text) in [
+        (0, "1000.0-12345.6 BPM"),
+        (1, "avg 100000.0"),
+        (2, "σ 1234.5"),
+    ] {
         let mut pills = pill_rects(&output)
             .into_iter()
             .filter(|pill| pill.fill == pill_fill(color))
@@ -2082,7 +2200,7 @@ fn file_tempo_and_shelf_badges_are_independent_pills() {
         "shelf badges moved the file-tempo column: {by_row:?}"
     );
 
-    for wanted in ["127.9 BPM", "128 BPM (name)"] {
+    for wanted in ["127.9 BPM", "128.0 BPM (name)"] {
         let text = text_rects(&output, wanted);
         assert_eq!(text.len(), 1, "file text drawn once: {text:?}");
         let pill = sky
@@ -2097,7 +2215,7 @@ fn file_tempo_and_shelf_badges_are_independent_pills() {
     }
 
     let signal_text = text_rects(&output, "127.9 BPM");
-    let name_text = text_rects(&output, "128 BPM (name)");
+    let name_text = text_rects(&output, "128.0 BPM (name)");
     let signal = sky
         .iter()
         .find(|pill| pill.rect.contains_rect(signal_text[0]))
@@ -2157,7 +2275,7 @@ fn long_file_tempo_expands_its_pill_without_text_overflow() {
         "long file BPM did not expand its pill: {pills:?}"
     );
 
-    for wanted in ["120 BPM", "12345.6 BPM"] {
+    for wanted in ["120.0 BPM", "12345.6 BPM"] {
         let text = text_rects(&output, wanted);
         assert_eq!(text.len(), 1);
         let pill = pills
@@ -2245,7 +2363,7 @@ fn large_pill_font_grows_row_pitch_without_clipping() {
     let row = h.rect(row_id(Pane::Tree, 0));
     assert!(row.height() > 32.0, "row pitch did not grow: {row:?}");
 
-    for (text, color) in [("120-140 BPM", 0), ("avg 130", 1), ("σ 10", 2)] {
+    for (text, color) in [("120.0-140.0 BPM", 0), ("avg 130.0", 1), ("σ 10.0", 2)] {
         let text = text_rects(&output, text);
         let pill = pill_rects(&output)
             .into_iter()
@@ -2363,7 +2481,7 @@ fn a_tree_row_labels_a_name_basis_tempo() {
     )]));
     let shown = rendered_text(&h.frame(vec![]));
     assert!(
-        shown.contains("128 BPM (name)"),
+        shown.contains("128.0 BPM (name)"),
         "name basis shown: {shown}"
     );
 }

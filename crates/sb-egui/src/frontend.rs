@@ -61,7 +61,10 @@ const MINIMAP_MIN_HEIGHT: f32 = *Layout::MINIMAP_HEIGHTS.start();
 const MINIMAP_GAP: f32 = 4.0;
 /// The strip reserved at the right edge of the waveform pane for the rate fader
 /// (ADR-0040): the gap plus the fader column's width.
-const RATE_FADER_STRIP: f32 = 66.0;
+const RATE_FADER_STRIP: f32 = 104.0;
+/// The recomputed-BPM pill above the fader reads larger than the compact badges: it is the
+/// live-performance tempo readout, so it scales up from the configured pill size.
+const RATE_BPM_FONT_SCALE: f32 = 1.5;
 const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 const INDEX_STATUS_MAX_WIDTH: f32 = 520.0;
@@ -1447,45 +1450,41 @@ fn transport(
     // The manual rate fader (ADR-0040), mimicking a Technics 1210 pitch fader: a
     // vertical slider in the reserved strip to the right of the waveforms. As on the
     // 1210, the top of the travel is slower and the bottom (toward the user) is
-    // faster, with a center detent at 1.00x, a range switch above and a reset
+    // faster, with a center detent at 1.00x, and a range switch next to a reset
     // button below. The travel is linear in pitch percent, as on the 1210: the
     // range switch toggles it between ±25% and ±50% around 1.00x, so 1.00x sits
     // exactly centered. Above the slider: the recomputed BPM (source tempo at the
-    // playhead times the rate).
+    // playhead times the rate), as a pill in the same sky as the other BPM badges,
+    // but at a larger size — the live-performance readout. The strip is wide enough
+    // for the range switch and reset side by side.
     let gap = 8.0;
     let strip_w = RATE_FADER_STRIP - gap;
     let x0 = area.right() + gap;
     let (top, bottom) = (area.top(), area.bottom());
-    let row_h = ui.text_style_height(&TextStyle::Small) + 2.0;
-    let button_h = row_h + 6.0;
+    let text_row_h = ui.text_style_height(&TextStyle::Small) + 2.0;
+    let button_h = text_row_h + 6.0;
+    let bpm_font = theme.pill_font_id_sized(theme.pill_font_size.get() * RATE_BPM_FONT_SCALE);
+    // The BPM pill's row must fit the pill font, which can be taller than the text row.
+    let bpm_row_h = {
+        let sample = ui.painter().layout_no_wrap(
+            format::PILL_FILE_SAMPLE.to_owned(),
+            bpm_font.clone(),
+            Color32::WHITE,
+        );
+        text_row_h.max(pill_height(&sample, 0.0))
+    };
     // The rail is exactly slider-width and centered in the strip; the layout
     // alone does not center it reliably.
     let center_x = x0 + strip_w / 2.0;
     let rail_half = 12.0;
     let track = Rect::from_min_max(
-        egui::pos2(center_x - rail_half, top + button_h + row_h + 4.0),
+        egui::pos2(center_x - rail_half, top + bpm_row_h + 4.0),
         egui::pos2(center_x + rail_half, bottom - button_h - 4.0),
     );
     if track.height() < 24.0 {
         // The pane is too short for the fader; leave the strip empty. Drag the
         // pane divider to give it room; the layout is remembered.
         return;
-    }
-    // The range switch, above the fader as the reset is below it: toggles the
-    // travel between ±25% and ±50% around 1.00x.
-    let range_rect = Rect::from_min_max(
-        egui::pos2(x0 + 4.0, top),
-        egui::pos2(x0 + strip_w - 4.0, top + button_h),
-    );
-    let label = format!("±{}%", if pane.rate_wide { 50 } else { 25 });
-    if ui
-        .place(
-            range_rect,
-            egui::Button::new(egui::RichText::new(label).small()),
-        )
-        .clicked()
-    {
-        pane.rate_wide = !pane.rate_wide;
     }
     let pct = if pane.rate_wide { 0.5 } else { 0.25 };
     // Linear in pitch percent, as on the 1210: t = 0 at the bottom is 1 + pct
@@ -1522,41 +1521,58 @@ fn transport(
     if response.dragged() {
         response.show_tooltip_text(format!("{rate:.2}x"));
     }
-    // The reset button, below the fader as on the 1210: back to exactly 1.00x.
-    let reset_rect = Rect::from_min_max(
+    // The range switch and reset share the bottom row, below the fader: the range
+    // switch toggles the travel between ±25% and ±50% around 1.00x, reset returns
+    // to exactly 1.00x as on the 1210. The reset reads RST so both labels sit
+    // comfortably side by side, with the full word in its tooltip.
+    let row_w = strip_w - 8.0;
+    let half_w = (row_w - 4.0) / 2.0;
+    let range_rect = Rect::from_min_max(
         egui::pos2(x0 + 4.0, bottom - button_h),
-        egui::pos2(x0 + strip_w - 4.0, bottom),
+        egui::pos2(x0 + 4.0 + half_w, bottom),
     );
+    let label = format!("±{}%", if pane.rate_wide { 50 } else { 25 });
     if ui
         .place(
-            reset_rect,
-            egui::Button::new(egui::RichText::new("reset").small()),
+            range_rect,
+            egui::Button::new(egui::RichText::new(label).small()),
         )
         .clicked()
-        && np.rate != 1.0
     {
+        pane.rate_wide = !pane.rate_wide;
+    }
+    let reset_rect = Rect::from_min_max(
+        egui::pos2(x0 + 4.0 + half_w + 4.0, bottom - button_h),
+        egui::pos2(x0 + strip_w - 4.0, bottom),
+    );
+    let reset = ui
+        .place(
+            reset_rect,
+            egui::Button::new(egui::RichText::new("RST").small()),
+        )
+        .on_hover_text("reset tempo");
+    if reset.clicked() && np.rate != 1.0 {
         out.push(Input::Action(Action::SetRate(1.0)));
     }
     let painter = ui.painter();
     let weak = ui.visuals().weak_text_color();
-    let strong = ui.visuals().text_color();
-    let small = TextStyle::Small.resolve(ui.style());
-    let text = |y: f32, s: String, color: Color32| {
-        painter.text(
-            egui::pos2(center_x, y),
-            Align2::CENTER_CENTER,
-            s,
-            small.clone(),
+    // The recomputed BPM: the source tempo at the playhead times the rate, as a pill in
+    // the same sky as the other BPM badges but larger — the live-performance readout —
+    // one decimal like every BPM display.
+    if let Some(bpm) = format::source_bpm(&np.tempo, position.max(0.0) as u64) {
+        let color = theme.color(ColorName::Sky);
+        let galley = painter.layout_no_wrap(
+            format!("{:.1} BPM", bpm * rate as f32),
+            bpm_font.clone(),
             color,
         );
-    };
-    // The recomputed BPM: the source tempo at the playhead times the rate.
-    if let Some(bpm) = format::source_bpm(&np.tempo, position.max(0.0) as u64) {
-        text(
-            top + button_h + row_h / 2.0,
-            format!("{:.1} BPM", bpm * rate as f32),
-            strong,
+        let width = galley.mesh_bounds.width() + 2.0 * PILL_PAD_X;
+        let height = pill_height(&galley, 0.0);
+        let rect = Rect::from_center_size(
+            egui::pos2(center_x, top + bpm_row_h / 2.0),
+            vec2(width, height),
         );
+        paint_pill_at(ui, rect, galley, color, PILL_FILL);
     }
     // The center detent's tick, where 1.00x sits.
     let mid_y = track.center().y;

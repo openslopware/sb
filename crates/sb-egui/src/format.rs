@@ -80,7 +80,7 @@ pub(crate) const MIN_CONFIDENCE: f32 = 0.1;
 /// A live tempo within this share of the file's BPM is not shown.
 const LIVE_MIN_DIFFERENCE: f32 = 0.02;
 
-/// `127.9 BPM · name 128`, `127.9 BPM`, or `128 BPM (name)`; the detected value gains
+/// `127.9 BPM · name 128.0`, `127.9 BPM`, or `128.0 BPM (name)`; the detected value gains
 /// `· now 140.2` where the tempo at source frame `at` differs from it (ADR-0017). A detected
 /// value below [`MIN_CONFIDENCE`] is replaced by the tempo at `at` alone (`now 140.2`), or
 /// dropped where that is not confident either.
@@ -170,13 +170,10 @@ fn differs(now: f32, file: f32) -> bool {
     (now - file).abs() > LIVE_MIN_DIFFERENCE * file
 }
 
-/// Rounded to 0.1 with a trailing `.0` dropped.
+/// Rounded to one decimal place, always shown (`124.0`, not `124`), so every BPM display —
+/// file and folder pills, the transport tempo pill, the live value — carries the same precision.
 fn bpm(bpm: f32) -> String {
-    let text = format!("{bpm:.1}");
-    match text.strip_suffix(".0") {
-        Some(whole) => whole.to_string(),
-        None => text,
-    }
+    format!("{bpm:.1}")
 }
 
 /// The file length, preferring the player's figure over the analysed one.
@@ -254,10 +251,10 @@ mod tests {
     }
 
     #[test]
-    fn bpm_rounds_to_a_tenth_and_drops_a_whole_tenth() {
+    fn bpm_always_shows_one_decimal() {
         assert_eq!(bpm(127.94), "127.9");
-        assert_eq!(bpm(127.96), "128");
-        assert_eq!(bpm(128.0), "128");
+        assert_eq!(bpm(127.96), "128.0");
+        assert_eq!(bpm(128.0), "128.0");
         assert_eq!(bpm(90.5), "90.5");
     }
 
@@ -267,10 +264,10 @@ mod tests {
         let name = reading(128.0, Basis::Name);
         assert_eq!(
             tempo(&[signal.clone(), name.clone()], 0).unwrap(),
-            "127.9 BPM · name 128"
+            "127.9 BPM · name 128.0"
         );
         assert_eq!(tempo(&[signal], 0).unwrap(), "127.9 BPM");
-        assert_eq!(tempo(&[name], 0).unwrap(), "128 BPM (name)");
+        assert_eq!(tempo(&[name], 0).unwrap(), "128.0 BPM (name)");
         assert_eq!(tempo(&[], 0), None);
     }
 
@@ -299,11 +296,11 @@ mod tests {
         let name = reading(120.0, Basis::Name);
         let at = |frame| tempo(&[signal.clone(), name.clone()], frame).unwrap();
         // Within 2 %.
-        assert_eq!(at(500), "120 BPM · name 120");
-        assert_eq!(at(1_500), "120 BPM · now 140.2 · name 120");
+        assert_eq!(at(500), "120.0 BPM · name 120.0");
+        assert_eq!(at(1_500), "120.0 BPM · now 140.2 · name 120.0");
         // Below the confidence floor.
-        assert_eq!(at(2_500), "120 BPM · name 120");
-        assert_eq!(tempo(&[signal], 1_000).unwrap(), "120 BPM · now 140.2");
+        assert_eq!(at(2_500), "120.0 BPM · name 120.0");
+        assert_eq!(tempo(&[signal], 1_000).unwrap(), "120.0 BPM · now 140.2");
     }
 
     #[test]
@@ -315,11 +312,11 @@ mod tests {
         assert_eq!(at(&[signal.clone()], 0).unwrap(), "now 120.4");
         assert_eq!(
             at(&[signal.clone(), name.clone()], 0).unwrap(),
-            "now 120.4 · name 128"
+            "now 120.4 · name 128.0"
         );
         assert_eq!(
             at(&[signal.clone(), name.clone()], 1_000).unwrap(),
-            "128 BPM (name)"
+            "128.0 BPM (name)"
         );
         assert_eq!(at(&[signal], 1_000), None);
     }
@@ -334,7 +331,11 @@ mod tests {
                 avg: 130.0,
                 stddev: 10.0,
             }),
-            FolderPills::Summary(["120-140 BPM".into(), "avg 130".into(), "σ 10".into(),])
+            FolderPills::Summary([
+                "120.0-140.0 BPM".into(),
+                "avg 130.0".into(),
+                "σ 10.0".into(),
+            ])
         );
     }
 

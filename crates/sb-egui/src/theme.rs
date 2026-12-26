@@ -307,10 +307,12 @@ impl Theme {
     }
 
     pub(crate) fn pill_font_id(&self) -> FontId {
-        FontId::new(
-            self.pill_font_size.get(),
-            FontFamily::Name(PILL_FONT_FAMILY.into()),
-        )
+        self.pill_font_id_sized(self.pill_font_size.get())
+    }
+
+    /// The pill font at `size` points, for readouts that must stand out from the compact badges.
+    pub(crate) fn pill_font_id_sized(&self, size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name(PILL_FONT_FAMILY.into()))
     }
 
     /// Sets visuals and text sizes.
