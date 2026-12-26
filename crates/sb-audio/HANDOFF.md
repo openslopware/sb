@@ -11,6 +11,9 @@
   `test-capture`. `Capture` implements `sb_core::conformance::CaptureOutput`. It renders in real
   time at the source rate and channel count.
 - `DEFAULT_SINK`, `InitError`.
+- `PipeWireLiveInput::new(events: EventSink) -> Result<Self, String>` (feature
+  `pipewire-input`, in the default set), implementing `sb_core::LiveInput` (ADR-0044): the
+  default input device as a live beat source. See "Live input" below.
 
 ## Design
 
@@ -70,6 +73,39 @@ They are exact by construction, and no GStreamer seek precision is involved.
 
 Every pump pushes while holding the deck lock, so buffers leave in cursor order. A refused push
 (flushing or stopped) leaves the cursor where it was.
+
+## Live input (ADR-0044)
+
+`pipewire_input.rs` mirrors `pipewire_output.rs`'s dedicated-thread pattern (pipewire-rs
+types are `!Send`): own thread, `MainLoopRc`, command-poll timer, stream callbacks on the
+mainloop (no RT_PROCESS). Every port call returns at once (ADR-0005): the daemon connect
+and stream negotiation run asynchronously on the capture thread, and failures arrive as
+`AdapterEvent::LiveInputError` with a domain-terms message — "audio server unavailable"
+(daemon unreachable), "no input device" (stream error, open failure, or the 3 s negotiation
+timeout), "input device busy", "permission denied" — whether the open failed or the capture
+stream failed mid-session. `start` while a stream exists and `stop` while none does are
+no-ops; after a failure the stream is torn down, so a later `start` retries. Differences
+from the output engine:
+
+- The daemon connection is deferred to the first `start`; the format param offers F32LE
+  with rate and channels left open, so the graph negotiates the source's native format and
+  `param_changed` parses it and resets the block processor.
+- The process callback reads the dequeued buffer (chunk offset/size, LE f32) and hands it to
+  `BlockProcessor`, the daemon-free path: level bucket (min/max, one per 10 ms of capture,
+  ≤100 events/s), downmix to mono (channel mean), rubato `SincFixedIn` resample to 44.1 kHz
+  (same parameters as sb-decode's backend, 1024-frame chunks) when the source rate differs,
+  then `sb_analyzer_tempo::live::LiveTempo`. `LiveInputTempo` is emitted whenever the
+  estimator's reading changes; `LiveInputLevel` per bucket. No raw audio crosses the port.
+- Tests: `BlockProcessor` unit tests run headless (level throttling and extrema, anti-phase
+  downmix cancellation, no reading before ~6 s, 120 BPM click tracks at 44.1 kHz mono and
+  48 kHz stereo read within 0.5 BPM, session restart re-emits).
+  `tests/pipewire_input_error.rs` is hermetic and runs by default: with `PIPEWIRE_REMOTE`
+  pointed at a nonexistent socket it asserts `start` returns at once and the failure
+  arrives as `LiveInputError` ("audio server unavailable"), including on a retried start.
+  `tests/pipewire_input_live.rs` is gated on `SB_PIPEWIRE_TEST=1` like `pipewire_live.rs`
+  and asserts capture-level events arrive from the real default source; the mid-capture
+  error path (daemon dropping the source mid-session) is not exercised live — it shares the
+  state-error handler with the open-failure path.
 
 ## How each `Player` guarantee is met
 
@@ -230,5 +266,8 @@ All 8 consecutive full runs passed, as did 4 concurrent runs of `player.rs`.
 
 ## New dependencies
 
-None. Feature `test-capture` enables `sb-core/conformance` for `CaptureOutput`. The integration
-tests that need it declare `required-features`.
+`sb-analyzer-tempo` and `rubato` (both already workspace dependencies), optional and gated
+under feature `pipewire-input` (`dep:pipewire`, `dep:spa-sys`, `dep:sb-analyzer-tempo`,
+`dep:rubato`; in the default set) for the live input adapter (ADR-0044) — builds without
+the feature compile neither. Feature `test-capture` enables `sb-core/conformance` for
+`CaptureOutput`. The integration tests that need features declare `required-features`.

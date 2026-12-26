@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["gst-output", "pipewire-output", "fake-output"]
+default = ["gst-output", "pipewire-output", "pipewire-input", "fake-output"]
 # The GStreamer output engine (pipeline.rs) and its appsink test capture.
 gst-output = [
     "dep:gstreamer",
@@ -17,6 +17,14 @@ gst-output = [
 ]
 # The rust-native PipeWire output engine (ADR-0039).
 pipewire-output = ["dep:pipewire", "dep:spa-sys"]
+# The PipeWire live input adapter (ADR-0044): captures the default input device and
+# reports level buckets, detected-tempo readings and error notices.
+pipewire-input = [
+    "dep:pipewire",
+    "dep:spa-sys",
+    "dep:sb-analyzer-tempo",
+    "dep:rubato",
+]
 # The headless fake output engine (ADR-0039 option A): renders into memory in real time,
 # for tests and gst-free runs. Always enabled for this crate's own tests via the
 # dev-dependency below.
@@ -27,6 +35,8 @@ test-capture = ["sb-core/conformance"]
 [dependencies]
 sb-core.workspace = true
 sb-decode = { workspace = true, default-features = false }
+sb-analyzer-tempo = { workspace = true, optional = true }
+rubato = { workspace = true, optional = true }
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
 gstreamer-audio = { workspace = true, optional = true }
@@ -38,7 +48,7 @@ log.workspace = true
 # The fake engine is always available to this crate's own tests and examples, whatever
 # --features the test run passes.
 sb-audio = { path = ".", default-features = false, features = ["fake-output"] }
-sb-core = { workspace = true, features = ["conformance"] }
+sb-core = { workspace = true, features = ["conformance", "test-signals"] }
 env_logger.workspace = true
 
 [[test]]
@@ -56,3 +66,11 @@ required-features = ["gst-output"]
 [[test]]
 name = "pipewire_live"
 required-features = ["pipewire-output"]
+
+[[test]]
+name = "pipewire_input_live"
+required-features = ["pipewire-input"]
+
+[[test]]
+name = "pipewire_input_error"
+required-features = ["pipewire-input"]

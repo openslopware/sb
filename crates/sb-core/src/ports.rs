@@ -166,22 +166,23 @@ pub struct ScrubFeel {
 
 /// The default audio input device as a live beat source (ADR-0044).
 ///
-/// `start` opens the default input and returns at once; when it cannot, it returns a domain
-/// message (no input device, device busy, permission denied) and emits nothing. While started,
-/// the adapter emits [`AdapterEvent::LiveInputLevel`](crate::AdapterEvent::LiveInputLevel)
-/// buckets for the capture waveform and
-/// [`AdapterEvent::LiveInputTempo`](crate::AdapterEvent::LiveInputTempo) readings, throttled to
-/// a bounded rate (roughly a hundred level events per second at most; tempo readings at the
-/// estimator's own cadence). No raw audio crosses this port: the adapter owns capture and beat
-/// detection and reports readings only (ADR-0005), so device format negotiation stays inside
-/// the adapter.
+/// Every call returns at once; results and failures arrive as events (ADR-0005):
+/// [`AdapterEvent::LiveInputLevel`](crate::AdapterEvent::LiveInputLevel) buckets for the
+/// capture waveform, [`AdapterEvent::LiveInputTempo`](crate::AdapterEvent::LiveInputTempo)
+/// readings, and [`AdapterEvent::LiveInputError`](crate::AdapterEvent::LiveInputError) with a
+/// domain-terms message when the input cannot be opened or the capture stream fails (no input
+/// device, device busy, permission denied, audio server unavailable) — throttled to a bounded
+/// rate (roughly a hundred level events per second at most; tempo readings at the estimator's
+/// own cadence). No raw audio crosses this port: the adapter owns capture and beat detection
+/// and reports readings only, so device format negotiation stays inside the adapter.
 ///
-/// `stop` ends capture and returns at once; a few in-flight events may still arrive, so
-/// consumers gate live events on their own mode state rather than on call order.
+/// `start` while already started and `stop` while not started are no-ops. `stop` ends capture
+/// and returns at once; a few in-flight events may still arrive, so consumers gate live events
+/// on their own mode state rather than on call order.
 pub trait LiveInput {
-    /// Starts capturing the default input device, returning a domain error message when it
-    /// cannot. Returns immediately; readings arrive as events.
-    fn start(&mut self) -> Result<(), String>;
+    /// Starts capturing the default input device. Returns immediately; failures arrive as
+    /// [`AdapterEvent::LiveInputError`](crate::AdapterEvent::LiveInputError).
+    fn start(&mut self);
     /// Stops capturing. Returns immediately.
     fn stop(&mut self);
 }

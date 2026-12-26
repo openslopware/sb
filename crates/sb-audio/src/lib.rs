@@ -21,6 +21,8 @@ mod fake_output;
 mod output;
 #[cfg(feature = "pipewire-output")]
 mod pipewire_output;
+#[cfg(feature = "pipewire-input")]
+mod pipewire_input;
 #[cfg(feature = "gst-output")]
 mod pipeline;
 #[cfg(feature = "gst-output")]
@@ -51,6 +53,8 @@ use fake_output::FakeOutput;
 use output::OutputEngine;
 #[cfg(feature = "pipewire-output")]
 use pipewire_output::PipeWireOutput;
+#[cfg(feature = "pipewire-input")]
+pub use pipewire_input::PipeWireLiveInput;
 #[cfg(feature = "gst-output")]
 use pipeline::GstOutput;
 #[cfg(feature = "gst-output")]

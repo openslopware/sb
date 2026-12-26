@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use sb_app::{App, Ports, Startup};
 use sb_core::fakes::{
-    FakeAnalysis, FakeExporter, FakeLibrary, FakePlayer, LoadReply, ManualClock, MemSettingsStore,
-    MemShelfStore, MemStateStore, PlayerCall,
+    FakeAnalysis, FakeExporter, FakeLibrary, FakeLiveInput, FakePlayer, LoadReply, ManualClock,
+    MemSettingsStore, MemShelfStore, MemStateStore, PlayerCall,
 };
 use sb_core::{
     Action, AdapterEvent, AppHandle, EventSink, IndexPersistence, IndexSearchQuery,
@@ -305,6 +305,7 @@ impl Setup {
         let settings_store =
             MemSettingsStore::new(self.settings.as_ref().cloned().unwrap_or_default());
         let clock = ManualClock::new();
+        let live_input = FakeLiveInput::new();
         let missing: Arc<Mutex<HashSet<PathBuf>>> =
             Arc::new(Mutex::new(self.missing.into_iter().collect()));
         let probe = missing.clone();
@@ -337,6 +338,7 @@ impl Setup {
             settings_store: Box::new(settings_store.clone()),
             state_store: Arc::new(self.state_store.clone()),
             clock: Box::new(clock.clone()),
+            live_input: Box::new(live_input.clone()),
             file_exists: Box::new(move |p: &Path| !probe.lock().unwrap().contains(p)),
         };
         let startup = Startup {
@@ -360,6 +362,7 @@ impl Setup {
             state_store: self.state_store,
             held,
             clock,
+            live_input,
             missing,
         };
         h.tick();
@@ -379,6 +382,7 @@ pub struct H {
     pub state_store: MemStateStore,
     pub held: HeldLibrary,
     pub clock: ManualClock,
+    pub live_input: FakeLiveInput,
     pub missing: Arc<Mutex<HashSet<PathBuf>>>,
 }
 

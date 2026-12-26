@@ -300,3 +300,30 @@ T14 verification: `CARGO_TARGET_DIR=target/t14-app cargo test -p sb-app` passes.
   `closing_leaves_other_roots_untouched` match gained the `Layout`/`Waveform` arms (the core
   never saves them — that is the frontend's job, ADR-0036).
 - No new dependencies.
+
+## ADR-0044: the tempo dialog's live sources
+
+- `Ports.live_input: Box<dyn LiveInput>` (sb-core, ADR-0044); the composition root wires the
+  real adapter or the unavailable stub. `Mode::TapTempo` carries the active `TempoSource`, the
+  tap series, a count-capped wave ring (`LIVE_WAVE_CAP` = 4096 buckets ≈ 30 s at ~100/s), a
+  30 s history ring of `(Instant, bpm, confidence)` (`LIVE_HISTORY_WINDOW`, hard cap 4096), the
+  current reading, the notice, and the rate held when the dialog opened (the live-apply Esc
+  revert).
+- The dialog always opens in `Tap`. `ToggleLiveTempo` advances Tap→Live→LiveApply→Live;
+  `SelectTempoSource` (the mouse mode selector) switches explicitly. Switch presses never record
+  taps; the series survives switches. `Context::TapTempoLive` holds the live-source bindings
+  (`t` back to tapping, `l` toggle, Enter, Esc); `contexts()` picks it for live sources.
+- Capture lifecycle: `start()` only when crossing from Tap into a live source (Live↔LiveApply
+  switches make no port calls); `stop()` when leaving the live sources or closing the dialog.
+  Failures arrive as `AdapterEvent::LiveInputError` and become the notice while a live source is
+  active; leaving the live sources clears it. Level/tempo events are ignored outside live
+  sources (the port allows in-flight events after `stop`).
+- Apply semantics: Enter in Tap/Live applies the snapshot rate (confident reading ≥
+  `hold::MIN_CONFIDENCE` + usable `hold::bpm_at` track tempo, else closes without applying);
+  Enter in LiveApply keeps the tracked rate; Esc in LiveApply reverts to the held rate. In
+  LiveApply each confident reading applies `set_rate(matching_rate(bpm, track))` continuously;
+  dropouts hold. All rate changes go through the existing `set_rate`.
+- `derive_view` fills `Modal::TapTempo.source/live/notice/rate` per source; `live` is `Some`
+  in live sources even before the first reading; key labels resolve via the active context.
+- Tests: `tests/live_tempo.rs` (20 tests) against `FakeLiveInput` + `ManualClock`; the `H`
+  harness gains `live_input`. `hold::MIN_CONFIDENCE` is now `pub(crate)` for the live floor.

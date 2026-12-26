@@ -26,7 +26,7 @@ appimage: ## Build the release binary, pack an AppImage into target/appimage/ an
 	packaging/appimage/verify-appimage.sh
 
 appimage-nogst: ## Build the release binary WITHOUT GStreamer (PipeWire output), pack and smoke-test a gst-free AppImage
-	cargo build --release -p samplebrowser --no-default-features --features pipewire-output,fake-output
+	cargo build --release -p samplebrowser --no-default-features --features pipewire-output,pipewire-input,fake-output
 	GST_FREE=1 packaging/appimage/make-appimage.sh
 	GST_FREE=1 packaging/appimage/verify-appimage.sh
 

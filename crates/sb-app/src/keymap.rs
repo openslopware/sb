@@ -1,7 +1,7 @@
 //! The keymap: one table from `(Context, KeyPress)` to `Action` (spec §4). It also produces the
 //! help overlay, so the two cannot drift apart.
 
-use sb_core::{Action, Key, KeyPress, Mods};
+use sb_core::{Action, Key, KeyPress, Mods, TempoSource};
 
 /// Where a key press is resolved. A modal context takes all keyboard input; otherwise the focused
 /// pane's context is tried before `Global`.
@@ -15,6 +15,8 @@ pub(crate) enum Context {
     Confirm,
     Help,
     TapTempo,
+    /// The tempo dialog in a live source (ADR-0044): `t` returns to tapping.
+    TapTempoLive,
 }
 
 struct Binding {
@@ -330,6 +332,26 @@ impl Default for Keymap {
         );
         bind(Context::TapTempo, &[plain(Key::Esc)], Cancel, "cancel");
 
+        bind(
+            Context::TapTempoLive,
+            &[ch('t')],
+            Action::SelectTempoSource(TempoSource::Tap),
+            "back to tapping",
+        );
+        bind(
+            Context::TapTempoLive,
+            &[ch('l')],
+            Action::ToggleLiveTempo,
+            "live input: switch detect-and-display / auto-apply",
+        );
+        bind(
+            Context::TapTempoLive,
+            &[plain(Key::Enter)],
+            Action::ApplyTapTempo,
+            "apply the matching rate",
+        );
+        bind(Context::TapTempoLive, &[plain(Key::Esc)], Cancel, "cancel");
+
         Self { bindings }
     }
 }
@@ -446,6 +468,22 @@ mod tests {
         assert_eq!(
             map.resolve(&[Context::TapTempo], ch('l')),
             Some(Action::ToggleLiveTempo)
+        );
+        assert_eq!(
+            map.resolve(&[Context::TapTempoLive], ch('t')),
+            Some(Action::SelectTempoSource(TempoSource::Tap))
+        );
+        assert_eq!(
+            map.resolve(&[Context::TapTempoLive], ch('l')),
+            Some(Action::ToggleLiveTempo)
+        );
+        assert_eq!(
+            map.resolve(&[Context::TapTempoLive], plain(Key::Enter)),
+            Some(Action::ApplyTapTempo)
+        );
+        assert_eq!(
+            map.resolve(&[Context::TapTempoLive], plain(Key::Esc)),
+            Some(Action::Cancel)
         );
         assert_eq!(
             map.resolve(&[Context::Tree], ch('t')),

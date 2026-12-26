@@ -4,7 +4,8 @@
 use sb_core::{Basis, Frame, HoldWidth, LoopUnit, Region, Settings, TempoReading};
 
 /// Detected tempos below this confidence are not used, as the frontend does not show them.
-const MIN_CONFIDENCE: f32 = 0.1;
+/// Shared with the live tempo source's reading filter (ADR-0044).
+pub(crate) const MIN_CONFIDENCE: f32 = 0.1;
 /// A loop narrower than this is a buzz, not a sound.
 const MIN_WIDTH_MS: f64 = 5.0;
 

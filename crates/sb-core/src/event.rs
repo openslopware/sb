@@ -89,6 +89,13 @@ pub enum AdapterEvent {
         bpm: f32,
         confidence: f32,
     },
+    /// The live input failed (ADR-0044): `start` could not open the default input, or the
+    /// capture stream failed mid-session. `message` is a domain-terms notice for the dialog
+    /// (no input device, device busy, permission denied, audio server unavailable).
+    /// Consumers gate the notice on their own mode state.
+    LiveInputError {
+        message: String,
+    },
     /// The host asked the app to quit, for example by a termination signal. The core quits as
     /// it does for `Action::Quit`.
     QuitRequested,

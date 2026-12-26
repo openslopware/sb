@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,10 +8,11 @@ use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo, Frame,
     IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level, Library,
-    ListView, MAX_RATE, MIN_RATE, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority,
-    Region, ScanCoverage, ScrubFeel, SearchKind, Session, Settings, SettingsStore, ShelfItem,
-    ShelfName, ShelfRow, ShelfSet, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt,
-    Status, StoreError, Tempo, TempoReading, TempoSource, TreeRow, ViewModel, find_match as find,
+    ListView, LiveInput, LivePeak, LiveTempo, LiveTempoPoint, MAX_RATE, MIN_RATE, Modal,
+    NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
+    SearchKind, Session, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
+    ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError, Tempo,
+    TempoReading, TempoSource, TreeRow, ViewModel, find_match as find,
 };
 
 use crate::hold::{self, Anchor};
@@ -34,6 +35,9 @@ pub struct Ports {
     pub settings_store: Box<dyn SettingsStore>,
     pub state_store: Arc<dyn StateStore>,
     pub clock: Box<dyn Clock>,
+    /// The default input device as a live beat source (ADR-0044); started and stopped as the
+    /// tempo dialog enters and leaves its live sources.
+    pub live_input: Box<dyn LiveInput>,
     /// Whether a path exists: once per member when a shelf is expanded, for the missing marker,
     /// and once per saved expanded directory at startup. `|p| p.exists()` in production.
     pub file_exists: Box<dyn Fn(&Path) -> bool>,
@@ -65,6 +69,13 @@ const LIBRARY_SEARCH_LIMIT: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 const MAX_EVENTS_PER_TICK: usize = 512;
 /// Static rows use the same detected-tempo confidence floor as hold loops and the frontend.
 const MIN_CONFIDENCE: f32 = 0.1;
+/// Capture-waveform buckets the tempo dialog keeps: about 30 s at the live input's bounded
+/// rate of up to ~100 buckets/s, capped by count (ADR-0044).
+const LIVE_WAVE_CAP: usize = 4096;
+/// How long a detected tempo reading stays in the dialog's history plot (ADR-0044).
+const LIVE_HISTORY_WINDOW: Duration = Duration::from_secs(30);
+/// Hard bound on the history ring on top of [`LIVE_HISTORY_WINDOW`].
+const LIVE_HISTORY_CAP: usize = 4096;
 
 /// What takes keyboard input. Pane focus is separate and survives modals.
 enum Mode {
@@ -78,9 +89,24 @@ enum Mode {
     /// Deleting this shelf awaits confirmation.
     Confirm(ShelfName),
     Help,
-    /// The tap-tempo modal: the tap times of the current series (ADR-0043).
+    /// The tempo dialog (ADR-0043, extended by ADR-0044): the active tempo source, the tap
+    /// times of the current series, and the live input's bounded rings and current reading.
     TapTempo {
+        /// The active tempo source; the dialog always opens in `Tap`.
+        source: TempoSource,
+        /// The tap times of the current series (ADR-0043); preserved across source switches.
         taps: Vec<Instant>,
+        /// Capture-waveform buckets, oldest first, capped by [`LIVE_WAVE_CAP`].
+        wave: VecDeque<LivePeak>,
+        /// Detected tempo readings as `(at, bpm, confidence)`, oldest first, covering
+        /// [`LIVE_HISTORY_WINDOW`].
+        history: VecDeque<(Instant, f32, f32)>,
+        /// The current live reading as `(bpm, confidence)`; `None` until the first arrives.
+        reading: Option<(f32, f32)>,
+        /// A domain notice, such as the live input failing to start.
+        notice: Option<String>,
+        /// The rate held when the dialog opened; the live-apply Esc revert (ADR-0044).
+        held_rate: f32,
     },
 }
 
@@ -394,7 +420,10 @@ impl App {
             (Mode::Search { .. }, _) => &[Context::Search],
             (Mode::Confirm(_), _) => &[Context::Confirm],
             (Mode::Help, _) => &[Context::Help],
-            (Mode::TapTempo { .. }, _) => &[Context::TapTempo],
+            (Mode::TapTempo { source, .. }, _) => match source {
+                TempoSource::Tap => &[Context::TapTempo],
+                TempoSource::Live | TempoSource::LiveApply => &[Context::TapTempoLive],
+            },
             (Mode::Browse, Pane::Tree) => &[Context::Tree, Context::Global],
             (Mode::Browse, Pane::Shelves) => &[Context::Shelves, Context::Global],
         }
@@ -474,7 +503,20 @@ impl App {
             Action::TogglePlay => self.toggle_play(),
             Action::Restart => self.restart(),
             Action::Stop | Action::Cancel => self.stop(),
-            Action::OpenTapTempo => self.mode = Mode::TapTempo { taps: Vec::new() },
+            Action::OpenTapTempo => {
+                // The dialog always opens in tap mode (ADR-0044); the rate held now is what
+                // a live-apply Esc reverts to.
+                let held_rate = self.current.as_ref().map_or(1.0, |cur| cur.rate);
+                self.mode = Mode::TapTempo {
+                    source: TempoSource::Tap,
+                    taps: Vec::new(),
+                    wave: VecDeque::new(),
+                    history: VecDeque::new(),
+                    reading: None,
+                    notice: None,
+                    held_rate,
+                };
+            }
             Action::ToggleLoop => self.toggle_loop(),
             Action::ToggleAutoplay => {
                 self.settings.autoplay = !self.settings.autoplay;
@@ -888,37 +930,146 @@ impl App {
         cur.transport = Transport::Stopped;
     }
 
-    /// The tap-tempo modal (ADR-0043): taps estimate the external beat, Enter
-    /// applies the matching rate, Esc closes without applying.
+    /// The tempo dialog (ADR-0043, extended by ADR-0044): taps estimate the external beat,
+    /// the live sources detect it on the input device, Enter applies the matching rate, Esc
+    /// closes — reverting the rate in live-apply.
     fn tap_tempo(&mut self, action: Action) {
         match action {
             Action::TapTempo => {
+                // A switch press never records a tap: only the tap source does (ADR-0044).
                 let now = self.ports.clock.now();
-                if let Mode::TapTempo { taps } = &mut self.mode {
+                if let Mode::TapTempo {
+                    source: TempoSource::Tap,
+                    taps,
+                    ..
+                } = &mut self.mode
+                {
                     tap_tempo::push_tap(taps, now);
                 }
             }
+            Action::ToggleLiveTempo => {
+                let next = match self.tempo_source() {
+                    TempoSource::Tap => TempoSource::Live,
+                    TempoSource::Live => TempoSource::LiveApply,
+                    TempoSource::LiveApply => TempoSource::Live,
+                };
+                self.select_tempo_source(next);
+            }
+            Action::SelectTempoSource(source) => self.select_tempo_source(source),
             Action::ApplyTapTempo => {
-                if let Some(rate) = self.tap_rate() {
+                let rate = match self.tempo_source() {
+                    TempoSource::Tap => self.tap_rate(),
+                    TempoSource::Live => self.live_rate(),
+                    // Live-apply keeps the rate the tracking has reached.
+                    TempoSource::LiveApply => None,
+                };
+                if let Some(rate) = rate {
                     self.set_rate(rate);
                 }
-                self.mode = Mode::Browse;
+                self.close_tempo_dialog();
             }
-            Action::Cancel => self.mode = Mode::Browse,
+            Action::Cancel => {
+                if self.tempo_source() == TempoSource::LiveApply {
+                    let held_rate = self.held_rate();
+                    self.set_rate(held_rate);
+                }
+                self.close_tempo_dialog();
+            }
             _ => {}
         }
     }
 
-    /// The rate Enter applies in the tap-tempo modal: the tapped tempo over the
-    /// track's source tempo at the playhead, when both exist (ADR-0043).
+    /// The tempo dialog's active source (ADR-0044).
+    fn tempo_source(&self) -> TempoSource {
+        match &self.mode {
+            Mode::TapTempo { source, .. } => *source,
+            _ => TempoSource::Tap,
+        }
+    }
+
+    /// The rate the dialog held when it opened; the live-apply Esc revert (ADR-0044).
+    fn held_rate(&self) -> f32 {
+        match &self.mode {
+            Mode::TapTempo { held_rate, .. } => *held_rate,
+            _ => 1.0,
+        }
+    }
+
+    /// Switches the tempo dialog to `source` (ADR-0044): the mode selector's action, reached
+    /// from both keys and pointer input. Crossing from tap into a live source starts a fresh
+    /// capture session — empty rings and notice, then `start`; failures arrive as
+    /// `LiveInputError` events, which become the notice. Live ↔ live-apply switches keep the
+    /// capture running with no port calls, so the snapshots cover the running capture's ~30 s.
+    /// Leaving the live sources stops the capture and clears the notice, so tap mode stays
+    /// unaffected. The tap series is preserved across switches.
+    fn select_tempo_source(&mut self, source: TempoSource) {
+        let Mode::TapTempo {
+            source: current,
+            wave,
+            history,
+            reading,
+            notice,
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+        if *current == source {
+            return;
+        }
+        let was_live = *current != TempoSource::Tap;
+        *current = source;
+        if source == TempoSource::Tap {
+            if was_live {
+                self.ports.live_input.stop();
+                *notice = None;
+            }
+        } else if !was_live {
+            wave.clear();
+            history.clear();
+            *reading = None;
+            *notice = None;
+            self.ports.live_input.start();
+        }
+    }
+
+    /// Closes the tempo dialog, stopping the live input when a live source was active
+    /// (ADR-0044).
+    fn close_tempo_dialog(&mut self) {
+        if let Mode::TapTempo { source, .. } = &self.mode
+            && *source != TempoSource::Tap
+        {
+            self.ports.live_input.stop();
+        }
+        self.mode = Mode::Browse;
+    }
+
+    /// The rate Enter applies in the tap source: the tapped tempo over the track's source
+    /// tempo at the playhead, when both exist (ADR-0043).
     fn tap_rate(&self) -> Option<f32> {
-        let Mode::TapTempo { taps } = &self.mode else {
+        let Mode::TapTempo { taps, .. } = &self.mode else {
             return None;
         };
         let tapped = tap_tempo::estimate_bpm(taps)?;
         let cur = self.current.as_ref()?;
         let track = hold::bpm_at(&cur.tempo, cur.position.0)?;
         Some(tap_tempo::matching_rate(tapped, track))
+    }
+
+    /// The rate Enter applies in the live source (ADR-0044): the current detected tempo over
+    /// the track's source tempo at the playhead, once the reading's confidence reaches the
+    /// floor and the track tempo is usable.
+    fn live_rate(&self) -> Option<f32> {
+        let Mode::TapTempo { reading, .. } = &self.mode else {
+            return None;
+        };
+        let (bpm, confidence) = (*reading)?;
+        if confidence < hold::MIN_CONFIDENCE {
+            return None;
+        }
+        let cur = self.current.as_ref()?;
+        let track = hold::bpm_at(&cur.tempo, cur.position.0)?;
+        Some(tap_tempo::matching_rate(bpm, track))
     }
 
     /// Sets the manual playback rate (ADR-0040): source frames per output frame, pitch
@@ -1956,9 +2107,60 @@ impl App {
                 self.sync_library_search(false);
             }
             AdapterEvent::QuitRequested => self.apply(Action::Quit),
-            // Live-input events are consumed only while a live tempo source is
-            // active (ADR-0044); no live mode exists yet.
-            AdapterEvent::LiveInputLevel { .. } | AdapterEvent::LiveInputTempo { .. } => {}
+            // Live-input events are consumed only while a live tempo source is active
+            // (ADR-0044); the port's stop note lets in-flight events arrive after a switch.
+            AdapterEvent::LiveInputError { message } => {
+                if let Mode::TapTempo { source, notice, .. } = &mut self.mode
+                    && *source != TempoSource::Tap
+                {
+                    *notice = Some(message);
+                }
+            }
+            AdapterEvent::LiveInputLevel { min, max } => {
+                if let Mode::TapTempo { source, wave, .. } = &mut self.mode
+                    && *source != TempoSource::Tap
+                {
+                    if wave.len() >= LIVE_WAVE_CAP {
+                        wave.pop_front();
+                    }
+                    wave.push_back(LivePeak { min, max });
+                }
+            }
+            AdapterEvent::LiveInputTempo { bpm, confidence } => {
+                let now = self.ports.clock.now();
+                let mut track = None;
+                if let Mode::TapTempo {
+                    source,
+                    history,
+                    reading,
+                    ..
+                } = &mut self.mode
+                    && *source != TempoSource::Tap
+                {
+                    *reading = Some((bpm, confidence));
+                    while history.front().is_some_and(|(at, ..)| {
+                        now.saturating_duration_since(*at) > LIVE_HISTORY_WINDOW
+                    }) {
+                        history.pop_front();
+                    }
+                    if history.len() >= LIVE_HISTORY_CAP {
+                        history.pop_front();
+                    }
+                    history.push_back((now, bpm, confidence));
+                    // Live-apply follows each confident reading; dropouts and low-confidence
+                    // readings hold the last rate (ADR-0044 decision 6).
+                    if *source == TempoSource::LiveApply && confidence >= hold::MIN_CONFIDENCE {
+                        track = Some(bpm);
+                    }
+                }
+                if let Some(bpm) = track
+                    && let Some(cur) = self.current.as_ref()
+                    && let Some(track_bpm) = hold::bpm_at(&cur.tempo, cur.position.0)
+                {
+                    let rate = tap_tempo::matching_rate(bpm, track_bpm);
+                    self.set_rate(rate);
+                }
+            }
         }
     }
 
@@ -2073,31 +2275,74 @@ impl App {
                         .keys(Context::Confirm, &[Action::ConfirmNo, Action::Cancel]),
                 })
             }
-            Mode::TapTempo { taps } => {
+            Mode::TapTempo {
+                source,
+                taps,
+                wave,
+                history,
+                reading,
+                notice,
+                ..
+            } => {
+                let context = match source {
+                    TempoSource::Tap => Context::TapTempo,
+                    TempoSource::Live | TempoSource::LiveApply => Context::TapTempoLive,
+                };
                 let tapped_bpm = tap_tempo::estimate_bpm(taps);
                 let track_bpm = self
                     .current
                     .as_ref()
                     .and_then(|cur| hold::bpm_at(&cur.tempo, cur.position.0));
-                let rate = tapped_bpm
-                    .zip(track_bpm)
-                    .map(|(tapped, track)| tap_tempo::matching_rate(tapped, track));
+                let now = self.ports.clock.now();
+                // The live sources show the input's reading and history even before the
+                // first reading arrives; tap mode shows none of it (ADR-0044).
+                let live = (*source != TempoSource::Tap).then(|| LiveTempo {
+                    bpm: reading.map(|(bpm, _)| bpm),
+                    confidence: reading.map(|(_, confidence)| confidence),
+                    wave: wave.iter().copied().collect::<Vec<_>>().into(),
+                    history: history
+                        .iter()
+                        .filter(|(at, ..)| {
+                            now.saturating_duration_since(*at) <= LIVE_HISTORY_WINDOW
+                        })
+                        .map(|(at, bpm, _)| LiveTempoPoint {
+                            age: now.saturating_duration_since(*at).as_secs_f32(),
+                            bpm: *bpm,
+                        })
+                        .collect::<Vec<_>>()
+                        .into(),
+                });
+                // Tap and live show the rate Enter would apply; live-apply the rate the
+                // tracking currently holds (ADR-0044 decision 6).
+                let rate = match source {
+                    TempoSource::Tap => tapped_bpm
+                        .zip(track_bpm)
+                        .map(|(tapped, track)| tap_tempo::matching_rate(tapped, track)),
+                    TempoSource::Live => reading
+                        .filter(|(_, confidence)| *confidence >= hold::MIN_CONFIDENCE)
+                        .map(|(bpm, _)| bpm)
+                        .zip(track_bpm)
+                        .map(|(bpm, track)| tap_tempo::matching_rate(bpm, track)),
+                    TempoSource::LiveApply => self.current.as_ref().map(|cur| cur.rate),
+                };
                 Some(Modal::TapTempo {
-                    source: TempoSource::Tap,
+                    source: *source,
                     taps: taps.len(),
                     tapped_bpm,
-                    live: None,
+                    live,
                     track_bpm,
                     rate,
-                    notice: None,
-                    tap: self.keymap.keys(Context::TapTempo, &[Action::TapTempo]),
-                    live_key: self
-                        .keymap
-                        .keys(Context::TapTempo, &[Action::ToggleLiveTempo]),
-                    apply: self
-                        .keymap
-                        .keys(Context::TapTempo, &[Action::ApplyTapTempo]),
-                    cancel: self.keymap.keys(Context::TapTempo, &[Action::Cancel]),
+                    notice: notice.clone(),
+                    tap: self.keymap.keys(
+                        context,
+                        &[
+                            Action::TapTempo,
+                            Action::SelectTempoSource(TempoSource::Tap),
+                        ],
+                    ),
+                    live_key: self.keymap.keys(context, &[Action::ToggleLiveTempo]),
+                    apply: self.keymap.keys(context, &[Action::ApplyTapTempo]),
+                    cancel: self.keymap.keys(context, &[Action::Cancel]),
                 })
             }
             Mode::Browse | Mode::Help => None,

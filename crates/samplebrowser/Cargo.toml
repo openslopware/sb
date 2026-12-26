@@ -7,11 +7,14 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["gst-output", "pipewire-output"]
+default = ["gst-output", "pipewire-output", "pipewire-input"]
 # The GStreamer output engine and decode backend/probe.
 gst-output = ["sb-audio/gst-output", "sb-decode/gst", "dep:gstreamer"]
 # The rust-native PipeWire output engine (ADR-0039).
 pipewire-output = ["sb-audio/pipewire-output"]
+# The rust-native PipeWire input adapter: the default input device as a live beat
+# source for the tempo dialog (ADR-0044).
+pipewire-input = ["sb-audio/pipewire-input"]
 # The headless in-memory output engine (tests, and the gst-free package build's
 # self-smoke-test). Not in default.
 fake-output = ["sb-audio/fake-output"]

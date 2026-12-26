@@ -849,8 +849,8 @@ pub enum LiveInputCall {
     Stop,
 }
 
-/// `LiveInput` that records calls and scripts the start result. It emits nothing by
-/// itself: tests emit `LiveInputLevel` / `LiveInputTempo` through their own sink clone.
+/// `LiveInput` that records calls. It emits nothing by itself: tests emit
+/// `LiveInputLevel` / `LiveInputTempo` / `LiveInputError` through their own sink clone.
 #[derive(Clone)]
 pub struct FakeLiveInput {
     state: Arc<Mutex<LiveInputState>>,
@@ -858,22 +858,13 @@ pub struct FakeLiveInput {
 
 struct LiveInputState {
     calls: Vec<LiveInputCall>,
-    start_result: Result<(), String>,
 }
 
 impl FakeLiveInput {
-    /// Starts succeeding until scripted otherwise.
     pub fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(LiveInputState {
-                calls: Vec::new(),
-                start_result: Ok(()),
-            })),
+            state: Arc::new(Mutex::new(LiveInputState { calls: Vec::new() })),
         }
-    }
-
-    pub fn set_start_result(&self, result: Result<(), String>) {
-        lock(&self.state).start_result = result;
     }
 
     pub fn calls(&self) -> Vec<LiveInputCall> {
@@ -893,10 +884,8 @@ impl Default for FakeLiveInput {
 }
 
 impl LiveInput for FakeLiveInput {
-    fn start(&mut self) -> Result<(), String> {
-        let mut state = lock(&self.state);
-        state.calls.push(LiveInputCall::Start);
-        state.start_result.clone()
+    fn start(&mut self) {
+        lock(&self.state).calls.push(LiveInputCall::Start);
     }
 
     fn stop(&mut self) {

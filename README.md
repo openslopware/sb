@@ -176,7 +176,7 @@ Press `?` in the app for the full list.
 | `v` | Toggle spectrogram |
 | `b` | Hold loop width: ms, 1/4, 1/2, 1 beat, 1, 2, 4 bars |
 | `Ctrl` + `Up` / `Down` | Wider / narrower hold loop, also while it plays |
-| `t` | Tap tempo: tap the external beat, `Enter` applies the matching rate, `Esc` cancels |
+| `t` | Tempo dialog: match the track's rate to an external beat — tap it, or press `l` for the live input (detect and display; `l` again toggles auto-apply, `t` returns to tapping; the modes are also clickable). `Enter` applies the matching rate, `Esc` cancels (in auto-apply: `Enter` keeps the tracked rate, `Esc` reverts it) |
 | drag on waveform | Scrub like vinyl; let go to spin back up |
 | `q` | Quit |
 

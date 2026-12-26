@@ -211,3 +211,15 @@ session, layout and zoom, including with the window minimised.
   states where pane sizes and zoom live now.
 - No new dependencies. Coordinator-owned docs still describing the old policy:
   `docs/mvp-spec.md` §206/§217 and `docs/tasks.md` mention `[layout]` in `config.toml`.
+
+## ADR-0044: live input wiring
+
+- `compose` builds `Ports.live_input`: `sb_audio::PipeWireLiveInput` when the `pipewire-input`
+  feature is compiled in (default; falls back to the stub with a log warning if its
+  construction fails), else `NoLiveInput`, a local stub whose `start()` emits
+  `AdapterEvent::LiveInputError` ("live input is not available in this build") so the tempo
+  dialog's live sources show a notice and stay usable in tap mode.
+- `Cargo.toml` gains the `pipewire-input` feature (forwards `sb-audio/pipewire-input`, in
+  `default`); the gst-free package build (`make appimage-nogst`) passes
+  `pipewire-output,pipewire-input,fake-output`.
+- No new dependencies of its own.

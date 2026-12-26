@@ -1335,6 +1335,7 @@ fn event_path(event: &AdapterEvent) -> Option<&Path> {
         | AdapterEvent::IndexSearched { .. }
         | AdapterEvent::LiveInputLevel { .. }
         | AdapterEvent::LiveInputTempo { .. }
+        | AdapterEvent::LiveInputError { .. }
         | AdapterEvent::QuitRequested => None,
     }
 }

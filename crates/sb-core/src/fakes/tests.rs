@@ -1067,17 +1067,15 @@ fn fake_snapshot_store_scripts_failures_and_rejects_invalid_paths() {
 }
 
 #[test]
-fn fake_live_input_records_calls_and_scripts_the_start_result() {
+fn fake_live_input_records_calls() {
     let mut input = FakeLiveInput::new();
-    assert_eq!(input.start(), Ok(()));
+    input.start();
     input.stop();
     assert_eq!(
         input.take_calls(),
         [LiveInputCall::Start, LiveInputCall::Stop]
     );
     assert!(input.take_calls().is_empty());
-
-    input.set_start_result(Err("no input device".into()));
-    assert_eq!(input.start(), Err("no input device".into()));
+    input.start();
     assert_eq!(input.calls(), [LiveInputCall::Start]);
 }

@@ -12,9 +12,9 @@ use sb_analyzer_peaks::PeaksAnalyzerFactory;
 use sb_analyzer_tempo::TempoAnalyzerFactory;
 use sb_app::{App, Ports, Startup};
 use sb_core::{
-    EventQueue, EventSink, FacetKind, FacetStore, Player, SelectionPolicy, Session, Settings,
-    SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, StoreError,
-    SystemClock,
+    AdapterEvent, EventQueue, EventSink, FacetKind, FacetStore, Player, SelectionPolicy, Session,
+    Settings, SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt,
+    StoreError, SystemClock,
 };
 use sb_decode::{Engine as DecodeEngine, SymphoniaProbe};
 #[cfg(feature = "gst-output")]
@@ -190,6 +190,25 @@ pub fn compose(
         log::warn!("index persistence: {warning}");
     }
     let analysis = persistent_analysis(sink.clone(), &root, selected.store.clone());
+    // ADR-0044: the default input device as a live beat source — the PipeWire input adapter
+    // when compiled in, else a stub whose start fails with a notice.
+    #[cfg(feature = "pipewire-input")]
+    let live_input: Box<dyn sb_core::LiveInput> =
+        match sb_audio::PipeWireLiveInput::new(sink.clone()) {
+            Ok(input) => Box::new(input),
+            Err(message) => {
+                log::warn!("live input unavailable: {message}");
+                Box::new(NoLiveInput {
+                    sink: sink.clone(),
+                    message,
+                })
+            }
+        };
+    #[cfg(not(feature = "pipewire-input"))]
+    let live_input: Box<dyn sb_core::LiveInput> = Box::new(NoLiveInput {
+        sink: sink.clone(),
+        message: "live input is not available in this build".into(),
+    });
     let library_analysis = analysis.clone();
     // ADR-0035/ADR-0036: one consolidated state store behind the `StateStore` port, shared with
     // the frontend. The composition root loads both app slices and hands them to the app
@@ -218,6 +237,7 @@ pub fn compose(
             settings_store: Box::new(settings_store),
             state_store: state,
             clock: Box::new(SystemClock),
+            live_input,
             file_exists: Box::new(|p: &Path| p.exists()),
         },
         Startup {
@@ -230,6 +250,23 @@ pub fn compose(
         },
         queue,
     )
+}
+
+/// Live input unavailable (ADR-0044): the tempo dialog's live sources show this notice and
+/// stay usable in tap mode.
+struct NoLiveInput {
+    sink: EventSink,
+    message: String,
+}
+
+impl sb_core::LiveInput for NoLiveInput {
+    fn start(&mut self) {
+        self.sink.emit(AdapterEvent::LiveInputError {
+            message: self.message.clone(),
+        });
+    }
+
+    fn stop(&mut self) {}
 }
 
 /// The `[theme]` table of the config file at `path`. A missing file or table is the default
