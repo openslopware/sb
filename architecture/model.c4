@@ -658,6 +658,23 @@ model {
     link ./adr/0039-pipewire-output.md 'ADR-0039'
     metadata { adr 'ADR-0039' }
   }
+  sb.audio -> pipewire 'input from the default source via pipewire-rs' {
+    #proposed
+    link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
+    metadata { adr 'ADR-0044' }
+  }
+  sb.app -> sb.audio 'starts/stops the live input while a live mode is active' {
+    #proposed
+    technology 'LiveInput port'
+    link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
+    metadata { adr 'ADR-0044' }
+  }
+  sb.audio -[async]-> sb.app 'live input level peaks and tempo readings' {
+    #proposed
+    technology 'EventSink'
+    link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
+    metadata { adr 'ADR-0044' }
+  }
   sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
   sb.analysis.cache -> sb.indexStore 'persists tempo facets' {
     #proposed
@@ -852,6 +869,11 @@ model {
     #accepted
     link ./adr/0038-shared-decode-crate.md 'ADR-0038'
     metadata { adr 'ADR-0038' }
+  }
+  sb.audio -[depends]-> sb.tempo 'realtime beat detection on capture blocks' {
+    #proposed
+    link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
+    metadata { adr 'ADR-0044' }
   }
   sb.decodeSym -[depends]-> sb.decode 'folds in as symphonia backend' {
     #accepted
