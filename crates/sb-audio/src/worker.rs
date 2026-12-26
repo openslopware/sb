@@ -56,8 +56,9 @@ pub(crate) enum Msg {
     Flushed {
         epoch: u64,
     },
-    /// A heard-frames engine (PipeWire) failed mid-session.
-    #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
+    /// The PipeWire output failed mid-session (only it posts this; the fake engine
+    /// cannot fail mid-session).
+    #[cfg(feature = "pipewire-output")]
     OutputError {
         epoch: u64,
         reason: String,
@@ -256,7 +257,7 @@ impl Worker {
                 Some(Msg::Flushed { epoch }) if epoch == self.output.epoch() => {
                     self.flush_done();
                 }
-                #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
+                #[cfg(feature = "pipewire-output")]
                 Some(Msg::OutputError { epoch, reason }) if epoch == self.output.epoch() => {
                     if let Some(track) = self.current_track().cloned() {
                         self.fail(&track, &format!("audio output: {reason}"));
