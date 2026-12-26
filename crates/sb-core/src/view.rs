@@ -43,6 +43,9 @@ pub struct ViewModel {
     pub autoplay: bool,
     pub looping: bool,
     pub play_next: bool,
+    /// Grid mode (ADR-0034 amendment): beat markers are extrapolated into spans below the
+    /// confidence floor when the track's overall tempo confidence reaches the floor.
+    pub grid_mode: bool,
     /// The width a held pointer loops (ADR-0025).
     pub hold: HoldWidth,
     /// The view changes continuously (the playhead while playing), so the frontend should keep
@@ -156,6 +159,10 @@ pub struct NowPlaying {
     /// The file's loop points while they are in effect (ADR-0026); `None` when loop mode is off or
     /// loops the whole file.
     pub loop_region: Option<Region>,
+    /// A touchpad scroll grab's hand, unclamped (ADR-0023): the view follows it past the file's
+    /// ends, padding with blank, while the audio target stays clamped to the file. `None` unless
+    /// a scroll grab is running; a mouse drag's hand lives in the frontend.
+    pub hand: Option<f64>,
     /// The waveform is grabbed or spinning back up (ADR-0023): the position moves at a speed
     /// other than the play state suggests, so draw it as read.
     pub scrubbing: bool,

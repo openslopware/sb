@@ -23,8 +23,8 @@ pub(crate) fn position(np: &NowPlaying) -> String {
     }
 }
 
-/// `44.1 kHz · 24 bit · stereo · WAV`.
-pub(crate) fn properties(p: &AudioProps) -> String {
+/// One badge per audio property: `44.1 kHz`, `24 bit`, `stereo`, `WAV`.
+pub(crate) fn property_badges(p: &AudioProps) -> Vec<String> {
     let khz = f64::from(p.sample_rate) / 1000.0;
     let rate = if khz.fract() == 0.0 {
         format!("{khz:.0} kHz")
@@ -40,7 +40,7 @@ pub(crate) fn properties(p: &AudioProps) -> String {
     parts.extend(p.bit_depth.map(|b| format!("{b} bit")));
     parts.push(channels);
     parts.push(p.codec.to_string());
-    parts.join(" · ")
+    parts
 }
 
 /// `hold 80 ms`, `hold 1/4 beat`, or `hold 1/4 beat · no tempo, 80 ms` (ADR-0025).
@@ -79,19 +79,6 @@ fn beats(n: f32) -> String {
 pub(crate) const MIN_CONFIDENCE: f32 = 0.1;
 /// A live tempo within this share of the file's BPM is not shown.
 const LIVE_MIN_DIFFERENCE: f32 = 0.02;
-
-/// The properties line with the tempo at source frame `at` appended, or whichever of the two is
-/// known.
-pub(crate) fn details(np: &NowPlaying, at: u64) -> Option<String> {
-    let parts: Vec<String> = np
-        .properties
-        .as_ref()
-        .map(properties)
-        .into_iter()
-        .chain(tempo(&np.tempo, at))
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(" · "))
-}
 
 /// `127.9 BPM · name 128`, `127.9 BPM`, or `128 BPM (name)`; the detected value gains
 /// `· now 140.2` where the tempo at source frame `at` differs from it (ADR-0017). A detected
@@ -250,6 +237,7 @@ mod tests {
             pcm: None,
             hold: None,
             loop_region: None,
+            hand: None,
             scrubbing: false,
         }
     }
@@ -351,22 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn details_appends_tempo_to_the_properties() {
-        let mut np = now_playing(0, None, None);
-        assert_eq!(details(&np, 0), None);
-        np.tempo = vec![reading(120.0, Basis::Signal)];
-        assert_eq!(details(&np, 0).unwrap(), "120 BPM");
-        np.properties = Some(AudioProps {
-            sample_rate: 48_000,
-            channels: 1,
-            bit_depth: None,
-            frames: None,
-            codec: Codec::Opus,
-        });
-        assert_eq!(details(&np, 0).unwrap(), "48 kHz · mono · Opus · 120 BPM");
-    }
-
-    #[test]
     fn time_rounds_to_milliseconds() {
         assert_eq!(time(0, 44_100), "0:00.000");
         assert_eq!(time(52_920, 44_100), "0:01.200");
@@ -386,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn properties_line() {
+    fn property_badges_list_each_property() {
         let props = AudioProps {
             sample_rate: 44_100,
             channels: 2,
@@ -394,7 +366,10 @@ mod tests {
             frames: None,
             codec: Codec::Wav,
         };
-        assert_eq!(properties(&props), "44.1 kHz · 24 bit · stereo · WAV");
+        assert_eq!(
+            property_badges(&props),
+            ["44.1 kHz", "24 bit", "stereo", "WAV"]
+        );
         let lossy = AudioProps {
             sample_rate: 48_000,
             channels: 1,
@@ -402,7 +377,7 @@ mod tests {
             codec: Codec::Opus,
             ..props
         };
-        assert_eq!(properties(&lossy), "48 kHz · mono · Opus");
+        assert_eq!(property_badges(&lossy), ["48 kHz", "mono", "Opus"]);
     }
 
     #[test]

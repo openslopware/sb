@@ -289,11 +289,40 @@ fn a_scroll_grab_moves_from_the_playhead_then_from_the_hand() {
 }
 
 #[test]
+fn a_scroll_grab_accumulates_the_hand_unclamped_and_exposes_it() {
+    let mut h = playing();
+    h.act(Action::RubberBy(1.5));
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(
+        np.hand,
+        Some(1.5 * FRAMES as f64),
+        "the hand runs past the end"
+    );
+    assert_eq!(
+        np.position,
+        Frame(FRAMES),
+        "the audio target stays clamped to the file"
+    );
+
+    // Scrolling back accumulates from the hand, not from the clamped target: the overshoot
+    // is kept, so the audio re-enters the file only once the hand does.
+    h.act(Action::RubberBy(-0.75));
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.hand, Some(0.75 * FRAMES as f64));
+    assert_eq!(np.position, Frame(FRAMES * 3 / 4));
+
+    h.act(Action::RubberBy(-0.75));
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.hand, Some(0.0));
+    assert_eq!(np.position, Frame(0));
+
+    h.act(Action::RubberRelease);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().hand, None);
+}
+
+#[test]
 fn letting_go_spins_up_even_without_a_tick_in_between() {
     let mut h = playing();
-    h.act(Action::TogglePlay);
-    h.tick();
-    h.player.take_calls();
     h.act(Action::RubberTo(0.5));
     h.act(Action::RubberRelease);
     assert_eq!(
@@ -330,6 +359,226 @@ fn a_release_without_a_grab_does_nothing() {
     h.act(Action::RubberRelease);
     h.tick();
     assert_eq!(h.player.take_calls(), []);
+}
+
+/// A loaded file that is stopped: played once, then stopped, with the player calls cleared.
+fn stopped() -> H {
+    let mut h = playing();
+    h.act(Action::Stop);
+    h.tick();
+    h.player.take_calls();
+    h
+}
+
+#[test]
+fn grabbing_a_stopped_file_scrubs_audibly_but_stays_stopped() {
+    let mut h = stopped();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Scrub {
+            target: Frame(220_500),
+            velocity: 0.0,
+            feel: feel()
+        }],
+        "the scrub sound plays"
+    );
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(
+        np.state,
+        PlayState::Stopped,
+        "the grab does not restart playback"
+    );
+    assert_eq!(np.position, Frame(220_500), "the hand, not the player");
+}
+
+#[test]
+fn letting_go_of_a_stopped_grab_rests_stopped_where_the_hand_is() {
+    let mut h = stopped();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::RubberTo(0.25));
+    h.act(Action::RubberRelease);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Stop, PlayerCall::Seek(Frame(110_250))],
+        "the sound ends and the playhead rests where the hand is"
+    );
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.state, PlayState::Stopped);
+    assert_eq!(np.position, Frame(110_250));
+    assert!(!np.scrubbing, "no spin-up follows a stopped grab");
+    h.tick();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().position,
+        Frame(110_250),
+        "the player reads back at the rested position"
+    );
+}
+
+#[test]
+fn play_after_a_stopped_grab_starts_from_where_the_hand_rests() {
+    let mut h = stopped();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    h.act(Action::RubberRelease);
+    h.player.take_calls();
+    h.act(Action::TogglePlay);
+    h.tick();
+    assert_eq!(h.player.take_calls(), [PlayerCall::Play]);
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.state, PlayState::Playing);
+    assert_eq!(np.position, Frame(220_500));
+}
+
+#[test]
+fn play_pressed_during_a_stopped_grab_spins_up_on_release() {
+    let mut h = stopped();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    h.act(Action::TogglePlay);
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::RubberRelease);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::ScrubEnd(std::time::Duration::from_millis(300))],
+        "the hand never moved, so only the spin-up is sent"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().state,
+        PlayState::Playing
+    );
+}
+
+#[test]
+fn grabbing_after_the_end_rests_stopped_where_the_hand_is() {
+    let mut h = playing();
+    h.sink.emit(AdapterEvent::PlaybackEnded {
+        path: path("a.wav"),
+    });
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Scrub {
+            target: Frame(220_500),
+            velocity: 0.0,
+            feel: feel()
+        }]
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().state,
+        PlayState::Stopped,
+        "the end looks stopped, so the grab does not restart playback"
+    );
+    h.act(Action::RubberRelease);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Stop, PlayerCall::Seek(Frame(220_500))]
+    );
+    h.act(Action::TogglePlay);
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Play],
+        "play continues from where the hand rested, not from the start"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().position,
+        Frame(220_500)
+    );
+}
+
+/// A loaded file that is paused: played once, then paused, with the player calls cleared.
+fn paused() -> H {
+    let mut h = playing();
+    h.act(Action::TogglePlay);
+    h.tick();
+    h.player.take_calls();
+    h
+}
+
+#[test]
+fn grabbing_a_paused_file_scrubs_audibly_but_stays_paused() {
+    let mut h = paused();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Scrub {
+            target: Frame(220_500),
+            velocity: 0.0,
+            feel: feel()
+        }],
+        "the scrub sound plays"
+    );
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(
+        np.state,
+        PlayState::Paused,
+        "the grab does not restart playback"
+    );
+    assert_eq!(np.position, Frame(220_500), "the hand, not the player");
+}
+
+#[test]
+fn letting_go_of_a_paused_grab_rests_paused_where_the_hand_is() {
+    let mut h = paused();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    h.player.take_calls();
+    h.act(Action::RubberTo(0.25));
+    h.act(Action::RubberRelease);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Stop, PlayerCall::Seek(Frame(110_250))],
+        "the sound ends and the playhead rests where the hand is"
+    );
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.state, PlayState::Paused);
+    assert_eq!(np.position, Frame(110_250));
+    assert!(!np.scrubbing, "no spin-up follows a paused grab");
+    h.tick();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().position,
+        Frame(110_250),
+        "the player reads back at the rested position"
+    );
+}
+
+#[test]
+fn letting_go_of_a_paused_grab_without_a_tick_rests_paused() {
+    let mut h = paused();
+    h.act(Action::RubberTo(0.5));
+    h.act(Action::RubberRelease);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Stop, PlayerCall::Seek(Frame(220_500))]
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().state,
+        PlayState::Paused
+    );
+}
+
+#[test]
+fn play_after_a_paused_grab_resumes_from_where_the_hand_rests() {
+    let mut h = paused();
+    h.act(Action::RubberTo(0.5));
+    h.tick();
+    h.act(Action::RubberRelease);
+    h.player.take_calls();
+    h.act(Action::TogglePlay);
+    h.tick();
+    assert_eq!(h.player.take_calls(), [PlayerCall::Play]);
+    let np = h.view().now_playing.clone().unwrap();
+    assert_eq!(np.state, PlayState::Playing);
+    assert_eq!(np.position, Frame(220_500));
 }
 
 #[test]

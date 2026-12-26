@@ -12,8 +12,23 @@ pub(crate) fn target(
     settings: &Settings,
 ) -> Option<Frame> {
     let n = frames as f64;
+    unclamped(action, from.0 as f64, frames, rate, settings)
+        .map(|raw| Frame(raw.round().clamp(0.0, n) as u64))
+}
+
+/// The unclamped frame a seek action moves to from `from`, for the scroll grab's hand
+/// (ADR-0023): the view follows the hand past the file's ends while the audio target stays
+/// clamped. `None` for non-seek actions and non-finite input.
+pub(crate) fn unclamped(
+    action: &Action,
+    from: f64,
+    frames: u64,
+    rate: u32,
+    settings: &Settings,
+) -> Option<f64> {
+    let n = frames as f64;
     let small = || settings.seek_small.resolve(frames, rate) as f64;
-    let relative = |delta: f64| from.0 as f64 + delta;
+    let relative = |delta: f64| from + delta;
     let raw = match *action {
         Action::SeekStep { forward, large } => {
             let step = if large {
@@ -31,6 +46,5 @@ pub(crate) fn target(
         Action::SeekLines(lines) => relative(f64::from(lines) * small()),
         _ => return None,
     };
-    raw.is_finite()
-        .then(|| Frame(raw.round().clamp(0.0, n) as u64))
+    raw.is_finite().then_some(raw)
 }

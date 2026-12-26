@@ -1,6 +1,7 @@
 # ADR-0034: Beat markers come from beat grids inside the tempo map, drawn with level of detail
 
-- Status: accepted
+- Status: accepted; amended 2026-12-26 (per-section level of detail, thinning by powers of four,
+  and grid mode extrapolating into unconfident spans — see Amendments)
 - Date: 2026-12-24
 - View: adr_0034 (`architecture/images/adr/adr_0034.png`)
 - Extends: ADR-0012 (tempo facet), ADR-0017 (tempo map), ADR-0033 (confidence caching)
@@ -98,3 +99,32 @@ draws no markers this iteration.
   spike-validated, and the edge wobble it leaves is documented above instead.
 - **Snapping in the same ADR** — deferred: the toggle and hold/freeze anchoring deserve their own
   decision once markers are seen in use.
+
+## Amendment (2026-12-26): per-section level of detail, thinning by powers of four
+
+Two changes to the frontend rule after seeing the markers in use:
+
+- **Each span is thinned by its own tempo**, not by one global stride read from the span under
+  the view's centre. The global stride made the whole ruler flip style when the centre crossed
+  into a faster or slower section — short dense ticks becoming long sparse ones while only
+  progressing the track, zoom unchanged — and let one section's crowding hide or over-densify
+  another's markers. Now a view spanning a tempo change shows each section at its own level of
+  detail, and a section's markers stay the same as the playhead moves through other sections.
+- **"Nothing when even those would crowd" became a hard zoom cliff**: bar ticks crossing the
+  6 px floor took every marker with them, and zooming back in brought them all back at once.
+  The stride now thins by powers of four — every beat, every bar, every 4 bars, 16 bars and so
+  on — each level keeping ticks at least 6 px apart, so wide zooms get a sparser ruler instead
+  of no ruler.
+
+The 6 px floor and the confidence gate (`TempoSpan::beat_grid`, shared by `TempoMap::beats` and
+the frontend) are unchanged.
+
+## Amendment (2026-12-26): grid mode extrapolates into unconfident spans
+
+Grid mode (setting `grid_mode`, `m` key, status-bar pill) fills spans below the confidence floor
+with markers: each such span inherits the grid of the nearest confident span, extended into it,
+so beats keep falling on a real measured grid instead of stopping at the confidence boundary.
+It applies only when the track's overall tempo confidence reaches the floor; confident spans
+keep their own grids and their own per-section thinning either way. The extrapolation derives
+from the stored tempo map, so it needs no re-analysis, no facet version bump and no cache
+invalidation. Extrapolated beats carry indices re-based from the first beat in range.

@@ -1,6 +1,6 @@
 # ADR-0042: The cursor stays at the centre unless in loop mode
 
-- Status: accepted
+- Status: accepted; amended 2026-12-26 (a scroll grab tracks its hand like a drag, see Amendment)
 - Date: 2026-12-26
 - View: adr_0042 (`architecture/images/adr/adr_0042.png`)
 - Supersedes: the follow-rule bullet of ADR-0014's Decision ("Frontend owns the view")
@@ -51,3 +51,16 @@ gesture bindings (ADR-0041), there is one viewing model, now and later — no se
   every zoom.
 - **A setting choosing the follow rule** — rejected: this is a fixed UX design choice, not open
   for customization (unlike bindings, ADR-0041).
+
+## Amendment (2026-12-26): a scroll grab tracks its hand like a drag
+
+The grab bullet covered scrubbing generally, but only the mouse drag implemented it: a two-finger
+scroll grab sent relative targets that the app clamped to the file, so the view centred on the
+clamped position and froze half a screen past the end — and in loop mode did not pad at all.
+
+A scroll grab now works like a drag. The app accumulates the hand unclamped (scroll sensitivity
+and inversion still apply there), clamps only the audio target, and exposes the hand on
+`NowPlaying`; the frontend anchors the view where it was when the fingers grabbed and shifts it
+by the hand's delta, marking the playhead at the hand, in every mode including loop mode. On
+release the view glides back from where the hand left it, as after a drag. Scrolling back from
+past an end keeps the overshoot, so the audio re-enters the file only once the hand does.

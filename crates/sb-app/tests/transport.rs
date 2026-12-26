@@ -439,6 +439,21 @@ fn loop_toggle_while_playing_only_sets_the_loop_region() {
 }
 
 #[test]
+fn m_toggles_grid_mode_and_saves_it() {
+    let mut h = playing(Settings::default());
+    assert!(!h.view().grid_mode);
+    let base = h.settings_store.save_count();
+    h.ch('m');
+    h.tick();
+    assert!(h.view().grid_mode);
+    assert_eq!(h.settings_store.save_count(), base + 1);
+    assert_eq!(h.player.take_calls(), [], "no player call");
+    h.ch('m');
+    h.tick();
+    assert!(!h.view().grid_mode);
+}
+
+#[test]
 fn the_loop_is_reapplied_after_each_load() {
     let mut h = setup(FILES)
         .settings(Settings {

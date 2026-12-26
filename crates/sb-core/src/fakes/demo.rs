@@ -216,15 +216,32 @@ impl DemoApp {
                 self.set_playing(false);
                 self.seek_to(0);
                 self.now_playing().state = PlayState::Stopped;
+                self.now_playing().hand = None;
             }
             Action::SeekStep { forward, large } => {
                 let n = if large { step * 5 } else { step };
                 self.seek_by(if forward { n } else { -n });
             }
             Action::SeekToFraction(f) | Action::ScrubHold(f) | Action::RubberTo(f) => {
-                self.seek_to((f * FRAMES as f64).round() as i64)
+                self.seek_to((f * FRAMES as f64).round() as i64);
+                self.now_playing().hand = None;
             }
-            Action::SeekByWidthFraction(f) | Action::ScrubScroll(f) | Action::RubberBy(f) => {
+            Action::RubberBy(f) => {
+                // Like the app: the hand accumulates unclamped, the position stays clamped.
+                let from = self
+                    .view
+                    .now_playing
+                    .as_ref()
+                    .and_then(|np| np.hand)
+                    .unwrap_or(self.position() as f64);
+                let to = from + f64::from(f) * FRAMES as f64;
+                self.seek_to(to.round() as i64);
+                self.now_playing().hand = Some(to);
+            }
+            Action::RubberRelease => {
+                self.now_playing().hand = None;
+            }
+            Action::SeekByWidthFraction(f) | Action::ScrubScroll(f) => {
                 self.seek_by((f64::from(f) * FRAMES as f64).round() as i64)
             }
             Action::SeekLines(lines) => {
@@ -232,6 +249,7 @@ impl DemoApp {
             }
             Action::ToggleLoop => self.view.looping = !self.view.looping,
             Action::ToggleAutoplay => self.view.autoplay = !self.view.autoplay,
+            Action::ToggleGridMode => self.view.grid_mode = !self.view.grid_mode,
             Action::OpenShelfPicker => {
                 self.view.modal = Some(Modal::ShelfPicker {
                     filter: String::new(),
@@ -431,6 +449,7 @@ fn canned_view() -> ViewModel {
             pcm: None,
             hold: None,
             loop_region: None,
+            hand: None,
             scrubbing: false,
         }),
         root: root.clone(),
@@ -465,6 +484,7 @@ fn canned_view() -> ViewModel {
         autoplay: true,
         looping: false,
         play_next: false,
+        grid_mode: false,
         hold: HoldWidth::default(),
         animating: false,
     }

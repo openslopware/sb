@@ -25,6 +25,9 @@ pub struct Settings {
     #[serde(rename = "loop")]
     pub looping: bool,
     pub play_next: bool,
+    /// Grid mode (ADR-0034 amendment): extrapolate beat grids into spans below the confidence
+    /// floor, for tracks whose overall tempo confidence reaches the floor.
+    pub grid_mode: bool,
     pub audition_debounce_ms: u64,
     /// Audition the file under the restored cursor on start.
     pub audition_restored: bool,
@@ -69,6 +72,7 @@ impl Default for Settings {
             autoplay: true,
             looping: false,
             play_next: false,
+            grid_mode: false,
             audition_debounce_ms: 80,
             audition_restored: false,
             scrub_loop_unit: LoopUnit::Ms,
@@ -288,6 +292,7 @@ mod tests {
         assert!(s.autoplay);
         assert!(!s.looping);
         assert!(!s.play_next);
+        assert!(!s.grid_mode);
         assert_eq!(s.audition_debounce(), Duration::from_millis(80));
         assert!(!s.audition_restored);
         assert_eq!(s.export_root, None);
@@ -322,6 +327,7 @@ mod tests {
             autoplay: false,
             looping: true,
             play_next: true,
+            grid_mode: true,
             audition_debounce_ms: 120,
             audition_restored: true,
             scrub_loop_unit: LoopUnit::Beats,

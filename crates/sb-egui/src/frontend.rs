@@ -69,6 +69,13 @@ const PILL_GAP: f32 = 4.0;
 const PILL_PAD_X: f32 = 6.0;
 const PILL_PAD_Y: f32 = 2.0;
 const PILL_COLORS: [ColorName; 3] = [ColorName::Sky, ColorName::Green, ColorName::Peach];
+/// The badge fill alpha; status buttons paint at their own alphas (see `pill_button`).
+const PILL_FILL: f32 = 0.24;
+/// Status-button fills: dim while off, colored while on, brighter under the pointer. Deliberately
+/// off the badge alpha so a button never reads as a plain badge.
+const BUTTON_FILL_OFF: f32 = 0.10;
+const BUTTON_FILL_ON: f32 = 0.30;
+const BUTTON_FILL_HOVER: f32 = 0.15;
 /// Waveform keys the frontend handles itself, appended to the core's help rows.
 const WAVE_HELP: [(&str, &str); 7] = [
     ("+ / =", "zoom waveform in"),
@@ -231,6 +238,9 @@ struct WaveformPane {
     scroll_grab: bool,
     /// That gesture has grabbed the waveform, so its end lets go.
     scroll_grabbing: bool,
+    /// The scroll grab's anchor: the hand and the view start when the fingers grabbed, so the
+    /// view shifts by the hand's delta without jumping (ADR-0042).
+    scroll_anchor: Option<(f64, f64)>,
     mid: MidCache,
     picture: Picture,
     spectro: SpectroCache,
@@ -492,14 +502,16 @@ impl Frontend {
         let view = self.app.view();
         let animating = view.animating;
 
-        Panel::bottom("status").show(ui, |ui| status_bar(ui, view));
+        Panel::bottom("status").show(ui, |ui| status_bar(ui, &self.theme, view, &mut out));
         // Side panels default to a 2 px vertical margin; the central panel uses 8 px all round.
         let transport_height = Panel::bottom("transport")
             .frame(egui::Frame::central_panel(ui.style()))
             .resizable(true)
             .default_size(self.layout.waveform_pane_height)
             .size_range(Layout::WAVEFORM_PANE_HEIGHTS)
-            .show(ui, |ui| transport(ui, view, &mut self.waveform, &mut out))
+            .show(ui, |ui| {
+                transport(ui, &self.theme, view, &mut self.waveform, &mut out)
+            })
             .response
             .rect
             .height();
@@ -846,15 +858,22 @@ fn paint_pill(
         egui::pos2(right - width, clip.center().y - height / 2.0),
         egui::vec2(width, height),
     );
-    painter.rect_filled(rect, rect.height() / 2.0, color.linear_multiply(0.24));
-    // Optical centering uses tight bounds horizontally, but logical line metrics vertically so
-    // descenders do not move one pill's baseline away from the others.
+    paint_pill_at(ui, rect, galley, color, PILL_FILL);
+    rect.left()
+}
+
+/// Paint a pill into exactly `rect`, its text laid out in the pill font at `color`. Optical
+/// centering uses tight bounds horizontally, but logical line metrics vertically so descenders do
+/// not move one pill's baseline away from the others.
+fn paint_pill_at(ui: &Ui, rect: Rect, galley: Arc<egui::Galley>, color: Color32, fill: f32) {
+    let painter = ui.painter_at(rect);
+    let bounds = galley.mesh_bounds;
+    painter.rect_filled(rect, rect.height() / 2.0, color.linear_multiply(fill));
     let text_pos = egui::pos2(
         rect.center().x - bounds.center().x,
         rect.center().y - galley.rect.center().y,
     );
     painter.galley(text_pos, galley, color);
-    rect.left()
 }
 
 /// The row name, with the search match inverted in the accent and underlined so it still shows
@@ -970,7 +989,48 @@ fn view_without_grab(
     }
 }
 
-fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut Vec<Input>) {
+/// The transport line's right-aligned badges: one pill per audio property (sample rate, bit
+/// depth, channels, codec), then the tempo pill rightmost, matching the file rows' BPM badge.
+fn transport_badges(ui: &mut Ui, theme: &Theme, np: &NowPlaying, at: u64) {
+    let mut badges: Vec<(String, ColorName)> = np
+        .properties
+        .as_ref()
+        .map(|p| {
+            format::property_badges(p)
+                .into_iter()
+                .map(|text| (text, ColorName::Subtext0))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(tempo) = format::tempo(&np.tempo, at) {
+        badges.push((tempo, ColorName::Sky));
+    }
+    if badges.is_empty() {
+        return;
+    }
+    let pills = PillStyle::new(ui, theme);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        for (text, color) in badges.iter().rev() {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(text.clone(), pills.font.clone(), Color32::WHITE);
+            let width = galley.mesh_bounds.width() + 2.0 * PILL_PAD_X;
+            let height = pill_height(&galley, pills.height);
+            let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            // The measured width and height land the pill exactly on its allocation.
+            paint_pill(ui, &pills, rect, rect.right(), width, text, *color);
+            ui.add_space(PILL_GAP);
+        }
+    });
+}
+
+fn transport(
+    ui: &mut Ui,
+    theme: &Theme,
+    view: &ViewModel,
+    pane: &mut WaveformPane,
+    out: &mut Vec<Input>,
+) {
     ui.horizontal(|ui| match &view.now_playing {
         Some(np) => {
             ui.label(RichText::new(&np.name).strong());
@@ -985,9 +1045,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
                 .playhead
                 .drawn(&np.path)
                 .map_or(np.position.0, |f| f as u64);
-            if let Some(details) = format::details(np, at) {
-                ui.label(details);
-            }
+            transport_badges(ui, theme, np, at);
         }
         None => {
             ui.weak("nothing loaded");
@@ -1101,6 +1159,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
 
     let over = response.contains_pointer();
     let share = pane.view.visible(position, file, width).frames / total.get() as f64;
+    let was_grabbing = pane.scroll_grabbing;
     ui.input(|i| {
         for event in &i.events {
             let phase = match event {
@@ -1155,6 +1214,20 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     } else {
         pane.view.centred(position, file, width)
     };
+    if was_grabbing && !pane.scroll_grabbing {
+        // The fingers let go of a scroll grab: glide back from where the hand left the view,
+        // as after a drag. The app still reports the hand this frame.
+        if let Some(((hand0, view0), hand)) = pane.scroll_anchor.zip(np.hand) {
+            pane.release = Some((
+                Visible {
+                    start: view0 + (hand - hand0),
+                    frames: following.frames,
+                },
+                now,
+            ));
+        }
+        pane.scroll_anchor = None;
+    }
     pane.hold_view(np, following, reading.rate, now, grabbed);
     let shown = pane.held_view.as_ref().map_or(following, |held| held.view);
     if nudge != 0.0 {
@@ -1225,7 +1298,23 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         .scrub
         .map(|(held, _)| held)
         .or(pane.held_view.as_ref().map(|held| held.view));
-    let dragged = pane.grab.map(|grab| grab.view(following.frames));
+    let dragged = pane
+        .grab
+        .map(|grab| grab.view(following.frames))
+        .or_else(|| {
+            // A scroll grab shifts the view by the hand's delta from where the fingers grabbed,
+            // so the waveform tracks them past the file's ends like a drag does (ADR-0042).
+            if pane.scroll_grabbing {
+                pane.scroll_anchor
+                    .zip(np.hand)
+                    .map(|((hand0, view0), hand)| Visible {
+                        start: view0 + (hand - hand0),
+                        frames: following.frames,
+                    })
+            } else {
+                None
+            }
+        });
     let visible = if let Some(view) = dragged {
         view
     } else {
@@ -1242,11 +1331,21 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         }
         view_without_grab(held, pane.release, following, now)
     };
+    if pane.scroll_grabbing && !was_grabbing {
+        // The fingers just grabbed: anchor at the hand and the view on screen, so the view
+        // shifts by the hand's delta without jumping.
+        pane.scroll_anchor = Some((np.position.0 as f64, visible.start));
+    }
 
     // While grabbed the playhead marks the hand's target rather than the clamped playback
     // position: the view shifts with the hand, so the line stays put on screen and comes to
     // rest over the blank padding once the target runs past the file's ends.
     let marked = pane.grab.map_or(position, |grab| grab.hand);
+    let marked = if pane.grab.is_none() && pane.scroll_grabbing {
+        np.hand.unwrap_or(marked)
+    } else {
+        marked
+    };
     let playhead = visible.x_of(marked, rect.left(), width);
     match pane.view.mode {
         WaveMode::Waveform => {
@@ -1282,13 +1381,24 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         }
     }
     if let Some(rate) = file.rate
-        && let Some(map) = np
-            .tempo
-            .iter()
-            .find(|r| r.tempo.basis == Basis::Signal)
-            .and_then(|r| r.tempo.map.as_deref())
+        && let Some(reading) = np.tempo.iter().find(|r| r.tempo.basis == Basis::Signal)
+        && let Some(map) = reading.tempo.map.as_deref()
     {
-        waveform::paint_beats(ui.painter(), rect, visible, map, rate.get(), &colors);
+        // Grid mode extrapolates grids into unconfident spans, but only for tracks whose overall
+        // tempo confidence reaches the floor (ADR-0034 amendment).
+        let extrapolate = view.grid_mode
+            && reading
+                .confidence
+                .is_some_and(|c| c >= format::MIN_CONFIDENCE);
+        waveform::paint_beats(
+            ui.painter(),
+            rect,
+            visible,
+            map,
+            rate.get(),
+            extrapolate,
+            &colors,
+        );
     }
     if let Some(points) = np.loop_region {
         waveform::paint_loop_points(ui.painter(), rect, visible, points, &colors);
@@ -1462,29 +1572,103 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     );
 }
 
-fn chip(ui: &mut Ui, text: RichText) {
-    egui::Frame::new()
-        .fill(ui.visuals().widgets.inactive.bg_fill)
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .corner_radius(3)
-        .show(ui, |ui| ui.label(text));
+/// The click target of a status-bar button, stable across frames and known to tests.
+pub(crate) fn status_button_id(name: &'static str) -> Id {
+    Id::unique(("status-bar", name))
 }
 
-fn flag(ui: &mut Ui, name: &str, on: bool) {
-    let text = RichText::new(format!("{name} {}", if on { "on" } else { "off" }));
-    chip(ui, if on { text.strong() } else { text.weak() });
+/// A status-bar button painted as a pill: dim while `on` is false, colored while true, both
+/// brightening under the pointer. Clicking dispatches `action`.
+fn pill_button(
+    ui: &mut Ui,
+    pills: &PillStyle,
+    id: Id,
+    text: &str,
+    on: bool,
+    action: Action,
+    out: &mut Vec<Input>,
+) {
+    let color_name = if on {
+        ColorName::Green
+    } else {
+        ColorName::Subtext0
+    };
+    let color = pills.theme.color(color_name);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), pills.font.clone(), color);
+    let width = galley.mesh_bounds.width() + 2.0 * PILL_PAD_X;
+    let height = pill_height(&galley, pills.height);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        out.push(Input::Action(action));
+    }
+    let fill = match (on, response.hovered()) {
+        (false, false) => BUTTON_FILL_OFF,
+        (false, true) => BUTTON_FILL_OFF + BUTTON_FILL_HOVER,
+        (true, false) => BUTTON_FILL_ON,
+        (true, true) => BUTTON_FILL_ON + BUTTON_FILL_HOVER,
+    };
+    paint_pill_at(ui, rect, galley, color, fill);
 }
 
-fn status_bar(ui: &mut Ui, view: &ViewModel) {
+fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
     // Flags first, so long index and transient messages truncate instead of pushing them out.
     let searching = matches!(&view.modal, Some(Modal::Search { .. }));
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            chip(ui, RichText::new(format::hold_width(view.hold)).weak());
-            flag(ui, "loop", view.looping);
-            flag(ui, "play next", view.play_next);
-            flag(ui, "play on select", view.autoplay);
+            let pills = PillStyle::new(ui, theme);
+            // The hold width is no toggle: it always shows enabled and cycles on click.
+            pill_button(
+                ui,
+                &pills,
+                status_button_id("hold"),
+                &format::hold_width(view.hold),
+                true,
+                Action::CycleHoldWidth,
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                status_button_id("loop"),
+                "loop",
+                view.looping,
+                Action::ToggleLoop,
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                status_button_id("grid"),
+                "grid",
+                view.grid_mode,
+                Action::ToggleGridMode,
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                status_button_id("play next"),
+                "play next",
+                view.play_next,
+                Action::TogglePlayNext,
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                status_button_id("play on select"),
+                "play on select",
+                view.autoplay,
+                Action::ToggleAutoplay,
+                out,
+            );
             if !searching {
                 index_status_line(ui, view);
             }

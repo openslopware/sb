@@ -194,6 +194,12 @@ impl Default for Keymap {
         );
         bind(Global, &[ch('a')], ToggleAutoplay, "toggle play on select");
         bind(Global, &[ch('A')], TogglePlayNext, "toggle play next");
+        bind(
+            Global,
+            &[ch('m')],
+            ToggleGridMode,
+            "toggle beat grid extrapolation",
+        );
         bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");
         bind(Global, &[ch('?')], ToggleHelp, "help");
         bind(Global, &[ch('q'), ctrl(Key::Char('q'))], Quit, "quit");

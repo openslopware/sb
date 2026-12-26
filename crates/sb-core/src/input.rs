@@ -111,6 +111,9 @@ pub enum Action {
     ToggleAutoplay,
     /// Start the next file of the focused pane's folder or shelf when the playing file ends.
     TogglePlayNext,
+    /// Grid mode (ADR-0034 amendment): extrapolate beat grids into spans below the confidence
+    /// floor, for tracks whose overall tempo confidence reaches the floor.
+    ToggleGridMode,
     SeekStep {
         forward: bool,
         large: bool,

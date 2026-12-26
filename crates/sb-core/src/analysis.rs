@@ -112,40 +112,138 @@ impl TempoMap {
     /// the next span's start or to `range.end`, whichever comes first.
     pub fn beats(&self, range: Range<u64>, rate: u32, min_confidence: f32) -> Vec<Beat> {
         let mut beats = Vec::new();
+        self.for_each_beat(range, rate, min_confidence, false, |_, beat| {
+            beats.push(beat)
+        });
+        beats
+    }
+
+    /// Calls `f` for each grid beat inside `range` at the source `rate`, with the span whose grid
+    /// the beat follows (ADR-0034). Spans whose tempo and beat-grid confidences both reach
+    /// `min_confidence` contribute their own grid; when `extrapolate` is set (grid mode), a span
+    /// below the floor instead inherits the grid of the nearest confident span, extended into
+    /// it, and its beats are reported with that source span. A span's grid runs to the next
+    /// span's start or to `range.end`, whichever comes first. The frontend thins each grid's
+    /// markers by that grid's own tempo, so it needs the span with each beat. Extrapolated beats
+    /// carry indices re-based from the first beat in range.
+    pub fn for_each_beat(
+        &self,
+        range: Range<u64>,
+        rate: u32,
+        min_confidence: f32,
+        extrapolate: bool,
+        mut f: impl FnMut(&TempoSpan, Beat),
+    ) {
         for (i, span) in self.spans.iter().enumerate() {
             let end = self
                 .spans
                 .get(i + 1)
                 .map_or(range.end, |next| next.start.min(range.end));
             let start = span.start.max(range.start);
-            if start >= end || span.confidence < min_confidence {
+            if start >= end {
                 continue;
             }
-            let Some(beat) = span.beat else { continue };
-            if beat.confidence < min_confidence || !span.bpm.is_finite() || span.bpm <= 0.0 {
-                continue;
-            }
-            let period = span.period_frames(rate);
-            if !period.is_finite() || period <= 0.0 {
-                continue;
-            }
-            let origin = span.start as f64 + f64::from(beat.offset);
-            let mut k = ((start as f64 - origin) / period).ceil().max(0.0) as u32;
-            loop {
-                let frame = origin + f64::from(k) * period;
-                if frame >= end as f64 {
-                    break;
-                }
-                if frame >= start as f64 {
-                    beats.push(Beat {
-                        frame: frame.round() as u64,
-                        index: k,
-                    });
-                }
-                k += 1;
+            if span.beat_grid(min_confidence, rate).is_some() {
+                emit_grid(span, start, end, rate, &mut f);
+            } else if extrapolate
+                && let Some(grid) = self.extended_grid(i, start, min_confidence, rate)
+            {
+                emit_grid(&grid, start, end, rate, &mut f);
             }
         }
-        beats
+    }
+
+    /// The frame where the span at `index` ends: the next span's start, or infinity for the last.
+    fn span_end(&self, index: usize) -> f64 {
+        self.spans
+            .get(index + 1)
+            .map_or(f64::INFINITY, |next| next.start as f64)
+    }
+
+    /// The confident span nearest to the span at `index`, by range distance; `None` when no span
+    /// has a confident grid.
+    fn nearest_grid_span(
+        &self,
+        index: usize,
+        min_confidence: f32,
+        rate: u32,
+    ) -> Option<&TempoSpan> {
+        let start = self.spans[index].start as f64;
+        let end = self.span_end(index);
+        let gap = |i: usize| {
+            let s = self.spans[i].start as f64;
+            let e = self.span_end(i);
+            if e <= start {
+                start - e
+            } else if s >= end {
+                s - end
+            } else {
+                0.0
+            }
+        };
+        self.spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.beat_grid(min_confidence, rate).is_some())
+            .min_by(|(a, _), (b, _)| gap(*a).total_cmp(&gap(*b)))
+            .map(|(_, span)| span)
+    }
+
+    /// The grid extended into the span at `index` from the nearest confident span: a virtual span
+    /// starting at `start` whose phase continues that span's grid into the unconfident area (grid
+    /// mode, ADR-0034 amendment). `None` when no span has a confident grid.
+    fn extended_grid(
+        &self,
+        index: usize,
+        start: u64,
+        min_confidence: f32,
+        rate: u32,
+    ) -> Option<TempoSpan> {
+        let source = self.nearest_grid_span(index, min_confidence, rate)?;
+        let beat = source.beat?;
+        let period = source.period_frames(rate);
+        let origin = source.start as f64 + f64::from(beat.offset);
+        let first = origin + ((start as f64 - origin) / period).ceil() * period;
+        Some(TempoSpan {
+            start,
+            bpm: source.bpm,
+            confidence: source.confidence,
+            beat: Some(BeatPhase {
+                offset: (first - start as f64) as f32,
+                confidence: beat.confidence,
+            }),
+        })
+    }
+}
+
+/// Emits the beats of `span`'s grid inside `start..end` at `rate`, reporting the span with each
+/// beat. Indices count grid beats from the span's grid origin.
+fn emit_grid(
+    span: &TempoSpan,
+    start: u64,
+    end: u64,
+    rate: u32,
+    f: &mut impl FnMut(&TempoSpan, Beat),
+) {
+    let Some(beat) = span.beat else { return };
+    let period = span.period_frames(rate);
+    let origin = span.start as f64 + f64::from(beat.offset);
+    let mut k = ((start as f64 - origin) / period).ceil().max(0.0) as u32;
+    loop {
+        let frame = origin + f64::from(k) * period;
+        if frame >= end as f64 {
+            break;
+        }
+        if frame >= start as f64 {
+            f(
+                span,
+                Beat {
+                    frame: frame.round() as u64,
+                    index: k,
+                },
+            );
+        }
+        k += 1;
     }
 }
 
@@ -153,6 +251,22 @@ impl TempoSpan {
     /// The beat period in source frames at `rate`.
     pub fn period_frames(&self, rate: u32) -> f64 {
         60.0 * f64::from(rate) / f64::from(self.bpm)
+    }
+
+    /// The span's beat grid when it contributes markers at `min_confidence`: tempo and grid
+    /// confidences both reach the floor and the period is usable. This is the filter
+    /// `TempoMap::beats` applies, shared with the frontend's marker spacing (ADR-0034).
+    pub fn beat_grid(&self, min_confidence: f32, rate: u32) -> Option<BeatPhase> {
+        let beat = self.beat?;
+        (self.confidence >= min_confidence
+            && beat.confidence >= min_confidence
+            && self.bpm.is_finite()
+            && self.bpm > 0.0
+            && {
+                let period = self.period_frames(rate);
+                period.is_finite() && period > 0.0
+            })
+        .then_some(beat)
     }
 }
 
@@ -568,5 +682,108 @@ mod tests {
             .map(|b| b.frame)
             .collect();
         assert_eq!(frames, [300_000, 324_000, 348_000, 372_000, 396_000]);
+    }
+
+    #[test]
+    fn grid_mode_extends_the_nearest_confident_grid_into_unconfident_spans() {
+        // 120 BPM at 48 kHz is a 24_000-frame beat, 60 BPM a 48_000-frame one.
+        let mut gap = gridded(100_000, 120.0, 0.0, 0.05);
+        gap.confidence = 0.05;
+        let map = TempoMap {
+            spans: vec![
+                gridded(0, 120.0, 0.0, 1.0),
+                gap,
+                gridded(200_000, 60.0, 0.0, 1.0),
+            ],
+        };
+        let frames = |extrapolate: bool| {
+            let mut frames = Vec::new();
+            map.for_each_beat(0..300_000, 48_000, 0.1, extrapolate, |span, beat| {
+                frames.push((span.bpm, beat.frame))
+            });
+            frames
+        };
+        let plain: Vec<u64> = frames(false).into_iter().map(|(_, f)| f).collect();
+        assert!(
+            plain.iter().all(|f| *f < 100_000 || *f >= 200_000),
+            "the gap stays empty without grid mode: {plain:?}"
+        );
+        let extended = frames(true);
+        let in_gap: Vec<u64> = extended
+            .iter()
+            .filter(|(_, f)| (100_000..200_000).contains(f))
+            .map(|(_, f)| *f)
+            .collect();
+        // Both neighbours touch the gap, so the preceding 120 BPM grid wins the tie and is
+        // extended into it.
+        assert_eq!(
+            in_gap,
+            [120_000, 144_000, 168_000, 192_000],
+            "the gap inherits the preceding grid: {in_gap:?}"
+        );
+        assert!(
+            extended
+                .iter()
+                .filter(|(_, f)| (100_000..200_000).contains(f))
+                .all(|(bpm, _)| *bpm == 120.0),
+            "extrapolated beats report the source span's tempo"
+        );
+        // Confident spans keep their own grids, before and after the gap.
+        let outside: Vec<u64> = extended
+            .into_iter()
+            .filter(|(_, f)| *f < 100_000 || *f >= 200_000)
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(outside, plain, "confident spans are unchanged");
+    }
+
+    #[test]
+    fn grid_mode_extends_a_later_grid_backward_into_an_opening_gap() {
+        let mut gap = gridded(0, 120.0, 0.0, 0.05);
+        gap.confidence = 0.05;
+        let map = TempoMap {
+            spans: vec![gap, gridded(100_000, 60.0, 0.0, 1.0)],
+        };
+        let mut frames = Vec::new();
+        map.for_each_beat(0..200_000, 48_000, 0.1, true, |_, beat| {
+            frames.push(beat.frame)
+        });
+        // The 60 BPM grid (48_000-frame beats from 100_000) reaches back to 4_000 and 52_000.
+        assert_eq!(
+            frames,
+            [4_000, 52_000, 100_000, 148_000, 196_000],
+            "the later grid extends backward: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn grid_mode_without_any_confident_grid_extrapolates_nothing() {
+        let mut gap = gridded(0, 120.0, 0.0, 0.05);
+        gap.confidence = 0.05;
+        let map = TempoMap { spans: vec![gap] };
+        let mut frames = Vec::new();
+        map.for_each_beat(0..100_000, 48_000, 0.1, true, |_, beat| {
+            frames.push(beat.frame)
+        });
+        assert!(frames.is_empty(), "no confident grid to extend: {frames:?}");
+    }
+
+    #[test]
+    fn beat_grid_gates_on_both_confidences_and_a_usable_period() {
+        let rate = 48_000;
+        assert!(gridded(0, 120.0, 0.0, 1.0).beat_grid(0.1, rate).is_some());
+        let mut weak_tempo = gridded(0, 120.0, 0.0, 1.0);
+        weak_tempo.confidence = 0.05;
+        assert_eq!(weak_tempo.beat_grid(0.1, rate), None);
+        let weak_grid = gridded(0, 120.0, 0.0, 0.05);
+        assert_eq!(weak_grid.beat_grid(0.1, rate), None);
+        assert_eq!(span(0, 120.0).beat_grid(0.1, rate), None, "no grid");
+        for bpm in [0.0, -120.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                gridded(0, bpm, 0.0, 1.0).beat_grid(0.1, rate),
+                None,
+                "bpm {bpm}"
+            );
+        }
     }
 }

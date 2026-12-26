@@ -140,6 +140,9 @@ struct Current {
     hold_at: Option<(Frame, Anchor)>,
     /// While the waveform is grabbed (ADR-0023): the frame the hand puts under the playhead.
     rubber_at: Option<Frame>,
+    /// A scroll grab's hand, unclamped (ADR-0023): the view follows it past the file's ends
+    /// while the audio target stays clamped. `None` unless a touchpad scroll grab runs.
+    rubber_hand: Option<f64>,
     /// The hand's recent positions, fitted into what `Player::scrub` follows.
     hand: Hand,
     /// When the spin-up after letting go of the waveform ends.
@@ -415,15 +418,18 @@ impl App {
                 }
             }
             Action::RubberBy(w) => {
-                let from = self
-                    .current
-                    .as_ref()
-                    .map(|c| c.rubber_at.unwrap_or(c.position));
+                // The hand accumulates unclamped, so the view can follow it past the file's
+                // ends and back without losing the overshoot; only the audio target is
+                // clamped (ADR-0023, ADR-0042).
+                let from = self.current.as_ref().map(|c| {
+                    c.rubber_hand
+                        .unwrap_or(c.rubber_at.map_or(c.position.0 as f64, |f| f.0 as f64))
+                });
                 let target = self.current.as_ref().and_then(Current::timeline).zip(from);
                 if let Some(((frames, rate), from)) = target {
                     let seek = Action::SeekByWidthFraction(w);
-                    if let Some(to) = seek::target(&seek, from, frames, rate, &self.settings) {
-                        self.rubber(to);
+                    if let Some(to) = seek::unclamped(&seek, from, frames, rate, &self.settings) {
+                        self.rubber_hand(to);
                     }
                 }
             }
@@ -468,6 +474,10 @@ impl App {
             }
             Action::TogglePlayNext => {
                 self.settings.play_next = !self.settings.play_next;
+                self.save_settings();
+            }
+            Action::ToggleGridMode => {
+                self.settings.grid_mode = !self.settings.grid_mode;
                 self.save_settings();
             }
             Action::CycleHoldWidth => {
@@ -714,6 +724,7 @@ impl App {
             holding: None,
             hold_at: None,
             rubber_at: None,
+            rubber_hand: None,
             hand: Hand::default(),
             spun_up_at: None,
             landing: None,
@@ -831,6 +842,7 @@ impl App {
         cur.holding = None;
         cur.hold_at = None;
         cur.rubber_at = None;
+        cur.rubber_hand = None;
         cur.hand.clear();
         cur.spun_up_at = None;
         cur.landing = None;
@@ -994,6 +1006,21 @@ impl App {
         cur.hold_at = None;
         cur.landing = None;
         cur.rubber_at = Some(at);
+        cur.rubber_hand = None;
+    }
+
+    /// Moves a scroll grab's hand to `at`, unclamped: the view follows it past the file's ends
+    /// while the audio target stays clamped to the file (ADR-0023, ADR-0042).
+    fn rubber_hand(&mut self, at: f64) {
+        let frames = self
+            .current
+            .as_ref()
+            .and_then(Current::timeline)
+            .map_or(u64::MAX, |(n, _)| n);
+        self.rubber(Frame(at.round().clamp(0.0, frames as f64) as u64));
+        if let Some(cur) = self.current.as_mut() {
+            cur.rubber_hand = Some(at);
+        }
     }
 
     fn scrub_feel(&self) -> ScrubFeel {
@@ -1019,12 +1046,19 @@ impl App {
         let frames = cur.timeline().map_or(u64::MAX, |(n, _)| n);
         if let Some((target, velocity)) = cur.hand.next(now, at, frames) {
             player.scrub(target, velocity, feel);
-            cur.transport = Transport::Playing;
-            cur.started = true;
+            // Only a grab of a running playback counts as playing: from paused or stopped
+            // the scrub is audible, but playback does not restart (ADR-0023, amendment
+            // 2026-12-26).
+            if cur.transport == Transport::Playing {
+                cur.started = true;
+            }
         }
     }
 
     /// Lets go of the waveform: playback spins back up to normal speed from where the hand is.
+    /// A grab that did not begin playing only made the scrub audible: letting go ends the
+    /// sound and rests the playhead where the hand is, still paused or stopped (ADR-0023,
+    /// amendment 2026-12-26).
     fn rubber_release(&mut self) {
         let feel = self.scrub_feel();
         let spin_up = Duration::from_millis(u64::from(self.settings.rubber_spinup_ms));
@@ -1032,18 +1066,35 @@ impl App {
         let Some(cur) = self.current.as_mut() else {
             return;
         };
-        if let Some(at) = cur.rubber_at.take() {
-            if let Some((target, velocity)) = cur.hand.settle(at) {
-                self.ports.player.scrub(target, velocity, feel);
-                cur.transport = Transport::Playing;
-                cur.started = true;
-            }
+        let Some(at) = cur.rubber_at.take() else {
+            return;
+        };
+        cur.rubber_hand = None;
+        if cur.transport != Transport::Playing {
+            let rest = if cur.transport == Transport::Paused {
+                Transport::Paused
+            } else {
+                Transport::Stopped
+            };
             cur.hand.clear();
             cur.position = at;
-            cur.spun_up_at = Some(now + spin_up);
-            cur.landing = Some((at, now + feel.max_lag));
-            self.ports.player.scrub_end(spin_up);
+            cur.transport = rest;
+            cur.spun_up_at = None;
+            cur.landing = None;
+            self.ports.player.stop();
+            self.ports.player.seek(at);
+            return;
         }
+        if let Some((target, velocity)) = cur.hand.settle(at) {
+            self.ports.player.scrub(target, velocity, feel);
+            cur.transport = Transport::Playing;
+            cur.started = true;
+        }
+        cur.hand.clear();
+        cur.position = at;
+        cur.spun_up_at = Some(now + spin_up);
+        cur.landing = Some((at, now + feel.max_lag));
+        self.ports.player.scrub_end(spin_up);
     }
 
     /// Ends the hold; playback goes on from the playhead (ADR-0025). A click presses and releases
@@ -1987,6 +2038,7 @@ impl App {
             autoplay: self.settings.autoplay,
             looping: self.settings.looping,
             play_next: self.settings.play_next,
+            grid_mode: self.settings.grid_mode,
             hold: hold::width(
                 &self.settings,
                 self.current.as_ref().map_or(&[], |c| &c.tempo),
@@ -2179,6 +2231,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
         pcm: cur.pcm.clone(),
         hold: cur.holding,
         loop_region: None,
+        hand: cur.rubber_hand,
         scrubbing: cur.rubber_at.is_some() || cur.spun_up_at.is_some(),
     }
 }

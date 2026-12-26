@@ -1,6 +1,7 @@
 # ADR-0023: Shift-dragging the waveform scrubs it like vinyl
 
-- Status: accepted; amended 2026-12-21 (absolute scrub targets, see Amendment);
+- Status: accepted; amended 2026-12-21 (absolute scrub targets, see Amendment) and 2026-12-26
+  (a grab from paused or stopped stays so, see Amendment);
   the lag behind the hand is limited by ADR-0024
 - Date: 2026-12-21
 - View: adr_0023 (`architecture/images/adr/adr_0023.png`)
@@ -113,3 +114,19 @@ gap twice the usual between steps counts as a stop and sends the last step at ze
 `Player::scrub` takes that velocity, and the player feeds it into the record's speed and keeps
 extrapolating the target for up to 100 ms (`vinyl::EXTRAPOLATE_SECONDS`) between updates, so
 the smoothing only corrects the remaining error and can stay at 20 ms.
+
+## Amendment (2026-12-26): a grab from paused or stopped stays so
+
+"Playback counts as playing from the grab on" held only for a player that was already running.
+Grabbed while paused or stopped, the scrub sound was welcome but the transport flipped to
+playing and letting go spun up into playback the user had not asked for.
+
+A grab from paused or stopped (or from ended, which looks stopped) now stays so: the app keeps
+sending `scrub` targets, so the hand is heard, but leaves the transport alone while it moves.
+The transport at the release decides how it rests — pausing mid-drag rests paused. On release
+the app ends the sound and rests the playhead where the hand is: the player gets `stop` then
+`seek` to that frame, and no `scrub_end` spin-up follows; a paused grab rests paused, a stopped
+or ended one rests stopped. Play continues from there when the user asks for it. Pressing play
+during the grab turns it into a playing grab, and releasing then spins up as before. Grabs from
+playing are unchanged, and so is hold-to-loop (ADR-0025), which still starts playback from
+paused or stopped.

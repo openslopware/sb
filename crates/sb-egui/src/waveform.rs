@@ -285,57 +285,63 @@ pub(crate) fn paint_span(
 const BEAT_MIN_SPACING: f64 = 6.0;
 
 /// How many grid beats apart to draw at a beat spacing of `px_per_beat`: every beat, every
-/// fourth (bars), or none when even bars would crowd.
+/// fourth (bars), then every 4 bars, 16 bars and so on — thinning by powers of four, each level
+/// keeping ticks at least `BEAT_MIN_SPACING` apart, so markers thin out at wide zooms instead of
+/// vanishing at a crowding cliff (ADR-0034, amendment 2026-12-26). 0 when nothing is drawable.
 fn beat_stride(px_per_beat: f64) -> u32 {
-    if px_per_beat >= BEAT_MIN_SPACING {
-        1
-    } else if px_per_beat * 4.0 >= BEAT_MIN_SPACING {
-        4
-    } else {
-        0
+    if !px_per_beat.is_finite() || px_per_beat <= 0.0 {
+        return 0;
     }
+    let mut stride = 1u32;
+    while stride < u32::MAX / 4 && px_per_beat * f64::from(stride) < BEAT_MIN_SPACING {
+        stride *= 4;
+    }
+    stride
 }
 
-/// Beat markers (ADR-0034) with level of detail: a ruler tick at every grid beat when they fit,
-/// at every fourth beat when only those fit, and nothing when even those would crowd. Spans
-/// below the confidence floor contribute no markers. The spacing is read from the tempo under
-/// the view's centre.
+/// Beat markers (ADR-0034) with per-section level of detail: each confident span is thinned by
+/// its own tempo — a ruler tick at every grid beat when they fit, then every fourth beat (bars),
+/// every 4 bars, 16 bars and so on, by powers of four — so one section's crowding never hides or
+/// over-densifies another's markers, and a section's markers stay the same as the playhead moves
+/// through other sections. Spans below the confidence floor contribute no markers unless
+/// `extrapolate` is set (grid mode), in which case they inherit the nearest confident span's grid.
 pub(crate) fn paint_beats(
     painter: &Painter,
     rect: Rect,
     visible: Visible,
     map: &TempoMap,
     rate: u32,
+    extrapolate: bool,
     colors: &Colors,
 ) {
-    let centre = (visible.start + visible.end()) / 2.0;
-    let Some(span) = map.at(centre.max(0.0) as u64) else {
-        return;
-    };
-    let px_per_beat = f64::from(rect.width()) * span.period_frames(rate) / visible.frames;
-    let stride = beat_stride(px_per_beat);
-    if stride == 0 {
-        return;
-    }
     let range = (visible.start.max(0.0) as u64)..(visible.end().max(0.0) as u64);
-    for beat in map.beats(range, rate, format::MIN_CONFIDENCE) {
-        if beat.index % stride != 0 {
-            continue;
-        }
-        let x = visible.x_of(beat.frame as f64, rect.left(), rect.width());
-        if !rect.x_range().contains(x) {
-            continue;
-        }
-        // A ruler along the top: short ticks for beats, longer ones for bars.
-        let depth = if stride == 1 { 0.12 } else { 0.3 };
-        painter.line_segment(
-            [
-                pos2(x, rect.top()),
-                pos2(x, rect.top() + rect.height() * depth),
-            ],
-            Stroke::new(1.0, colors.beat),
-        );
-    }
+    map.for_each_beat(
+        range,
+        rate,
+        format::MIN_CONFIDENCE,
+        extrapolate,
+        |span, beat| {
+            // Each span is thinned by its own tempo (ADR-0034, amendment 2026-12-26).
+            let px_per_beat = f64::from(rect.width()) * span.period_frames(rate) / visible.frames;
+            let stride = beat_stride(px_per_beat);
+            if stride == 0 || beat.index % stride != 0 {
+                return;
+            }
+            let x = visible.x_of(beat.frame as f64, rect.left(), rect.width());
+            if !rect.x_range().contains(x) {
+                return;
+            }
+            // A ruler along the top: short ticks for beats, longer ones for bars and coarser.
+            let depth = if stride == 1 { 0.12 } else { 0.3 };
+            painter.line_segment(
+                [
+                    pos2(x, rect.top()),
+                    pos2(x, rect.top() + rect.height() * depth),
+                ],
+                Stroke::new(1.0, colors.beat),
+            );
+        },
+    );
 }
 
 /// Shades `region` lightly, with a line at each end in view.
@@ -398,13 +404,16 @@ mod tests {
     }
 
     #[test]
-    fn beat_markers_thin_out_as_they_crowd() {
+    fn beat_markers_thin_out_by_powers_of_four_without_vanishing() {
         assert_eq!(beat_stride(10.0), 1, "every beat");
         assert_eq!(beat_stride(6.0), 1, "at the spacing floor");
         assert_eq!(beat_stride(5.9), 4, "bars only");
         assert_eq!(beat_stride(1.5), 4, "bars at their floor");
-        assert_eq!(beat_stride(1.4), 0, "too crowded even for bars");
-        assert_eq!(beat_stride(0.0), 0);
+        assert_eq!(beat_stride(1.4), 16, "every 4 bars");
+        assert_eq!(beat_stride(0.76), 16, "whole-file zoom of a 174 BPM map");
+        assert_eq!(beat_stride(0.3), 64, "every 16 bars");
+        assert_eq!(beat_stride(0.0), 0, "nothing drawable");
+        assert_eq!(beat_stride(f64::NAN), 0);
     }
 
     #[test]

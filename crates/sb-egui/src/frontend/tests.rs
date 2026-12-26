@@ -12,9 +12,9 @@ use egui::{
 };
 use sb_core::fakes::{DemoApp, MemStateStore};
 use sb_core::{
-    Action, AppHandle, Basis, EntryKind, FolderTempo, IndexPersistence, IndexStatus, Input, Key,
-    KeyPress, ListView, Mods, Pane, ScanCoverage, StateKey, Tempo, TempoMap, TempoReading,
-    TempoSpan, TreeRow, ViewModel,
+    Action, AppHandle, Basis, BeatPhase, EntryKind, FolderTempo, Frame, IndexPersistence,
+    IndexStatus, Input, Key, KeyPress, ListView, Mods, NowPlaying, Pane, PlayState, ScanCoverage,
+    StateKey, Tempo, TempoMap, TempoReading, TempoSpan, TreeRow, ViewModel,
 };
 
 use super::*;
@@ -746,6 +746,356 @@ fn a_touchpad_scroll_grabs_until_the_fingers_lift() {
 }
 
 #[test]
+fn scrolling_past_the_end_keeps_scrolling_the_view_into_blank() {
+    let mut h = paused_at_start();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let total = h.view().now_playing.as_ref().unwrap().frames.unwrap() as f64;
+    h.move_to(wave.center());
+    h.take_log();
+    let point = MouseWheelUnit::Point;
+    // Half a view width per step: four steps run the hand two files past the start.
+    let step = vec2(-wave.width() / 2.0, 0.0);
+    h.scroll(point, step, TouchPhase::Start, Modifiers::NONE);
+    for _ in 0..3 {
+        h.scroll(point, step, TouchPhase::Move, Modifiers::NONE);
+    }
+    let log = actions(&h.take_log());
+    assert!(
+        log.iter().all(|a| matches!(a, Action::RubberBy(_))),
+        "a plain scroll grabs: {log:?}"
+    );
+    let np = h.view().now_playing.clone().unwrap();
+    let hand = np.hand.expect("the app tracks the scroll hand");
+    assert!(hand > total, "the hand is past the end: {hand}");
+    assert_eq!(
+        np.position,
+        Frame(total as u64),
+        "the audio target stays clamped to the file"
+    );
+    assert!(
+        h.frontend
+            .waveform
+            .picture
+            .columns
+            .iter()
+            .all(Option::is_none),
+        "the view followed the hand past the end, every column pads with blank"
+    );
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::NONE);
+    assert_eq!(actions(&h.take_log()), [Action::RubberRelease]);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().hand, None);
+}
+
+#[test]
+fn scrolling_past_the_end_pads_even_in_loop_mode() {
+    let mut h = paused_at_start();
+    h.frontend.app.dispatch(Input::Action(Action::ToggleLoop));
+    h.frame(vec![]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.move_to(wave.center());
+    h.take_log();
+    let point = MouseWheelUnit::Point;
+    let step = vec2(-wave.width() / 2.0, 0.0);
+    h.scroll(point, step, TouchPhase::Start, Modifiers::NONE);
+    for _ in 0..3 {
+        h.scroll(point, step, TouchPhase::Move, Modifiers::NONE);
+    }
+    assert!(
+        h.view().looping,
+        "loop mode clamps the following view, so this only pads via the grab"
+    );
+    assert!(
+        h.frontend
+            .waveform
+            .picture
+            .columns
+            .iter()
+            .all(Option::is_none),
+        "the scroll grab pads past the end in loop mode too"
+    );
+}
+
+#[test]
+fn the_playhead_stays_put_while_scrolling_past_the_end() {
+    let mut h = paused_at_start();
+    // Seek to the middle so the view is centred on the playhead.
+    h.frontend
+        .app
+        .dispatch(Input::Action(Action::SeekToFraction(0.5)));
+    h.frame(vec![]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.move_to(wave.center());
+    let before = playhead_x(&h.frame(vec![]), wave);
+    let point = MouseWheelUnit::Point;
+    let step = vec2(-wave.width() / 2.0, 0.0);
+    h.scroll(point, step, TouchPhase::Start, Modifiers::NONE);
+    for _ in 0..3 {
+        h.scroll(point, step, TouchPhase::Move, Modifiers::NONE);
+    }
+    let after = playhead_x(&h.frame(vec![]), wave);
+    let hand = h.view().now_playing.as_ref().unwrap().hand.unwrap();
+    let total = h.view().now_playing.as_ref().unwrap().frames.unwrap() as f64;
+    assert!(hand > total, "the hand is past the end: {hand}");
+    assert!(
+        before.is_some_and(|x| (x - wave.center().x).abs() < 0.01),
+        "the playhead starts at the centre: {before:?}"
+    );
+    assert!(
+        match (before, after) {
+            (Some(b), Some(a)) => (a - b).abs() < 0.01,
+            _ => false,
+        },
+        "the playhead stays put while the view scrolls on: {before:?} -> {after:?}"
+    );
+}
+
+/// A 1 s file at 44.1 kHz with a confident 600 BPM span covering the first half and an
+/// unconfident span with a garbage fast tempo covering the second half; the playhead sits in the
+/// unconfident half. `overall_confidence` is the file-level tempo confidence.
+fn unconfident_gap_view(grid_mode: bool, overall_confidence: Option<f32>) -> ViewModel {
+    let mut signal = reading(600.0, Basis::Signal);
+    signal.confidence = overall_confidence;
+    signal.tempo.map = Some(Arc::new(TempoMap {
+        spans: vec![
+            TempoSpan {
+                start: 0,
+                bpm: 600.0,
+                confidence: 1.0,
+                beat: Some(BeatPhase {
+                    offset: 0.0,
+                    confidence: 1.0,
+                }),
+            },
+            TempoSpan {
+                start: 22_050,
+                bpm: 100_000.0,
+                confidence: 0.05,
+                beat: Some(BeatPhase {
+                    offset: 0.0,
+                    confidence: 0.05,
+                }),
+            },
+        ],
+    }));
+    ViewModel {
+        now_playing: Some(NowPlaying {
+            path: PathBuf::from("/x.wav"),
+            name: "x.wav".into(),
+            state: PlayState::Paused,
+            position: Frame(30_000),
+            rate: 1.0,
+            frames: Some(44_100),
+            sample_rate: Some(44_100),
+            properties: None,
+            peaks: None,
+            tempo: vec![signal],
+            pcm: None,
+            hold: None,
+            loop_region: None,
+            hand: None,
+            scrubbing: false,
+        }),
+        grid_mode,
+        ..ViewModel::default()
+    }
+}
+
+#[test]
+fn beat_markers_survive_the_playhead_entering_an_unconfident_section() {
+    // Reading the marker spacing from the span under the playhead used to hide every marker at
+    // once; each span is now thinned by its own tempo.
+    let mut h = Harness::showing(unconfident_gap_view(false, None));
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    // The playhead sits in the unconfident span; the confident span's three in-view beats draw.
+    assert_eq!(
+        beat_ticks(&output, wave),
+        3,
+        "confident spans keep their markers"
+    );
+}
+
+#[test]
+fn grid_mode_extrapolates_markers_into_unconfident_spans() {
+    let mut h = Harness::showing(unconfident_gap_view(true, Some(1.0)));
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    let ticks = beat_tick_marks(&output, wave);
+    // The confident half keeps its three beats; the unconfident half inherits its 600 BPM grid,
+    // extended from frame 0: beats at 22_050, 26_460, …, 48_510, seven in view.
+    assert_eq!(
+        ticks.len(),
+        10,
+        "the gap fills from the confident grid: {ticks:?}"
+    );
+    let right_of_centre = ticks.iter().filter(|(x, _)| *x >= wave.center().x).count();
+    assert_eq!(
+        right_of_centre, 5,
+        "extrapolated ticks reach past the playhead into the unconfident half: {ticks:?}"
+    );
+}
+
+#[test]
+fn grid_mode_requires_overall_track_confidence() {
+    for confidence in [None, Some(0.05)] {
+        let mut h = Harness::showing(unconfident_gap_view(true, confidence));
+        let wave = h.rect(Id::unique(WAVEFORM_ID));
+        let output = h.frame(vec![]);
+        assert_eq!(
+            beat_ticks(&output, wave),
+            3,
+            "overall confidence {confidence:?} does not reach the floor: no extrapolation"
+        );
+    }
+    // And the toggle itself off means no extrapolation even with full confidence.
+    let mut h = Harness::showing(unconfident_gap_view(false, Some(1.0)));
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    assert_eq!(
+        beat_ticks(&output, wave),
+        3,
+        "grid mode off: no extrapolation"
+    );
+}
+
+#[test]
+fn beat_markers_persist_at_whole_file_zoom_where_bars_would_crowd() {
+    // 174 BPM over an 11-minute file: at whole-file zoom a beat is well under a pixel and even
+    // bars would crowd, so the old hard cutoff drew nothing; the stride ladder thins instead.
+    const RATE: u32 = 44_100;
+    let total = 677.930 * f64::from(RATE);
+    let mut signal = reading(174.0, Basis::Signal);
+    signal.tempo.map = Some(Arc::new(TempoMap {
+        spans: vec![TempoSpan {
+            start: 0,
+            bpm: 174.0,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset: 0.0,
+                confidence: 1.0,
+            }),
+        }],
+    }));
+    let mut h = Harness::showing(ViewModel {
+        now_playing: Some(NowPlaying {
+            path: PathBuf::from("/x.wav"),
+            name: "x.wav".into(),
+            state: PlayState::Paused,
+            position: Frame(0),
+            rate: 1.0,
+            frames: Some(total as u64),
+            sample_rate: Some(RATE),
+            properties: None,
+            peaks: None,
+            tempo: vec![signal],
+            pcm: None,
+            hold: None,
+            loop_region: None,
+            hand: None,
+            scrubbing: false,
+        }),
+        ..ViewModel::default()
+    });
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    let ticks = beat_ticks(&output, wave);
+    assert!(
+        ticks > 0,
+        "markers thin out instead of vanishing at whole-file zoom: {ticks}"
+    );
+}
+
+/// A 60 s file at 44.1 kHz whose first half is a confident 60 BPM section and whose second half
+/// is a confident 600 BPM section, with the playhead at `position_s` seconds.
+fn two_tempo_sections_view(position_s: f64) -> ViewModel {
+    const RATE: u32 = 44_100;
+    let mut signal = reading(60.0, Basis::Signal);
+    signal.tempo.map = Some(Arc::new(TempoMap {
+        spans: vec![
+            TempoSpan {
+                start: 0,
+                bpm: 60.0,
+                confidence: 1.0,
+                beat: Some(BeatPhase {
+                    offset: 0.0,
+                    confidence: 1.0,
+                }),
+            },
+            TempoSpan {
+                start: (30.0 * f64::from(RATE)) as u64,
+                bpm: 600.0,
+                confidence: 1.0,
+                beat: Some(BeatPhase {
+                    offset: 0.0,
+                    confidence: 1.0,
+                }),
+            },
+        ],
+    }));
+    ViewModel {
+        now_playing: Some(NowPlaying {
+            path: PathBuf::from("/x.wav"),
+            name: "x.wav".into(),
+            state: PlayState::Paused,
+            position: Frame((position_s * f64::from(RATE)) as u64),
+            rate: 1.0,
+            frames: Some((60.0 * f64::from(RATE)) as u64),
+            sample_rate: Some(RATE),
+            properties: None,
+            peaks: None,
+            tempo: vec![signal],
+            pcm: None,
+            hold: None,
+            loop_region: None,
+            hand: None,
+            scrubbing: false,
+        }),
+        ..ViewModel::default()
+    }
+}
+
+#[test]
+fn beat_markers_are_thinned_per_section() {
+    // Playhead at the section boundary: the whole file is in view, slow half left, fast half
+    // right. Each section is thinned by its own tempo, so both styles appear at once.
+    let mut h = Harness::showing(two_tempo_sections_view(30.0));
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    let ticks = beat_tick_marks(&output, wave);
+    let (slow, fast): (Vec<_>, Vec<_>) = ticks.iter().partition(|(x, _)| *x < wave.center().x);
+    assert!(!slow.is_empty(), "slow section draws markers");
+    assert!(!fast.is_empty(), "fast section draws markers");
+    assert!(
+        slow.iter().all(|(_, long)| !*long),
+        "60 BPM section: short every-beat ticks"
+    );
+    assert!(
+        fast.iter().all(|(_, long)| *long),
+        "600 BPM section: long bar ticks, thinned by its own tempo"
+    );
+}
+
+#[test]
+fn a_sections_markers_do_not_flip_when_the_playhead_enters_a_faster_section() {
+    // Playhead inside the fast section: the view is [15 s, 75 s], so the slow section's in-view
+    // part is [15 s, 30 s). Its markers must keep their own every-beat short style — under the
+    // old global stride, the fast centre section would have re-thinned them to long bars.
+    let mut h = Harness::showing(two_tempo_sections_view(45.0));
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    let boundary_x = wave.left() + wave.width() * 0.25; // 30 s in the [15 s, 75 s] view
+    let slow: Vec<_> = beat_tick_marks(&output, wave)
+        .into_iter()
+        .filter(|(x, _)| *x < boundary_x)
+        .collect();
+    assert_eq!(slow.len(), 15, "one short tick per second, 15 s to 29 s");
+    assert!(
+        slow.iter().all(|(_, long)| !*long),
+        "the slow section keeps its short every-beat ticks: {slow:?}"
+    );
+}
+
+#[test]
 fn a_vertical_touchpad_gesture_zooms_and_ends_without_a_release() {
     let mut h = Harness::new();
     let wave = h.rect(Id::unique(WAVEFORM_ID));
@@ -890,6 +1240,37 @@ fn playhead_x(output: &FullOutput, rect: Rect) -> Option<f32> {
         }
     }
     output.shapes.iter().find_map(|c| find(&c.shape, rect))
+}
+
+/// Beat marker ticks drawn along the top of `rect`: short vertical hairlines, unlike the
+/// full-height playhead and loop-point lines.
+/// Beat marker ticks along the top of `rect` as `(x, is_long)`: short vertical hairlines, unlike
+/// the full-height playhead and loop-point lines. Long ticks are bars and coarser levels.
+fn beat_tick_marks(output: &FullOutput, rect: Rect) -> Vec<(f32, bool)> {
+    fn collect(shape: &Shape, rect: Rect, out: &mut Vec<(f32, bool)>) {
+        match shape {
+            Shape::LineSegment { points, stroke }
+                if stroke.width == 1.0
+                    && points[0].x == points[1].x
+                    && points[0].y == rect.top()
+                    && points[1].y < rect.bottom() =>
+            {
+                let long = points[1].y - points[0].y > rect.height() * 0.2;
+                out.push((points[0].x, long));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, rect, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, rect, &mut out);
+    }
+    out
+}
+
+fn beat_ticks(output: &FullOutput, rect: Rect) -> usize {
+    beat_tick_marks(output, rect).len()
 }
 
 #[test]
@@ -1252,14 +1633,19 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
         "… loading",
         "SHELVES",
         "⚠ hat_x.wav missing",
-        "44.1 kHz · 24 bit · stereo · WAV",
+        "44.1 kHz",
+        "24 bit",
+        "stereo",
+        "WAV",
         "120-140 BPM",
         "avg 130",
         "σ 10",
         "demo mode: canned data",
-        "play on select on",
-        "play next off",
-        "loop off",
+        "play on select",
+        "play next",
+        "loop",
+        "grid",
+        "hold 80 ms",
     ] {
         assert!(
             shown.contains(expected),
@@ -1267,6 +1653,64 @@ fn layout_shows_tree_badges_shelves_transport_and_status() {
         );
     }
     assert!(!shown.contains("index complete"), "{shown}");
+}
+
+#[test]
+fn status_bar_buttons_dispatch_their_actions_on_click() {
+    let mut h = Harness::new();
+    h.take_log();
+    for (name, action) in [
+        ("loop", Action::ToggleLoop),
+        ("grid", Action::ToggleGridMode),
+        ("play next", Action::TogglePlayNext),
+        ("play on select", Action::ToggleAutoplay),
+        ("hold", Action::CycleHoldWidth),
+    ] {
+        let at = h.rect(status_button_id(name)).center();
+        h.click(at);
+        assert_eq!(actions(&h.take_log()), vec![action], "{name}");
+        h.move_to(pos2(5.0, 5.0));
+    }
+    // The demo answers the toggles it knows: loop was off, play on select was on, grid mode off.
+    assert!(h.view().looping);
+    assert!(!h.view().autoplay);
+    assert!(h.view().grid_mode);
+}
+
+#[test]
+fn status_buttons_are_dim_when_off_and_colored_when_on() {
+    let mut h = Harness::new();
+    let theme = crate::Theme::default();
+    let fill = |name: ColorName, alpha: f32| theme.color(name).linear_multiply(alpha);
+    let output = h.frame(vec![]);
+    // Demo defaults: loop off, play next off, play on select on; hold always on.
+    for (label, expected) in [
+        ("loop", fill(ColorName::Subtext0, BUTTON_FILL_OFF)),
+        ("play next", fill(ColorName::Subtext0, BUTTON_FILL_OFF)),
+        ("play on select", fill(ColorName::Green, BUTTON_FILL_ON)),
+        ("hold 80 ms", fill(ColorName::Green, BUTTON_FILL_ON)),
+    ] {
+        let text = text_rects(&output, label);
+        assert_eq!(text.len(), 1, "{label} drawn once: {text:?}");
+        let pill = rects_with_fill(&output, expected)
+            .into_iter()
+            .find(|pill| pill.rect.contains_rect(text[0]))
+            .unwrap_or_else(|| panic!("no pill around {label:?}"));
+        assert_rounded(&pill);
+    }
+
+    // Clicking loop switches it on; with the pointer moved away it takes the enabled fill.
+    h.click(h.rect(status_button_id("loop")).center());
+    h.move_to(pos2(5.0, 5.0));
+    let output = h.frame(vec![]);
+    let text = text_rects(&output, "loop");
+    let on = fill(ColorName::Green, BUTTON_FILL_ON);
+    assert!(
+        rects_with_fill(&output, on)
+            .iter()
+            .any(|pill| pill.rect.contains_rect(text[0])),
+        "loop button did not light up"
+    );
 }
 
 /// Bounding rects of the text shapes whose text is exactly `wanted`.
@@ -1333,6 +1777,22 @@ fn pill_rects(output: &FullOutput) -> Vec<RectShape> {
     let mut out = Vec::new();
     for clipped in &output.shapes {
         collect(&clipped.shape, &mut out);
+    }
+    out
+}
+
+/// Rounded rectangle shapes painted with exactly `fill`, in emission order.
+fn rects_with_fill(output: &FullOutput, fill: Color32) -> Vec<RectShape> {
+    fn collect(shape: &Shape, fill: Color32, out: &mut Vec<RectShape>) {
+        match shape {
+            Shape::Rect(rect) if rect.fill == fill => out.push(rect.clone()),
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, fill, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, fill, &mut out);
     }
     out
 }
@@ -1878,12 +2338,7 @@ fn the_player_flags_sit_in_the_status_bar_below_the_waveform() {
     });
     let output = h.frame(vec![]);
     let wave_bottom = h.rect(Id::unique(WAVEFORM_ID)).bottom();
-    for label in [
-        "play on select on",
-        "play next on",
-        "loop off",
-        "a status message",
-    ] {
+    for label in ["play on select", "play next", "loop", "a status message"] {
         let tops = text_tops(&output, label);
         assert_eq!(tops.len(), 1, "{label:?} drawn once, at {tops:?}");
         assert!(
@@ -1994,9 +2449,9 @@ fn index_and_transient_status_coexist_with_the_flags() {
     for expected in [
         "index degraded · 2 errors · writer locked",
         "transient warning",
-        "play on select on",
-        "play next on",
-        "loop on",
+        "play on select",
+        "play next",
+        "loop",
     ] {
         assert!(
             shown.contains(expected),
@@ -2028,7 +2483,7 @@ fn both_search_prompts_take_precedence_over_index_and_transient_status() {
         });
         let shown = rendered_text(&h.frame(vec![]));
         assert!(shown.contains(expected), "{shown}");
-        assert!(shown.contains("loop off"), "{shown}");
+        assert!(shown.contains("loop"), "{shown}");
         assert!(!shown.contains("indexing ·"), "{shown}");
         assert!(!shown.contains("transient warning"), "{shown}");
     }
@@ -2091,12 +2546,7 @@ fn a_long_index_summary_truncates_without_displacing_flags_or_transient_status()
     let shown = rendered_text(&narrow_output);
     assert!(shown.contains("indexing ·"), "{shown}");
     assert!(!shown.contains("XDG fallback"), "{shown}");
-    for expected in [
-        "play on select on",
-        "play next on",
-        "loop on",
-        "transient-OK",
-    ] {
+    for expected in ["play on select", "play next", "loop", "transient-OK"] {
         assert!(
             shown.contains(expected),
             "missing {expected:?} in:\n{shown}"
