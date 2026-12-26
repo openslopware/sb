@@ -6,14 +6,19 @@ Keyboard-first browser for folders of audio samples. Hear each file as the curso
 
 ## Run
 
-Needs Rust (pinned in `rust-toolchain.toml`) and GStreamer. On Arch:
+Needs Rust (pinned in `rust-toolchain.toml`) and an audio output backend: GStreamer
+for the default build, PipeWire for the rust-native build (see
+[Development](#development) for both, and for building without GStreamer). On Arch,
+for the default GStreamer build:
 
 ```sh
 sudo pacman -S --needed gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad-libs gst-libav
 cargo run --release -p samplebrowser -- ~/samples
 ```
 
-Always use `--release`. Analysis is several times slower in debug.
+Always use `--release`. Analysis is several times slower in debug. The output engine
+is selected with `SB_AUDIO_OUTPUT` (`auto` by default: PipeWire when compiled in,
+GStreamer as fallback) — see [Development](#development).
 
 ### AppImage
 
@@ -38,6 +43,108 @@ Ubuntu baseline you choose — `UBUNTU=22.04` (default, glibc 2.35, runs on Ubun
 In all bundles `m4a` files are listed but not decoded (libav is left out to keep
 the download near 25 MB; set `WITH_LIBAV=1` to include it), and `SB_AUDIO_SINK`
 descriptions can only name the bundled elements.
+
+## Development
+
+### Prerequisites
+
+- Rust, pinned in `rust-toolchain.toml`.
+- An audio backend, depending on the build: GStreamer development files for
+  `gst-output` builds (Arch: `gstreamer gst-plugins-base gst-plugins-good
+  gst-plugins-bad-libs gst-libav`; Debian/Ubuntu: `libgstreamer1.0-dev`
+  `libgstreamer-plugins-base1.0-dev` plus the plugin packages), or PipeWire for
+  `pipewire-output` builds (Arch: `pipewire`; Debian/Ubuntu: `libpipewire-0.3-dev`).
+  The PipeWire engine needs a running PipeWire session at runtime.
+- Test and packaging tools: `ffmpeg`, `lame`, `flac` (test fixtures are encoded with
+  them), and for AppImage packaging `patchelf`, `curl`, `file`, FUSE and `xvfb-run`.
+
+### Build
+
+Default build — both output engines compiled in, GStreamer decode backend and probe
+included:
+
+```sh
+cargo build --release -p samplebrowser
+./target/release/samplebrowser ~/samples
+```
+
+Build with **no GStreamer references** (PipeWire output only, symphonia decode and
+probe):
+
+```sh
+cargo build --release -p samplebrowser --no-default-features --features pipewire-output
+./target/release/samplebrowser ~/samples    # needs a running PipeWire session
+```
+
+Prove a build has no GStreamer in it (both commands print nothing):
+
+```sh
+cargo tree -p samplebrowser --no-default-features --features pipewire-output | grep -i gstreamer
+ldd target/release/samplebrowser | grep -i gst
+```
+
+### Choosing the output engine at runtime
+
+`SB_AUDIO_OUTPUT` selects the output engine: `auto` (the default — PipeWire when
+compiled in, GStreamer as fallback when the session daemon is unreachable), `gst`,
+`pipewire`, or `fake` (the headless in-memory engine the tests use). `SB_AUDIO_SINK`
+sets the GStreamer sink description (`autoaudiosink` by default, e.g.
+`fakesink sync=true` for headless runs); `SB_PIPEWIRE_QUANTUM` overrides the PipeWire
+quantum (default 256 frames). Decode always prefers the pure-Rust symphonia backend
+with the GStreamer backend as fallback when compiled in.
+
+### Tests
+
+```sh
+make check     # fmt + clippy + the full workspace suite
+```
+
+The suite runs on the headless fake output engine by default — no audio daemon and no
+GStreamer needed. To run it on the GStreamer capture instead:
+`SB_AUDIO_OUTPUT=gst cargo test -p sb-audio --all-features`. Tests that need the real
+PipeWire daemon are skipped unless opted in:
+
+```sh
+SB_PIPEWIRE_TEST=1 cargo test -p sb-audio --all-features --test pipewire_live
+```
+
+Gst-free test run (fake engine, no GStreamer compiled in):
+
+```sh
+cargo test -p sb-audio --no-default-features --features pipewire-output,fake-output,test-capture
+```
+
+Known flake: the `sb-index` `selection::*` lock-contention tests fail intermittently
+under full parallel workspace load (reproduces on any checkout); run them alone to
+confirm.
+
+### Packaging
+
+With GStreamer — bundles the GStreamer runtime and the plugin subset for
+`sb_core::AUDIO_EXTENSIONS`, so the target machine needs no GStreamer install:
+
+```sh
+make appimage          # local build; needs patchelf, curl, FUSE
+make appimage-docker   # portable glibc baseline in Docker: UBUNTU=22.04 (default), 24.04, 26.04
+```
+
+Without GStreamer — PipeWire output only, no plugins bundled (the target machine
+needs a running PipeWire session; libpipewire itself is bundled). The package build
+also compiles in the headless `fake` engine so the bundle can smoke-test itself
+without an audio daemon (`SB_AUDIO_OUTPUT=fake`):
+
+```sh
+make appimage-nogst
+```
+
+Both write to `target/appimage/` and smoke-test the result
+(`packaging/appimage/verify-appimage.sh`: a headless run under Xvfb that checks every
+generated sample file got analysed — through a fakesink for GStreamer bundles, through
+the fake engine for gst-free ones). `WITH_LIBAV=1` adds m4a/aac support to GStreamer
+bundles at ~200 MB of extra codec dependencies. `make appimage-docker` currently
+builds the with-GStreamer variant only. See
+[packaging/appimage/README.md](packaging/appimage/README.md) for glibc baselines and
+cross-distro verification.
 
 ## Your library
 

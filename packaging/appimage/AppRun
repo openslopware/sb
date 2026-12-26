@@ -5,16 +5,19 @@
 # on a machine with no GStreamer installed. GST_PLUGIN_SYSTEM_PATH_1_0 *replaces*
 # the host plugin path, so only the elements listed in make-appimage.sh exist:
 # an SB_AUDIO_SINK description naming anything else will fail to build.
+# Gst-free bundles (GST_FREE=1) have no plugin directory: the GST_* variables are
+# skipped and only LD_LIBRARY_PATH is set (for the bundled libpipewire).
 set -e
 
 here=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
 
-export GST_PLUGIN_SYSTEM_PATH_1_0="$here/usr/lib/gstreamer-1.0"
-export GST_PLUGIN_SCANNER="$here/usr/lib/gstreamer-1.0/gst-plugin-scanner"
-# The registry cache must be writable; never let it default into the (read-only) bundle.
-export GST_REGISTRY="${XDG_CACHE_HOME:-$HOME/.cache}/samplebrowser/gstreamer-registry.bin"
+if [ -d "$here/usr/lib/gstreamer-1.0" ]; then
+  export GST_PLUGIN_SYSTEM_PATH_1_0="$here/usr/lib/gstreamer-1.0"
+  export GST_PLUGIN_SCANNER="$here/usr/lib/gstreamer-1.0/gst-plugin-scanner"
+  # The registry cache must be writable; never let it default into the (read-only) bundle.
+  export GST_REGISTRY="${XDG_CACHE_HOME:-$HOME/.cache}/samplebrowser/gstreamer-registry.bin"
+  mkdir -p "$(dirname -- "$GST_REGISTRY")"
+fi
 export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-mkdir -p "$(dirname -- "$GST_REGISTRY")"
 
 exec "$here/usr/bin/samplebrowser" "$@"

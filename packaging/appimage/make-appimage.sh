@@ -16,6 +16,10 @@
 #   GST_PLUGIN_DIR   where to read libgst*.so from (default: first of the usual
 #                    layouts that holds libgstcoreelements.so)
 #   GST_PLUGIN_SCANNER  path of gst-plugin-scanner (default: found by search)
+#   GST_FREE=1     pack a binary built without GStreamer
+#                    (--no-default-features --features pipewire-output): no plugins are
+#                    bundled and AppRun skips the GST_* environment. The binary still
+#                    links libpipewire, which the library closure below bundles.
 #
 # Needs: patchelf, strip, ldd, curl, and FUSE (or appimagetool is extracted and run
 # from its squashfs instead). appimagetool itself is downloaded on first use and
@@ -28,6 +32,9 @@ cd "$root"
 
 bin=${1:-target/release/samplebrowser}
 with_libav=${WITH_LIBAV:-0}
+gst_free=${GST_FREE:-0}
+suffix=""
+(( gst_free )) && suffix=-nogst
 arch=$(uname -m)
 
 [[ -x $bin ]] || { echo "no binary at $bin; run: cargo build --release -p samplebrowser" >&2; exit 1; }
@@ -39,7 +46,7 @@ done
 # Ubuntu use the multiarch directory, Fedora /usr/lib64. pkg-config's pluginsdir
 # variable is not reliable across them, so probe for a directory that actually
 # holds the core plugin.
-if [[ -z ${GST_PLUGIN_DIR:-} ]]; then
+if (( ! gst_free )) && [[ -z ${GST_PLUGIN_DIR:-} ]]; then
   multiarch=$(gcc -print-multiarch 2>/dev/null || true)
   for cand in /usr/lib/gstreamer-1.0 "/usr/lib/$multiarch/gstreamer-1.0" /usr/lib64/gstreamer-1.0; do
     if [[ -f $cand/libgstcoreelements.so ]]; then
@@ -48,20 +55,24 @@ if [[ -z ${GST_PLUGIN_DIR:-} ]]; then
     fi
   done
 fi
-: "${GST_PLUGIN_DIR:?no GStreamer plugin directory found; set GST_PLUGIN_DIR}"
-[[ -f $GST_PLUGIN_DIR/libgstcoreelements.so ]] \
-  || { echo "no libgstcoreelements.so in $GST_PLUGIN_DIR" >&2; exit 1; }
+if (( ! gst_free )); then
+  : "${GST_PLUGIN_DIR:?no GStreamer plugin directory found; set GST_PLUGIN_DIR}"
+  [[ -f $GST_PLUGIN_DIR/libgstcoreelements.so ]] \
+    || { echo "no libgstcoreelements.so in $GST_PLUGIN_DIR" >&2; exit 1; }
+fi
 
 # The scanner sits next to the plugins on Arch but one directory deeper on
 # Debian/Ubuntu, so fall back to a search.
-if [[ -z ${GST_PLUGIN_SCANNER:-} ]]; then
+if (( ! gst_free )) && [[ -z ${GST_PLUGIN_SCANNER:-} ]]; then
   if [[ -f $GST_PLUGIN_DIR/gst-plugin-scanner ]]; then
     GST_PLUGIN_SCANNER=$GST_PLUGIN_DIR/gst-plugin-scanner
   else
     GST_PLUGIN_SCANNER=$(find /usr/lib /usr/libexec -name gst-plugin-scanner -print -quit 2>/dev/null || true)
   fi
 fi
-: "${GST_PLUGIN_SCANNER:?no gst-plugin-scanner found; set GST_PLUGIN_SCANNER}"
+if (( ! gst_free )); then
+  : "${GST_PLUGIN_SCANNER:?no gst-plugin-scanner found; set GST_PLUGIN_SCANNER}"
+fi
 
 version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
 # VCS_REF is passed by the Docker build, which copies the tree without .git.
@@ -71,9 +82,9 @@ commit=${VCS_REF:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}
 baseline=${APPIMAGE_BASELINE:-}
 build=target/appimage
 appdir=$build/SampleBrowser.AppDir
-out=$build/samplebrowser-${version}-${commit}${baseline:+-$baseline}-${arch}.AppImage
+out=$build/samplebrowser-${version}-${commit}${baseline:+-$baseline}${suffix}-${arch}.AppImage
 
-# Elements the app needs, evidenced by crates/sb-audio and crates/sb-decode-gst:
+# Elements the app needs, evidenced by crates/sb-audio and crates/sb-decode:
 #   uridecodebin/decodebin (playback), appsrc/appsink (app), filesrc/queue/fakesink
 #   (coreelements), typefinding (typefindfunctions), the output chain
 #   (audioconvert, audioresample), autoaudiosink (autodetect) and its sinks,
@@ -88,17 +99,20 @@ plugins=(
 (( with_libav )) && plugins+=(isomp4 libav)
 
 rm -rf "$appdir"
-mkdir -p "$appdir/usr/bin" "$appdir/usr/lib" "$appdir/usr/lib/gstreamer-1.0"
+mkdir -p "$appdir/usr/bin" "$appdir/usr/lib"
+(( gst_free )) || mkdir -p "$appdir/usr/lib/gstreamer-1.0"
 
 cp "$bin" "$appdir/usr/bin/samplebrowser"
 strip --strip-debug "$appdir/usr/bin/samplebrowser"
 
-for p in "${plugins[@]}"; do
-  src=$GST_PLUGIN_DIR/libgst$p.so
-  [[ -f $src ]] || { echo "missing plugin: $src" >&2; exit 1; }
-  cp -L "$src" "$appdir/usr/lib/gstreamer-1.0/"
-done
-cp -L "$GST_PLUGIN_SCANNER" "$appdir/usr/lib/gstreamer-1.0/gst-plugin-scanner"
+if (( ! gst_free )); then
+  for p in "${plugins[@]}"; do
+    src=$GST_PLUGIN_DIR/libgst$p.so
+    [[ -f $src ]] || { echo "missing plugin: $src" >&2; exit 1; }
+    cp -L "$src" "$appdir/usr/lib/gstreamer-1.0/"
+  done
+  cp -L "$GST_PLUGIN_SCANNER" "$appdir/usr/lib/gstreamer-1.0/gst-plugin-scanner"
+fi
 
 # Copy the shared-library closure of the binary and the plugins into usr/lib.
 # The glibc family stays on the host: bundling libc/libm/ld-linux breaks more
@@ -128,7 +142,9 @@ done
 # Every bundled file looks for its dependencies next to itself.
 patchelf --set-rpath '$ORIGIN/../lib' "$appdir/usr/bin/samplebrowser"
 find "$appdir/usr/lib" -maxdepth 1 -type f -exec patchelf --set-rpath '$ORIGIN' {} +
-find "$appdir/usr/lib/gstreamer-1.0" -type f -exec patchelf --set-rpath '$ORIGIN/..' {} +
+if (( ! gst_free )); then
+  find "$appdir/usr/lib/gstreamer-1.0" -type f -exec patchelf --set-rpath '$ORIGIN/..' {} +
+fi
 
 install -m755 "$here/AppRun" "$appdir/AppRun"
 install -m644 "$here/samplebrowser.desktop" "$appdir/samplebrowser.desktop"

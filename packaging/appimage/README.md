@@ -49,6 +49,17 @@ user base:
 itself (Arch, Debian/Ubuntu multiarch and Fedora layouts), so both targets share
 one script; `GST_PLUGIN_DIR` and `GST_PLUGIN_SCANNER` override the discovery.
 
+## Gst-free bundles
+
+`make appimage-nogst` builds with `--no-default-features --features pipewire-output,fake-output`
+and packs with `GST_FREE=1`: no GStreamer plugins or libraries are bundled, `AppRun`
+skips the `GST_*` environment, and the smoke test runs the app on the headless fake
+output engine (compiled into this package build) instead of a fakesink. The bundle still carries libpipewire (the
+library closure bundles it) and needs a running PipeWire session on the target
+machine. Artifacts get a `-nogst` suffix so they never collide with GStreamer
+bundles of the same commit. `make appimage-docker` currently builds the
+with-GStreamer variant only.
+
 ## Testing on another distro
 
 `container-verify.sh` runs the same smoke test inside a foreign distro container,

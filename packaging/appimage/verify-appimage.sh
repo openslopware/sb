@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Smoke-test a built AppImage without touching the host GStreamer setup:
-# extract it, generate one file per bundled format, run the app headless under
-# Xvfb with a fakesink, and check that every file got analysed (a row in the
-# index's facets table proves uridecodebin decoded it inside the bundle).
+# Smoke-test a built AppImage without touching the host audio setup:
+# extract it, generate one file per supported format, run the app headless under
+# Xvfb, and check that every file got analysed (a row in the index's facets table
+# proves the bundle decoded it). GStreamer bundles run with SB_AUDIO_SINK=fakesink;
+# gst-free bundles (no usr/lib/gstreamer-1.0 in the AppDir) run with the headless
+# fake output engine (SB_AUDIO_OUTPUT=fake) instead.
 #
 # Usage: packaging/appimage/verify-appimage.sh [path/to/samplebrowser-*.AppImage]
 # With no argument, verifies the newest AppImage in target/appimage/.
@@ -32,7 +34,10 @@ mkdir -p samples home
 # facets are persisted to the index (peaks and properties stay in an in-memory LRU,
 # see sb-analysis's TieredFacetStore), so a tempo row per file is the end-to-end
 # proof that the bundle decoded it.
-for spec in "wav:pcm_s16le" "flac:flac" "mp3:libmp3lame" "ogg:libvorbis" "opus:libopus" "aiff:pcm_s16be"; do
+# One file per extension in sb_core::AUDIO_EXTENSIONS that ffmpeg can encode here
+# (m4a needs libav, which is only bundled with WITH_LIBAV=1, so it is not generated).
+# Opus was dropped from AUDIO_EXTENSIONS, so no opus file is generated or expected.
+for spec in "wav:pcm_s16le" "flac:flac" "mp3:libmp3lame" "ogg:libvorbis" "aiff:pcm_s16be"; do
   ext=${spec%%:*}
   codec=${spec##*:}
   ffmpeg -v error -f lavfi \
@@ -41,13 +46,22 @@ for spec in "wav:pcm_s16le" "flac:flac" "mp3:libmp3lame" "ogg:libvorbis" "opus:l
 done
 echo "generated: $(ls samples)"
 
+# GStreamer bundles play through a fakesink; gst-free bundles through the fake
+# output engine (no audio device and no GStreamer needed for the smoke test).
+if [[ -d $work/appdir/usr/lib/gstreamer-1.0 ]]; then
+  export SB_AUDIO_OUTPUT=gst
+  export SB_AUDIO_SINK="fakesink sync=true"
+else
+  export SB_AUDIO_OUTPUT=fake
+  unset SB_AUDIO_SINK
+fi
+
 set +e
 xvfb-run -a env \
   HOME="$work/home" \
   XDG_CONFIG_HOME="$work/home/.config" \
   XDG_STATE_HOME="$work/home/.state" \
   XDG_CACHE_HOME="$work/home/.cache" \
-  SB_AUDIO_SINK="fakesink sync=true" \
   RUST_LOG=info \
   timeout --signal=TERM 45 "$work/appdir/AppRun" "$work/samples" >run.log 2>&1
 status=$?

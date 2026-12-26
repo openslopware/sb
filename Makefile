@@ -1,4 +1,4 @@
-.PHONY: check fix run c4 appimage appimage-docker help
+.PHONY: check fix run c4 appimage appimage-nogst appimage-docker help
 
 # Ubuntu baseline for appimage-docker; older means wider glibc compatibility.
 # 22.04 = glibc 2.35, 24.04 = 2.39, 26.04 = 2.43.
@@ -23,6 +23,11 @@ appimage: ## Build the release binary, pack an AppImage into target/appimage/ an
 	cargo build --release -p samplebrowser
 	packaging/appimage/make-appimage.sh
 	packaging/appimage/verify-appimage.sh
+
+appimage-nogst: ## Build the release binary WITHOUT GStreamer (PipeWire output), pack and smoke-test a gst-free AppImage
+	cargo build --release -p samplebrowser --no-default-features --features pipewire-output,fake-output
+	GST_FREE=1 packaging/appimage/make-appimage.sh
+	GST_FREE=1 packaging/appimage/verify-appimage.sh
 
 appimage-docker: ## Build the AppImage on Ubuntu $(UBUNTU) in Docker (override: make appimage-docker UBUNTU=26.04)
 	mkdir -p target/appimage

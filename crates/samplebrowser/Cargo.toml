@@ -12,6 +12,9 @@ default = ["gst-output", "pipewire-output"]
 gst-output = ["sb-audio/gst-output", "sb-decode/gst", "dep:gstreamer"]
 # The rust-native PipeWire output engine (ADR-0039).
 pipewire-output = ["sb-audio/pipewire-output"]
+# The headless in-memory output engine (tests, and the gst-free package build's
+# self-smoke-test). Not in default.
+fake-output = ["sb-audio/fake-output"]
 
 [dependencies]
 sb-core.workspace = true
