@@ -1,0 +1,9 @@
+views {
+  view adr_0041 {
+    title 'ADR-0041: input bindings are customization, not architecture'
+    include sb.egui, sb.configFile
+    exclude * -> *
+    include sb.egui -> sb.configFile
+    autoLayout LeftRight
+  }
+}

@@ -1,0 +1,7 @@
+views {
+  dynamic view adr_0042 {
+    title 'ADR-0042: the cursor stays at the centre unless in loop mode'
+    user -> sb.egui 'plays on: the view centres on the cursor, blank pads past the file ends'
+    user -> sb.egui 'loop mode or a hold: the view stands still, the cursor moves within the loop'
+  }
+}

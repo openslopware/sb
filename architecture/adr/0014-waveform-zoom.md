@@ -6,7 +6,8 @@
   wait for tempo detection and neither kind delays the other; the zoom-state bullets of section
   "Frontend owns the view" (state per selected file, reset on a new file, frames-per-pixel unit)
   superseded by ADR-0016: one zoom stored as seconds across the width, kept across files,
-  autoplay, play-next and restarts
+  autoplay, play-next and restarts; the follow-rule bullet of section "Frontend owns the view"
+  superseded by ADR-0042: the cursor stays at the centre unless in loop mode
 - Date: 2026-12-21
 - View: adr_0014 (`architecture/images/adr/adr_0014.png`)
 - Builds on: ADR-0008 (point 6: range requests for zoomed waveforms), ADR-0002 (frontend owns

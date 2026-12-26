@@ -1,6 +1,6 @@
 # ADR-0040: Manual playback rate (varispeed) first; pitch correction and beat sync reserved
 
-- Status: proposed — review checkpoint after the rate MVP works end-to-end; update on the way
+- Status: accepted
 - Date: 2026-12-26
 - View: adr_0040 (`architecture/images/adr/adr_0040.png`)
 - Extends: ADR-0008 (sample-frame timeline), ADR-0009 (in-memory deck), ADR-0023 (vinyl scrub),

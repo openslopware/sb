@@ -441,7 +441,7 @@ model {
     technology 'Player port'
   }
   sb.app -> sb.audio 'set_rate(rate): manual playback speed, pitch follows' {
-    #proposed
+    #accepted
     technology 'Player port'
     link ./adr/0040-manual-playback-rate.md 'ADR-0040'
     metadata { adr 'ADR-0040' }
@@ -722,7 +722,7 @@ model {
   sb.analysis.engine -> sb.keyDet 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }
-  user -> sb.egui 'holds / drags on the waveform; holds h to loop from the playhead, arrows nudge; b toggles ms / beats' {
+  user -> sb.egui 'holds loops on the waveform around the pointer or from the playhead' {
     #accepted
     technology 'mouse, touchpad press, keyboard'
     link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
@@ -766,11 +766,17 @@ model {
     link ./adr/0026-loop-points.md 'ADR-0026'
     metadata { adr 'ADR-0026' }
   }
-  user -> sb.egui 'Shift-drags / Shift-scrolls the waveform like vinyl' {
+  user -> sb.egui 'scrubs the waveform like vinyl' {
     #accepted
     technology 'mouse, touchpad'
     link ./adr/0023-vinyl-scrubbing.md 'ADR-0023'
     metadata { adr 'ADR-0023' }
+  }
+  sb.egui -> sb.configFile 'key and gesture bindings may become user settings' {
+    #proposed
+    technology 'TOML, top-level settings'
+    link ./adr/0041-input-bindings-are-customization.md 'ADR-0041'
+    metadata { adr 'ADR-0041' }
   }
   sb.egui -> sb.app 'RubberTo / RubberBy / RubberRelease' {
     #accepted
