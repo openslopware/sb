@@ -8,11 +8,14 @@
 //! that.
 //!
 //! The audio sink is `autoaudiosink`, or the `gst-launch` description in `SB_AUDIO_SINK` (for
-//! example `fakesink sync=true` to run headless).
+//! example `fakesink sync=true` to run headless). The output engine is GStreamer unless
+//! `SB_AUDIO_OUTPUT=pipewire` selects the rust-native PipeWire engine (ADR-0039), which
+//! falls back to GStreamer when the session daemon is unreachable.
 
 mod decoder;
 mod deck;
 mod output;
+mod pipewire_output;
 mod pipeline;
 mod time;
 mod worker;
@@ -22,7 +25,8 @@ mod capture;
 
 use std::fmt;
 use std::path::Path;
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -35,6 +39,8 @@ use sb_core::{EventSink, Frame, Pcm, Player, Region, ScrubFeel};
 pub use capture::Capture;
 
 use deck::{Deck, Playhead};
+use output::OutputEngine;
+use pipewire_output::PipeWireOutput;
 use pipeline::GstOutput;
 use time::ns_to_frames;
 use worker::{Command, Gate, Msg, Worker};
@@ -54,23 +60,39 @@ impl fmt::Display for InitError {
 
 impl std::error::Error for InitError {}
 
-/// The [`Player`] adapter. Every method returns immediately; one worker thread drives
-/// GStreamer and reports through the [`EventSink`]. Dropping the player stops the worker and
-/// releases the audio device.
+/// The [`Player`] adapter. Every method returns immediately; one worker thread drives the
+/// output engine and reports through the [`EventSink`]. Dropping the player stops the
+/// worker and releases the audio device.
 pub struct GstPlayer {
     tx: Sender<Msg>,
     deck: Arc<Mutex<Deck>>,
     gate: Arc<Gate>,
-    output: gst::Pipeline,
+    position: PositionSource,
     generation: u64,
     seq: u64,
     worker: Option<JoinHandle<()>>,
 }
 
+/// Where `position()` reads the heard output frame from.
+enum PositionSource {
+    /// The Gst pipeline clock.
+    Gst(gst::Pipeline),
+    /// The PipeWire engine's published heard frames.
+    PipeWire(Arc<AtomicU64>),
+}
+
 impl GstPlayer {
-    /// Plays to `autoaudiosink`, or to the sink described by `SB_AUDIO_SINK`.
+    /// Plays through the PipeWire engine when `SB_AUDIO_OUTPUT=pipewire` (falling back to
+    /// GStreamer when the daemon is unreachable), else to `autoaudiosink` or the sink
+    /// described by `SB_AUDIO_SINK`.
     pub fn new(events: EventSink) -> Result<Self, InitError> {
         init()?;
+        if std::env::var("SB_AUDIO_OUTPUT").as_deref() == Ok("pipewire") {
+            match Self::with_pipewire(events.clone()) {
+                Ok(player) => return Ok(player),
+                Err(e) => log::warn!("{e}; falling back to the GStreamer output"),
+            }
+        }
         let description =
             std::env::var("SB_AUDIO_SINK").unwrap_or_else(|_| DEFAULT_SINK.to_owned());
         let sink = gst::parse::bin_from_description(&description, true)
@@ -83,13 +105,33 @@ impl GstPlayer {
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
         let gate = Arc::new(Gate::new(events));
         let output = GstOutput::new(sink, deck.clone(), tx.clone()).map_err(InitError)?;
-        let pipeline = output.pipeline.clone();
+        let position = PositionSource::Gst(output.pipeline.clone());
+        Self::spawn(rx, tx, deck, gate, Box::new(output), position)
+    }
+
+    fn with_pipewire(events: EventSink) -> Result<Self, InitError> {
+        let (tx, rx) = mpsc::channel();
+        let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
+        let gate = Arc::new(Gate::new(events));
+        let output = PipeWireOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
+        let position = PositionSource::PipeWire(output.heard());
+        Self::spawn(rx, tx, deck, gate, Box::new(output), position)
+    }
+
+    fn spawn(
+        rx: Receiver<Msg>,
+        tx: Sender<Msg>,
+        deck: Arc<Mutex<Deck>>,
+        gate: Arc<Gate>,
+        output: Box<dyn OutputEngine>,
+        position: PositionSource,
+    ) -> Result<Self, InitError> {
         let worker = Worker::new(
             rx,
             tx.clone(),
             deck.clone(),
             gate.clone(),
-            Box::new(output),
+            output,
             sb_decode::Engine::symphonia(),
             sb_decode::Engine::gst(),
         );
@@ -101,7 +143,7 @@ impl GstPlayer {
             tx,
             deck,
             gate,
-            output: pipeline,
+            position,
             generation: 0,
             seq: 0,
             worker: Some(worker),
@@ -207,10 +249,12 @@ impl Player for GstPlayer {
             Playhead::Unloaded => None,
             Playhead::Exact(frame) => Some(frame),
             Playhead::Rolling => {
-                let out = self
-                    .output
-                    .query_position::<gst::ClockTime>()
-                    .map_or(0, |t| ns_to_frames(t.nseconds(), rate));
+                let out = match &self.position {
+                    PositionSource::Gst(pipeline) => pipeline
+                        .query_position::<gst::ClockTime>()
+                        .map_or(0, |t| ns_to_frames(t.nseconds(), rate)),
+                    PositionSource::PipeWire(heard) => heard.load(Ordering::Relaxed),
+                };
                 Some(Frame(deck::lock(&self.deck).source_frame(out)))
             }
         }

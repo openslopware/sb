@@ -1,0 +1,618 @@
+//! The PipeWire output engine (ADR-0039): a rust-native output on a dedicated thread,
+//! with the GStreamer output as fallback.
+//!
+//! pipewire-rs types are entirely `!Send`/`!Sync`, so the mainloop, context, core and
+//! stream are created inside the output thread and never leave it. The worker reaches the
+//! engine through a command channel; the thread publishes the heard output frames through
+//! an atomic (read by `position()` and the worker's tail watch) and posts `Msg::Flushed`
+//! and `Msg::OutputError` back.
+//!
+//! All pumping happens in the stream's process callback — the pull model: the server
+//! dequeues a buffer and the callback fills it from the deck — so worker-side and
+//! decoder-thread pumps are no-ops for this engine. Seeks are feed-cursor moves applied
+//! at a process-callback boundary; already-queued old audio plays out, bounded by the
+//! negotiated buffering. `stream.flush()` is deliberately not used for seeks (ADR-0039:
+//! it does not retract queued audio and produces an audible pop).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use gstreamer_app as gst_app;
+use pipewire as pw;
+use pw::properties::properties;
+use pw::spa;
+use spa::pod::Pod;
+
+use crate::deck::{self, Deck};
+use crate::output::{BlockOutput, OutputEngine};
+use crate::worker::Msg;
+
+/// How often the output thread polls its command channel and refreshes the heard frames.
+const POLL: Duration = Duration::from_millis(5);
+
+/// The requested node latency quantum; `SB_PIPEWIRE_QUANTUM` overrides it. The negotiated
+/// buffering is a multiple of this quantum (ADR-0039 spike findings).
+const DEFAULT_QUANTUM: u32 = 256;
+
+/// Commands from the worker to the output thread. Nothing pipewire touches crosses
+/// threads; the worker reaches the engine only through this channel and the `heard`
+/// atomic.
+enum Command {
+    /// Creates a new stream on `rate`/`channels` and connects it. `epoch` tags the
+    /// messages this stream posts, so the worker can recognise stale ones.
+    Start {
+        epoch: u64,
+        rate: u32,
+        channels: u16,
+        lead_bytes: u64,
+        play: bool,
+    },
+    SetPlaying(bool),
+    /// Applies the deck's flush target at the next process callback, then posts
+    /// `Msg::Flushed`.
+    Flush,
+    /// Tears the stream down.
+    Stop,
+}
+
+/// State shared by the command timer and the stream callbacks, all on the output thread.
+struct Shared {
+    /// The epoch of the current stream, from its Start command.
+    epoch: u64,
+    /// Bytes per frame of the current stream's format.
+    stride: usize,
+    playing: bool,
+    /// A Flush command is waiting for the next process-callback boundary.
+    flush_pending: bool,
+    /// The initial `Msg::Flushed` for the current stream was posted.
+    announced: bool,
+    /// Heard frames published for `position()`, on the current output timeline.
+    heard: u64,
+    /// Absolute heard (ticks - delay) at the last refresh, to integrate deltas.
+    last_abs: i64,
+    /// Samples of a block split at a buffer boundary, written first into the next buffer.
+    pending: Vec<f32>,
+}
+
+/// The stream and its listener, dropped listener-first so no callback outlives the
+/// stream it is registered on.
+type StreamSlot = (
+    pw::stream::StreamListener<Rc<RefCell<Shared>>>,
+    pw::stream::StreamBox<'static>,
+);
+
+/// The worker-side handle. Every operation just posts a command; the output thread does
+/// the work.
+pub(crate) struct PipeWireOutput {
+    tx: Option<Sender<Command>>,
+    heard: Arc<AtomicU64>,
+    epoch: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PipeWireOutput {
+    /// Spawns the output thread and connects to the session daemon. Returns Err when the
+    /// daemon is unreachable, so the caller can fall back to the Gst output.
+    pub fn new(deck: Arc<Mutex<Deck>>, tx: Sender<Msg>) -> Result<Self, String> {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (init_tx, init_rx) = std::sync::mpsc::channel();
+        let heard = Arc::new(AtomicU64::new(0));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let thread = {
+            let heard = heard.clone();
+            std::thread::Builder::new()
+                .name("sb-audio-pipewire".into())
+                .spawn(move || output_thread(cmd_rx, init_tx, deck, tx, heard))
+                .map_err(|e| format!("cannot start the PipeWire output thread: {e}"))?
+        };
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Some(cmd_tx),
+                heard,
+                epoch,
+                thread: Some(thread),
+            }),
+            Ok(Err(reason)) => {
+                let _ = thread.join();
+                Err(reason)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("the PipeWire output thread exited during init".to_owned())
+            }
+        }
+    }
+
+    /// The heard frames `position()` reads (output-timeline frames).
+    pub fn heard(&self) -> Arc<AtomicU64> {
+        self.heard.clone()
+    }
+
+    fn send(&self, command: Command) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(command).is_ok())
+    }
+}
+
+impl OutputEngine for PipeWireOutput {
+    fn start(&mut self, rate: u32, channels: u16, lead_bytes: u64, play: bool) -> bool {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        self.heard.store(0, Ordering::Relaxed);
+        self.send(Command::Start {
+            epoch,
+            rate,
+            channels,
+            lead_bytes,
+            play,
+        })
+    }
+
+    fn set_playing(&mut self, play: bool) -> bool {
+        self.send(Command::SetPlaying(play))
+    }
+
+    fn flush(&mut self) -> bool {
+        self.send(Command::Flush)
+    }
+
+    fn heard_frames(&self, _rate: u32) -> Option<u64> {
+        Some(self.heard.load(Ordering::Relaxed))
+    }
+
+    fn stop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.send(Command::Stop);
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// None: every pump happens in the process callback on the output thread.
+    fn block_output(&mut self) -> Option<&mut dyn BlockOutput> {
+        None
+    }
+
+    /// None: the decoder thread only appends; the process callback pumps.
+    fn decoder_src(&self) -> Option<gst_app::AppSrc> {
+        None
+    }
+
+    /// False: no Eos message will arrive; heard frames reaching the tail end is itself
+    /// the completion.
+    fn end_of_stream(&mut self) -> bool {
+        false
+    }
+}
+
+impl Drop for PipeWireOutput {
+    fn drop(&mut self) {
+        let _ = self.send(Command::Stop);
+        // Disconnecting the command channel makes the output thread quit its mainloop.
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The output thread body: owns every pipewire object. Sends the init result back, then
+/// runs the mainloop until the command channel disconnects.
+fn output_thread(
+    cmd: Receiver<Command>,
+    init: Sender<Result<(), String>>,
+    deck: Arc<Mutex<Deck>>,
+    tx: Sender<Msg>,
+    heard: Arc<AtomicU64>,
+) {
+    pw::init();
+    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
+        Ok(mainloop) => mainloop,
+        Err(e) => {
+            let _ = init.send(Err(format!("cannot create the PipeWire main loop: {e}")));
+            return;
+        }
+    };
+    let context = match pw::context::ContextRc::new(&mainloop, None) {
+        Ok(context) => context,
+        Err(e) => {
+            let _ = init.send(Err(format!("cannot create the PipeWire context: {e}")));
+            return;
+        }
+    };
+    let core = match context.connect_rc(None) {
+        Ok(core) => core,
+        Err(e) => {
+            let _ = init.send(Err(format!("cannot connect to the PipeWire daemon: {e}")));
+            return;
+        }
+    };
+    // Streams created per Start borrow the core inside the timer callback; PipeWire
+    // objects live until this thread exits, so leaking the core handle is fine.
+    let core: &'static pw::core::CoreRc = Box::leak(Box::new(core));
+    if init.send(Ok(())).is_err() {
+        return;
+    }
+    log::info!("PipeWire output engine connected to the session daemon");
+
+    let shared = Rc::new(RefCell::new(Shared {
+        epoch: 0,
+        stride: 0,
+        playing: false,
+        flush_pending: false,
+        announced: false,
+        heard: 0,
+        last_abs: 0,
+        pending: Vec::new(),
+    }));
+    let slot: Rc<RefCell<Option<StreamSlot>>> = Rc::new(RefCell::new(None));
+
+    let timer = {
+        let ml = mainloop.clone();
+        let shared = shared.clone();
+        let slot = slot.clone();
+        let deck = deck.clone();
+        let tx = tx.clone();
+        let heard = heard.clone();
+        mainloop.loop_().add_timer(move |_expirations| {
+            loop {
+                match cmd.try_recv() {
+                    Ok(command) => {
+                        handle_command(command, core, &shared, &slot, &deck, &tx, &heard)
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        // The worker dropped the engine: tear down and quit.
+                        *slot.borrow_mut() = None;
+                        ml.quit();
+                        break;
+                    }
+                }
+            }
+            if let Some((_, stream)) = &*slot.borrow() {
+                refresh_heard(stream, &shared, &heard);
+            }
+        })
+    };
+    timer
+        .update_timer(Some(POLL), Some(POLL))
+        .into_sync_result()
+        .expect("arm the poll timer");
+    mainloop.run();
+}
+
+/// Applies one command from the worker. Runs on the output thread.
+fn handle_command(
+    command: Command,
+    core: &'static pw::core::CoreRc,
+    shared: &Rc<RefCell<Shared>>,
+    slot: &Rc<RefCell<Option<StreamSlot>>>,
+    deck: &Arc<Mutex<Deck>>,
+    tx: &Sender<Msg>,
+    heard: &Arc<AtomicU64>,
+) {
+    match command {
+        Command::Start {
+            epoch,
+            rate,
+            channels,
+            lead_bytes,
+            play,
+        } => {
+            *slot.borrow_mut() = None;
+            {
+                let mut s = shared.borrow_mut();
+                s.epoch = epoch;
+                s.stride = 4 * usize::from(channels);
+                s.playing = play;
+                s.flush_pending = false;
+                s.announced = false;
+                s.heard = 0;
+                s.last_abs = 0;
+                s.pending.clear();
+            }
+            heard.store(0, Ordering::Relaxed);
+            log::debug!(
+                "PipeWire start: {rate} Hz, {channels} ch, lead {lead_bytes} B, play={play}"
+            );
+            match open_stream(core, rate, channels, shared, deck, tx, heard) {
+                Ok(stream) => *slot.borrow_mut() = Some(stream),
+                Err(reason) => {
+                    log::warn!("PipeWire output: {reason}");
+                    let _ = tx.send(Msg::OutputError { epoch, reason });
+                }
+            }
+        }
+        Command::SetPlaying(play) => shared.borrow_mut().playing = play,
+        Command::Flush => shared.borrow_mut().flush_pending = true,
+        Command::Stop => {
+            *slot.borrow_mut() = None;
+            let mut s = shared.borrow_mut();
+            s.playing = false;
+            s.flush_pending = false;
+            s.pending.clear();
+        }
+    }
+}
+
+/// Creates the stream on `rate`/`channels`, registers its callbacks and connects it to
+/// the default sink. Everything created here stays on the output thread.
+fn open_stream(
+    core: &'static pw::core::CoreRc,
+    rate: u32,
+    channels: u16,
+    shared: &Rc<RefCell<Shared>>,
+    deck: &Arc<Mutex<Deck>>,
+    tx: &Sender<Msg>,
+    heard: &Arc<AtomicU64>,
+) -> Result<StreamSlot, String> {
+    let quantum = std::env::var("SB_PIPEWIRE_QUANTUM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_QUANTUM);
+    let stream = pw::stream::StreamBox::new(
+        core,
+        "samplebrowser",
+        properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_ROLE => "Music",
+            *pw::keys::MEDIA_CATEGORY => "Playback",
+            *pw::keys::AUDIO_CHANNELS => channels.to_string(),
+            *pw::keys::NODE_NAME => "samplebrowser",
+            *pw::keys::NODE_LATENCY => format!("{quantum}/{rate}"),
+        },
+    )
+    .map_err(|e| format!("cannot create the stream: {e}"))?;
+
+    let listener = {
+        let state_tx = tx.clone();
+        let process_deck = deck.clone();
+        let process_tx = tx.clone();
+        let process_heard = heard.clone();
+        stream
+            .add_local_listener_with_user_data(shared.clone())
+            .state_changed(
+                move |_, s: &mut Rc<RefCell<Shared>>, old, new| {
+                    log::debug!("PipeWire stream state: {old:?} -> {new:?}");
+                    match &new {
+                        pw::stream::StreamState::Error(reason) => {
+                            let epoch = s.borrow().epoch;
+                            let _ = state_tx.send(Msg::OutputError {
+                                epoch,
+                                reason: reason.clone(),
+                            });
+                        }
+                        pw::stream::StreamState::Streaming => {
+                            // The graph runs: announce like the first process callback.
+                            announce(s, &state_tx);
+                        }
+                        _ => {}
+                    }
+                },
+            )
+            .process(move |stream, s: &mut Rc<RefCell<Shared>>| {
+                process(stream, s, &process_deck, &process_tx, &process_heard);
+            })
+            .register()
+            .map_err(|e| format!("cannot register the stream listener: {e}"))?
+    };
+
+    // Format param: F32 interleaved at the source rate and channel count; the graph
+    // converts to the device format, as audioconvert/audioresample did.
+    let mut audio_info = spa::param::audio::AudioInfoRaw::new();
+    audio_info.set_format(spa::param::audio::AudioFormat::F32LE);
+    audio_info.set_rate(rate);
+    audio_info.set_channels(u32::from(channels));
+    let mut position = [0; spa::param::audio::MAX_CHANNELS];
+    if channels == 1 {
+        position[0] = spa_sys::SPA_AUDIO_CHANNEL_FC;
+    } else {
+        position[0] = spa_sys::SPA_AUDIO_CHANNEL_FL;
+        if channels >= 2 {
+            position[1] = spa_sys::SPA_AUDIO_CHANNEL_FR;
+        }
+    }
+    audio_info.set_position(position);
+
+    let values: Vec<u8> = pw::spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &pw::spa::pod::Value::Object(pw::spa::pod::Object {
+            type_: spa_sys::SPA_TYPE_OBJECT_Format,
+            id: spa_sys::SPA_PARAM_EnumFormat,
+            properties: audio_info.into(),
+        }),
+    )
+    .map_err(|e| format!("cannot serialize the format param: {e:?}"))?
+    .0
+    .into_inner();
+
+    // The pod is a borrowed view over `values`; connect copies the params.
+    let mut params: Vec<&Pod> = vec![Pod::from_bytes(&values).expect("a serialized pod")];
+    stream
+        .connect(
+            spa::utils::Direction::Output,
+            None,
+            pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::RT_PROCESS,
+            &mut params,
+        )
+        .map_err(|e| format!("cannot connect the stream: {e}"))?;
+    Ok((listener, stream))
+}
+
+/// Posts the initial `Msg::Flushed` for the current stream, once: the output is running,
+/// which completes the worker's opening flush like the gst preroll's ASYNC_DONE.
+fn announce(shared: &Rc<RefCell<Shared>>, tx: &Sender<Msg>) {
+    let epoch = {
+        let mut s = shared.borrow_mut();
+        if s.announced {
+            return;
+        }
+        s.announced = true;
+        s.epoch
+    };
+    let _ = tx.send(Msg::Flushed { epoch });
+}
+
+/// The pull-model pump: the server dequeued a buffer and asks for data. Applies a pending
+/// flush at this buffer boundary, fills the buffer from the deck, and publishes the heard
+/// frames. Runs on the output thread.
+fn process(
+    stream: &pw::stream::Stream,
+    shared: &mut Rc<RefCell<Shared>>,
+    deck: &Arc<Mutex<Deck>>,
+    tx: &Sender<Msg>,
+    heard: &Arc<AtomicU64>,
+) {
+    // A pending flush is applied at this buffer boundary: the feed jumps to its target
+    // and the heard timeline restarts. Already-queued old audio plays out, bounded by the
+    // negotiated buffering.
+    if shared.borrow().flush_pending {
+        let abs = stream.time().map_or(0, |t| t.ticks() as i64 - t.delay());
+        {
+            let mut s = shared.borrow_mut();
+            s.flush_pending = false;
+            s.pending.clear();
+            s.heard = 0;
+            s.last_abs = abs;
+        }
+        heard.store(0, Ordering::Relaxed);
+        deck::lock(deck).apply_flush();
+        let epoch = shared.borrow().epoch;
+        let _ = tx.send(Msg::Flushed { epoch });
+    }
+
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return; // underrun: no buffer available this cycle
+    };
+    let Some(data) = buffer.datas_mut().first_mut() else {
+        return;
+    };
+    let Some(slice) = data.data() else {
+        return;
+    };
+    let capacity = slice.len();
+    let (playing, stride) = {
+        let s = shared.borrow();
+        (s.playing, s.stride)
+    };
+    if capacity == 0 || stride == 0 {
+        return;
+    }
+
+    // The pending suffix of a block split at the previous buffer boundary goes first, so
+    // the block stays sample-continuous across the two buffers.
+    let mut written = {
+        let mut s = shared.borrow_mut();
+        let pending = std::mem::take(&mut s.pending);
+        let bytes = (pending.len() * 4).min(capacity) / stride * stride;
+        write_samples(&mut slice[..bytes], &pending[..bytes / 4]);
+        if bytes < pending.len() * 4 {
+            s.pending.extend_from_slice(&pending[bytes / 4..]);
+        }
+        bytes
+    };
+
+    if playing {
+        let mut deck = deck::lock(deck);
+        deck.live = true;
+        let mut s = shared.borrow_mut();
+        let mut out = PwBlockOutput {
+            data: &mut slice[written..],
+            written: 0,
+            stride,
+            pending: &mut s.pending,
+        };
+        deck.pump(&mut out);
+        written += out.written;
+    }
+
+    // Silence-fill the rest: paused, starved or at the tail the buffer plays out silent,
+    // which keeps the stream clock regular (the gst clock likewise runs on wall time).
+    slice[written..].fill(0);
+    let chunk = data.chunk_mut();
+    *chunk.offset_mut() = 0;
+    *chunk.stride_mut() = stride as i32;
+    *chunk.size_mut() = capacity as u32;
+
+    refresh_heard(stream, shared, heard);
+    announce(shared, tx);
+}
+
+/// Integrates the stream clock into the published heard frames. Called from the poll
+/// timer and the process callback, both on the output thread. While paused the published
+/// frames freeze; the absolute clock keeps tracking so a resume continues seamlessly.
+fn refresh_heard(stream: &pw::stream::Stream, shared: &Rc<RefCell<Shared>>, heard: &Arc<AtomicU64>) {
+    let Ok(t) = stream.time() else {
+        return;
+    };
+    let abs = t.ticks() as i64 - t.delay();
+    let mut s = shared.borrow_mut();
+    if s.playing {
+        s.heard = s.heard.saturating_add((abs - s.last_abs).max(0) as u64);
+    }
+    s.last_abs = abs;
+    heard.store(s.heard, Ordering::Relaxed);
+}
+
+/// Writes interleaved f32 samples as little-endian bytes.
+fn write_samples(into: &mut [u8], samples: &[f32]) {
+    for (chunk, sample) in into.chunks_exact_mut(4).zip(samples) {
+        chunk.copy_from_slice(&sample.to_le_bytes());
+    }
+}
+
+/// The PipeWire engine's block sink: writes pumped blocks into one dequeued buffer.
+///
+/// A block that does not fit in the remaining space is split at the buffer boundary: the
+/// fitting prefix is written, the suffix is kept in `pending` for the next buffer, and
+/// the block is accepted so the deck advances past it exactly once. Every buffer is
+/// therefore filled completely and playback stays sample-continuous; a block is never
+/// partially written and then refused, which would duplicate audio. Refused (false) only
+/// when the buffer is already full, which stops the pump.
+struct PwBlockOutput<'a> {
+    data: &'a mut [u8],
+    written: usize,
+    stride: usize,
+    pending: &'a mut Vec<f32>,
+}
+
+impl BlockOutput for PwBlockOutput<'_> {
+    fn level_bytes(&self) -> u64 {
+        self.written as u64
+    }
+
+    fn target_level_bytes(&self, _deck_lead: u64) -> u64 {
+        // One pump fills exactly this buffer.
+        self.data.len() as u64
+    }
+
+    fn push_block(&mut self, _out_frame: u64, _frames: u64, _rate: u32, samples: &[f32]) -> bool {
+        let space = self.data.len() - self.written;
+        if space == 0 {
+            // Buffer full: the deck retries the block on the next callback.
+            return false;
+        }
+        let bytes = samples.len() * 4;
+        let n = bytes.min(space) / self.stride * self.stride;
+        if n == 0 {
+            return false;
+        }
+        write_samples(
+            &mut self.data[self.written..self.written + n],
+            &samples[..n / 4],
+        );
+        self.written += n;
+        if n < bytes {
+            // Split at the buffer boundary: the suffix goes first into the next buffer,
+            // so the block is neither duplicated nor lost.
+            self.pending.extend_from_slice(&samples[n / 4..]);
+        }
+        true
+    }
+}

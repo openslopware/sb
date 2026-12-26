@@ -47,6 +47,16 @@ pub(crate) enum Msg {
         epoch: u64,
         message: gst::Message,
     },
+    /// The PipeWire output applied a flush (or started streaming): completes the opening
+    /// or a seek flush like the gst ASYNC_DONE.
+    Flushed {
+        epoch: u64,
+    },
+    /// The PipeWire output failed mid-session.
+    OutputError {
+        epoch: u64,
+        reason: String,
+    },
     /// The feed reached the end of the file with no loop region.
     Tail,
     Shutdown,
@@ -235,7 +245,18 @@ impl Worker {
                 Some(Msg::Output { epoch, message }) if epoch == self.output.epoch() => {
                     self.output_message(&message);
                 }
-                Some(Msg::Output { .. } | Msg::Tail) | None => {}
+                Some(Msg::Flushed { epoch }) if epoch == self.output.epoch() => {
+                    self.flush_done();
+                }
+                Some(Msg::OutputError { epoch, reason }) if epoch == self.output.epoch() => {
+                    if let Some(track) = self.current_track().cloned() {
+                        self.fail(&track, &format!("audio output: {reason}"));
+                    }
+                }
+                Some(
+                    Msg::Output { .. } | Msg::Flushed { .. } | Msg::OutputError { .. } | Msg::Tail,
+                )
+                | None => {}
             }
             self.check_tail();
             self.settle_playhead();
@@ -425,29 +446,7 @@ impl Worker {
 
     fn output_message(&mut self, message: &gst::Message) {
         match message.view() {
-            gst::MessageView::AsyncDone(_) => {
-                let Phase::Open(open) = &mut self.phase else {
-                    return;
-                };
-                if let Flush::InFlight { queued } = open.flush {
-                    open.flush = Flush::Idle;
-                    if let Some(to) = queued {
-                        open.start_flush(to, &mut *self.output, &self.deck);
-                    }
-                }
-                if !open.announced {
-                    open.announced = true;
-                    let frames = deck::lock(&self.deck).length(open.estimate);
-                    self.gate.emit(
-                        open.track.generation,
-                        AdapterEvent::Loaded {
-                            path: open.track.path.clone(),
-                            frames,
-                            sample_rate: open.rate,
-                        },
-                    );
-                }
-            }
+            gst::MessageView::AsyncDone(_) => self.flush_done(),
             gst::MessageView::Eos(_) => {
                 let Phase::Open(open) = &mut self.phase else {
                     return;
@@ -463,6 +462,33 @@ impl Worker {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// An output flush (the initial preroll or a seek) completed: finish `Flush::InFlight`,
+    /// apply a coalesced queued seek, and announce the load once. Called by the gst
+    /// ASYNC_DONE message and by the PipeWire engine's `Msg::Flushed`.
+    fn flush_done(&mut self) {
+        let Phase::Open(open) = &mut self.phase else {
+            return;
+        };
+        if let Flush::InFlight { queued } = open.flush {
+            open.flush = Flush::Idle;
+            if let Some(to) = queued {
+                open.start_flush(to, &mut *self.output, &self.deck);
+            }
+        }
+        if !open.announced {
+            open.announced = true;
+            let frames = deck::lock(&self.deck).length(open.estimate);
+            self.gate.emit(
+                open.track.generation,
+                AdapterEvent::Loaded {
+                    path: open.track.path.clone(),
+                    frames,
+                    sample_rate: open.rate,
+                },
+            );
         }
     }
 

@@ -38,6 +38,8 @@ gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
 gstreamer-audio = "0.25.4"
 gstreamer-pbutils = "0.25.4"
+pipewire = { version = "0.10", features = ["v1_2_0"] }
+spa-sys = { package = "libspa-sys", version = "0.10" }
 rubato = "0.15.0"
 symphonia = { version = "0.5.5", default-features = false }
 eframe = "0.38.1"

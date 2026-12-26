@@ -16,6 +16,8 @@ sb-decode.workspace = true
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-audio.workspace = true
+pipewire.workspace = true
+spa-sys.workspace = true
 log.workspace = true
 
 [dev-dependencies]
