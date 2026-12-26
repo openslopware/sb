@@ -13,7 +13,7 @@ use sb_decode::Engine;
 
 use crate::decoder::{self, DecoderHandle};
 use crate::deck::{self, Deck, Feed, Playhead};
-use crate::pipeline::Output;
+use crate::output::OutputEngine;
 
 /// How often the worker checks whether the tail of the file has been heard.
 const TAIL_POLL: Duration = Duration::from_millis(5);
@@ -158,7 +158,7 @@ pub(crate) struct Worker {
     tx: Sender<Msg>,
     deck: Arc<Mutex<Deck>>,
     gate: Arc<Gate>,
-    output: Output,
+    output: Box<dyn OutputEngine>,
     /// Decode backends, tried in order (ADR-0038 phase 2: pure Rust first, GStreamer fallback).
     primary: Engine,
     fallback: Engine,
@@ -175,7 +175,7 @@ impl Worker {
         tx: Sender<Msg>,
         deck: Arc<Mutex<Deck>>,
         gate: Arc<Gate>,
-        output: Output,
+        output: Box<dyn OutputEngine>,
         primary: Engine,
         fallback: Engine,
     ) -> Self {
@@ -300,7 +300,7 @@ impl Worker {
                     deck.scrub_end(frames);
                 }
             },
-            Phase::Open(open) => open.command(command, &self.output, &self.deck),
+            Phase::Open(open) => open.command(command, &mut *self.output, &self.deck),
         }
     }
 
@@ -314,7 +314,7 @@ impl Worker {
             &track.path,
             track.generation,
             self.deck.clone(),
-            self.output.src.clone(),
+            self.output.decoder_src(),
             self.tx.clone(),
             &self.primary,
             &self.fallback,
@@ -372,10 +372,12 @@ impl Worker {
         }
         match result {
             Ok(()) => {
-                let mut deck = self.deck();
+                let mut deck = deck::lock(&self.deck);
                 deck.pcm.finish();
-                if deck.live {
-                    deck.pump(&mut self.output.block_output());
+                if deck.live
+                    && let Some(out) = self.output.block_output()
+                {
+                    deck.pump(out);
                 }
                 // Dropped after the deck guard: joining the decode thread must not deadlock
                 // against a sink waiting for the deck lock.
@@ -430,7 +432,7 @@ impl Worker {
                 if let Flush::InFlight { queued } = open.flush {
                     open.flush = Flush::Idle;
                     if let Some(to) = queued {
-                        open.start_flush(to, &self.output, &self.deck);
+                        open.start_flush(to, &mut *self.output, &self.deck);
                     }
                 }
                 if !open.announced {
@@ -453,20 +455,7 @@ impl Worker {
                 if open.end != End::Draining {
                     return;
                 }
-                open.end = End::Ended;
-                open.playing = false;
-                self.output.set_playing(false);
-                let seq = self.seq;
-                let mut deck = deck::lock(&self.deck);
-                let end = Frame(deck.feed.cursor());
-                deck.set_playhead_if_current(seq, Playhead::Exact(end));
-                drop(deck);
-                self.gate.emit(
-                    open.track.generation,
-                    AdapterEvent::PlaybackEnded {
-                        path: open.track.path.clone(),
-                    },
-                );
+                playback_ended(&mut *self.output, &self.deck, &self.gate, self.seq, open);
             }
             gst::MessageView::Error(e) => {
                 if let Some(track) = self.current_track().cloned() {
@@ -511,8 +500,14 @@ impl Worker {
                 }
             };
         if heard >= out_end || stalled {
-            let _ = self.output.src.end_of_stream();
-            open.end = End::Draining;
+            if self.output.end_of_stream() {
+                // Completion arrives as the output's Eos message.
+                open.end = End::Draining;
+            } else {
+                // The engine reports heard frames only: the tail playing out is itself the
+                // completion.
+                playback_ended(&mut *self.output, &self.deck, &self.gate, self.seq, open);
+            }
             self.tail_watch = None;
         }
     }
@@ -537,8 +532,33 @@ fn clamp(frame: Frame, length: Option<u64>) -> Frame {
     Frame(length.map_or(frame.0, |n| frame.0.min(n)))
 }
 
+/// The tail played out: end playback and report it. Shared by the Gst Eos message and by
+/// engines that report heard frames only (PipeWire), where hearing the tail end is itself
+/// the completion.
+fn playback_ended(
+    output: &mut dyn OutputEngine,
+    deck: &Mutex<Deck>,
+    gate: &Gate,
+    seq: u64,
+    open: &mut Open,
+) {
+    open.end = End::Ended;
+    open.playing = false;
+    output.set_playing(false);
+    let mut deck = deck::lock(deck);
+    let end = Frame(deck.feed.cursor());
+    deck.set_playhead_if_current(seq, Playhead::Exact(end));
+    drop(deck);
+    gate.emit(
+        open.track.generation,
+        AdapterEvent::PlaybackEnded {
+            path: open.track.path.clone(),
+        },
+    );
+}
+
 impl Open {
-    fn command(&mut self, command: Command, output: &Output, deck: &Mutex<Deck>) {
+    fn command(&mut self, command: Command, output: &mut dyn OutputEngine, deck: &Mutex<Deck>) {
         match command {
             Command::Play => {
                 self.playing = true;
@@ -580,7 +600,9 @@ impl Open {
             Command::Release => {
                 let mut d = deck::lock(deck);
                 if d.release() {
-                    d.pump(&mut output.block_output());
+                    if let Some(out) = output.block_output() {
+                        d.pump(out);
+                    }
                     drop(d);
                     self.playing = true;
                     output.set_playing(true);
@@ -610,7 +632,7 @@ impl Open {
     }
 
     /// Restarts a feed that reached the end of the file because a loop now continues it.
-    fn resume_feed(&mut self, restart: Frame, output: &Output, deck: &Mutex<Deck>) {
+    fn resume_feed(&mut self, restart: Frame, output: &mut dyn OutputEngine, deck: &Mutex<Deck>) {
         let tail = deck::lock(deck).feed.tail_end();
         match (self.end, tail) {
             (End::Feeding, Some(out_end)) => {
@@ -621,17 +643,23 @@ impl Open {
                 if !self.playing || heard < out_end {
                     let mut d = deck::lock(deck);
                     d.feed.state = deck::FeedState::Running;
-                    d.pump(&mut output.block_output());
+                    if let Some(out) = output.block_output() {
+                        d.pump(out);
+                    }
                 } else {
                     self.seek(restart, output, deck);
                 }
             }
             (End::Draining | End::Ended, _) => self.seek(restart, output, deck),
-            (End::Feeding, None) => deck::lock(deck).pump(&mut output.block_output()),
+            (End::Feeding, None) => {
+                if let Some(out) = output.block_output() {
+                    deck::lock(deck).pump(out);
+                }
+            }
         }
     }
 
-    fn seek(&mut self, to: Frame, output: &Output, deck: &Mutex<Deck>) {
+    fn seek(&mut self, to: Frame, output: &mut dyn OutputEngine, deck: &Mutex<Deck>) {
         let to = clamp(to, deck::lock(deck).length(self.estimate));
         match &mut self.flush {
             Flush::InFlight { queued } => *queued = Some(to),
@@ -639,7 +667,7 @@ impl Open {
         }
     }
 
-    fn start_flush(&mut self, to: Frame, output: &Output, deck: &Mutex<Deck>) {
+    fn start_flush(&mut self, to: Frame, output: &mut dyn OutputEngine, deck: &Mutex<Deck>) {
         deck::lock(deck).flush_target = Some(to.0);
         self.end = End::Feeding;
         self.flush = Flush::InFlight { queued: None };
@@ -649,7 +677,7 @@ impl Open {
         }
     }
 
-    fn set_loop(&mut self, region: Option<Region>, output: &Output, deck: &Mutex<Deck>) {
+    fn set_loop(&mut self, region: Option<Region>, output: &mut dyn OutputEngine, deck: &Mutex<Deck>) {
         let mut d = deck::lock(deck);
         d.loop_region = region;
         if d.hold.is_some() || d.is_scrubbing() || self.end == End::Ended {

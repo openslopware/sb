@@ -42,11 +42,13 @@ impl Drop for DecoderHandle {
 /// pure-Rust backend leads, GStreamer covers its gaps such as Opus). A failure after the first
 /// block is reported as-is: the worker may already have opened the output on that format.
 /// `DecoderFormat` and `DecoderDone` report progress to the worker, tagged with `generation`.
+/// `src` is the appsrc the decode thread pumps into; `None` when the output engine pumps
+/// itself (PipeWire), and the decode thread only appends.
 pub(crate) fn start(
     path: &Path,
     generation: u64,
     deck: Arc<Mutex<Deck>>,
-    src: gst_app::AppSrc,
+    src: Option<gst_app::AppSrc>,
     tx: Sender<Msg>,
     primary: &sb_decode::Engine,
     fallback: &sb_decode::Engine,
@@ -100,7 +102,9 @@ pub(crate) fn start(
 struct DeckSink {
     generation: u64,
     deck: Arc<Mutex<Deck>>,
-    src: gst_app::AppSrc,
+    /// The block sink pumped into after each append; `None` when the output engine pumps
+    /// itself from its own thread.
+    out: Option<AppSrcBlockOutput>,
     tx: Sender<Msg>,
     rate: u32,
     channels: u16,
@@ -109,11 +113,16 @@ struct DeckSink {
 }
 
 impl DeckSink {
-    fn new(generation: u64, deck: Arc<Mutex<Deck>>, src: gst_app::AppSrc, tx: Sender<Msg>) -> Self {
+    fn new(
+        generation: u64,
+        deck: Arc<Mutex<Deck>>,
+        src: Option<gst_app::AppSrc>,
+        tx: Sender<Msg>,
+    ) -> Self {
         Self {
             generation,
             deck,
-            src,
+            out: src.map(AppSrcBlockOutput::new),
             tx,
             rate: 0,
             channels: 0,
@@ -144,8 +153,10 @@ impl BlockSink for DeckSink {
             return;
         }
         deck.append(self.rate, self.channels, data.iter().copied());
-        if deck.live {
-            deck.pump(&mut AppSrcBlockOutput::new(&self.src));
+        if deck.live
+            && let Some(out) = &mut self.out
+        {
+            deck.pump(out);
         }
     }
 }

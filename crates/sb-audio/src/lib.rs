@@ -35,7 +35,7 @@ use sb_core::{EventSink, Frame, Pcm, Player, Region, ScrubFeel};
 pub use capture::Capture;
 
 use deck::{Deck, Playhead};
-use pipeline::Output;
+use pipeline::GstOutput;
 use time::ns_to_frames;
 use worker::{Command, Gate, Msg, Worker};
 
@@ -82,14 +82,14 @@ impl GstPlayer {
         let (tx, rx) = mpsc::channel();
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
         let gate = Arc::new(Gate::new(events));
-        let output = Output::new(sink, deck.clone(), tx.clone()).map_err(InitError)?;
+        let output = GstOutput::new(sink, deck.clone(), tx.clone()).map_err(InitError)?;
         let pipeline = output.pipeline.clone();
         let worker = Worker::new(
             rx,
             tx.clone(),
             deck.clone(),
             gate.clone(),
-            output,
+            Box::new(output),
             sb_decode::Engine::symphonia(),
             sb_decode::Engine::gst(),
         );

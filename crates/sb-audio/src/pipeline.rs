@@ -1,5 +1,6 @@
-//! The output pipeline: one long-lived `appsrc ! audioconvert ! audioresample ! <sink>` fed from
-//! the deck. The decode stage lives in `decoder.rs` (a `sb-decode` call per load, ADR-0038).
+//! The GStreamer output engine: one long-lived `appsrc ! audioconvert ! audioresample !
+//! <sink>` fed from the deck. The decode stage lives in `decoder.rs` (a `sb-decode` call
+//! per load, ADR-0038).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -12,7 +13,7 @@ use gstreamer_app as gst_app;
 use gstreamer_audio as gst_audio;
 
 use crate::deck::{self, Deck};
-use crate::output::BlockOutput;
+use crate::output::{BlockOutput, OutputEngine};
 use crate::time::{frames_to_ns, ns_to_frames};
 use crate::worker::Msg;
 
@@ -41,17 +42,19 @@ pub(crate) fn clipped_samples(sample: &gst::Sample) -> Option<(gst_audio::AudioI
     Some((info, samples))
 }
 
-/// `appsrc ! audioconvert ! audioresample ! <sink>`. The output timeline counts from 0 at every
-/// start and flush; the deck maps it back to source frames.
-pub(crate) struct Output {
+/// `appsrc ! audioconvert ! audioresample ! <sink>`. The output timeline counts from 0 at
+/// every start and flush; the deck maps it back to source frames.
+pub(crate) struct GstOutput {
     pub pipeline: gst::Pipeline,
     pub src: gst_app::AppSrc,
+    /// The block sink handed to worker-side pumps (ADR-0039 seam).
+    block: AppSrcBlockOutput,
     /// Bumped once the pipeline is in READY, so every bus message from before is recognisably
     /// stale: READY stops all streaming threads, so nothing older can be posted afterwards.
     epoch: Arc<AtomicU64>,
 }
 
-impl Output {
+impl GstOutput {
     pub fn new(
         sink: gst::Element,
         deck: Arc<Mutex<Deck>>,
@@ -71,12 +74,13 @@ impl Output {
             .map_err(|e| format!("cannot build the output: {e}"))?;
 
         let feed_deck = deck.clone();
+        let mut block = AppSrcBlockOutput::new(src.clone());
         src.set_callbacks(
             gst_app::AppSrcCallbacks::builder()
-                .need_data(move |src, _| {
+                .need_data(move |_, _| {
                     let mut deck = deck::lock(&feed_deck);
                     deck.live = true;
-                    deck.pump(&mut AppSrcBlockOutput::new(src));
+                    deck.pump(&mut block);
                 })
                 .seek_data(move |_, _| {
                     deck::lock(&deck).apply_flush();
@@ -102,22 +106,15 @@ impl Output {
             .map_err(|_| "the audio output cannot be opened".to_owned())?;
         Ok(Self {
             pipeline,
+            block: AppSrcBlockOutput::new(src.clone()),
             src,
             epoch,
         })
     }
+}
 
-    pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
-    }
-
-    /// Stops output and invalidates every message posted so far.
-    pub fn stop(&self) {
-        let _ = self.pipeline.set_state(gst::State::Ready);
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn start(&self, rate: u32, channels: u16, lead_bytes: u64, play: bool) -> bool {
+impl OutputEngine for GstOutput {
+    fn start(&mut self, rate: u32, channels: u16, lead_bytes: u64, play: bool) -> bool {
         // The decode delivers F32LE interleaved at the source rate and channel count.
         let caps = gst::Caps::builder("audio/x-raw")
             .field("format", "F32LE")
@@ -130,12 +127,7 @@ impl Output {
         self.set_playing(play)
     }
 
-    /// The block sink the deck pumps into (ADR-0039 seam).
-    pub fn block_output(&self) -> AppSrcBlockOutput<'_> {
-        AppSrcBlockOutput::new(&self.src)
-    }
-
-    pub fn set_playing(&self, play: bool) -> bool {
+    fn set_playing(&mut self, play: bool) -> bool {
         let state = if play {
             gst::State::Playing
         } else {
@@ -144,9 +136,10 @@ impl Output {
         self.pipeline.set_state(state).is_ok()
     }
 
-    /// Restarts the output timeline at 0, dropping everything queued. `appsrc`'s `seek-data`
-    /// moves the feed to the deck's flush target while its streaming thread is stopped.
-    pub fn flush(&self) -> bool {
+    /// Restarts the output timeline at 0, dropping everything queued. `appsrc`'s
+    /// `seek-data` moves the feed to the deck's flush target while its streaming thread is
+    /// stopped.
+    fn flush(&mut self) -> bool {
         self.pipeline.send_event(gst::event::Seek::new(
             1.0,
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
@@ -158,13 +151,36 @@ impl Output {
     }
 
     /// Output frames heard so far on this timeline; audio sinks compensate for device latency.
-    pub fn heard_frames(&self, rate: u32) -> Option<u64> {
+    fn heard_frames(&self, rate: u32) -> Option<u64> {
         let position = self.pipeline.query_position::<gst::ClockTime>()?;
         Some(ns_to_frames(position.nseconds(), rate))
     }
+
+    /// Stops output and invalidates every message posted so far.
+    fn stop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Ready);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn block_output(&mut self) -> Option<&mut dyn BlockOutput> {
+        Some(&mut self.block)
+    }
+
+    fn decoder_src(&self) -> Option<gst_app::AppSrc> {
+        Some(self.src.clone())
+    }
+
+    fn end_of_stream(&mut self) -> bool {
+        let _ = self.src.end_of_stream();
+        true
+    }
 }
 
-impl Drop for Output {
+impl Drop for GstOutput {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
@@ -172,17 +188,17 @@ impl Drop for Output {
 
 /// The Gst output's block sink: wraps the appsrc (ADR-0039 seam). Owns the gst buffer
 /// construction (pts/duration/offset on the output timeline) that used to live in the deck.
-pub(crate) struct AppSrcBlockOutput<'a> {
-    src: &'a gst_app::AppSrc,
+pub(crate) struct AppSrcBlockOutput {
+    src: gst_app::AppSrc,
 }
 
-impl<'a> AppSrcBlockOutput<'a> {
-    pub(crate) fn new(src: &'a gst_app::AppSrc) -> Self {
+impl AppSrcBlockOutput {
+    pub(crate) fn new(src: gst_app::AppSrc) -> Self {
         Self { src }
     }
 }
 
-impl BlockOutput for AppSrcBlockOutput<'_> {
+impl BlockOutput for AppSrcBlockOutput {
     fn level_bytes(&self) -> u64 {
         self.src.current_level_bytes()
     }
