@@ -51,3 +51,53 @@ Use your own target dir when sharing the working tree, to avoid cargo lock conte
 
 `make check` (fmt, clippy with `-D warnings` on all targets and features, all tests) must be green
 before handing off. `make fix` applies fmt and clippy fixes.
+
+## Debugging playbooks
+
+Lessons from landed increments. Add to this section when a debugging session costs more than an
+hour; delete rules that stop being true.
+
+### Index and scan issues: read the store before the code
+
+- Primary store is root-local: `<root>/.samplebrowser/index.sqlite`; the XDG cache under
+  `~/.cache/samplebrowser/index/` is the fallback, keyed by canonical root hash.
+- `meta` values are 8-byte big-endian blobs: read with `hex(value)`, not `CAST(value AS INTEGER)`
+  (which yields 0).
+- The `checkpoint` row is `generation, coverage, directories, files, errors, skipped`; coverage
+  codes: 0 = Building, 1 = Complete, 2 = Degraded.
+- Before tracing scan code, count real filesystem errors on the tree (`find <root> -xtype l` for
+  broken symlinks, `! -readable` for unreadable dirs) and compare with the recorded counts.
+
+### Schema bumps (sb-index sqlite)
+
+Touch all of: the DDL const (rename to the new version), the accepted-versions match arm, the
+migration `ALTER TABLE` guarded by `column_exists`, old-version fixture DDL consts
+(`#[cfg(test)]`), migration notice strings in tests (`"from schema vN to vM"`), and raw test
+`INSERT`s (new NOT NULL columns need values or defaults).
+
+### Audio playback issues: silent probes and outside observation
+
+- Probe with digital-silence fixtures (`Content::Impulse` with the click on the last frame) so
+  nothing audible reaches the monitors; add temporary `log::debug!` lines and remove them before
+  committing.
+- A/B against `SB_AUDIO_OUTPUT=gst` on the same fixture to separate engine-specific from
+  chain-specific behavior.
+- Observe from outside: `pw-dump` (negotiated params per node), `pw-top`, and
+  `strace -f -e trace=openat` (what a client actually dlopens — `ldd` only shows link-time deps).
+- Before playing any test audio, check where the default sink routes (`pw-dump` → `node.target`):
+  "virtual" sinks can loop back to real hardware.
+
+### Timing constants and callback boundaries
+
+Any timeout watching a counter updated at process-callback boundaries must exceed the boundary
+period with margin. The PipeWire heard counter refreshes only at boundaries (~256 ms apart with
+daemon-default buffering); `TAIL_STALL` was 100 ms against that and cut file tails mid-gap.
+Measure the period first (temporary boundary logs), then set the constant.
+
+### SPA pods
+
+Read `/usr/include/spa-0.2/spa/param/*.h` for required keys and value types before hand-building
+a pod. A malformed pod stalls negotiation silently (stream stuck in Paused, no error) — the
+ParamBuffers attempt stalled because the required `buffers` key was missing and `blocks` was
+mistyped as an Id (per the header every key is an Int; `blocks` is data blocks per buffer, 1 for
+interleaved). Gate param offers behind a startup watchdog that fails loudly.
