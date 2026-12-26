@@ -1,10 +1,11 @@
 # Handoff: live-capture beat detection (ADR-0043 iteration 2)
 
-Brief for the next session. Feature: use the **default audio input device** for DSP-based beat
-detection as the tempo source of the tap-tempo modal (ADR-0043), with a mode toggle in the
-dialog. Status: **ADR-0044 accepted** (design review 2026-12-26); implementation in progress
-this session — sb-core contracts first, then parallel increments (analyzer+audio adapter,
-sb-app state machine, sb-egui UI), then bin wiring and the full gate.
+Feature: the **default audio input device** as a DSP-based beat-detection tempo source of the
+tempo dialog (ADR-0043 iteration 2), with a mode toggle in the dialog. Status: **landed
+2026-12-26** (ADR-0044 accepted and implemented; see its landing status note for the contract
+revision and verification). This brief is now historical — kept for the design rationale and
+technical intel. Open follow-ups: the ADR-0044 review checkpoint (beat-phase sync scheduling),
+and exercising the mid-capture error path against a live daemon.
 
 ## Settled in ADR-0044 (do not reopen without amending the ADR)
 

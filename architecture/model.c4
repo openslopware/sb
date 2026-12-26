@@ -659,18 +659,18 @@ model {
     metadata { adr 'ADR-0039' }
   }
   sb.audio -> pipewire 'input from the default source via pipewire-rs' {
-    #proposed
+    #accepted
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
     metadata { adr 'ADR-0044' }
   }
   sb.app -> sb.audio 'starts/stops the live input while a live mode is active' {
-    #proposed
+    #accepted
     technology 'LiveInput port'
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
     metadata { adr 'ADR-0044' }
   }
-  sb.audio -[async]-> sb.app 'live input level peaks and tempo readings' {
-    #proposed
+  sb.audio -[async]-> sb.app 'live input levels, tempo readings and errors' {
+    #accepted
     technology 'EventSink'
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
     metadata { adr 'ADR-0044' }
@@ -871,7 +871,7 @@ model {
     metadata { adr 'ADR-0038' }
   }
   sb.audio -[depends]-> sb.tempo 'realtime beat detection on capture blocks' {
-    #proposed
+    #accepted
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
     metadata { adr 'ADR-0044' }
   }

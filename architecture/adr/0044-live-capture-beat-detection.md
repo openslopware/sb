@@ -173,3 +173,28 @@ The product decisions in Context are settled and the technical shape is accepted
 implementation plan, superseding Context's "pending review" sentence. The review
 checkpoint above still stands. The LikeC4 model edges stay `#proposed` until the
 increment lands — the model mirrors landed state (ADR-0040 precedent).
+
+## Status note — landed (2026-12-26)
+
+Recorded after the implementation increments; the decision text above is unchanged except
+where noted. Landed: the sb-core contracts (decision 2), the sb-analyzer-tempo realtime
+API and the sb-audio PipeWire input adapter (decisions 3–4), the sb-app three-source state
+machine (decisions 1, 6), the sb-egui mode selector, capture waveform and BPM plot
+(decision 5), and the composition-root wiring with the unavailable stub as fallback.
+
+Contract revision during integration (decision 2): `LiveInput::start` returns `()` and
+never blocks — failures arrive as the new `AdapterEvent::LiveInputError { message }`
+event, keeping the port inside ADR-0005's "calls return immediately, results arrive as
+events" rule (the first draft's `Result` return needed a bounded negotiation wait that
+would have frozen the UI thread). `start` while started and `stop` while not started are
+documented no-ops; the app starts capture only when crossing from tap into a live source,
+and the adapter also reports mid-capture stream failures through the same event.
+sb-audio's `sb-analyzer-tempo` and `rubato` dependencies are optional under the
+`pipewire-input` feature.
+
+Verified: workspace tests 1019 passed / 0 failed / 5 ignored (1024 listed vs 979 at the
+contract commit = +46 new, one renamed 1:1, none dropped); clippy shows only the 9
+pre-existing sb-audio errors; fmt drift only in pre-existing regions; the live PipeWire
+input test passed against the session daemon (`SB_PIPEWIRE_TEST=1`); all four build
+configurations compile (default, all-features, gst-free with and without the input
+feature). The review checkpoint above stays open for beat-phase sync scheduling.

@@ -5,17 +5,14 @@ batches them into an `sb-core` change and marks each entry resolved.
 
 Format: `- [ ] <crate>: <what> — <why>`
 
-## Open
-
-- [ ] ADR-0044 (coordinator-planned, design pass 2026-12-26), sb-core: a `LiveInput` port
-  (`start`/`stop` with domain error messages), two `AdapterEvent` variants (live-input level
-  peaks; tempo readings with bpm + confidence), a tempo-source mode enum and `Modal::TapTempo`
-  live fields (mode, waveform-ring and BPM-history snapshots, notice), plus a scriptable
-  `FakeLiveInput` — the default-input-device beat source of the tempo dialog. No raw audio
-  crosses the port (readings-only events per ADR-0005). Exact names settled in the contract
-  review; see architecture/adr/0044-live-capture-beat-detection.md decision 2.
-
 ## Resolved
+
+- [x] ADR-0044 (landed 2026-12-26), sb-core: the `LiveInput` port, `AdapterEvent::LiveInputLevel`
+  / `LiveInputTempo` / `LiveInputError`, `TempoSource`, `Action::SelectTempoSource` /
+  `ToggleLiveTempo`, the `Modal::TapTempo` live fields and `LiveTempo`/`LivePeak`/
+  `LiveTempoPoint`, plus `FakeLiveInput`. Landed with one revision during integration:
+  `start()` returns `()` and never blocks — failures arrive as `LiveInputError` events
+  (ADR-0005 conformance); see the ADR-0044 landing status note.
 
 - [x] T17, sb-core, sb-analysis, sb-app, sb-egui: directory-only `TreeRow.folder_tempo` and request
   priority on `FacetReady` — folder rows show min/max/avg/stddev BPM for direct child audio files
