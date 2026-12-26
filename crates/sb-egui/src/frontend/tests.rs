@@ -3385,6 +3385,48 @@ fn the_zoomed_view_stands_still_while_h_holds_a_loop() {
     assert!(shown.contains(&left_edge(to)), "follows again: {shown}");
 }
 
+#[test]
+fn the_zoomed_view_stands_still_while_a_shift_scroll_holds_a_loop() {
+    let mut view = DemoApp::new().view().clone();
+    let np = view.now_playing.as_mut().expect("demo file");
+    let (frames, rate) = (np.frames.unwrap(), np.sample_rate.unwrap());
+    let mut show = |h: &mut Harness, at: u64, held: bool| {
+        let np = view.now_playing.as_mut().unwrap();
+        np.state = PlayState::Paused;
+        np.position = sb_core::Frame(at);
+        let end = sb_core::Frame(frames * 3 / 4);
+        np.hold = held.then(|| sb_core::Region::new(sb_core::Frame(frames / 2), end).unwrap());
+        h.frontend.app = Box::new(Fixed(view.clone()));
+        rendered_text(&h.frame(vec![]))
+    };
+    // Two key steps show a quarter of the file, centred on the playhead.
+    let left_edge = |at: u64| format::time(at - frames / 8, rate);
+    let (from, to) = (frames / 2, frames * 5 / 8);
+
+    let mut h = Harness::new();
+    h.frame(vec![text("++")]);
+    assert!(show(&mut h, from, false).contains(&left_edge(from)));
+    // A Shift+scroll gesture over the waveform holds the loop, as the loop key does.
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.move_to(wave.center());
+    let point = MouseWheelUnit::Point;
+    h.scroll(
+        point,
+        vec2(-wave.width() / 4.0, 0.0),
+        TouchPhase::Start,
+        Modifiers::SHIFT,
+    );
+    show(&mut h, from, true);
+    let shown = show(&mut h, to, true);
+    assert!(shown.contains(&left_edge(from)), "stands still: {shown}");
+
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::SHIFT);
+    show(&mut h, to, false);
+    h.time += RELEASE_GLIDE_SECONDS;
+    let shown = show(&mut h, to, false);
+    assert!(shown.contains(&left_edge(to)), "follows again: {shown}");
+}
+
 /// The demo file with a loop held at its start, and the harness showing it zoomed by `zoom`.
 fn holding_a_loop(zoom: &str) -> Harness {
     let mut view = DemoApp::new().view().clone();

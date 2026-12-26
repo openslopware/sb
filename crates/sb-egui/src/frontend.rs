@@ -225,14 +225,15 @@ struct WaveformPane {
     /// A Shift touchpad scroll gesture began over the waveform and has not ended (ADR-0025). Only
     /// backends that report scroll phases (Wayland) start one; wheels never do.
     scroll_gesture: bool,
-    /// That gesture is holding a loop, so its end releases it.
+    /// That gesture is holding a loop, so its end releases it and its loop stands the view
+    /// still while it plays (ADR-0042).
     scroll_holding: bool,
     /// The loop key is down (ADR-0025).
     hold_key: bool,
     /// `Enter` went to the loop key's loop and is still down; its repeats must not reach the core.
     enter_taken: bool,
-    /// The range shown while a loop shorter than the view plays; following the looping playhead
-    /// would shift the waveform back at every wrap.
+    /// The range shown while a hold's loop or a loop shorter than the view plays; following the
+    /// looping playhead would shift the waveform back at every wrap.
     held_view: Option<HeldView>,
     /// The waveform is grabbed by a drag (ADR-0023).
     grab: Option<Grab>,
@@ -294,8 +295,8 @@ impl Minimap {
 }
 
 impl WaveformPane {
-    /// Keeps the view still while the loop key's loop or the file's loop points play, moving it
-    /// only as far as the loop needs to stay in view. A zoom refits it.
+    /// Keeps the view still while a hold's loop or the file's loop points play, moving it only
+    /// as far as the loop needs to stay in view. A zoom refits it.
     fn hold_view(
         &mut self,
         np: &NowPlaying,
@@ -304,7 +305,9 @@ impl WaveformPane {
         now: f64,
         grabbed: bool,
     ) {
-        let key_loop = np.hold.filter(|_| self.hold_key);
+        // The loop key and a Shift+scroll hold both stand the view still, so the cursor moves
+        // within the loop instead of the waveform shifting under it at every wrap (ADR-0042).
+        let held_loop = np.hold.filter(|_| self.hold_key || self.scroll_holding);
         // The position is approximate, so it may lie just outside the loop.
         let around = SNAP_SECONDS * rate;
         let at = np.position.0 as f64;
@@ -315,7 +318,7 @@ impl WaveformPane {
                 && at <= r.end().0 as f64 + around
         });
         let last = self.held_view.take().filter(|held| held.path == np.path);
-        let Some(region) = key_loop.or(points) else {
+        let Some(region) = held_loop.or(points) else {
             if let Some(held) = last.filter(|_| !self.hold_key) {
                 self.release = Some((held.view, now));
             }
@@ -330,7 +333,7 @@ impl WaveformPane {
                     fit(held.view)
                 }
             }
-            _ if key_loop.is_some() => following,
+            _ if held_loop.is_some() => following,
             _ => fit(following),
         };
         self.held_view = Some(HeldView {

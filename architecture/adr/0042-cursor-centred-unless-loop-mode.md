@@ -1,6 +1,7 @@
 # ADR-0042: The cursor stays at the centre unless in loop mode
 
-- Status: accepted; amended 2026-12-26 (a scroll grab tracks its hand like a drag, see Amendment)
+- Status: accepted; amended 2026-12-26 (a scroll grab tracks its hand like a drag; a Shift+scroll
+  hold stands the view still, see Amendments)
 - Date: 2026-12-26
 - View: adr_0042 (`architecture/images/adr/adr_0042.png`)
 - Supersedes: the follow-rule bullet of ADR-0014's Decision ("Frontend owns the view")
@@ -64,3 +65,14 @@ and inversion still apply there), clamps only the audio target, and exposes the 
 by the hand's delta, marking the playhead at the hand, in every mode including loop mode. On
 release the view glides back from where the hand left it, as after a drag. Scrolling back from
 past an end keeps the overshoot, so the audio re-enters the file only once the hand does.
+
+## Amendment (2026-12-26): a Shift+scroll hold stands the view still like the other holds
+
+The hold bullet named the `h` key and Shift+drag, but the Shift+two-finger scroll hold (ADR-0025)
+was left following the playhead: outside loop mode the view centres on the cursor, so the
+waveform scrolled under a stationary cursor and jumped back at every loop wrap, where a mouse
+hold stands the waveform still and moves the cursor within the loop. A scroll hold now engages
+the same held view as the `h` key: the waveform stands still and the cursor moves within the
+loop, the view shifts only as far as the scrolled loop needs to stay in view (a scroll has no
+pointer position to keep it on screen, unlike a drag), and it glides back to following when the
+fingers lift.
