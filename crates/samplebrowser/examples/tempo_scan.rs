@@ -9,6 +9,7 @@ use std::time::Duration;
 use sb_core::{AdapterEvent, Analysis, Basis, FacetKind, FacetValue, Priority, event_channel};
 
 fn main() {
+    #[cfg(feature = "gst-output")]
     gstreamer::init().expect("GStreamer initialises");
     let (sink, queue, _wake) = event_channel();
     let engine = samplebrowser::analysis(sink);

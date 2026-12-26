@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use samplebrowser::{Cli, Locations, compose};
 use sb_app::App;
 use sb_audio::{Capture, GstPlayer};
-use sb_core::conformance::{CaptureOutput, Content, FixtureSpec, Format, write_fixture};
+use sb_core::conformance::{Content, FixtureSpec, Format, write_fixture};
 use sb_core::{
     Action, AppHandle, EntryKind, EventSink, Input, Key, KeyPress, Mods, ShelfRow, ShelvesState,
     TreeRow, ViewModel,

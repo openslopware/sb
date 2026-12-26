@@ -50,14 +50,14 @@ pub(crate) enum Msg {
         epoch: u64,
         message: gst::Message,
     },
-    /// The PipeWire output applied a flush (or started streaming): completes the opening
-    /// or a seek flush like the gst ASYNC_DONE.
-    #[cfg(feature = "pipewire-output")]
+    /// A heard-frames engine (PipeWire, fake) applied a flush (or started streaming):
+    /// completes the opening or a seek flush like the gst ASYNC_DONE.
+    #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
     Flushed {
         epoch: u64,
     },
-    /// The PipeWire output failed mid-session.
-    #[cfg(feature = "pipewire-output")]
+    /// A heard-frames engine (PipeWire) failed mid-session.
+    #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
     OutputError {
         epoch: u64,
         reason: String,
@@ -252,11 +252,11 @@ impl Worker {
                 Some(Msg::Output { epoch, message }) if epoch == self.output.epoch() => {
                     self.output_message(&message);
                 }
-                #[cfg(feature = "pipewire-output")]
+                #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
                 Some(Msg::Flushed { epoch }) if epoch == self.output.epoch() => {
                     self.flush_done();
                 }
-                #[cfg(feature = "pipewire-output")]
+                #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
                 Some(Msg::OutputError { epoch, reason }) if epoch == self.output.epoch() => {
                     if let Some(track) = self.current_track().cloned() {
                         self.fail(&track, &format!("audio output: {reason}"));

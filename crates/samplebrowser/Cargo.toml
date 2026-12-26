@@ -37,6 +37,6 @@ toml.workspace = true
 signal-hook = "=0.3.18"
 
 [dev-dependencies]
-sb-audio = { workspace = true, default-features = false, features = ["test-capture"] }
+sb-audio = { workspace = true, default-features = false, features = ["test-capture", "fake-output"] }
 sb-core = { workspace = true, features = ["conformance"] }
 tempfile.workspace = true

@@ -1,13 +1,30 @@
 //! `GstPlayer` behaviour through the `Player` port, rendered into a real-time capture.
+//!
+//! The engine comes from `SB_AUDIO_OUTPUT`: `fake` (the default forced below — hermetic, no
+//! audio daemon and no GStreamer needed), `gst` for the GStreamer appsink capture. Tests that
+//! cannot run faithfully on an engine stay on another via that variable.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sb_audio::{Capture, GstPlayer};
-use sb_core::conformance::{CaptureOutput, Content, Fixture, FixtureDir, FixtureSpec, Format};
+use sb_core::conformance::{Content, Fixture, FixtureDir, FixtureSpec, Format};
 use sb_core::{AdapterEvent, EventQueue, Frame, Player, Region, event_channel};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Forces `SB_AUDIO_OUTPUT` once per process: the variable when set, else `fake`. Every
+/// test in this binary goes through here before any player exists, so they all agree on
+/// the engine and no test depends on the machine's live daemon.
+fn force_test_engine() {
+    static FORCED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    FORCED.get_or_init(|| {
+        if std::env::var("SB_AUDIO_OUTPUT").is_err() {
+            // SAFETY: the single writer, before any player thread exists.
+            unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "fake") };
+        }
+    });
+}
 
 struct Rig {
     player: GstPlayer,
@@ -19,6 +36,7 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        force_test_engine();
         let (sink, queue, _wake) = event_channel();
         let (player, capture) = GstPlayer::with_capture(sink).expect("player");
         Self {
@@ -641,8 +659,10 @@ fn lossy_files_play_and_their_impulse_offset_is_reported() {
 }
 
 /// Opus has no symphonia decoder, so this file can only play through the Gst fallback
-/// (ADR-0038 phase 2). Opus decodes at 48 kHz regardless of the source rate, so the impulse
-/// at 22051/44100 s lands near frame 24001 at 48 kHz.
+/// (ADR-0038 phase 2), which the gst-free build does not compile. Opus decodes at 48 kHz
+/// regardless of the source rate, so the impulse at 22051/44100 s lands near frame 24001
+/// at 48 kHz.
+#[cfg(feature = "gst-output")]
 #[test]
 fn opus_files_play_through_the_gstreamer_fallback() {
     use std::process::{Command, Stdio};

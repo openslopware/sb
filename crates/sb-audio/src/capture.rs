@@ -1,4 +1,5 @@
-//! A test output that records what the player renders (feature `test-capture`).
+//! The GStreamer test output: records what the player renders through an appsink (feature
+//! `test-capture`, engine `gst-output`).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -13,16 +14,16 @@ use crate::pipeline::clipped_samples;
 use crate::{GstPlayer, InitError, init};
 
 /// Everything the player rendered, at the source rate and channel count, in real time.
-pub struct Capture {
+pub struct GstCapture {
     sink: gst_app::AppSink,
     samples: Arc<Mutex<Vec<f32>>>,
 }
 
 impl GstPlayer {
-    /// A player that renders into the returned [`Capture`] instead of an audio device. The
+    /// A player that renders into the returned [`GstCapture`] instead of an audio device. The
     /// capture syncs to the clock like a device, so timing-dependent behaviour (loop changes
     /// while playing) is exercised as it would be on real output.
-    pub fn with_capture(events: EventSink) -> Result<(Self, Capture), InitError> {
+    pub(crate) fn with_gst_capture(events: EventSink) -> Result<(Self, GstCapture), InitError> {
         init()?;
         let sink = gst_app::AppSink::builder()
             .caps(
@@ -50,21 +51,32 @@ impl GstPlayer {
                 .build(),
         );
         let player = Self::with_sink(events, sink.clone().upcast())?;
-        Ok((player, Capture { sink, samples }))
+        Ok((player, GstCapture { sink, samples }))
     }
 }
 
-impl CaptureOutput for Capture {
-    fn take(&self) -> Vec<f32> {
+impl GstCapture {
+    /// Everything rendered since the previous call.
+    pub fn take(&self) -> Vec<f32> {
         std::mem::take(&mut *self.samples.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// 0 until the output has negotiated a format for the current file.
-    fn channels(&self) -> u16 {
+    pub fn channels(&self) -> u16 {
         self.sink
             .static_pad("sink")
             .and_then(|pad| pad.current_caps())
             .and_then(|caps| gst_audio::AudioInfo::from_caps(&caps).ok())
             .map_or(0, |info| u16::try_from(info.channels()).unwrap_or(u16::MAX))
+    }
+}
+
+impl CaptureOutput for GstCapture {
+    fn take(&self) -> Vec<f32> {
+        GstCapture::take(self)
+    }
+
+    fn channels(&self) -> u16 {
+        GstCapture::channels(self)
     }
 }

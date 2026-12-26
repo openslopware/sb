@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["gst-output", "pipewire-output"]
+default = ["gst-output", "pipewire-output", "fake-output"]
 # The GStreamer output engine (pipeline.rs) and its appsink test capture.
 gst-output = [
     "dep:gstreamer",
@@ -17,6 +17,10 @@ gst-output = [
 ]
 # The rust-native PipeWire output engine (ADR-0039).
 pipewire-output = ["dep:pipewire", "dep:spa-sys"]
+# The headless fake output engine (ADR-0039 option A): renders into memory in real time,
+# for tests and gst-free runs. Always enabled for this crate's own tests via the
+# dev-dependency below.
+fake-output = []
 # `GstPlayer::with_capture`: render into a `CaptureOutput` instead of an audio device.
 test-capture = ["sb-core/conformance"]
 
@@ -31,6 +35,9 @@ spa-sys = { workspace = true, optional = true }
 log.workspace = true
 
 [dev-dependencies]
+# The fake engine is always available to this crate's own tests and examples, whatever
+# --features the test run passes.
+sb-audio = { path = ".", default-features = false, features = ["fake-output"] }
 sb-core = { workspace = true, features = ["conformance"] }
 env_logger.workspace = true
 
@@ -45,3 +52,7 @@ required-features = ["test-capture"]
 [[test]]
 name = "device_sink"
 required-features = ["gst-output"]
+
+[[test]]
+name = "pipewire_live"
+required-features = ["pipewire-output"]
