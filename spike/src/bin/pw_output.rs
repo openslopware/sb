@@ -18,7 +18,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn epoch_ms() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+}
 
 use pipewire as pw;
 use pw::{properties::properties, spa};
@@ -248,6 +252,7 @@ fn main() -> Result<(), pw::Error> {
         }
         if !flushed.get() && el_s >= flush_at as f64 {
             flushed.set(true);
+            println!("[flush] epoch_ms={}", epoch_ms());
             if let Ok(t) = stream_t.time() {
                 println!(
                     "[flush] before: queued={}B delay={}fr ticks={}",
@@ -288,7 +293,7 @@ fn main() -> Result<(), pw::Error> {
         Some(Duration::from_millis(500)),
     );
 
-    println!("running mainloop for {seconds}s (tone audible on your default output)...");
+    println!("running mainloop for {seconds}s (tone audible on your default output)... epoch_ms={}", epoch_ms());
     mainloop.run();
     println!("mainloop exited.");
     Ok(())

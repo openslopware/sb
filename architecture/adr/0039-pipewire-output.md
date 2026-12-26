@@ -83,9 +83,17 @@ timing, and every call returning immediately.
   `ahead` (written − stream position) sits at ~12032 fr. Quantum alone does not bound
   latency; buffer-count negotiation (`SPA_PARAM_Buffers` via `update_params`) is the
   dominant lever — a hand-rolled pod stalled negotiation and needs a proper builder.
-- `stream.flush(drain=false)` exists and returns Ok; numbers show no retraction of
-  written-ahead audio. An audible pitch-switch test is built into the spike binary for
-  the definitive answer (pending the user's run).
+- `stream.flush(drain=false)` exists and returns Ok, but an epoch-correlated monitor
+  recording (parecord on the sink monitor + epoch prints in the spike) shows it does
+  **not** retract queued audio: heard segment durations match written durations
+  (440 Hz: 3.008 s heard vs 3.072 s written; 880 Hz: 3.000 s vs 3.072 s) and the pitch
+  switch was heard with the same write→hear latency as ordinary audio (~1.84 s vs
+  ~1.83 s onset latency on this chain). The flush **is not click-free**: a measured
+  discontinuity pop (jump 7032 ≈ 21% full scale) sits exactly at the flush, plus small
+  frame losses (~0.06-0.07 s per segment). **Design implication: seeks must not rely on
+  flush()** — move the feed cursor and let a small lead drain (bounded latency), or
+  crossfade. Total write→hear latency on the test chain was ~1.8 s, dominated by the
+  virtual-sink/monitor path rather than the stream's own ~0.25 s lead.
 - Heard-frames formula that works with the MAP_BUFFERS pull model:
   `heard ≈ ticks − delay` (`queued` reads 0); `delay` was a stable 3 × quantum.
 - pipewire-rs 0.10.1 is entirely `!Send`/`!Sync`: the single-threaded `MainLoopRc` +

@@ -25,10 +25,20 @@ in the path) · `calls` (process-callback invocations).
 
 ## Findings so far (this machine, live session)
 
-1. **Seek/flush**: `stream.flush(drain=false)` exists, returns Ok, stream stays Streaming,
-   `ticks` continues monotonically (no position jump). The `ahead` column did not shrink
-   after flush (12032 → 14592 fr), so the numbers show no retraction — the audible
-   pitch-switch test above is the definitive check (pending your run).
+1. **Seek/flush — measured with epoch-correlated monitor recording** (parecord on
+   `virtual-stereo.monitor`, spike prints epoch ms at start/flush; analysis in python):
+   - Heard 440 Hz duration 3.008 s vs 3.072 s written; heard 880 Hz 3.000 s vs 3.072 s
+     written — **the flush did not retract the queued audio**; the pitch switch traveled
+     the pipeline like any other audio (switch heard 1.842 s after the flush epoch vs
+     onset heard 1.834 s after spike start — same write→hear latency).
+   - **The flush is not click-free**: a discontinuity pop (sample jump 7032 ≈ 21% full
+     scale, ~9× normal slew) sits exactly at the flush/transition, and a second pop
+     (5930) at stream end. Small frame losses (~0.06-0.07 s per segment) accompany it.
+   - **Design implication**: seeks must not rely on `flush()` for sample-exact,
+     click-free behavior. Options: move the feed cursor and let the (small) lead drain
+     (bounded seek latency, no pop), or crossfade across the seek. Total write→hear
+     latency on this chain measured ~1.8 s, dominated by the virtual-sink/monitor path,
+     not the stream's own ~0.25 s ahead. `delay` varies per negotiation (192 vs 768 fr).
 2. **Session/headless**: connecting to the running session daemon is trivial (this machine
    runs pipewire + wireplumber + pipewire-pulse). Whether an *isolated* daemon can be
    spawned for automated tests is still open; the spike used the live session.
