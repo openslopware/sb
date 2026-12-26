@@ -37,9 +37,10 @@ and `--reindex` work the same way.
 Build one yourself with `make appimage` (output in `target/appimage/`, see
 [`packaging/appimage/README.md`](packaging/appimage/README.md)); use
 `make appimage-docker` for a portable build, which compiles everything on an
-Ubuntu baseline you choose — `UBUNTU=22.04` (default, glibc 2.35, runs on Ubuntu
-22.04/24.04/26.04, Debian 12 and similar), `UBUNTU=24.04` (glibc 2.39) or
-`UBUNTU=26.04` (glibc 2.43). A plain `make appimage` on Arch needs glibc 2.44.
+Ubuntu baseline you choose — `UBUNTU=24.04` (default, glibc 2.39, runs on Ubuntu
+24.04/26.04, Debian 13 and similar) or `UBUNTU=26.04` (glibc 2.43). 22.04 can no
+longer build: the PipeWire backend's libspa needs newer SPA headers than its
+PipeWire 0.3.48 ships. A plain `make appimage` on Arch needs glibc 2.44.
 In all bundles `m4a` files are listed but not decoded (libav is left out to keep
 the download near 25 MB; set `WITH_LIBAV=1` to include it), and `SB_AUDIO_SINK`
 descriptions can only name the bundled elements.
@@ -127,7 +128,7 @@ With GStreamer — bundles the GStreamer runtime and the plugin subset for
 
 ```sh
 make appimage          # local build; needs patchelf, curl, FUSE
-make appimage-docker   # portable glibc baseline in Docker: UBUNTU=22.04 (default), 24.04, 26.04
+make appimage-docker   # portable glibc baseline in Docker: UBUNTU=24.04 (default), 26.04
 ```
 
 Without GStreamer — PipeWire output only, no plugins bundled (the target machine

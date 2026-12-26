@@ -34,8 +34,9 @@ user base:
   builds never collide:
 
   ```sh
-  make appimage-docker                 # Ubuntu 22.04, glibc 2.35 — widest compatibility
-  make appimage-docker UBUNTU=24.04    # glibc 2.39
+  make appimage-docker                 # Ubuntu 24.04, glibc 2.39 (default; 22.04 can
+                                       # no longer build — libspa 0.10 needs newer
+                                       # SPA headers than its PipeWire 0.3.48 ships)
   make appimage-docker UBUNTU=26.04    # glibc 2.43
   WITH_LIBAV=1 make appimage-docker UBUNTU=26.04
   ```
@@ -73,7 +74,7 @@ docker run --rm -v "$PWD":/repo:ro -v "$PWD"/target/appimage/samplebrowser-*.App
 It installs only X/GL and ffmpeg — no GStreamer — so a pass proves the bundle is
 self-contained on that distro. The Ubuntu 22.04 build was verified this way on
 Debian 12 (glibc 2.36, pass) and Ubuntu 20.04 (glibc 2.31, fails at `GLIBC_2.35`
-as expected).
+as expected); with the 24.04 default the floor is glibc 2.39.
 
 ## CI
 

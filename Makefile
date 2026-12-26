@@ -1,8 +1,9 @@
 .PHONY: check fix run c4 appimage appimage-nogst appimage-docker help
 
 # Ubuntu baseline for appimage-docker; older means wider glibc compatibility.
-# 22.04 = glibc 2.35, 24.04 = 2.39, 26.04 = 2.43.
-UBUNTU ?= 22.04
+# 24.04 = glibc 2.39 (default), 26.04 = 2.43. 22.04 cannot build: libspa 0.10
+# needs SPA headers newer than its PipeWire 0.3.48 ships.
+UBUNTU ?= 24.04
 
 check: ## Check formatting, lint and run all tests (default)
 	cargo fmt --all --check

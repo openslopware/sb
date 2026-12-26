@@ -135,7 +135,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ubuntu: ['22.04', '24.04', '26.04']
+        # 22.04 dropped: libspa 0.10 needs SPA headers newer than its
+        # PipeWire 0.3.48 ships (spa_video_info_raw.flags).
+        ubuntu: ['24.04', '26.04']
     steps:
       - uses: actions/checkout@v4
         with:

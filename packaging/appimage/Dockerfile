@@ -1,19 +1,25 @@
 # Build the distributable AppImage on a chosen Ubuntu baseline. An AppImage
 # requires glibc only up to the version of the machine it is built on, so the
 # baseline chooses the user base: older baseline, wider compatibility.
-#   22.04 = glibc 2.35 (default, widest)   24.04 = glibc 2.39   26.04 = glibc 2.43
+#   24.04 = glibc 2.39 (default)   26.04 = glibc 2.43
+# 22.04 (glibc 2.35) can no longer build: libspa 0.10 needs SPA headers with
+# spa_video_info_raw.flags, which 22.04's PipeWire 0.3.48 headers lack.
 # `make appimage` on Arch instead produces a binary needing glibc 2.44.
 #
-#   make appimage-docker                   # Ubuntu 22.04
+#   make appimage-docker                   # Ubuntu 24.04
 #   make appimage-docker UBUNTU=26.04      # Ubuntu 26.04
 #   WITH_LIBAV=1 make appimage-docker     # also bundle libav for m4a decoding
-ARG UBUNTU_VERSION=22.04
+ARG UBUNTU_VERSION=24.04
 FROM ubuntu:${UBUNTU_VERSION}
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential pkg-config curl ca-certificates patchelf file \
       libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+      `# PipeWire client headers + pkg-config files, probed by libspa-sys/pipewire-sys` \
+      libpipewire-0.3-dev libspa-0.2-dev \
+      `# libclang: pipewire-sys/libspa-sys generate bindings with bindgen at build time` \
+      libclang-dev \
       gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
       gstreamer1.0-alsa gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
       ffmpeg xvfb xauth python3 \
