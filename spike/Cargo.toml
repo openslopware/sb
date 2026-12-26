@@ -9,3 +9,5 @@ edition = "2024"
 sb-core = { path = "../crates/sb-core", features = ["conformance"] }
 symphonia = { version = "0.5", features = ["all"] }
 rubato = "0.15"
+pipewire = { version = "0.10", features = ["v1_2_0"] }
+spa-sys = { package = "libspa-sys", version = "0.10" }

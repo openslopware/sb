@@ -76,6 +76,21 @@ timing, and every call returning immediately.
 4. **Defaults**: quantum/buffer values and the mapping of today's 10 ms block / 20 ms
    lead onto stream params.
 
+## Spike findings (preliminary, 2026-12-25 — see spike/PIPEWIRE_SPIKE.md)
+
+- The requested `node.latency` quantum **is honored** (all timings multiples of the
+  requested 256), but buffers negotiate at **48 quanta** (~256 ms) per process call, so
+  `ahead` (written − stream position) sits at ~12032 fr. Quantum alone does not bound
+  latency; buffer-count negotiation (`SPA_PARAM_Buffers` via `update_params`) is the
+  dominant lever — a hand-rolled pod stalled negotiation and needs a proper builder.
+- `stream.flush(drain=false)` exists and returns Ok; numbers show no retraction of
+  written-ahead audio. An audible pitch-switch test is built into the spike binary for
+  the definitive answer (pending the user's run).
+- Heard-frames formula that works with the MAP_BUFFERS pull model:
+  `heard ≈ ticks − delay` (`queued` reads 0); `delay` was a stable 3 × quantum.
+- pipewire-rs 0.10.1 is entirely `!Send`/`!Sync`: the single-threaded `MainLoopRc` +
+  `Loop::add_timer` pattern works cleanly for diagnostics/flush/quit.
+
 ## Alternatives considered
 
 - **cpal** — rejected for this requirement: `BufferSize::Fixed` is a request the PipeWire
