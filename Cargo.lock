@@ -3759,6 +3759,7 @@ dependencies = [
 name = "sb-audio"
 version = "0.3.0"
 dependencies = [
+ "env_logger",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-audio",

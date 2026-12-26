@@ -430,15 +430,17 @@ fn open_stream(
     .0
     .into_inner();
 
-    // The pod is a borrowed view over `values`; connect copies the params.
+    // The pod is a borrowed view over `values`; connect copies the params. RT_PROCESS is
+    // deliberately not set: it would invoke the process callback from the realtime data
+    // thread, concurrently with the mainloop timer, and every shared state here is
+    // single-threaded (Rc<RefCell<_>>). Without it the process callback runs on the
+    // mainloop, serialized with the command timer.
     let mut params: Vec<&Pod> = vec![Pod::from_bytes(&values).expect("a serialized pod")];
     stream
         .connect(
             spa::utils::Direction::Output,
             None,
-            pw::stream::StreamFlags::AUTOCONNECT
-                | pw::stream::StreamFlags::MAP_BUFFERS
-                | pw::stream::StreamFlags::RT_PROCESS,
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
         )
         .map_err(|e| format!("cannot connect the stream: {e}"))?;
