@@ -163,7 +163,7 @@ fn node(path: &str, kind: EntryKind) -> IndexNode {
 fn reading(entries: Vec<VisibleEntry>) -> Result<Reading, String> {
     Ok(Reading {
         entries,
-        entry_errors: 0,
+        entry_skips: 0,
     })
 }
 
@@ -357,7 +357,7 @@ fn a_dirty_listing_preserves_children_it_could_not_classify() {
     arena.apply(&relative, 1, &reading(vec![file(&root.join("old.wav"))]));
     let dirty = Ok(Reading {
         entries: vec![],
-        entry_errors: 1,
+        entry_skips: 1,
     });
 
     assert!(arena.apply(&relative, 2, &dirty));
@@ -413,7 +413,7 @@ fn deep_arena_creation_removal_and_retention_are_iterative() {
 }
 
 #[test]
-fn degraded_scan_retains_uncontradicted_working_nodes_and_the_active_snapshot() {
+fn skipped_subtree_preserves_uncontradicted_working_nodes_and_publishes() {
     let (mut state, _clock, queue) = index_state();
     let root = Path::new("/lib");
     let keep = root.join("keep");
@@ -451,23 +451,69 @@ fn degraded_scan_retains_uncontradicted_working_nodes_and_the_active_snapshot() 
 
     let terminal = terminal_status(&queue);
     assert_eq!(terminal.generation, 2);
-    assert_eq!(terminal.coverage, ScanCoverage::Degraded);
+    assert_eq!(
+        terminal.coverage,
+        ScanCoverage::Complete,
+        "an unreadable subdirectory is a soft skip, not a degradation"
+    );
     assert_eq!(terminal.directories, 2);
-    assert_eq!(terminal.errors, 1);
-    assert_eq!(state.active().unwrap().generation, 1);
+    assert_eq!(terminal.errors, 0);
+    assert_eq!(terminal.skipped, 1);
+    assert_eq!(
+        state.active().unwrap().generation,
+        2,
+        "the soft-failed scan still publishes"
+    );
     assert_eq!(
         state.active().unwrap().arena.relative_files(),
-        active.arena.relative_files()
+        [PathBuf::from("keep/kept.wav")],
+        "old.wav was confirmed deleted; the skipped keep subtree kept its old nodes"
     );
     assert_eq!(
         state.working().relative_files(),
-        [PathBuf::from("keep/kept.wav")],
-        "old.wav was confirmed deleted; the failed keep subtree was retained"
+        [PathBuf::from("keep/kept.wav")]
     );
 }
 
 #[test]
-fn per_entry_errors_do_not_confirm_that_a_missing_child_was_deleted() {
+fn degraded_root_failure_retains_the_active_snapshot() {
+    let (mut state, _clock, queue) = index_state();
+    let root = Path::new("/lib");
+    state.start_scan(root, 1);
+    scan_read(
+        &mut state,
+        root,
+        1,
+        reading(vec![file(&root.join("old.wav"))]),
+    );
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+    assert_eq!(terminal_status(&queue).coverage, ScanCoverage::Complete);
+    let active = state.active().unwrap().clone();
+
+    state.start_scan(root, 2);
+    scan_read(&mut state, root, 2, Err("permission denied".into()));
+    assert!(state.next_dir().is_none());
+    state.finish_scan();
+
+    let terminal = terminal_status(&queue);
+    assert_eq!(terminal.generation, 2);
+    assert_eq!(terminal.coverage, ScanCoverage::Degraded);
+    assert_eq!(terminal.errors, 1, "only the root's own failure degrades");
+    assert_eq!(terminal.skipped, 0);
+    assert_eq!(
+        state.active().unwrap().generation,
+        1,
+        "a degraded rescan retains the previous active snapshot"
+    );
+    assert_eq!(
+        state.active().unwrap().arena.relative_files(),
+        active.arena.relative_files()
+    );
+}
+
+#[test]
+fn per_entry_skips_do_not_confirm_that_a_missing_child_was_deleted() {
     let (mut state, _clock, queue) = index_state();
     let root = Path::new("/lib");
     state.start_scan(root, 1);
@@ -488,14 +534,30 @@ fn per_entry_errors_do_not_confirm_that_a_missing_child_was_deleted() {
         2,
         Ok(Reading {
             entries: vec![],
-            entry_errors: 1,
+            entry_skips: 1,
         }),
     );
     assert!(state.next_dir().is_none());
     state.finish_scan();
 
-    assert_eq!(terminal_status(&queue).coverage, ScanCoverage::Degraded);
-    assert_eq!(state.active().unwrap().generation, 1);
+    let terminal = terminal_status(&queue);
+    assert_eq!(
+        terminal.coverage,
+        ScanCoverage::Complete,
+        "per-entry skips are soft failures"
+    );
+    assert_eq!(terminal.errors, 0);
+    assert_eq!(terminal.skipped, 1);
+    assert_eq!(
+        state.active().unwrap().generation,
+        2,
+        "the soft-failed scan still publishes"
+    );
+    assert_eq!(
+        state.active().unwrap().arena.relative_files(),
+        [PathBuf::from("old.wav")],
+        "the skip did not confirm that the missing child was deleted"
+    );
     assert_eq!(state.working().relative_files(), [PathBuf::from("old.wav")]);
 }
 
@@ -1570,6 +1632,7 @@ fn building_resume_merges_retained_nodes_before_complete_publication() {
             directories: 1,
             files: 1,
             errors: 0,
+            skipped: 0,
         }),
     });
 
@@ -1629,6 +1692,7 @@ fn loaded_snapshot_preserves_bounded_latest_wins_and_unicode_search() {
             directories: 1,
             files: (SEARCH_CHUNK + 22) as u64,
             errors: 0,
+            skipped: 0,
         }),
     });
     state.start_scan(root, 2);
@@ -1702,6 +1766,7 @@ fn urgent_overlay_preserves_retained_subtrees_on_complete_resume() {
             directories: 1,
             files: 0,
             errors: 0,
+            skipped: 0,
         }),
     });
     state.start_scan(root, 2);
@@ -1711,7 +1776,7 @@ fn urgent_overlay_preserves_retained_subtrees_on_complete_resume() {
         1,
         Ok(Reading {
             entries: Vec::new(),
-            entry_errors: 1,
+            entry_skips: 1,
         }),
     );
     assert!(state.next_dir().is_none());
@@ -1783,6 +1848,7 @@ fn degraded_checkpoint_retries_in_a_new_generation_without_deleting_retained_fil
             directories: 1,
             files: 1,
             errors: 1,
+            skipped: 0,
         }),
     });
 

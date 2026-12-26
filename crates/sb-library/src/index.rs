@@ -89,10 +89,14 @@ struct Progress {
     directories: u64,
     files: u64,
     errors: u64,
+    skipped: u64,
 }
 
 impl Progress {
-    fn observe(&mut self, result: &Result<Reading, String>) {
+    /// `root` marks the visit of the scan root itself: only its failure is a hard error that
+    /// degrades coverage. Unreadable subdirectories and per-entry failures are soft skips — the
+    /// scan still publishes everything it could read.
+    fn observe(&mut self, result: &Result<Reading, String>, root: bool) {
         self.directories += 1;
         match result {
             Ok(reading) => {
@@ -101,9 +105,10 @@ impl Progress {
                     .iter()
                     .filter(|entry| entry.meta.kind == EntryKind::File)
                     .count() as u64;
-                self.errors += reading.entry_errors;
+                self.skipped += reading.entry_skips;
             }
-            Err(_) => self.errors += 1,
+            Err(_) if root => self.errors += 1,
+            Err(_) => self.skipped += 1,
         }
     }
 }
@@ -364,6 +369,7 @@ impl IndexState {
             directories: value.directories,
             files: value.files,
             errors: value.errors,
+            skipped: value.skipped,
         };
         self.traversal = Some(Traversal::resume(root, &value.remaining, &self.visited));
         self.in_flight = None;
@@ -406,7 +412,8 @@ impl IndexState {
         }
 
         if observation.origin == ObservationOrigin::Scan {
-            self.progress.observe(&observation.result);
+            self.progress
+                .observe(&observation.result, relative == RelPath::default());
             self.checkpoint_reads += 1;
         }
         match &observation.result {
@@ -415,7 +422,7 @@ impl IndexState {
                     self.visited.insert(relative.clone());
                 }
                 if applied {
-                    if reading.entry_errors == 0 {
+                    if reading.entry_skips == 0 {
                         self.authoritative.insert(relative.clone());
                     } else {
                         self.authoritative.remove(&relative);
@@ -792,6 +799,7 @@ impl IndexState {
             directories: self.progress.directories,
             files: self.progress.files,
             errors: self.progress.errors,
+            skipped: self.progress.skipped,
         })
     }
 
@@ -859,6 +867,7 @@ impl IndexState {
                 directories: self.progress.directories,
                 files: self.progress.files,
                 errors: self.progress.errors + u64::from(self.reindex_clear_failed),
+                skipped: self.progress.skipped,
                 tempo_running: self.tempo.is_some(),
                 tempo_total,
                 tempo_completed,

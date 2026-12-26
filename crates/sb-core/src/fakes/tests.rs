@@ -57,6 +57,7 @@ fn fake_library_scripts_and_holds_scan_replies() {
         directories: 1,
         files: 0,
         errors: 0,
+        skipped: 0,
         tempo_running: false,
         tempo_total: 0,
         tempo_completed: 0,
@@ -365,7 +366,7 @@ fn fake_library_can_reject_scans() {
 }
 
 #[test]
-fn fake_library_default_scan_reports_counts_generation_and_degraded() {
+fn fake_library_default_scan_reports_counts_generation_and_soft_failures() {
     let (sink, queue) = channel();
     let root = Path::new("/lib");
     let lib = FakeLibrary::with_files(sink, root, &["a.wav", "drums/b.wav"]);
@@ -391,11 +392,16 @@ fn fake_library_default_scan_reports_counts_generation_and_degraded() {
     assert_eq!(statuses.len(), 2);
     for (index, status) in statuses.iter().enumerate() {
         assert_eq!(status.generation, index as u64 + 1);
-        assert_eq!(status.coverage, ScanCoverage::Degraded);
+        assert_eq!(
+            status.coverage,
+            ScanCoverage::Complete,
+            "an unreadable subdirectory is a soft skip, not a degradation"
+        );
         assert_eq!(status.persistence, IndexPersistence::Volatile);
         assert_eq!(status.directories, 3);
         assert_eq!(status.files, 2);
-        assert_eq!(status.errors, 1);
+        assert_eq!(status.errors, 0);
+        assert_eq!(status.skipped, 1);
     }
 
     assert!(lib.scan(Path::new("/missing")));
@@ -407,6 +413,7 @@ fn fake_library_default_scan_reports_counts_generation_and_degraded() {
                 && status.directories == 0
                 && status.files == 0
                 && status.errors == 1
+                && status.skipped == 0
     ));
 }
 
@@ -805,6 +812,7 @@ fn demo_exposes_every_index_state() {
                 directories: 3,
                 files: 2,
                 errors: 0,
+                skipped: 0,
                 tempo_running: false,
                 tempo_total: 0,
                 tempo_completed: 0,
@@ -916,6 +924,7 @@ fn checkpoint(generation: u64) -> ScanCheckpoint {
         directories: 1,
         files: 1,
         errors: 0,
+        skipped: 0,
     }
 }
 

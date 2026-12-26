@@ -66,7 +66,9 @@ impl VisibleEntry {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Reading {
     pub(crate) entries: Vec<VisibleEntry>,
-    pub(crate) entry_errors: u64,
+    /// Entries that could not be read or classified (broken symlinks, vanished files, unreadable
+    /// entries). Soft failures: counted as skips for the index status, never as scan errors.
+    pub(crate) entry_skips: u64,
 }
 
 impl Reading {
@@ -77,8 +79,8 @@ impl Reading {
 
 /// Reads `dir` and returns its visible entries in display order (spec §2).
 ///
-/// `Err` only when the directory itself cannot be read. Entry failures are counted for the index
-/// and skipped in the interactive listing.
+/// `Err` only when the directory itself cannot be read. Entry failures are counted as skips for
+/// the index and skipped in the interactive listing.
 pub(crate) fn read_listing(dir: &Path) -> Result<Reading, String> {
     let mut reading = Reading::default();
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
@@ -87,7 +89,7 @@ pub(crate) fn read_listing(dir: &Path) -> Result<Reading, String> {
                 Ok(Some(entry)) => reading.entries.push(entry),
                 Ok(None) => {}
                 Err(e) => {
-                    reading.entry_errors += 1;
+                    reading.entry_skips += 1;
                     log::debug!(
                         "skipping {} after an entry error: {e}",
                         entry.path().display()
@@ -95,7 +97,7 @@ pub(crate) fn read_listing(dir: &Path) -> Result<Reading, String> {
                 }
             },
             Err(e) => {
-                reading.entry_errors += 1;
+                reading.entry_skips += 1;
                 log::debug!("skipping unreadable entry in {}: {e}", dir.display());
             }
         }

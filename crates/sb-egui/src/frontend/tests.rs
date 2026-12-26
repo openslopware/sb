@@ -1743,6 +1743,7 @@ fn index_status(coverage: ScanCoverage, persistence: IndexPersistence) -> IndexS
         } else {
             0
         },
+        skipped: 0,
         tempo_running: false,
         tempo_total: 0,
         tempo_completed: 0,

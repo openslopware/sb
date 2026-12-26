@@ -36,10 +36,11 @@ use sb_core::{
 };
 use sha2::{Digest, Sha256};
 
-pub(crate) const SCHEMA_VERSION: u64 = 4;
+pub(crate) const SCHEMA_VERSION: u64 = 5;
 const SCHEMA_VERSION_V1: u64 = 1;
 const SCHEMA_VERSION_V2: u64 = 2;
 const SCHEMA_VERSION_V3: u64 = 3;
+const SCHEMA_VERSION_V4: u64 = 4;
 pub(crate) const FILTER_VERSION: u64 = 1;
 #[cfg(unix)]
 pub(crate) const ENCODING_VERSION: u64 = 1;
@@ -73,8 +74,64 @@ const SCOPE_AUTHORITATIVE: i64 = 2;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(1_000);
 
-/// Schema v4. `meta` values are BLOBs: versions and generations are 8-byte big-endian, the XDG
-/// root is the raw OsStr bytes. Tempo facets share the root-relative path encoding.
+/// Schema v5. `meta` values are BLOBs: versions and generations are 8-byte big-endian, the XDG
+/// root is the raw OsStr bytes. Tempo facets share the root-relative path encoding. v5 adds the
+/// checkpoint `skipped` column for soft-fail (unreadable entry) counts.
+const SCHEMA_V5_DDL: &str = "
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS active_nodes (
+    path BLOB PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_secs INTEGER,
+    mtime_nanos INTEGER
+);
+CREATE TABLE IF NOT EXISTS checkpoint (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation INTEGER NOT NULL,
+    coverage INTEGER NOT NULL,
+    directories INTEGER NOT NULL,
+    files INTEGER NOT NULL,
+    errors INTEGER NOT NULL,
+    skipped INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS checkpoint_nodes (
+    scope INTEGER NOT NULL,
+    path BLOB NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_secs INTEGER,
+    mtime_nanos INTEGER,
+    PRIMARY KEY (scope, path)
+);
+CREATE TABLE IF NOT EXISTS checkpoint_paths (
+    scope INTEGER NOT NULL,
+    path BLOB NOT NULL,
+    PRIMARY KEY (scope, path)
+);
+CREATE TABLE IF NOT EXISTS facets (
+    path BLOB NOT NULL,
+    provider TEXT NOT NULL,
+    version TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL,
+    mtime_secs INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL,
+    bpm REAL NOT NULL,
+    basis INTEGER NOT NULL,
+    confidence REAL,
+    tempo_map BLOB,
+    PRIMARY KEY (path, provider, version, kind, generation)
+);
+";
+
+/// Schema v4, kept for migration fixtures: like v5 but the checkpoint table lacks the
+/// soft-fail `skipped` column.
+#[cfg(test)]
 const SCHEMA_V4_DDL: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -479,12 +536,12 @@ fn read_paths(conn: &Connection, sql: &str) -> Result<Vec<PathBuf>, IndexStoreEr
     Ok(paths)
 }
 
-type CheckpointRow = (u64, ScanCoverage, u64, u64, u64);
+type CheckpointRow = (u64, ScanCoverage, u64, u64, u64, u64);
 
 fn read_checkpoint_row(conn: &Connection) -> Result<Option<CheckpointRow>, IndexStoreError> {
     let row = conn
         .query_row(
-            "SELECT generation, coverage, directories, files, errors FROM checkpoint WHERE id = 1",
+            "SELECT generation, coverage, directories, files, errors, skipped FROM checkpoint WHERE id = 1",
             [],
             |row| {
                 Ok((
@@ -493,12 +550,13 @@ fn read_checkpoint_row(conn: &Connection) -> Result<Option<CheckpointRow>, Index
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             },
         )
         .optional()
         .map_err(sqlite_err)?;
-    row.map(|(generation, coverage, directories, files, errors)| {
+    row.map(|(generation, coverage, directories, files, errors, skipped)| {
         let coverage = match coverage {
             COVERAGE_BUILDING => ScanCoverage::Building,
             COVERAGE_DEGRADED => ScanCoverage::Degraded,
@@ -523,6 +581,8 @@ fn read_checkpoint_row(conn: &Connection) -> Result<Option<CheckpointRow>, Index
                 .map_err(|_| IndexStoreError::Corrupt("negative file count".into()))?,
             u64::try_from(errors)
                 .map_err(|_| IndexStoreError::Corrupt("negative error count".into()))?,
+            u64::try_from(skipped)
+                .map_err(|_| IndexStoreError::Corrupt("negative skip count".into()))?,
         ))
     })
     .transpose()
@@ -552,7 +612,7 @@ fn load_locked(conn: &Connection) -> Result<StoredIndex, IndexStoreError> {
         }
     };
     let checkpoint = match read_checkpoint_row(conn)? {
-        Some((generation, coverage, directories, files, errors)) => {
+        Some((generation, coverage, directories, files, errors, skipped)) => {
             let checkpoint = ScanCheckpoint {
                 generation,
                 coverage,
@@ -585,6 +645,7 @@ fn load_locked(conn: &Connection) -> Result<StoredIndex, IndexStoreError> {
                 directories,
                 files,
                 errors,
+                skipped,
             };
             checkpoint.validate()?;
             Some(checkpoint)
@@ -620,14 +681,15 @@ fn write_checkpoint(conn: &Connection, value: &ScanCheckpoint) -> Result<(), Ind
     }
     clear_checkpoint(conn)?;
     conn.execute(
-        "INSERT INTO checkpoint (id, generation, coverage, directories, files, errors)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO checkpoint (id, generation, coverage, directories, files, errors, skipped)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             as_i64(value.generation, "generation")?,
             coverage_code(value.coverage),
             as_i64(value.directories, "directory count")?,
             as_i64(value.files, "file count")?,
             as_i64(value.errors, "error count")?,
+            as_i64(value.skipped, "skip count")?,
         ],
     )
     .map_err(sqlite_err)?;
@@ -1175,7 +1237,8 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
                 path.display()
             ))));
         }
-        SCHEMA_VERSION_V1 | SCHEMA_VERSION_V2 | SCHEMA_VERSION_V3 | SCHEMA_VERSION => {}
+        SCHEMA_VERSION_V1 | SCHEMA_VERSION_V2 | SCHEMA_VERSION_V3 | SCHEMA_VERSION_V4
+        | SCHEMA_VERSION => {}
         version => {
             return Ok(Existing::Bypass(OpenError::Unknown(format!(
                 "unrecognized schema {version} in {}; leaving it untouched",
@@ -1437,7 +1500,7 @@ fn create_fresh(path: &Path, kind: StoreKind, root: &Path) -> Result<OpenedStore
     let result = (|| -> Result<(), IndexStoreError> {
         let conn = store.lock();
         let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
-        tx.execute_batch(SCHEMA_V4_DDL).map_err(sqlite_err)?;
+        tx.execute_batch(SCHEMA_V5_DDL).map_err(sqlite_err)?;
         meta_put_u64(&tx, META_SCHEMA_VERSION, SCHEMA_VERSION)?;
         meta_put_u64(&tx, META_FILTER_VERSION, FILTER_VERSION)?;
         meta_put_u64(&tx, META_ENCODING_VERSION, ENCODING_VERSION)?;
@@ -1506,7 +1569,7 @@ fn migrate_to_current(
         {
             tx.execute("ALTER TABLE facets RENAME TO facets_v3", [])
                 .map_err(sqlite_err)?;
-            tx.execute_batch(SCHEMA_V4_DDL).map_err(sqlite_err)?;
+            tx.execute_batch(SCHEMA_V5_DDL).map_err(sqlite_err)?;
             tx.execute(
                 "INSERT INTO facets
                  (path, provider, version, kind, generation, size, mtime_secs, mtime_nanos,
@@ -1520,11 +1583,18 @@ fn migrate_to_current(
             tx.execute("DROP TABLE facets_v3", []).map_err(sqlite_err)?;
         } else {
             // CREATE TABLE IF NOT EXISTS adds any table v1/v2 lacked; compatible tables are kept.
-            tx.execute_batch(SCHEMA_V4_DDL).map_err(sqlite_err)?;
+            tx.execute_batch(SCHEMA_V5_DDL).map_err(sqlite_err)?;
         }
         if !column_exists(&tx, "checkpoint", "errors").map_err(sqlite_err)? {
             tx.execute(
                 "ALTER TABLE checkpoint ADD COLUMN errors INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(sqlite_err)?;
+        }
+        if !column_exists(&tx, "checkpoint", "skipped").map_err(sqlite_err)? {
+            tx.execute(
+                "ALTER TABLE checkpoint ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0",
                 [],
             )
             .map_err(sqlite_err)?;

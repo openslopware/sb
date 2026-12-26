@@ -393,7 +393,7 @@ fn a_missing_scan_root_is_degraded() {
 
 #[cfg(unix)]
 #[test]
-fn a_broken_symlink_is_a_per_entry_scan_error() {
+fn a_broken_symlink_is_a_per_entry_scan_skip() {
     use std::os::unix::fs::symlink;
 
     let tmp = TempDir::new().unwrap();
@@ -405,10 +405,15 @@ fn a_broken_symlink_is_a_per_entry_scan_error() {
 
     let statuses = scan_statuses(tmp.path());
     let terminal = statuses.last().unwrap();
-    assert_eq!(terminal.coverage, ScanCoverage::Degraded);
+    assert_eq!(
+        terminal.coverage,
+        ScanCoverage::Complete,
+        "a broken symlink is a soft skip, not a degradation"
+    );
     assert_eq!(terminal.directories, 1);
     assert_eq!(terminal.files, 0);
-    assert_eq!(terminal.errors, 1);
+    assert_eq!(terminal.errors, 0);
+    assert_eq!(terminal.skipped, 1);
 }
 
 #[cfg(unix)]
@@ -567,23 +572,19 @@ fn search_rejects_stale_queries_and_answers_the_new_generation_after_a_rescan() 
 #[cfg(unix)]
 #[test]
 fn search_emits_nothing_while_the_current_scan_is_degraded() {
-    use std::os::unix::fs::symlink;
-
     let tmp = TempDir::new().unwrap();
     touch(tmp.path(), &["a.wav"]);
     let (library, queue, _) = scanned(tmp.path());
 
-    // A broken symlink degrades the rescan; the older Complete snapshot stays published
-    // but must not answer queries.
-    symlink(
-        tmp.path().join("missing.wav"),
-        tmp.path().join("broken.wav"),
-    )
-    .unwrap();
+    // Removing the root makes the rescan fail at the root itself, the one hard error
+    // that degrades coverage. The older Complete snapshot stays published but must not
+    // answer queries.
+    std::fs::remove_dir_all(tmp.path()).unwrap();
     assert!(library.scan(tmp.path()));
     let terminal = terminal_status(&queue);
     assert_eq!(terminal.coverage, ScanCoverage::Degraded);
     assert_eq!(terminal.generation, 2);
+    assert_eq!(terminal.errors, 1);
 
     assert!(library.search(search_query(tmp.path(), 1, 1, "a", 10)));
     assert_no_search(&queue);

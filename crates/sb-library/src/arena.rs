@@ -234,14 +234,14 @@ impl Arena {
             if listed.contains(&child) {
                 continue;
             }
-            if reading.entry_errors > 0 {
+            if reading.entry_skips > 0 {
                 new_children.push(child);
             } else {
                 self.remove_subtree(child);
             }
         }
         self.nodes[dir].children = new_children;
-        if reading.entry_errors > 0 {
+        if reading.entry_skips > 0 {
             self.sort_children(dir);
         }
         true

@@ -536,7 +536,10 @@ impl Library for FakeLibrary {
                     let mut directories = 0;
                     let mut files = 0;
                     let mut errors = u64::from(!state.dirs.contains_key(root));
-                    for (_, result) in state.dirs.iter().filter(|(dir, _)| dir.starts_with(root)) {
+                    let mut skipped = 0;
+                    for (dir, result) in
+                        state.dirs.iter().filter(|(dir, _)| dir.starts_with(root))
+                    {
                         directories += 1;
                         match result {
                             Ok(entries) => {
@@ -545,7 +548,10 @@ impl Library for FakeLibrary {
                                     .filter(|entry| entry.kind == EntryKind::File)
                                     .count() as u64;
                             }
-                            Err(_) => errors += 1,
+                            // Soft-fail mirrors the real adapter: only the root's own failure
+                            // degrades coverage; unreadable subdirectories are skips.
+                            Err(_) if dir == root => errors += 1,
+                            Err(_) => skipped += 1,
                         }
                     }
                     vec![IndexStatus {
@@ -560,6 +566,7 @@ impl Library for FakeLibrary {
                         directories,
                         files,
                         errors,
+                        skipped,
                         tempo_running: false,
                         tempo_total: 0,
                         tempo_completed: 0,

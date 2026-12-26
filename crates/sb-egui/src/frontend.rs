@@ -1314,12 +1314,15 @@ fn index_status_line(ui: &mut Ui, view: &ViewModel) {
 
 fn index_summary(status: &IndexStatus) -> Option<String> {
     match status.coverage {
-        ScanCoverage::Building => Some(format!(
-            "indexing · {} dirs · {} files · {} errors",
-            status.directories, status.files, status.errors
+        ScanCoverage::Building => Some(with_skips(
+            format!(
+                "indexing · {} dirs · {} files · {} errors",
+                status.directories, status.files, status.errors
+            ),
+            status,
         )),
         ScanCoverage::Degraded => {
-            let summary = format!("index degraded · {} errors", status.errors);
+            let summary = with_skips(format!("index degraded · {} errors", status.errors), status);
             Some(match status.persistence {
                 IndexPersistence::Locked => format!("{summary} · writer locked"),
                 IndexPersistence::Unavailable => {
@@ -1330,17 +1333,38 @@ fn index_summary(status: &IndexStatus) -> Option<String> {
                 | IndexPersistence::XdgFallback => summary,
             })
         }
-        ScanCoverage::Complete if status.tempo_running => Some(format!(
-            "BPM indexing {}/{}",
-            status.tempo_completed, status.tempo_total
+        ScanCoverage::Complete if status.tempo_running => Some(with_skips(
+            format!(
+                "BPM indexing {}/{}",
+                status.tempo_completed, status.tempo_total
+            ),
+            status,
         )),
         ScanCoverage::Complete => match status.persistence {
-            IndexPersistence::Locked => Some("writer locked".into()),
-            IndexPersistence::Unavailable => Some("persistence unavailable".into()),
+            IndexPersistence::Locked => Some(with_skips("writer locked".into(), status)),
+            IndexPersistence::Unavailable => {
+                Some(with_skips("persistence unavailable".into(), status))
+            }
+            IndexPersistence::Volatile
+            | IndexPersistence::RootLocal
+            | IndexPersistence::XdgFallback
+                if status.skipped > 0 =>
+            {
+                Some(format!("index complete · {} skipped", status.skipped))
+            }
             IndexPersistence::Volatile
             | IndexPersistence::RootLocal
             | IndexPersistence::XdgFallback => None,
         },
+    }
+}
+
+/// Appends the soft-fail count to a status summary when any entry was skipped.
+fn with_skips(summary: String, status: &IndexStatus) -> String {
+    if status.skipped > 0 {
+        format!("{summary} · {} skipped", status.skipped)
+    } else {
+        summary
     }
 }
 

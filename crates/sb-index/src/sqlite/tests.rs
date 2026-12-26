@@ -67,6 +67,7 @@ fn checkpoint(generation: u64, coverage: ScanCoverage) -> ScanCheckpoint {
         directories: 4,
         files: 3,
         errors: 2,
+        skipped: 0,
     }
 }
 
@@ -1026,7 +1027,7 @@ fn migration_from_v2_adds_tempo_facets_with_a_backup() {
 
     let opened = open_root_local(&root).expect("v2 migration succeeds");
     assert!(
-        opened.notice.unwrap().contains("from schema v2 to v4"),
+        opened.notice.unwrap().contains("from schema v2 to v5"),
         "the notice names the actual source version"
     );
     let store = opened.store;
@@ -1090,7 +1091,7 @@ fn migration_from_v3_rebuilds_facets_behind_a_generation_fence() {
 
     let opened = open_root_local(&root).expect("v3 migration succeeds");
     assert!(
-        opened.notice.unwrap().contains("from schema v3 to v4"),
+        opened.notice.unwrap().contains("from schema v3 to v5"),
         "the notice names the actual source version"
     );
     let store = opened.store;
@@ -1150,7 +1151,7 @@ fn migration_from_compatible_v3_preserves_current_facets_and_a_newer_floor() {
     set_meta_u64(&db, META_SCHEMA_VERSION, SCHEMA_VERSION_V3);
     let opened = open_root_local(&root).expect("compatible v3 migration succeeds");
     assert!(
-        opened.notice.unwrap().contains("from schema v3 to v4"),
+        opened.notice.unwrap().contains("from schema v3 to v5"),
         "the notice names the actual source version"
     );
     let store = opened.store;
@@ -1177,6 +1178,64 @@ fn migration_from_compatible_v3_preserves_current_facets_and_a_newer_floor() {
         )
         .unwrap();
     assert_eq!(temporary_tables, 0, "no rebuild table is left behind");
+}
+
+#[test]
+fn migration_from_v4_adds_the_skipped_column_with_a_backup() {
+    let (_dir, root) = temp_root();
+    let dir = root.join(ROOT_LOCAL_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(MARKER_FILE), MARKER_CONTENT).unwrap();
+    let db = db_path(&root);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA_V4_DDL).unwrap();
+    meta_put_u64(&conn, META_SCHEMA_VERSION, SCHEMA_VERSION_V4).unwrap();
+    meta_put_u64(&conn, META_FILTER_VERSION, FILTER_VERSION).unwrap();
+    meta_put_u64(&conn, META_ENCODING_VERSION, ENCODING_VERSION).unwrap();
+    meta_put_u64(&conn, META_GENERATION, 3).unwrap();
+    conn.execute(
+        "INSERT INTO checkpoint (id, generation, coverage, directories, files, errors)
+         VALUES (1, 3, ?1, 2, 1, 0)",
+        [COVERAGE_BUILDING],
+    )
+    .unwrap();
+    drop(conn);
+
+    let opened = open_root_local(&root).expect("v4 migration succeeds");
+    assert!(
+        opened.notice.unwrap().contains("from schema v4 to v5"),
+        "the notice names the actual source version"
+    );
+    let checkpoint = opened.store.load().unwrap().checkpoint.unwrap();
+    assert_eq!(checkpoint.generation, 3);
+    assert_eq!(checkpoint.directories, 2);
+    assert_eq!(
+        checkpoint.skipped, 0,
+        "a v4 checkpoint gains a zero skip count"
+    );
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        meta_get_u64(&conn, META_SCHEMA_VERSION).unwrap(),
+        Some(SCHEMA_VERSION)
+    );
+    drop(conn);
+
+    let backups: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".pre-v4-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup = Connection::open(&backups[0]).unwrap();
+    assert_eq!(
+        meta_get_u64(&backup, META_SCHEMA_VERSION).unwrap(),
+        Some(SCHEMA_VERSION_V4)
+    );
 }
 
 #[test]
@@ -1298,8 +1357,8 @@ fn corrupt_dtos_are_rejected_on_load() {
     drop(store);
     let conn = Connection::open(db_path(&root)).unwrap();
     conn.execute(
-        "INSERT INTO checkpoint (id, generation, coverage, directories, files, errors)
-         VALUES (1, 2, ?1, 0, 0, 0)",
+        "INSERT INTO checkpoint (id, generation, coverage, directories, files, errors, skipped)
+         VALUES (1, 2, ?1, 0, 0, 0, 0)",
         [COVERAGE_COMPLETE],
     )
     .unwrap();

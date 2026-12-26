@@ -16,9 +16,12 @@ pub enum ScanCoverage {
     /// The scan is still traversing or reconciling the tree.
     #[default]
     Building,
-    /// Traversal finished with no directory or per-entry errors.
+    /// Traversal finished; everything readable was indexed. Unreadable subdirectories and
+    /// per-entry failures (broken symlinks, vanished entries) are soft skips reported in
+    /// [`IndexStatus::skipped`] and do not affect coverage.
     Complete,
-    /// Traversal finished with at least one directory or per-entry error.
+    /// Traversal finished but the scan root itself could not be read, or a reindex clear
+    /// failed. The scanned tree is not published; the previous active snapshot is retained.
     Degraded,
 }
 
@@ -44,8 +47,11 @@ pub enum IndexPersistence {
 /// `generation` increases for every accepted scan, allowing consumers to discard statuses from older
 /// scans. Adapters emit no per-file or per-error events: a terminal `Degraded` status carries the
 /// final summary counts. `directories` includes failed background visits, `files` counts audio files
-/// in successful background listings, and `errors` counts background directory and per-entry
-/// failures. A failed background visit increments both `directories` and `errors`. Urgent
+/// in successful background listings, and `errors` counts background failures of the root directory
+/// itself. Unreadable subdirectories and per-entry failures (broken symlinks, vanished or
+/// unclassifiable entries) are soft failures: they increment `skipped`, never `errors`, and do not
+/// degrade coverage — the scan publishes everything it could read. A failed background visit of the
+/// root increments both `directories` and `errors`. Urgent
 /// observations refresh adapter working state but never advance these counts or heal/degrade
 /// coverage. `tempo_running` independently reports background facet analysis for this generation;
 /// a `Complete` filename snapshot remains searchable while it is true. `tempo_total` is the number
@@ -60,6 +66,9 @@ pub struct IndexStatus {
     pub directories: u64,
     pub files: u64,
     pub errors: u64,
+    /// Soft failures: unreadable subdirectories and per-entry failures (broken symlinks, vanished
+    /// or unclassifiable entries). Counted and surfaced, but never degrade coverage.
+    pub skipped: u64,
     /// Background tempo requests are still being submitted, running, or queued. False means no
     /// such work is pending, not that every file produced a BPM reading.
     pub tempo_running: bool,
@@ -218,6 +227,7 @@ pub struct ScanCheckpoint {
     pub directories: u64,
     pub files: u64,
     pub errors: u64,
+    pub skipped: u64,
 }
 
 impl ScanCheckpoint {
@@ -234,6 +244,7 @@ impl ScanCheckpoint {
         validate_store_u64(self.directories, "directory count")?;
         validate_store_u64(self.files, "file count")?;
         validate_store_u64(self.errors, "error count")?;
+        validate_store_u64(self.skipped, "skip count")?;
         validate_nodes(&self.working)?;
         validate_nodes(&self.retained)?;
         validate_paths(&self.remaining)?;
@@ -383,6 +394,7 @@ mod tests {
             directories: 0,
             files: 0,
             errors: 0,
+            skipped: 0,
         };
         assert!(matches!(
             checkpoint.validate(),

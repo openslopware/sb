@@ -456,6 +456,7 @@ fn canned_view() -> ViewModel {
             directories: 6,
             files: 4,
             errors: 0,
+            skipped: 0,
             tempo_running: false,
             tempo_total: 0,
             tempo_completed: 0,

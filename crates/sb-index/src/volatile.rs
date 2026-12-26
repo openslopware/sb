@@ -194,6 +194,7 @@ mod tests {
             directories: 3,
             files: 2,
             errors: 1,
+            skipped: 0,
         }
     }
 

@@ -283,6 +283,7 @@ fn sqlite_building_checkpoint_resumes_counters_retained_nodes_and_search() {
             directories: 1,
             files: 1,
             errors: 0,
+            skipped: 0,
         })
         .unwrap();
     assert_eq!(selected.store.resume_generation(), Some(2));
@@ -372,6 +373,7 @@ fn reindex_suppresses_building_resume_and_rebuilds_from_the_root() {
             directories: 1,
             files: 1,
             errors: 0,
+            skipped: 0,
         })
         .unwrap();
     assert_eq!(selected.store.resume_generation(), Some(2));
@@ -499,6 +501,7 @@ fn sqlite_degraded_checkpoint_retries_in_a_fresh_generation_without_deletion() {
             directories: 1,
             files: 1,
             errors: 1,
+            skipped: 0,
         })
         .unwrap();
     assert_eq!(selected.store.resume_generation(), None);

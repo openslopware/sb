@@ -43,6 +43,7 @@ fn checkpoint(generation: u64, coverage: ScanCoverage) -> ScanCheckpoint {
         directories: 1,
         files: 1,
         errors: 0,
+        skipped: 0,
     }
 }
 
