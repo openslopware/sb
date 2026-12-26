@@ -84,6 +84,10 @@ struct Shared {
     /// is `anchor_heard` plus the frames elapsed since `anchor`.
     anchor: Instant,
     anchor_heard: u64,
+    /// The stream reached Streaming, for the startup watchdog.
+    streaming: bool,
+    /// When the current Start command was applied, for the startup watchdog.
+    started_at: Option<Instant>,
     /// Samples of a block split at a buffer boundary, written first into the next buffer.
     pending: Vec<f32>,
 }
@@ -282,6 +286,8 @@ fn output_thread(
         last_abs: 0,
         anchor: Instant::now(),
         anchor_heard: 0,
+        streaming: false,
+        started_at: None,
         pending: Vec::new(),
     }));
     let slot: Rc<RefCell<Option<StreamSlot>>> = Rc::new(RefCell::new(None));
@@ -308,6 +314,23 @@ fn output_thread(
                         break;
                     }
                 }
+            }
+            // Startup watchdog: a rejected param offer can leave the stream stuck in
+            // Paused forever (no error, no audio). Fail loudly instead so the opt-out
+            // (SB_PIPEWIRE_BUFFERS=0) is discoverable.
+            let stalled = {
+                let s = shared.borrow();
+                s.started_at
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(5) && !s.streaming)
+            };
+            if stalled && slot.borrow().is_some() {
+                *slot.borrow_mut() = None;
+                let epoch = shared.borrow().epoch;
+                shared.borrow_mut().started_at = None;
+                let _ = tx.send(Msg::OutputError {
+                    epoch,
+                    reason: "stream did not reach Streaming within 5 s; if SB_PIPEWIRE_BUFFERS is set, try SB_PIPEWIRE_BUFFERS=0".into(),
+                });
             }
             if let Some((_, stream)) = &*slot.borrow() {
                 refresh_heard(stream, &shared, &heard, &position);
@@ -353,6 +376,8 @@ fn handle_command(
                 s.last_abs = 0;
                 s.anchor = Instant::now();
                 s.anchor_heard = 0;
+                s.streaming = false;
+                s.started_at = Some(Instant::now());
                 s.pending.clear();
             }
             heard.store(0, Ordering::Relaxed);
@@ -375,6 +400,8 @@ fn handle_command(
             let mut s = shared.borrow_mut();
             s.playing = false;
             s.flush_pending = false;
+            s.streaming = false;
+            s.started_at = None;
             s.pending.clear();
         }
     }
@@ -421,6 +448,7 @@ fn open_stream(
             .state_changed(
                 move |_, s: &mut Rc<RefCell<Shared>>, old, new| {
                     log::debug!("PipeWire stream state: {old:?} -> {new:?}");
+                    s.borrow_mut().streaming = matches!(new, pw::stream::StreamState::Streaming);
                     match &new {
                         pw::stream::StreamState::Error(reason) => {
                             let epoch = s.borrow().epoch;
@@ -486,6 +514,57 @@ fn open_stream(
     // single-threaded (Rc<RefCell<_>>). Without it the process callback runs on the
     // mainloop, serialized with the command timer.
     let mut params: Vec<&Pod> = vec![Pod::from_bytes(&values).expect("a serialized pod")];
+
+    // Offer an explicit buffer configuration: without a Buffers param the daemon
+    // negotiates none (pw-dump shows none) and falls back to a default that held ~48
+    // quanta (~256 ms) per process callback on the ADR-0039 spike chain, so seeks waited
+    // up to a full buffer before taking effect. The offer keeps the callback on a
+    // ~10 ms boundary. SB_PIPEWIRE_BUFFERS=<frames per buffer> overrides the size,
+    // SB_PIPEWIRE_BUFFERS=0 disables the offer (daemon default).
+    let buffers_values: Vec<u8>;
+    let frames = std::env::var("SB_PIPEWIRE_BUFFERS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(512);
+    if frames > 0 {
+        let stride = 4 * u64::from(channels);
+        let size = frames * stride;
+        buffers_values = pw::spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &pw::spa::pod::Value::Object(pw::spa::pod::Object {
+                type_: spa_sys::SPA_TYPE_OBJECT_ParamBuffers,
+                id: spa_sys::SPA_PARAM_Buffers,
+                properties: vec![
+                    pw::spa::pod::Property::new(
+                        spa_sys::SPA_PARAM_BUFFERS_buffers as u32,
+                        pw::spa::pod::Value::Int(16),
+                    ),
+                    pw::spa::pod::Property::new(
+                        spa_sys::SPA_PARAM_BUFFERS_blocks as u32,
+                        pw::spa::pod::Value::Int(1),
+                    ),
+                    pw::spa::pod::Property::new(
+                        spa_sys::SPA_PARAM_BUFFERS_size as u32,
+                        pw::spa::pod::Value::Int(size as i32),
+                    ),
+                    pw::spa::pod::Property::new(
+                        spa_sys::SPA_PARAM_BUFFERS_stride as u32,
+                        pw::spa::pod::Value::Int(stride as i32),
+                    ),
+                    pw::spa::pod::Property::new(
+                        spa_sys::SPA_PARAM_BUFFERS_align as u32,
+                        pw::spa::pod::Value::Int(16),
+                    ),
+                ],
+            }),
+        )
+        .map_err(|e| format!("cannot serialize the buffers param: {e:?}"))?
+        .0
+        .into_inner();
+        params.push(Pod::from_bytes(&buffers_values).expect("a serialized pod"));
+        log::debug!("PipeWire buffers: {frames} frames/buffer x 16 buffers, stride {stride}");
+    }
+
     stream
         .connect(
             spa::utils::Direction::Output,

@@ -149,3 +149,38 @@ above is unchanged.
   is green; only the opus fallback test and the `SB_AUDIO_SINK` test are gst-only.
 - **Still open:** buffer-count negotiation (`SPA_PARAM_Buffers`) for tight latency control
   (decision 4) — deliberately out of scope for this increment.
+
+## Status note — playhead smoothing, tail stall, buffer negotiation landed (2026-12-26)
+
+Recorded after the playback-smoothness increment; the decision text above is unchanged.
+All measurements below are from silent probe runs (digital-silence fixtures) against the
+session daemon on the ADR-0039 spike chain (virtual-stereo loopback to the UMC1820).
+
+- **Playhead interpolation — landed.** `position()` read the raw heard counter, which
+  only advances at process-callback boundaries; with the daemon-default buffering
+  (~48 quanta, ~256 ms per callback) the playhead froze for a quarter second and jumped
+  (measured: 15 position changes in 4 s, 12288-frame steps). The output thread now also
+  publishes a smoothed playhead atomic — heard plus wall-clock elapsed since the last
+  boundary, re-anchored at each boundary, clamped to 500 ms run-ahead, mirroring the fake
+  engine's `due()`. The raw counter stays authoritative for the worker's tail watch.
+  Measured after: 795 changes in 4 s, ~240-frame (5 ms) steps. A playhead-smoothness
+  watch was added to `tests/pipewire_live.rs`.
+- **Tail stall window — fixed.** `TAIL_STALL` was 100 ms while the heard counter updates
+  only at callback boundaries (~256 ms apart), so the stall detector fired mid-gap and
+  ended playback early (measured: `PlaybackEnded` at raw heard 37120 of out_end 48000,
+  cutting the last ~227 ms and snapping the playhead). Raised to 600 ms with a comment
+  tying it to the engine's heard-update period; the tail now fires via
+  `heard >= out_end` (measured: `heard=48384 out_end=48000 stalled=false`).
+- **Decision 4 (buffer-count negotiation) — landed.** The stream now offers an explicit
+  `SPA_PARAM_Buffers` pod at connect (default 512 frames/buffer x 16 buffers, stride =
+  channels x 4, align 16; `SB_PIPEWIRE_BUFFERS=<frames>` overrides, `=0` disables). The
+  earlier hand-rolled attempt stalled because the pod was malformed: the required
+  `SPA_PARAM_BUFFERS_buffers` key was missing and `blocks` (data blocks per buffer) was
+  mistyped as an Id instead of an Int — per spa/param/buffers.h all keys are Int.
+  Measured with the offer: process-callback boundaries every ~10.7 ms (512-frame steps,
+  was ~256 ms / 12288 frames), seek->flush-apply latency 1.9-10.3 ms (was up to ~256 ms,
+  the scrub-burst period), 1 s file plays in real time with the playhead arriving at the
+  end smoothly (+99..167-frame final steps, was a +6438-frame snap), and 1 % CPU for the
+  engine. A startup watchdog posts `Msg::OutputError` if a stream has not reached
+  Streaming within 5 s, so a rejected offer on some other daemon fails loudly with the
+  opt-out named instead of stalling silently in Paused.

@@ -18,8 +18,12 @@ use crate::output::OutputEngine;
 
 /// How often the worker checks whether the tail of the file has been heard.
 const TAIL_POLL: Duration = Duration::from_millis(5);
-/// A starved sink stops advancing its position short of the end on some backends.
-const TAIL_STALL: Duration = Duration::from_millis(100);
+/// A starved sink stops advancing its position short of the end on some backends. Must
+/// comfortably exceed the engine's heard-update period: the PipeWire engine only refreshes
+/// its heard counter at process-callback boundaries, which the negotiated buffering can
+/// hold ~256 ms apart (ADR-0039 spike), so a shorter stall window fires mid-gap and cuts
+/// the tail early.
+const TAIL_STALL: Duration = Duration::from_millis(600);
 
 pub(crate) enum Msg {
     Load {

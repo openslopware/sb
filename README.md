@@ -90,7 +90,9 @@ compiled in, GStreamer as fallback when the session daemon is unreachable), `gst
 `pipewire`, or `fake` (the headless in-memory engine the tests use). `SB_AUDIO_SINK`
 sets the GStreamer sink description (`autoaudiosink` by default, e.g.
 `fakesink sync=true` for headless runs); `SB_PIPEWIRE_QUANTUM` overrides the PipeWire
-quantum (default 256 frames). Decode always prefers the pure-Rust symphonia backend
+quantum (default 256 frames), and `SB_PIPEWIRE_BUFFERS` overrides the offered PipeWire
+buffer size in frames (default 512; `0` disables the offer and leaves buffering to the
+daemon default). Decode always prefers the pure-Rust symphonia backend
 with the GStreamer backend as fallback when compiled in.
 
 ### Tests
