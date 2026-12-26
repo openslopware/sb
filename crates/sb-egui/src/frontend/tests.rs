@@ -13,8 +13,9 @@ use egui::{
 use sb_core::fakes::{DemoApp, MemStateStore};
 use sb_core::{
     Action, AppHandle, Basis, BeatPhase, EntryKind, FolderTempo, Frame, IndexPersistence,
-    IndexStatus, Input, Key, KeyPress, ListView, Mods, NowPlaying, Pane, PlayState, ScanCoverage,
-    StateKey, Tempo, TempoMap, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel,
+    IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo, LiveTempoPoint, Mods,
+    NowPlaying, Pane, PlayState, ScanCoverage, StateKey, Tempo, TempoMap, TempoReading,
+    TempoSource, TempoSpan, TreeRow, ViewModel,
 };
 
 use super::*;
@@ -4009,4 +4010,403 @@ fn the_tap_tempo_modal_takes_text_keys_as_keys_not_text() {
         [Input::Key(KeyPress::plain(Key::Char('t')))],
         "no Input::Text while the modal is open"
     );
+}
+
+/// A canned live reading set for the tempo dialog tests (ADR-0044): `peaks`
+/// capture-wave columns and the `(age, bpm)` history points.
+fn live_tempo(
+    bpm: Option<f32>,
+    confidence: Option<f32>,
+    peaks: usize,
+    history: &[(f32, f32)],
+) -> LiveTempo {
+    LiveTempo {
+        bpm,
+        confidence,
+        wave: (0..peaks)
+            .map(|i| LivePeak {
+                min: -0.25 - (i % 3) as f32 * 0.25,
+                max: 0.25 + (i % 5) as f32 * 0.15,
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        history: history
+            .iter()
+            .map(|&(age, bpm)| LiveTempoPoint { age, bpm })
+            .collect::<Vec<_>>()
+            .into(),
+    }
+}
+
+/// A fake app showing a canned tempo dialog (ADR-0044) in a chosen source with
+/// canned live data; everything dispatched to it is recorded for assertions.
+/// The dialog itself never changes — the sb-app state machine is tested there.
+struct TempoDialogApp {
+    view: ViewModel,
+    log: Rc<RefCell<Vec<Input>>>,
+}
+
+impl TempoDialogApp {
+    fn harness(source: TempoSource, live: Option<LiveTempo>, notice: Option<&str>) -> Harness {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut view = DemoApp::new().view().clone();
+        view.modal = Some(Modal::TapTempo {
+            source,
+            taps: 2,
+            tapped_bpm: Some(120.0),
+            live,
+            track_bpm: Some(120.0),
+            rate: Some(1.0),
+            notice: notice.map(str::to_owned),
+            tap: "t".into(),
+            live_key: "l".into(),
+            apply: "Enter".into(),
+            cancel: "Esc".into(),
+        });
+        Harness::run(
+            Box::new(Self {
+                view,
+                log: log.clone(),
+            }),
+            log,
+            vec2(1200.0, 800.0),
+            MemStateStore::new(),
+        )
+    }
+}
+
+impl AppHandle for TempoDialogApp {
+    fn dispatch(&mut self, input: Input) {
+        self.log.borrow_mut().push(input);
+    }
+
+    fn tick(&mut self) -> bool {
+        false
+    }
+
+    fn view(&self) -> &ViewModel {
+        &self.view
+    }
+
+    fn should_quit(&self) -> bool {
+        false
+    }
+
+    fn close(&mut self) {}
+}
+
+/// Vertical line segments drawn inside `rect`: the capture wave's columns.
+fn vertical_lines_in(output: &FullOutput, rect: Rect) -> usize {
+    fn count(shape: &Shape, rect: Rect, out: &mut usize) {
+        match shape {
+            Shape::LineSegment { points, .. }
+                if points[0].x == points[1].x && rect.contains(points[0]) =>
+            {
+                *out += 1;
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| count(s, rect, out)),
+            _ => {}
+        }
+    }
+    let mut out = 0;
+    for clipped in &output.shapes {
+        count(&clipped.shape, rect, &mut out);
+    }
+    out
+}
+
+/// Horizontal line segments drawn inside `rect`: the plot's dashed reference line.
+fn horizontal_lines_in(output: &FullOutput, rect: Rect) -> usize {
+    fn count(shape: &Shape, rect: Rect, out: &mut usize) {
+        match shape {
+            Shape::LineSegment { points, .. }
+                if points[0].y == points[1].y && rect.contains(points[0]) =>
+            {
+                *out += 1;
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| count(s, rect, out)),
+            _ => {}
+        }
+    }
+    let mut out = 0;
+    for clipped in &output.shapes {
+        count(&clipped.shape, rect, &mut out);
+    }
+    out
+}
+
+/// The fallback colors of the text shapes whose text is exactly `wanted`: what
+/// `painter.galley` was asked to paint them in.
+fn text_fallback_colors(output: &FullOutput, wanted: &str) -> Vec<Color32> {
+    fn collect(shape: &Shape, wanted: &str, out: &mut Vec<Color32>) {
+        match shape {
+            Shape::Text(t) if t.galley.text() == wanted => out.push(t.fallback_color),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, wanted, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, wanted, &mut out);
+    }
+    out
+}
+
+#[test]
+fn the_mode_selector_offers_all_three_sources_with_their_key_pills() {
+    for source in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
+        let live = (source != TempoSource::Tap)
+            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+        let mut h = settled(source, live, None);
+        let output = h.frame(vec![]);
+        let shown = rendered_text(&output);
+        for label in ["Tap", "Live", "Live-apply"] {
+            assert!(
+                !text_rects(&output, label).is_empty(),
+                "{label} segment missing in {source:?}:\n{shown}"
+            );
+        }
+        assert!(
+            !text_rects(&output, "t").is_empty(),
+            "the tap key pill in {source:?}:\n{shown}"
+        );
+        assert!(
+            !text_rects(&output, "l").is_empty(),
+            "the mode key pill in {source:?}:\n{shown}"
+        );
+    }
+}
+
+#[test]
+fn clicking_a_mode_segment_selects_that_source() {
+    let mut h = settled(TempoSource::Tap, None, None);
+    h.take_log();
+    for source in [TempoSource::Live, TempoSource::LiveApply, TempoSource::Tap] {
+        let at = h.rect(tempo_source_button_id(source)).center();
+        h.click(at);
+        assert_eq!(
+            actions(&h.take_log()),
+            vec![Action::SelectTempoSource(source)],
+            "clicking the {source:?} segment"
+        );
+        h.move_to(pos2(5.0, 5.0));
+    }
+}
+
+#[test]
+fn the_active_source_is_highlighted_in_the_selector() {
+    let theme = crate::Theme::default();
+    let on_fill = theme.color(ColorName::Sky).linear_multiply(BUTTON_FILL_ON);
+    let off_fill = theme
+        .color(ColorName::Subtext0)
+        .linear_multiply(BUTTON_FILL_OFF);
+    for source in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
+        let live = (source != TempoSource::Tap)
+            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+        let mut h = settled(source, live, None);
+        let output = h.frame(vec![]);
+        let on_rects = rects_with_fill(&output, on_fill);
+        let off_rects = rects_with_fill(&output, off_fill);
+        for segment in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
+            let center = h.rect(tempo_source_button_id(segment)).center();
+            let highlighted = on_rects.iter().any(|r| r.rect.contains(center));
+            let dimmed = off_rects.iter().any(|r| r.rect.contains(center));
+            assert_eq!(
+                highlighted,
+                segment == source,
+                "{segment:?} highlight in {source:?} mode"
+            );
+            assert_eq!(
+                dimmed,
+                segment != source,
+                "{segment:?} dim in {source:?} mode"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_hints_row_and_headings_match_the_active_source() {
+    let mut h = settled(TempoSource::Tap, None, None);
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(shown.contains("Tap tempo"), "{shown}");
+    for hint in ["tap", "live", "apply", "cancel"] {
+        assert!(
+            !text_rects(&output, hint).is_empty(),
+            "tap hint {hint:?}:\n{shown}"
+        );
+    }
+    assert!(text_rects(&output, "tap mode").is_empty(), "{shown}");
+
+    let mut h = settled(
+        TempoSource::Live,
+        Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        None,
+    );
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(shown.contains("Live tempo"), "{shown}");
+    for hint in ["tap mode", "auto-apply", "apply", "cancel"] {
+        assert!(
+            !text_rects(&output, hint).is_empty(),
+            "live hint {hint:?}:\n{shown}"
+        );
+    }
+    assert!(text_rects(&output, "detect only").is_empty(), "{shown}");
+    assert!(
+        text_rects(&output, "auto-apply: the rate follows the detected beat").is_empty(),
+        "no auto-apply status line in detect-and-display mode:\n{shown}"
+    );
+
+    let mut h = settled(
+        TempoSource::LiveApply,
+        Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        None,
+    );
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(shown.contains("Live-apply tempo"), "{shown}");
+    for hint in ["tap mode", "detect only", "keep", "revert"] {
+        assert!(
+            !text_rects(&output, hint).is_empty(),
+            "live-apply hint {hint:?}:\n{shown}"
+        );
+    }
+    assert!(
+        !text_rects(&output, "auto-apply: the rate follows the detected beat").is_empty(),
+        "the auto-apply status line:\n{shown}"
+    );
+}
+
+#[test]
+fn live_sources_show_the_detected_bpm_and_the_capture_sections() {
+    let mut h = settled(
+        TempoSource::Live,
+        Some(live_tempo(
+            Some(128.4),
+            Some(0.9),
+            64,
+            &[(1.5, 126.0), (3.0, 127.2), (4.5, 128.4)],
+        )),
+        None,
+    );
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(
+        shown.contains("128.4 BPM"),
+        "the big pill shows the detected BPM:\n{shown}"
+    );
+    assert!(!shown.contains("—.— BPM"), "{shown}");
+    assert!(
+        shown.contains("track 120.0 BPM → rate 1.000 · 120.0 BPM"),
+        "the info line:\n{shown}"
+    );
+    assert!(
+        !text_rects(&output, "track 120.0 BPM").is_empty(),
+        "the plot's track reference label:\n{shown}"
+    );
+    assert!(
+        !text_rects(&output, "capture").is_empty(),
+        "the capture section caption:\n{shown}"
+    );
+    // The capture wave draws one min/max column per peak.
+    let wave = h.rect(live_wave_id());
+    assert_eq!(
+        vertical_lines_in(&output, wave),
+        64,
+        "one column per capture peak"
+    );
+    // The plot draws the dashed track reference and the history line.
+    let plot = h.rect(live_plot_id());
+    assert!(
+        horizontal_lines_in(&output, plot) > 8,
+        "the dashed track reference"
+    );
+    assert!(
+        longest_line_in(&output, plot) >= 3,
+        "the detected-BPM history line"
+    );
+}
+
+#[test]
+fn the_bpm_pill_shows_a_placeholder_until_the_first_reading() {
+    let mut h = settled(
+        TempoSource::Live,
+        Some(live_tempo(None, None, 0, &[])),
+        None,
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("—.— BPM"), "{shown}");
+    assert!(shown.contains("listening…"), "empty capture wave:\n{shown}");
+    assert!(shown.contains("no readings yet"), "empty history:\n{shown}");
+
+    let mut h = settled(
+        TempoSource::Live,
+        Some(live_tempo(Some(128.4), Some(0.9), 4, &[(1.0, 128.4)])),
+        None,
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("128.4 BPM"), "{shown}");
+    assert!(!shown.contains("—.— BPM"), "{shown}");
+    assert!(!shown.contains("listening…"), "{shown}");
+    assert!(!shown.contains("no readings yet"), "{shown}");
+}
+
+#[test]
+fn a_reading_below_the_confidence_floor_is_dimmed() {
+    let theme = crate::Theme::default();
+    let sky = theme.color(ColorName::Sky);
+    let pill = |confidence: Option<f32>| {
+        let mut h = settled(
+            TempoSource::Live,
+            Some(live_tempo(Some(128.4), confidence, 4, &[(1.0, 128.4)])),
+            None,
+        );
+        text_fallback_colors(&h.frame(vec![]), "128.4 BPM")
+    };
+    assert_eq!(pill(Some(0.9)), vec![sky], "a confident reading");
+    assert_eq!(pill(None), vec![sky], "a reading without a confidence");
+    assert_eq!(
+        pill(Some(0.05)),
+        vec![sky.gamma_multiply(0.45)],
+        "below format::MIN_CONFIDENCE the pill dims, like the readouts the floor hides"
+    );
+}
+
+#[test]
+fn the_notice_shows_in_the_dialog() {
+    let mut h = settled(
+        TempoSource::Live,
+        Some(live_tempo(None, None, 0, &[])),
+        Some("no input device"),
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("no input device"), "{shown}");
+}
+
+#[test]
+fn tap_mode_shows_no_capture_sections() {
+    let mut h = settled(TempoSource::Tap, None, None);
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(text_rects(&output, "capture").is_empty(), "{shown}");
+    assert!(!shown.contains("listening…"), "{shown}");
+    assert!(!shown.contains("no readings yet"), "{shown}");
+    assert!(
+        shown.contains("2 taps · track 120.0 BPM → rate 1.000 · 120.0 BPM"),
+        "tap mode keeps its info line:\n{shown}"
+    );
+}
+
+/// A tempo-dialog harness whose modal has settled: an egui area needs a
+/// frame or two to measure and center itself, `read_response` lags one frame,
+/// and the area's fade-in tints painted colors for its first ~0.2 s. Three
+/// extra frames put all of that behind us, so rects are stable and colors exact.
+fn settled(source: TempoSource, live: Option<LiveTempo>, notice: Option<&str>) -> Harness {
+    let mut h = TempoDialogApp::harness(source, live, notice);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    h
 }

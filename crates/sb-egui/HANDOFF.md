@@ -254,3 +254,43 @@ move the feature into `[workspace.dependencies]`. `log` stays declared but is un
 - Headless tests cover file signal/name geometry, sample boundaries, long file-BPM expansion,
   independent badge geometry and visual ordering, badge/tempo separation, and 32-point containment
   for folder, file, and shelf pills. The targeted suite passes 173 tests.
+
+## ADR-0044 decision 5: the tempo dialog's three tempo sources
+
+- `Modal::TapTempo` renders through `tempo_dialog` (frontend.rs): one dialog, three sources.
+  Tap keeps ADR-0043's rendering (heading, tap-count info line, pill from `tapped_bpm`); the
+  live sources show the detected BPM, the capture waveform and the BPM-over-time plot, and the
+  dialog grows from 420 pt to 540 pt max width (`TEMPO_MODAL_MAX_WIDTH_LIVE`).
+- Mode selector row in every source: three clickable segments (Tap, Live, Live-apply), each a
+  pill button in the `pill_button` pattern — key pill plus label inside one click target, active
+  segment highlighted (Sky fill at `BUTTON_FILL_ON` plus an outline, inactive Subtext0 dim).
+  Clicking pushes `Input::Action(Action::SelectTempoSource(source))` into the same `out` queue
+  the rate fader and status buttons use, so pointer and keyboard paths send the same action.
+  Segment ids are stable (`tempo_source_button_id`) for tests.
+- The big BPM pill (`tap_bpm_pill`, now taking a `dim` flag) shows `live.bpm` in the live
+  sources: dimmed placeholder until the first reading, tempo-sky when confident, dimmed
+  (`gamma_multiply(0.45)`) while `live.confidence` is below `format::MIN_CONFIDENCE` — the same
+  floor that hides low-confidence readouts in the tree rows (ADR-0033 presentation semantics).
+- Info line per source (track BPM → rate · effective BPM), notice line in `warn_fg_color`
+  whenever `notice` is `Some`, and a hints row per source built from the modal's
+  tap/live_key/apply/cancel labels: tap `tap · live · apply · cancel`, live
+  `tap mode · auto-apply · apply · cancel`, live-apply `tap mode · detect only · keep · revert`.
+  Live-apply additionally shows the status line "auto-apply: the rate follows the detected beat".
+- `live_capture_wave`: the last ~30 s of `live.wave` as scrolling min/max columns (raw
+  `Painter::line_segment` per column, the waveform.rs column pattern copied, not `Picture`/
+  `MidCache` — those stay file-typed), with a "listening…" placeholder while empty.
+- `live_tempo_plot`: `live.history` as a line over a 30 s window (x from `age`, 0 at the right
+  edge; y auto-ranged over the readings plus the track reference, min span 20 BPM), reading dots,
+  and a dashed green horizontal reference at `track_bpm` labeled "track N.N BPM"; "no readings
+  yet" placeholder while empty. Raw painter primitives, no new dependencies. Both widgets
+  register stable ids (`live_wave_id`, `live_plot_id`) so tests can find their rects.
+- Tests: new `TempoDialogApp` fixture constructs `Modal::TapTempo` directly with canned live
+  data (the sb-app state machine is tested in sb-app). Nine new tests cover the selector labels
+  and key pills, click-to-`SelectTempoSource` dispatch, active-segment highlight fills, per-source
+  headings/hints/status line, placeholder vs reading, the confidence-floor dim (asserted via the
+  text shape's fallback color), the notice, and shape-level waveform/plot assertions (column
+  count, dashed reference segments, history path). Harness gotcha found here: an egui `Area`
+  (thus every `egui::Modal`) needs ~3 frames to measure and center itself, `read_response` lags
+  one frame, and the area's fade-in tints painted colors for its first ~0.2 s of egui time — the
+  `settled` helper runs three extra frames before asserting rects or exact colors. Suite: 218
+  tests pass (209 at HEAD + 9 new).

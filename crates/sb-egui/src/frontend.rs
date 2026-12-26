@@ -3,13 +3,14 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align2, CentralPanel, Color32, CursorIcon, Event, FontId, Id, Modifiers, MouseWheelUnit, Panel,
-    PointerButton, Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, TouchPhase, Ui,
-    ViewportCommand, vec2,
+    PointerButton, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TouchPhase,
+    Ui, ViewportCommand, vec2,
 };
 use sb_core::{
     Action, AppHandle, Basis, EntryKind, FolderTempo, IndexPersistence, IndexStatus, Input, Level,
-    ListView, Modal, NowPlaying, Pane, Peaks, PickerItem, PlayState, Region, ScanCoverage,
-    SearchKind, ShelfRow, StateKey, StateStore, StateStoreExt, TreeRow, ViewModel,
+    ListView, LivePeak, LiveTempo, LiveTempoPoint, Modal, NowPlaying, Pane, Peaks, PickerItem,
+    PlayState, Region, ScanCoverage, SearchKind, ShelfRow, StateKey, StateStore, StateStoreExt,
+    TempoSource, TreeRow, ViewModel,
 };
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -82,6 +83,20 @@ const TAP_BPM_FONT_SCALE: f32 = 4.0;
 const MODAL_SECTION_PAD: f32 = 12.0;
 /// Inner margin inside a hint modal's frame, so content never touches the border.
 const MODAL_INNER_PAD: f32 = 20.0;
+/// The tempo dialog's max width in the live sources (ADR-0044): beyond the tap
+/// mode's 420 pt, wide enough for the capture waveform and the BPM plot.
+const TEMPO_MODAL_MAX_WIDTH_LIVE: f32 = 540.0;
+/// The capture waveform's height in the tempo dialog (ADR-0044).
+const LIVE_WAVE_HEIGHT: f32 = 64.0;
+/// The BPM-over-time plot's height in the tempo dialog (ADR-0044).
+const LIVE_PLOT_HEIGHT: f32 = 108.0;
+/// The window the capture waveform and the BPM plot cover (ADR-0044): the app's
+/// rings hold the last ~30 s, and the plot's x axis spans the same.
+const LIVE_WINDOW_SECONDS: f32 = 30.0;
+/// The BPM plot's narrowest y span, so a flat or single reading still reads as a line.
+const LIVE_PLOT_MIN_SPAN: f32 = 20.0;
+/// One dash of the plot's track-reference line; the gap between dashes equals the dash.
+const LIVE_PLOT_DASH: f32 = 3.0;
 /// Status-button fills: dim while off, colored while on, brighter under the pointer. Deliberately
 /// off the badge alpha so a button never reads as a plain badge.
 const BUTTON_FILL_OFF: f32 = 0.10;
@@ -574,7 +589,7 @@ impl Frontend {
                 tree_pane(ui, &self.theme, view, &mut self.tree, &mut out)
             })
             .inner;
-        modals(ui, &self.theme, view);
+        modals(ui, &self.theme, view, &mut out);
 
         let page = self.tree.rows_visible(pitch);
         if self.tree.viewport > 0.0 && self.page_size != Some(page) {
@@ -916,15 +931,21 @@ fn paint_pill_at(ui: &Ui, rect: Rect, galley: Arc<egui::Galley>, color: Color32,
 /// The tap-tempo modal's centerpiece (ADR-0043): the estimated BPM in a pill at
 /// least 4x the body text it replaces, tempo-sky like every BPM readout, dimmed
 /// until two taps span an interval. Padding keeps the compact pills' proportion.
-fn tap_bpm_pill(ui: &mut Ui, theme: &Theme, tapped_bpm: Option<f32>) {
+/// In the live sources (ADR-0044) the pill shows the detected BPM instead, dimmed
+/// while the reading's confidence is below the same floor [`format::MIN_CONFIDENCE`]
+/// that hides low-confidence tempo readouts elsewhere (ADR-0033 semantics).
+fn tap_bpm_pill(ui: &mut Ui, theme: &Theme, bpm: Option<f32>, dim: bool) {
     let body = ui.style().text_styles[&egui::TextStyle::Body].size;
     let size = TAP_BPM_FONT_SCALE * body.max(theme.pill_font_size.get());
     let font = theme.pill_font_id_sized(size);
-    let (text, color) = match tapped_bpm {
-        Some(bpm) => (
-            format!("{} BPM", format::bpm(bpm)),
-            theme.color(ColorName::Sky),
-        ),
+    let (text, color) = match bpm {
+        Some(bpm) => {
+            let sky = theme.color(ColorName::Sky);
+            (
+                format!("{} BPM", format::bpm(bpm)),
+                if dim { sky.gamma_multiply(0.45) } else { sky },
+            )
+        }
         None => ("—.— BPM".to_owned(), theme.color(ColorName::Subtext0)),
     };
     let galley = ui.painter().layout_no_wrap(text, font, color);
@@ -1976,7 +1997,391 @@ fn status_line(ui: &mut Ui, view: &ViewModel) {
     ui.add(egui::Label::new(RichText::new(&status.text).color(color)).truncate());
 }
 
-fn modals(ui: &Ui, theme: &Theme, view: &ViewModel) {
+/// The tempo dialog's contents, destructured from `Modal::TapTempo` (ADR-0043,
+/// extended by ADR-0044).
+struct TempoDialog<'a> {
+    source: TempoSource,
+    taps: usize,
+    tapped_bpm: Option<f32>,
+    live: Option<&'a LiveTempo>,
+    track_bpm: Option<f32>,
+    rate: Option<f32>,
+    notice: Option<&'a str>,
+    tap: &'a str,
+    live_key: &'a str,
+    apply: &'a str,
+    cancel: &'a str,
+}
+
+/// The click target of a tempo-source segment, stable across frames and known to tests.
+pub(crate) fn tempo_source_button_id(source: TempoSource) -> Id {
+    Id::unique(("tempo-source", source))
+}
+
+/// The capture waveform's rect, stable across frames and known to tests.
+pub(crate) fn live_wave_id() -> Id {
+    Id::unique("tempo-live-wave")
+}
+
+/// The BPM plot's rect, stable across frames and known to tests.
+pub(crate) fn live_plot_id() -> Id {
+    Id::unique("tempo-live-plot")
+}
+
+/// The tempo dialog (ADR-0043, extended by ADR-0044): one dialog, three tempo
+/// sources. Tap keeps ADR-0043's rendering; the live sources show the detected
+/// BPM, the capture waveform and the BPM-over-time plot, and the dialog grows
+/// wider so both fit. Sections stay clearly separated and padded.
+fn tempo_dialog(ui: &mut Ui, theme: &Theme, dialog: &TempoDialog, out: &mut Vec<Input>) {
+    let live_source = dialog.source != TempoSource::Tap;
+    egui::Frame::new()
+        .inner_margin(MODAL_INNER_PAD)
+        .show(ui, |ui| {
+            ui.set_max_width(if live_source {
+                TEMPO_MODAL_MAX_WIDTH_LIVE
+            } else {
+                420.0
+            });
+            ui.vertical_centered(|ui| {
+                ui.add_space(MODAL_SECTION_PAD);
+                ui.heading(match dialog.source {
+                    TempoSource::Tap => "Tap tempo",
+                    TempoSource::Live => "Live tempo",
+                    TempoSource::LiveApply => "Live-apply tempo",
+                });
+                ui.add_space(MODAL_SECTION_PAD);
+                tempo_source_selector(ui, theme, dialog, out);
+                if dialog.source == TempoSource::LiveApply {
+                    ui.add_space(MODAL_SECTION_PAD);
+                    ui.label(
+                        RichText::new("auto-apply: the rate follows the detected beat")
+                            .color(theme.color(ColorName::Green)),
+                    );
+                }
+                ui.add_space(MODAL_SECTION_PAD);
+                match dialog.source {
+                    TempoSource::Tap => tap_bpm_pill(ui, theme, dialog.tapped_bpm, false),
+                    _ => {
+                        let (bpm, dim) = dialog.live.map_or((None, false), |live| {
+                            (
+                                live.bpm,
+                                live.confidence.is_some_and(|c| c < format::MIN_CONFIDENCE),
+                            )
+                        });
+                        tap_bpm_pill(ui, theme, bpm, dim);
+                    }
+                }
+                ui.add_space(MODAL_SECTION_PAD);
+                if dialog.source == TempoSource::Tap {
+                    match (dialog.track_bpm, dialog.rate) {
+                        (Some(track), Some(rate)) => {
+                            let plural = if dialog.taps == 1 { "tap" } else { "taps" };
+                            ui.label(format!(
+                                "{} {plural} · track {} BPM → rate {rate:.3} · {} BPM",
+                                dialog.taps,
+                                format::bpm(track),
+                                format::bpm(track * rate)
+                            ));
+                        }
+                        (Some(track), None) => {
+                            let plural = if dialog.taps == 1 { "tap" } else { "taps" };
+                            ui.label(format!(
+                                "{} {plural} · track {} BPM",
+                                dialog.taps,
+                                format::bpm(track)
+                            ));
+                        }
+                        (None, _) => {
+                            ui.label(
+                                RichText::new(
+                                    "no usable track tempo · Enter closes without applying",
+                                )
+                                .color(ui.visuals().warn_fg_color),
+                            );
+                        }
+                    }
+                } else {
+                    match (dialog.track_bpm, dialog.rate) {
+                        (Some(track), Some(rate)) => {
+                            ui.label(format!(
+                                "track {} BPM → rate {rate:.3} · {} BPM",
+                                format::bpm(track),
+                                format::bpm(track * rate)
+                            ));
+                        }
+                        (Some(track), None) => {
+                            ui.label(format!("track {} BPM", format::bpm(track)));
+                        }
+                        (None, _) => {
+                            // In live-apply there is no rate to keep without a track
+                            // tempo, so the apply hint would not apply here.
+                            let text = if dialog.source == TempoSource::LiveApply {
+                                "no usable track tempo"
+                            } else {
+                                "no usable track tempo · Enter closes without applying"
+                            };
+                            ui.label(RichText::new(text).color(ui.visuals().warn_fg_color));
+                        }
+                    }
+                }
+                if let Some(notice) = dialog.notice {
+                    ui.add_space(MODAL_SECTION_PAD);
+                    ui.label(RichText::new(notice).color(ui.visuals().warn_fg_color));
+                }
+                if live_source && let Some(live) = dialog.live {
+                    ui.add_space(MODAL_SECTION_PAD);
+                    ui.weak("capture");
+                    live_capture_wave(ui, theme, &live.wave);
+                    ui.add_space(MODAL_SECTION_PAD);
+                    ui.weak("detected BPM");
+                    live_tempo_plot(ui, theme, &live.history, dialog.track_bpm);
+                }
+                ui.add_space(MODAL_SECTION_PAD);
+                let hints: [(&str, &str); 4] = match dialog.source {
+                    TempoSource::Tap => [
+                        (dialog.tap, "tap"),
+                        (dialog.live_key, "live"),
+                        (dialog.apply, "apply"),
+                        (dialog.cancel, "cancel"),
+                    ],
+                    TempoSource::Live => [
+                        (dialog.tap, "tap mode"),
+                        (dialog.live_key, "auto-apply"),
+                        (dialog.apply, "apply"),
+                        (dialog.cancel, "cancel"),
+                    ],
+                    TempoSource::LiveApply => [
+                        (dialog.tap, "tap mode"),
+                        (dialog.live_key, "detect only"),
+                        (dialog.apply, "keep"),
+                        (dialog.cancel, "revert"),
+                    ],
+                };
+                ui.horizontal(|ui| {
+                    for (index, (key, label)) in hints.iter().enumerate() {
+                        if index > 0 {
+                            ui.add_space(16.0);
+                        }
+                        key_pill(ui, theme, key);
+                        ui.label(*label);
+                    }
+                });
+                ui.add_space(MODAL_SECTION_PAD);
+            });
+        });
+}
+
+/// The tempo dialog's mode selector (ADR-0044): one clickable segment per tempo
+/// source — Tap, Live, Live-apply — the active one highlighted, each carrying its
+/// key pill so the mouse and keyboard affordances match. Clicking a segment
+/// dispatches `Action::SelectTempoSource`, the same action the mode keys send.
+fn tempo_source_selector(ui: &mut Ui, theme: &Theme, dialog: &TempoDialog, out: &mut Vec<Input>) {
+    ui.horizontal(|ui| {
+        for (index, (source, label, key)) in [
+            (TempoSource::Tap, "Tap", dialog.tap),
+            (TempoSource::Live, "Live", dialog.live_key),
+            (TempoSource::LiveApply, "Live-apply", dialog.live_key),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if index > 0 {
+                ui.add_space(8.0);
+            }
+            tempo_source_segment(ui, theme, *source, dialog.source, label, key, out);
+        }
+    });
+}
+
+/// One mode-selector segment: the key pill and the source's name inside a
+/// clickable pill, highlighted while that source is active.
+fn tempo_source_segment(
+    ui: &mut Ui,
+    theme: &Theme,
+    source: TempoSource,
+    active: TempoSource,
+    label: &str,
+    key: &str,
+    out: &mut Vec<Input>,
+) {
+    let on = source == active;
+    let key_color = theme.color(ColorName::Peach);
+    let text_color = if on {
+        theme.color(ColorName::Sky)
+    } else {
+        theme.color(ColorName::Subtext0)
+    };
+    let key_galley = ui
+        .painter()
+        .layout_no_wrap(key.to_owned(), theme.pill_font_id(), key_color);
+    let text_galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        TextStyle::Body.resolve(ui.style()),
+        text_color,
+    );
+    let key_size = vec2(
+        key_galley.mesh_bounds.width() + 2.0 * PILL_PAD_X,
+        pill_height(&key_galley, 0.0),
+    );
+    let gap = 6.0;
+    let pad_x = 8.0;
+    let pad_y = 4.0;
+    let width = 2.0 * pad_x + key_size.x + gap + text_galley.mesh_bounds.width();
+    let height = key_size.y.max(text_galley.rect.height()) + 2.0 * pad_y;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let response = ui.interact(rect, tempo_source_button_id(source), Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        out.push(Input::Action(Action::SelectTempoSource(source)));
+    }
+    let fill = match (on, response.hovered()) {
+        (false, false) => BUTTON_FILL_OFF,
+        (false, true) => BUTTON_FILL_OFF + BUTTON_FILL_HOVER,
+        (true, false) => BUTTON_FILL_ON,
+        (true, true) => BUTTON_FILL_ON + BUTTON_FILL_HOVER,
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, rect.height() / 2.0, text_color.linear_multiply(fill));
+    if on {
+        painter.rect_stroke(
+            rect,
+            rect.height() / 2.0,
+            Stroke::new(1.0, text_color),
+            StrokeKind::Inside,
+        );
+    }
+    let key_rect = Rect::from_min_size(
+        egui::pos2(rect.left() + pad_x, rect.center().y - key_size.y / 2.0),
+        key_size,
+    );
+    paint_pill_at(ui, key_rect, key_galley, key_color, PILL_FILL);
+    let text_pos = egui::pos2(
+        key_rect.right() + gap,
+        rect.center().y - text_galley.rect.center().y,
+    );
+    painter.galley(text_pos, text_galley, text_color);
+}
+
+/// The capture waveform of the tempo dialog's live sources (ADR-0044): the last
+/// ~30 s of input level peaks as scrolling min/max columns, oldest at the left —
+/// the file waveform's column pattern painted straight from the ViewModel's
+/// snapshot, raw `Painter` primitives; `Picture`/`MidCache` stay file-typed.
+fn live_capture_wave(ui: &mut Ui, theme: &Theme, wave: &[LivePeak]) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), LIVE_WAVE_HEIGHT), Sense::hover());
+    ui.interact(rect, live_wave_id(), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    let mid = rect.center().y;
+    let half = rect.height() / 2.0;
+    painter.line_segment(
+        [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
+        Stroke::new(1.0, visuals.weak_text_color().gamma_multiply(0.5)),
+    );
+    if wave.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "listening…",
+            TextStyle::Body.resolve(ui.style()),
+            visuals.weak_text_color(),
+        );
+        return;
+    }
+    let column = rect.width() / wave.len() as f32;
+    let stroke = Stroke::new(1.0, theme.color(ColorName::Sky));
+    for (index, peak) in wave.iter().enumerate() {
+        let x = rect.left() + (index as f32 + 0.5) * column;
+        let top = mid - peak.max.clamp(-1.0, 1.0) * half;
+        let bottom = (mid - peak.min.clamp(-1.0, 1.0) * half).max(top + 1.0);
+        painter.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], stroke);
+    }
+}
+
+/// The detected-BPM-over-time plot of the tempo dialog's live sources (ADR-0044):
+/// the reading history as a line over the same ~30 s window as the capture wave
+/// (age 0 at the right edge), plus a dashed horizontal reference at the track's
+/// tempo when one is usable — visually distinct from the data, in the status green
+/// with its BPM labeled. Raw `Painter` primitives, no plot dependency.
+fn live_tempo_plot(ui: &mut Ui, theme: &Theme, history: &[LiveTempoPoint], track_bpm: Option<f32>) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), LIVE_PLOT_HEIGHT), Sense::hover());
+    ui.interact(rect, live_plot_id(), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    let font = TextStyle::Small.resolve(ui.style());
+    let sky = theme.color(ColorName::Sky);
+    let green = theme.color(ColorName::Green);
+    let inner = rect.shrink2(vec2(2.0, 10.0));
+    // The y range covers the readings and the track reference, padded so the
+    // line never touches the frame; a flat history still gets a visible span.
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for point in history {
+        lo = lo.min(point.bpm);
+        hi = hi.max(point.bpm);
+    }
+    if let Some(track) = track_bpm {
+        lo = lo.min(track);
+        hi = hi.max(track);
+    }
+    let (lo, hi) = if lo.is_finite() {
+        let mid = (lo + hi) / 2.0;
+        let half = ((hi - lo) / 2.0).max(LIVE_PLOT_MIN_SPAN / 2.0) * 1.2;
+        (mid - half, mid + half)
+    } else {
+        (0.0, 1.0)
+    };
+    let y = |bpm: f32| inner.bottom() - (bpm - lo) / (hi - lo) * inner.height();
+    let x = |age: f32| inner.right() - (age / LIVE_WINDOW_SECONDS).clamp(0.0, 1.0) * inner.width();
+    if let Some(track) = track_bpm {
+        let y = y(track);
+        let mut x0 = inner.left();
+        while x0 < inner.right() {
+            let x1 = (x0 + LIVE_PLOT_DASH).min(inner.right());
+            painter.line_segment(
+                [egui::pos2(x0, y), egui::pos2(x1, y)],
+                Stroke::new(1.0, green),
+            );
+            x0 += 2.0 * LIVE_PLOT_DASH;
+        }
+        painter.text(
+            egui::pos2(inner.left() + 2.0, y - 2.0),
+            Align2::LEFT_BOTTOM,
+            format!("track {} BPM", format::bpm(track)),
+            font.clone(),
+            green,
+        );
+    }
+    if history.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "no readings yet",
+            font,
+            visuals.weak_text_color(),
+        );
+    } else {
+        let points: Vec<egui::Pos2> = history
+            .iter()
+            .map(|point| egui::pos2(x(point.age), y(point.bpm)))
+            .collect();
+        for &point in &points {
+            painter.circle_filled(point, 2.0, sky);
+        }
+        if points.len() == 1 {
+            painter.circle_filled(points[0], 2.5, sky);
+        } else {
+            painter.line(points, Stroke::new(1.5, sky));
+        }
+    }
+}
+
+fn modals(ui: &Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
     let ctx = ui.ctx();
     match &view.modal {
         Some(Modal::ShelfPicker {
@@ -2009,70 +2414,33 @@ fn modals(ui: &Ui, theme: &Theme, view: &ViewModel) {
         // Drawn in the status line, so the highlighted tree stays in view undimmed.
         Some(Modal::Search { .. }) => {}
         Some(Modal::TapTempo {
-            source: _,
+            source,
             taps,
             tapped_bpm,
-            live: _,
+            live,
             track_bpm,
             rate,
-            notice: _,
+            notice,
             tap,
-            live_key: _,
+            live_key,
             apply,
             cancel,
         }) => {
+            let dialog = TempoDialog {
+                source: *source,
+                taps: *taps,
+                tapped_bpm: *tapped_bpm,
+                live: live.as_ref(),
+                track_bpm: *track_bpm,
+                rate: *rate,
+                notice: notice.as_deref(),
+                tap: tap.as_str(),
+                live_key: live_key.as_str(),
+                apply: apply.as_str(),
+                cancel: cancel.as_str(),
+            };
             egui::Modal::new(Id::unique("tap-tempo")).show(ctx, |ui| {
-                egui::Frame::new()
-                    .inner_margin(MODAL_INNER_PAD)
-                    .show(ui, |ui| {
-                        ui.set_max_width(420.0);
-                        // Sections stay clearly separated so the source toggle of the next
-                        // iteration (ADR-0043) slots in without rework.
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(MODAL_SECTION_PAD);
-                            ui.heading("Tap tempo");
-                            ui.add_space(MODAL_SECTION_PAD);
-                            tap_bpm_pill(ui, theme, *tapped_bpm);
-                            ui.add_space(MODAL_SECTION_PAD);
-                            match (track_bpm, rate) {
-                                (Some(track), Some(rate)) => {
-                                    let plural = if *taps == 1 { "tap" } else { "taps" };
-                                    ui.label(format!(
-                                        "{taps} {plural} · track {} BPM → rate {rate:.3} · {} BPM",
-                                        format::bpm(*track),
-                                        format::bpm(track * rate)
-                                    ));
-                                }
-                                (Some(track), None) => {
-                                    let plural = if *taps == 1 { "tap" } else { "taps" };
-                                    ui.label(format!(
-                                        "{taps} {plural} · track {} BPM",
-                                        format::bpm(*track)
-                                    ));
-                                }
-                                (None, _) => {
-                                    ui.label(
-                                        RichText::new(
-                                            "no usable track tempo · Enter closes without applying",
-                                        )
-                                        .color(ui.visuals().warn_fg_color),
-                                    );
-                                }
-                            }
-                            ui.add_space(MODAL_SECTION_PAD);
-                            ui.horizontal(|ui| {
-                                key_pill(ui, theme, tap);
-                                ui.label("tap");
-                                ui.add_space(16.0);
-                                key_pill(ui, theme, apply);
-                                ui.label("apply");
-                                ui.add_space(16.0);
-                                key_pill(ui, theme, cancel);
-                                ui.label("cancel");
-                            });
-                            ui.add_space(MODAL_SECTION_PAD);
-                        });
-                    });
+                tempo_dialog(ui, theme, &dialog, out);
             });
         }
         None => {}
