@@ -135,6 +135,38 @@ fn main() {
     println!(
         "OK: played through PipeWire, pause froze the position, seek completed, tail finished (max position {max_position} frames)"
     );
+
+    // A second load tears the stream down and creates a new one (Stop then Start).
+    println!("reloading to exercise stream teardown and recreation");
+    let reloaded = Instant::now();
+    events.clear();
+    player.load(&fixture.path, true);
+    loop {
+        assert!(
+            reloaded.elapsed() < Duration::from_secs(10),
+            "reload timed out; events: {events:?}"
+        );
+        if let Some(e) = queue.recv_timeout(Duration::from_millis(50)) {
+            println!("[{:5.2}s] event: {e:?}", reloaded.elapsed().as_secs_f64());
+            events.push(e);
+        }
+        events.extend(queue.drain());
+        if events.iter().any(|e| matches!(e, AdapterEvent::Loaded { .. }))
+            && player.position().is_some_and(|f| f.0 > 0)
+        {
+            break;
+        }
+        if let Some(e) = events
+            .iter()
+            .find(|e| matches!(e, AdapterEvent::PlayerError { .. }))
+        {
+            panic!("player error on reload: {e:?}");
+        }
+    }
+    println!(
+        "OK: reload streamed again (position {:?})",
+        player.position()
+    );
 }
 
 /// Whether `pw-dump` lists the samplebrowser stream node; None when pw-dump is missing.

@@ -2,10 +2,12 @@
 //! with the GStreamer output as fallback.
 //!
 //! pipewire-rs types are entirely `!Send`/`!Sync`, so the mainloop, context, core and
-//! stream are created inside the output thread and never leave it. The worker reaches the
-//! engine through a command channel; the thread publishes the heard output frames through
-//! an atomic (read by `position()` and the worker's tail watch) and posts `Msg::Flushed`
-//! and `Msg::OutputError` back.
+//! stream are created inside the output thread and never leave it. Every callback
+//! (command timer, state changes, process) is dispatched on that thread's mainloop —
+//! RT_PROCESS is deliberately not set, as it would move the process callback to the
+//! realtime data thread. The worker reaches the engine through a command channel; the
+//! thread publishes the heard output frames through an atomic (read by `position()` and
+//! the worker's tail watch) and posts `Msg::Flushed` and `Msg::OutputError` back.
 //!
 //! All pumping happens in the stream's process callback — the pull model: the server
 //! dequeues a buffer and the callback fills it from the deck — so worker-side and
