@@ -311,6 +311,57 @@ fn space_pauses_and_resumes() {
 }
 
 #[test]
+fn resuming_from_pause_in_loop_mode_starts_at_the_loop_points() {
+    let mut h = setup(FILES).build();
+    h.play("a.wav");
+    // Lock in loop points at 100 000 for one hold width, as Enter on a hold does.
+    h.player.set_position(Some(Frame(100_000)));
+    h.tick();
+    h.act(Action::HoldFromPlayhead);
+    h.tick();
+    h.act(Action::LoopHeld);
+    let points = Region::new(Frame(100_000), Frame(103_528)).unwrap();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().loop_region,
+        Some(points)
+    );
+    h.player.take_calls();
+    // Pause inside the loop.
+    at(&mut h, 101_000);
+    h.press(Key::Space);
+    assert_eq!(h.player.take_calls(), [PlayerCall::Pause]);
+    h.press(Key::Space);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Seek(Frame(100_000)), PlayerCall::Play],
+        "resume starts at the loop points' beginning"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().position,
+        Frame(100_000)
+    );
+}
+
+#[test]
+fn resuming_from_pause_with_a_whole_file_loop_restarts_the_file() {
+    let mut h = playing(Settings {
+        looping: true,
+        ..Settings::default()
+    });
+    h.tick();
+    h.player.take_calls();
+    at(&mut h, 200_000);
+    h.press(Key::Space);
+    assert_eq!(h.player.take_calls(), [PlayerCall::Pause]);
+    h.press(Key::Space);
+    assert_eq!(
+        h.player.take_calls(),
+        [PlayerCall::Seek(Frame(0)), PlayerCall::Play],
+        "the whole file is the loop, so resume restarts it"
+    );
+}
+
+#[test]
 fn a_pending_seek_is_applied_before_resuming() {
     let mut h = playing(Settings::default());
     h.press(Key::Space);

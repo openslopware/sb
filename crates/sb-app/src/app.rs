@@ -811,7 +811,29 @@ impl App {
                 self.ports.player.pause();
                 self.set_transport(Transport::Paused);
             }
-            Transport::Paused | Transport::Stopped => {
+            Transport::Paused => {
+                self.flush_seek();
+                // Loop mode resumes at the loop's beginning (ADR-0026 amendment): the loop
+                // points when the file has them, the whole file otherwise.
+                if self.settings.looping {
+                    let start = self.current.as_ref().and_then(|cur| {
+                        self.loop_points
+                            .get(&cur.path)
+                            .copied()
+                            .or_else(|| cur.whole())
+                            .map(|region| region.start())
+                    });
+                    if let Some(at) = start {
+                        if let Some(cur) = self.current.as_mut() {
+                            cur.pending_seek = Some(at);
+                        }
+                        self.flush_seek();
+                    }
+                }
+                self.ports.player.play();
+                self.set_transport(Transport::Playing);
+            }
+            Transport::Stopped => {
                 self.flush_seek();
                 self.ports.player.play();
                 self.set_transport(Transport::Playing);

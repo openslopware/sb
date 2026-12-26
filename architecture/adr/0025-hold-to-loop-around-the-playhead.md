@@ -1,6 +1,7 @@
 # ADR-0025: A hold loops around the pointer and moves the playhead only when it must
 
-- Status: accepted; amended 2026-12-22 (`f` loops from the playhead on, see Amendment)
+- Status: accepted; amended 2026-12-22 (`f` loops from the playhead on, see Amendment) and
+  2026-12-26 (the right mouse button also holds, see Amendment)
 - Date: 2026-12-22
 - View: adr_0025 (`architecture/images/adr/adr_0025.png`)
 - Supersedes: ADR-0022 (hold-to-loop scrubbing)
@@ -133,3 +134,17 @@ on the release.
 - `Ctrl+Up` and `Ctrl+Down` step the width through the same sizes as `b`, wider and narrower,
   stopping at either end. A new width, also from `b`, applies to a running hold at once: a loop held
   by `f` keeps its start, one held by the pointer its centre.
+
+## Amendment (2026-12-26): the right mouse button also holds a loop
+
+The Gestures paragraph above predates the plain/Shift reversal: a plain primary drag (and a plain
+two-finger scroll) now scrubs like vinyl (ADR-0023), and Shift is what holds. The hold
+activations are now:
+
+- **Mouse:** Shift + primary-button drag on the zoomable waveform, or the right (secondary)
+  button pressed on it — press holds around the pointer, dragging moves the loop, releasing plays
+  on from the playhead. egui's interaction state is button-agnostic, so the frontend asks the
+  pointer which button is down; before this amendment a right-drag accidentally started a vinyl
+  grab, which it no longer does.
+- **Touchpad:** unchanged — Shift + a horizontal two-finger scroll that began with a `Start`
+  phase holds, and lifting the fingers releases.

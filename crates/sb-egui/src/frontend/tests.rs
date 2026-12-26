@@ -209,12 +209,16 @@ impl Harness {
     }
 
     fn press(&mut self, at: Pos2) {
+        self.press_button(at, PointerButton::Primary);
+    }
+
+    fn press_button(&mut self, at: Pos2, button: PointerButton) {
         self.pointer = at;
         self.frame(vec![
             Event::PointerMoved(at),
             Event::PointerButton {
                 pos: at,
-                button: PointerButton::Primary,
+                button,
                 pressed: true,
                 modifiers: Modifiers::NONE,
             },
@@ -227,10 +231,14 @@ impl Harness {
     }
 
     fn release(&mut self) {
+        self.release_button(PointerButton::Primary);
+    }
+
+    fn release_button(&mut self, button: PointerButton) {
         let at = self.pointer;
         self.frame(vec![Event::PointerButton {
             pos: at,
-            button: PointerButton::Primary,
+            button,
             pressed: false,
             modifiers: Modifiers::NONE,
         }]);
@@ -494,6 +502,36 @@ fn shift_pressing_and_dragging_in_the_waveform_holds_and_releases_at_fractions()
     assert!((seeks[1] - 0.5).abs() < 1e-3, "{seeks:?}");
     assert_eq!(seeks[2], 1.0, "clamped past the right edge");
     assert_eq!(releases(&log), 1);
+}
+
+#[test]
+fn right_pressing_and_dragging_in_the_waveform_holds_and_releases_at_fractions() {
+    let mut h = paused_at_start();
+    // Seek to the middle: at whole-file zoom the centred view then spans the whole file.
+    h.frontend
+        .app
+        .dispatch(Input::Action(Action::SeekToFraction(0.5)));
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = |f: f32| pos2(wave.left() + f * wave.width(), wave.center().y);
+    h.take_log();
+    h.press_button(at(0.25), PointerButton::Secondary);
+    h.move_to(at(0.5));
+    h.move_to(at(0.5));
+    h.move_to(at(2.0));
+    h.release_button(PointerButton::Secondary);
+    let log = h.take_log();
+    let seeks = holds(&log);
+    assert_eq!(seeks.len(), 3, "one hold per distinct position: {seeks:?}");
+    assert!((seeks[0] - 0.25).abs() < 1e-3, "{seeks:?}");
+    assert!((seeks[1] - 0.5).abs() < 1e-3, "{seeks:?}");
+    assert_eq!(seeks[2], 1.0, "clamped past the right edge");
+    assert_eq!(releases(&log), 1);
+    assert!(
+        !actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::RubberTo(_) | Action::RubberRelease)),
+        "the right button never grabs the waveform: {log:?}"
+    );
 }
 
 #[test]
@@ -3528,6 +3566,233 @@ fn enter_keeps_the_held_loop_and_its_repeats_never_restart_the_file() {
         [Input::Key(KeyPress::plain(Key::Enter))],
         "a new press is the core's again"
     );
+}
+
+/// A fake app that models a pointer hold and its lock-in like the real app (ADR-0025, ADR-0026):
+/// `ScrubHold` holds a loop around the fraction and plays it, `LoopHeld` makes the held region the
+/// file's loop points and ends the hold, `ScrubRelease` ends the hold. Playback advances on tick
+/// and wraps within the hold or loop region, as the real player does.
+struct HoldApp {
+    view: ViewModel,
+    log: Rc<RefCell<Vec<Input>>>,
+}
+
+impl HoldApp {
+    fn harness() -> Harness {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut view = DemoApp::new().view().clone();
+        let np = view.now_playing.as_mut().expect("demo file");
+        np.state = PlayState::Paused;
+        np.position = Frame(np.frames.expect("demo file") / 2);
+        Harness::run(
+            Box::new(Self {
+                view,
+                log: log.clone(),
+            }),
+            log,
+            vec2(1200.0, 800.0),
+            MemStateStore::new(),
+        )
+    }
+
+    fn frames(&self) -> u64 {
+        self.view
+            .now_playing
+            .as_ref()
+            .and_then(|np| np.frames)
+            .expect("demo file")
+    }
+
+    /// Holds a loop around `at` and plays from it, as the app does for a hold target.
+    fn hold_at(&mut self, at: u64) {
+        let np = self.view.now_playing.as_mut().expect("demo file");
+        let frames = np.frames.expect("demo file");
+        let half = frames / 32;
+        let start = at.saturating_sub(half);
+        np.hold = Region::new(Frame(start), Frame((start + 2 * half).min(frames))).ok();
+        np.position = Frame(at.min(frames - 1));
+        np.state = PlayState::Playing;
+    }
+}
+
+impl AppHandle for HoldApp {
+    fn dispatch(&mut self, input: Input) {
+        self.log.borrow_mut().push(input.clone());
+        let Input::Action(action) = input else {
+            return;
+        };
+        match action {
+            Action::ScrubHold(f) => {
+                let frames = self.frames();
+                self.hold_at((f * frames as f64).round() as u64);
+            }
+            Action::ScrubScroll(w) => {
+                let frames = self.frames();
+                let from = self.view.now_playing.as_ref().map_or(0, |np| {
+                    np.hold
+                        .map_or(np.position.0, |r| (r.start().0 + r.end().0) / 2)
+                });
+                let at = (from as f64 + f64::from(w) * frames as f64).round() as i64;
+                self.hold_at(at.clamp(0, frames as i64 - 1) as u64);
+            }
+            Action::LoopHeld => {
+                let region = self.view.now_playing.as_mut().and_then(|np| np.hold.take());
+                if let Some(region) = region {
+                    if let Some(np) = self.view.now_playing.as_mut() {
+                        np.loop_region = Some(region);
+                    }
+                    self.view.looping = true;
+                }
+            }
+            Action::ScrubRelease => {
+                if let Some(np) = self.view.now_playing.as_mut() {
+                    np.hold = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        let np = self.view.now_playing.as_mut().expect("demo file");
+        if np.state != PlayState::Playing {
+            return false;
+        }
+        let frames = np.frames.expect("demo file");
+        let mut at = np.position.0 + frames / 64;
+        if let Some(region) = np.hold.or(np.loop_region)
+            && at >= region.end().0
+        {
+            at = region.start().0 + (at - region.end().0) % region.frames();
+        }
+        np.position = Frame(at.min(frames - 1));
+        true
+    }
+
+    fn view(&self) -> &ViewModel {
+        &self.view
+    }
+
+    fn should_quit(&self) -> bool {
+        false
+    }
+
+    fn close(&mut self) {}
+}
+
+#[test]
+fn enter_locks_in_a_pointer_hold_and_the_gesture_stays_inert_until_the_button_is_released() {
+    let mut h = HoldApp::harness();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = |f: f32| pos2(wave.left() + f * wave.width(), wave.center().y);
+    h.take_log();
+    h.press_button(at(0.25), PointerButton::Secondary);
+    h.move_to(at(0.5));
+    let held = holds(&h.take_log());
+    assert_eq!(held.len(), 2, "press and move hold: {held:?}");
+    assert!((held[0] - 0.25).abs() < 1e-3, "{held:?}");
+    assert!((held[1] - 0.5).abs() < 1e-3, "{held:?}");
+
+    h.frame(vec![enter(true)]);
+    assert_eq!(actions(&h.take_log()), [Action::LoopHeld]);
+    h.move_to(at(0.75));
+    h.move_to(at(0.9));
+    assert!(
+        h.take_log().is_empty(),
+        "the locked-in gesture sends no more holds"
+    );
+    h.frame(vec![enter(false), enter(true)]);
+    assert!(
+        h.take_log().is_empty(),
+        "repeats never reach the core, and no hold is running to lock in"
+    );
+    h.release_button(PointerButton::Secondary);
+    assert!(h.take_log().is_empty());
+
+    h.press_button(at(0.6), PointerButton::Secondary);
+    let held = holds(&h.take_log());
+    assert_eq!(held.len(), 1, "a new press holds again: {held:?}");
+    assert!((held[0] - 0.6).abs() < 1e-3, "{held:?}");
+    h.release_button(PointerButton::Secondary);
+    assert_eq!(actions(&h.take_log()), [Action::ScrubRelease]);
+
+    h.frame(vec![enter(false), enter(true)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Enter))],
+        "Enter is the core's again once no gesture is active"
+    );
+}
+
+#[test]
+fn the_view_stands_still_through_locking_in_a_pointer_hold() {
+    let mut h = HoldApp::harness();
+    let (frames, rate) = {
+        let np = h.view().now_playing.as_ref().expect("demo file");
+        (np.frames.unwrap(), np.sample_rate.unwrap())
+    };
+    h.frame(vec![text("++")]);
+    // Two key steps show a quarter of the file, centred on the playhead at its middle.
+    let left = format::time(3 * frames / 8, rate);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = |f: f32| pos2(wave.left() + f * wave.width(), wave.center().y);
+    h.take_log();
+
+    h.press_button(at(0.5), PointerButton::Secondary);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains(&left), "the press view stands: {shown}");
+    let held = holds(&h.take_log());
+    assert_eq!(held.len(), 1, "the press holds: {held:?}");
+    assert!((held[0] - 0.5).abs() < 1e-3, "{held:?}");
+
+    h.frame(vec![enter(true)]);
+    assert_eq!(actions(&h.take_log()), [Action::LoopHeld]);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains(&left), "locked in, still standing: {shown}");
+
+    h.move_to(at(0.75));
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains(&left), "the inert gesture: {shown}");
+
+    h.release_button(PointerButton::Secondary);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown.contains(&left),
+        "released, the loop still stands: {shown}"
+    );
+}
+
+#[test]
+fn enter_locks_in_a_scroll_hold_and_the_gesture_stays_inert_until_the_fingers_lift() {
+    let mut h = HoldApp::harness();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.move_to(wave.center());
+    let point = MouseWheelUnit::Point;
+    let quarter = vec2(-wave.width() / 4.0, 0.0);
+    h.take_log();
+    h.scroll(point, quarter, TouchPhase::Start, Modifiers::SHIFT);
+    h.scroll(point, quarter, TouchPhase::Move, Modifiers::SHIFT);
+    let sent = actions(&h.take_log());
+    assert_eq!(sent.len(), 2, "start and move scroll the hold: {sent:?}");
+    assert!(
+        sent.iter().all(|a| matches!(a, Action::ScrubScroll(_))),
+        "{sent:?}"
+    );
+
+    h.frame(vec![enter(true)]);
+    assert_eq!(actions(&h.take_log()), [Action::LoopHeld]);
+    h.scroll(point, quarter, TouchPhase::Move, Modifiers::SHIFT);
+    assert!(
+        h.take_log().is_empty(),
+        "the locked-in gesture sends no more scrolls"
+    );
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::SHIFT);
+    assert_eq!(actions(&h.take_log()), [Action::ScrubRelease]);
+
+    h.scroll(point, quarter, TouchPhase::Start, Modifiers::SHIFT);
+    let sent = actions(&h.take_log());
+    assert_eq!(sent.len(), 1, "a new gesture scrolls again: {sent:?}");
+    assert!(matches!(sent[0], Action::ScrubScroll(_)), "{sent:?}");
 }
 
 #[test]

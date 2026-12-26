@@ -3,7 +3,8 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align2, CentralPanel, Color32, CursorIcon, Event, FontId, Id, Modifiers, MouseWheelUnit, Panel,
-    Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, TouchPhase, Ui, ViewportCommand, vec2,
+    PointerButton, Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, TouchPhase, Ui,
+    ViewportCommand, vec2,
 };
 use sb_core::{
     Action, AppHandle, Basis, EntryKind, FolderTempo, IndexPersistence, IndexStatus, Input, Level,
@@ -216,9 +217,10 @@ struct WaveformPane {
     view: WaveView,
     /// Waveform keys typed since the last frame, applied once the waveform's width is known.
     keys: Vec<WaveKey>,
-    /// While the pointer is Shift-held on the waveform: the range it maps onto and the last
-    /// fraction sent. The range is frozen because each seek recentres the view, which would move
-    /// the frame under a still pointer and seek again every frame.
+    /// While the pointer holds a loop on the waveform (Shift+primary or the right button): the
+    /// range it maps onto and the last fraction sent. The range is frozen because each seek
+    /// recentres the view, which would move the frame under a still pointer and seek again
+    /// every frame.
     scrub: Option<(Visible, f64)>,
     /// After a scrub: the view at release and when, from which it glides back to following.
     release: Option<(Visible, f64)>,
@@ -230,8 +232,14 @@ struct WaveformPane {
     scroll_holding: bool,
     /// The loop key is down (ADR-0025).
     hold_key: bool,
-    /// `Enter` went to the loop key's loop and is still down; its repeats must not reach the core.
+    /// `Enter` went to a hold's loop and is still down; its repeats must not reach the core.
     enter_taken: bool,
+    /// A pointer hold was locked in with `Enter` (ADR-0026 amendment): it stays inert until the
+    /// button is released, as the loop key's does after its lock-in.
+    pointer_taken: bool,
+    /// A scroll hold was locked in with `Enter` (ADR-0026 amendment): it stays inert until the
+    /// fingers lift.
+    scroll_taken: bool,
     /// The range shown while a hold's loop or a loop shorter than the view plays; following the
     /// looping playhead would shift the waveform back at every wrap.
     held_view: Option<HeldView>,
@@ -437,8 +445,10 @@ impl Frontend {
         });
     }
 
-    /// `Enter` while the loop key is down keeps its loop (ADR-0026). Returns whether the event was
-    /// taken from the core, where `Enter` would restart the file.
+    /// `Enter` while a hold is active keeps its loop (ADR-0026): the held region becomes the
+    /// file's loop points and loop mode switches on. Returns whether the event was taken from the
+    /// core, where `Enter` would restart the file. A pointer or scroll hold stays inert after the
+    /// lock-in until it ends, as the loop key's does.
     fn take_enter(&mut self, event: &Event, browsing: bool, looping: bool) -> bool {
         match event {
             Event::Key {
@@ -446,10 +456,19 @@ impl Frontend {
                 pressed: true,
                 ..
             } => {
-                if !self.waveform.enter_taken && browsing && self.waveform.hold_key {
+                let holding = self.waveform.hold_key
+                    || self.waveform.scrub.is_some()
+                    || self.waveform.scroll_holding
+                    || self.waveform.pointer_taken
+                    || self.waveform.scroll_taken;
+                if !self.waveform.enter_taken && browsing && holding {
                     self.waveform.enter_taken = true;
                     if looping {
                         self.app.dispatch(Input::Action(Action::LoopHeld));
+                        if !self.waveform.hold_key {
+                            self.waveform.pointer_taken = self.waveform.scrub.is_some();
+                            self.waveform.scroll_taken = self.waveform.scroll_holding;
+                        }
                     }
                 }
                 self.waveform.enter_taken
@@ -457,9 +476,14 @@ impl Frontend {
             Event::Key {
                 key: egui::Key::Enter,
                 ..
-            }
-            | Event::WindowFocused(false) => {
+            } => {
                 self.waveform.enter_taken = false;
+                false
+            }
+            Event::WindowFocused(false) => {
+                self.waveform.enter_taken = false;
+                self.waveform.pointer_taken = false;
+                self.waveform.scroll_taken = false;
                 false
             }
             _ => false,
@@ -1180,13 +1204,17 @@ fn transport(
                 let shift = matches!(event, Event::MouseWheel { modifiers, .. } if modifiers.shift);
                 pane.scroll_gesture = shift;
                 pane.scroll_grab = !shift;
+                pane.scroll_taken = false;
             }
             if over && let Some(gesture) = wave_gesture(event, width, share as f32) {
                 match gesture {
                     Gesture::Zoom(factor) => zooms.push(Zoom::By(factor)),
                     Gesture::Seek(Action::SeekByWidthFraction(w)) if pane.scroll_gesture => {
-                        out.push(Input::Action(Action::ScrubScroll(w)));
-                        pane.scroll_holding = true;
+                        // A locked-in hold stays inert until the fingers lift (ADR-0026 amendment).
+                        if !pane.scroll_taken {
+                            out.push(Input::Action(Action::ScrubScroll(w)));
+                            pane.scroll_holding = true;
+                        }
                     }
                     Gesture::Seek(Action::SeekByWidthFraction(w)) if pane.scroll_grab => {
                         out.push(Input::Action(Action::RubberBy(w)));
@@ -1206,6 +1234,7 @@ fn transport(
                 pane.scroll_holding = false;
                 pane.scroll_grab = false;
                 pane.scroll_grabbing = false;
+                pane.scroll_taken = false;
             }
         }
     });
@@ -1235,6 +1264,24 @@ fn transport(
         pane.scroll_anchor = None;
     }
     pane.hold_view(np, following, reading.rate, now, grabbed);
+    if pane.pointer_taken {
+        // `Enter` locked the pointer hold in as the file's loop points (ADR-0026 amendment): its
+        // frozen range becomes the loop's standing view, as the loop key's held view does, and
+        // the gesture stays inert until the button is released.
+        if np.hold.is_none()
+            && let Some(region) = np.loop_region
+            && let Some((held, _)) = pane.scrub.take()
+        {
+            pane.held_view = Some(HeldView {
+                path: np.path.clone(),
+                view: held,
+                fitted: region,
+            });
+        }
+        if !response.is_pointer_button_down_on() {
+            pane.pointer_taken = false;
+        }
+    }
     let shown = pane.held_view.as_ref().map_or(following, |held| held.view);
     if nudge != 0.0 {
         let f = nudge * shown.frames / total.get() as f64;
@@ -1251,9 +1298,17 @@ fn transport(
         view_without_grab(held, pane.release, following, now)
     };
     let shift = ui.input(|i| i.modifiers.shift);
+    // The right button holds a loop like Shift+primary does (ADR-0025 amendment). egui's
+    // interaction state is button-agnostic, so which button is down is asked of the pointer; a
+    // primary press already owns the interaction through `grab` or `scrub`.
+    let right = response.is_pointer_button_down_on()
+        && ui.input(|i| {
+            i.pointer.button_down(PointerButton::Secondary)
+                && !i.pointer.button_down(PointerButton::Primary)
+        });
     if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()
-        && (pane.grab.is_some() || (pane.scrub.is_none() && !shift))
+        && (pane.grab.is_some() || (pane.scrub.is_none() && !shift && !right))
     {
         let grab = pane.grab.get_or_insert(Grab {
             x: pos.x,
@@ -1276,7 +1331,8 @@ fn transport(
         pane.release = Some((grab.view(following.frames), now));
     } else if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()
-        && (pane.scrub.is_some() || shift)
+        && (pane.scrub.is_some() || shift || right)
+        && !pane.pointer_taken
     {
         let held = pane.scrub.map_or(shown, |(held, _)| held);
         let f = held.frame_at(pos.x, rect.left(), width) / total.get() as f64;
@@ -1284,7 +1340,9 @@ fn transport(
             out.push(Input::Action(Action::ScrubHold(f)));
         }
         pane.scrub = Some((held, f));
-    } else if let Some((held, _)) = pane.scrub.take() {
+    } else if !response.is_pointer_button_down_on()
+        && let Some((held, _)) = pane.scrub.take()
+    {
         out.push(Input::Action(Action::ScrubRelease));
         pane.release = Some((held, now));
     }
