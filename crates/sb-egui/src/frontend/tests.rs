@@ -472,10 +472,15 @@ fn clicking_a_row_selects_it_and_double_click_activates() {
 }
 
 #[test]
-fn pressing_and_dragging_in_the_waveform_holds_and_releases_at_fractions() {
-    let mut h = Harness::new();
+fn shift_pressing_and_dragging_in_the_waveform_holds_and_releases_at_fractions() {
+    let mut h = paused_at_start();
+    // Seek to the middle: at whole-file zoom the centred view then spans the whole file.
+    h.frontend
+        .app
+        .dispatch(Input::Action(Action::SeekToFraction(0.5)));
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let at = |f: f32| pos2(wave.left() + f * wave.width(), wave.center().y);
+    h.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
     h.take_log();
     h.press(at(0.25));
     h.move_to(at(0.5));
@@ -516,16 +521,16 @@ fn scrolling_over_the_waveform_seeks_and_over_the_tree_does_not() {
 }
 
 #[test]
-fn a_phased_touchpad_scroll_holds_until_the_fingers_lift() {
+fn a_shift_phased_touchpad_scroll_holds_until_the_fingers_lift() {
     let mut h = Harness::new();
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     h.move_to(wave.center());
     h.take_log();
     let quarter = vec2(-wave.width() / 4.0, 0.0);
     let point = MouseWheelUnit::Point;
-    h.scroll(point, quarter, TouchPhase::Start, Modifiers::NONE);
-    h.scroll(point, quarter, TouchPhase::Move, Modifiers::NONE);
-    h.scroll(point, vec2(0.0, 0.0), TouchPhase::Move, Modifiers::NONE);
+    h.scroll(point, quarter, TouchPhase::Start, Modifiers::SHIFT);
+    h.scroll(point, quarter, TouchPhase::Move, Modifiers::SHIFT);
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::Move, Modifiers::SHIFT);
     let held = actions(&h.take_log());
     assert_eq!(held.len(), 2, "{held:?}");
     assert!(
@@ -536,7 +541,7 @@ fn a_phased_touchpad_scroll_holds_until_the_fingers_lift() {
     // The lift arrives wherever the pointer is.
     h.move_to(h.rect(row_id(Pane::Tree, 0)).center());
     h.take_log();
-    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::NONE);
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::SHIFT);
     assert_eq!(actions(&h.take_log()), [Action::ScrubRelease]);
 
     h.move_to(wave.center());
@@ -548,11 +553,10 @@ fn a_phased_touchpad_scroll_holds_until_the_fingers_lift() {
 }
 
 #[test]
-fn shift_dragging_grabs_the_waveform_and_letting_go_releases_it() {
+fn dragging_grabs_the_waveform_and_letting_go_releases_it() {
     let mut h = paused_at_start();
     h.frame(vec![text("++")]);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
-    h.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
     h.take_log();
     h.press(wave.center());
     h.move_to(wave.center() - vec2(wave.width() / 4.0, 0.0));
@@ -579,16 +583,157 @@ fn shift_dragging_grabs_the_waveform_and_letting_go_releases_it() {
 }
 
 #[test]
-fn a_shift_touchpad_scroll_grabs_until_the_fingers_lift() {
+fn a_grab_view_shifts_the_press_view_by_the_hands_frame_delta() {
+    let grab = Grab {
+        x: 10.0,
+        frame: 100.0,
+        view_start: 40.0,
+        frames_per_point: 2.0,
+        hand: 260.0,
+        sent: None,
+    };
+    let view = grab.view(500.0);
+    assert_eq!(view.start, 200.0, "40 + (260 - 100)");
+    assert_eq!(view.frames, 500.0);
+}
+
+#[test]
+fn dragging_past_the_end_keeps_dragging_the_view_into_blank() {
+    let mut h = paused_at_start();
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let total = h.view().now_playing.as_ref().unwrap().frames.unwrap() as f64;
+    h.take_log();
+    h.press(wave.center());
+    // Two view widths left: at whole-file zoom the hand's target runs a whole file past the end.
+    h.move_to(wave.center() - vec2(2.0 * wave.width(), 0.0));
+    let log = actions(&h.take_log());
+    let targets: Vec<f64> = log
+        .iter()
+        .filter_map(|a| match a {
+            Action::RubberTo(f) => Some(*f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets.first(), Some(&0.0), "{targets:?}");
+    assert_eq!(
+        targets.last(),
+        Some(&1.0),
+        "the target stays clamped at the end: {targets:?}"
+    );
+    let grab = h.frontend.waveform.grab.expect("still grabbed");
+    let view = grab.view(total);
+    assert!(
+        view.start >= total,
+        "the view followed the hand past the end: {view:?}"
+    );
+    assert!(
+        h.frontend
+            .waveform
+            .picture
+            .columns
+            .iter()
+            .all(Option::is_none),
+        "past the file every column pads with blank"
+    );
+    let output = h.frame(vec![]);
+    assert!(
+        !rendered_text(&output).contains("loading waveform"),
+        "a known file dragged out of view is blank, not loading"
+    );
+}
+
+#[test]
+fn the_playhead_stays_put_while_dragging_past_the_end() {
+    let mut h = paused_at_start();
+    // Seek to the middle so the press view is centred on the playhead.
+    h.frontend
+        .app
+        .dispatch(Input::Action(Action::SeekToFraction(0.5)));
+    h.frame(vec![text("++")]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let total = h.view().now_playing.as_ref().unwrap().frames.unwrap() as f64;
+    h.take_log();
+    h.press(wave.center());
+    let before = playhead_x(&h.frame(vec![]), wave);
+    // Three view widths left: the hand's target runs three quarters of a file past the middle.
+    h.move_to(wave.center() - vec2(3.0 * wave.width(), 0.0));
+    let after = playhead_x(&h.frame(vec![]), wave);
+    let grab = h.frontend.waveform.grab.expect("still grabbed");
+    assert!(grab.hand > total, "the hand is past the end: {}", grab.hand);
+    assert!(
+        before.is_some_and(|x| (x - wave.center().x).abs() < 0.01),
+        "the playhead starts at the centre: {before:?}"
+    );
+    assert!(
+        match (before, after) {
+            (Some(b), Some(a)) => (a - b).abs() < 0.01,
+            _ => false,
+        },
+        "the playhead stays put while the view drags on: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn dragging_past_the_start_pads_blank_on_the_left() {
+    let mut h = paused_at_start();
+    h.frame(vec![text("++")]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let total = h.view().now_playing.as_ref().unwrap().frames.unwrap() as f64;
+    let span = total / 4.0;
+    // At the start the view is centred on the cursor: the track begins at the centre and the
+    // left half pads with blank.
+    let columns = &h.frontend.waveform.picture.columns;
+    let half = columns.len() / 2;
+    assert!(
+        columns[..half - 1].iter().all(Option::is_none),
+        "before the track the view pads with blank"
+    );
+    assert!(
+        columns[half + 1..].iter().any(Option::is_some),
+        "the track draws right of the cursor"
+    );
+    h.take_log();
+    h.press(wave.center());
+    // Half a view width right: the hand's target runs an eighth of the file before the start.
+    h.move_to(wave.center() + vec2(wave.width() / 2.0, 0.0));
+    let log = actions(&h.take_log());
+    assert!(
+        log.iter()
+            .filter_map(|a| match a {
+                Action::RubberTo(f) => Some(*f),
+                _ => None,
+            })
+            .all(|f| f == 0.0),
+        "the target stays clamped at the start: {log:?}"
+    );
+    let grab = h.frontend.waveform.grab.expect("still grabbed");
+    let view = grab.view(span);
+    assert!(
+        (view.start + total / 4.0).abs() < 1.0,
+        "the view followed the hand before the start: {view:?}"
+    );
+    assert!(
+        h.frontend
+            .waveform
+            .picture
+            .columns
+            .iter()
+            .all(Option::is_none),
+        "dragged fully before the start, every column pads with blank"
+    );
+}
+
+#[test]
+fn a_touchpad_scroll_grabs_until_the_fingers_lift() {
     let mut h = Harness::new();
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     h.move_to(wave.center());
     h.take_log();
     let quarter = vec2(-wave.width() / 4.0, 0.0);
     let point = MouseWheelUnit::Point;
-    h.scroll(point, quarter, TouchPhase::Start, Modifiers::SHIFT);
-    h.scroll(point, quarter, TouchPhase::Move, Modifiers::SHIFT);
-    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::SHIFT);
+    h.scroll(point, quarter, TouchPhase::Start, Modifiers::NONE);
+    h.scroll(point, quarter, TouchPhase::Move, Modifiers::NONE);
+    h.scroll(point, vec2(0.0, 0.0), TouchPhase::End, Modifiers::NONE);
     let log = actions(&h.take_log());
     assert_eq!(log.len(), 3, "{log:?}");
     assert!(
@@ -730,6 +875,23 @@ fn longest_line_in(output: &FullOutput, rect: Rect) -> usize {
         .unwrap_or(0)
 }
 
+/// The x of the playhead line drawn in `rect`: the full-height 1.5 px vline (wave columns are
+/// 1 px, the minimap's playhead lies in another rect).
+fn playhead_x(output: &FullOutput, rect: Rect) -> Option<f32> {
+    fn find(shape: &Shape, rect: Rect) -> Option<f32> {
+        match shape {
+            Shape::LineSegment { points, stroke } => (stroke.width == 1.5
+                && points[0].x == points[1].x
+                && points[0].y == rect.top()
+                && points[1].y == rect.bottom())
+            .then_some(points[0].x),
+            Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, rect)),
+            _ => None,
+        }
+    }
+    output.shapes.iter().find_map(|c| find(&c.shape, rect))
+}
+
 #[test]
 fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
     let log = Rc::new(RefCell::new(Vec::new()));
@@ -810,17 +972,18 @@ fn the_spectrogram_mode_draws_a_texture_once_the_transform_is_done() {
 }
 
 #[test]
-fn clicking_a_zoomed_waveform_seeks_within_the_visible_range() {
+fn shift_clicking_a_zoomed_waveform_seeks_within_the_visible_range() {
     let mut h = paused_at_start();
     h.frame(vec![text("++")]);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
     h.take_log();
     h.click(pos2(wave.right() - 1.0, wave.center().y));
     let seeks = holds(&h.take_log());
     assert_eq!(seeks.len(), 1, "{seeks:?}");
     assert!(
-        (seeks[0] - 0.25).abs() < 0.01,
-        "a quarter of the file shows from the start: {seeks:?}"
+        (seeks[0] - 0.125).abs() < 0.01,
+        "an eighth of the file shows right of the cursor at the start: {seeks:?}"
     );
 }
 
@@ -894,10 +1057,11 @@ fn a_saved_zoom_opens_zoomed() {
     );
     pause_at_start(&mut h);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
+    h.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
     h.click(pos2(wave.right() - 1.0, wave.center().y));
     let seeks = holds(&h.take_log());
     assert_eq!(seeks.len(), 1, "{seeks:?}");
-    assert!((seeks[0] - 0.25).abs() < 0.01, "{seeks:?}");
+    assert!((seeks[0] - 0.125).abs() < 0.01, "{seeks:?}");
     assert_eq!(h.zoom(), Some(seconds / 4.0), "clicking keeps the zoom");
 }
 
@@ -2076,9 +2240,10 @@ fn a_pane_drag_saves_the_layout_slice() {
 }
 
 #[test]
-fn holding_still_on_a_zoomed_waveform_holds_once() {
+fn shift_holding_still_on_a_zoomed_waveform_holds_once() {
     let mut h = Harness::new();
     h.frame(vec![text("++")]);
+    h.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let at = pos2(wave.right() - 50.0, wave.center().y);
     h.take_log();
@@ -2280,7 +2445,7 @@ fn seeks(log: &[Input]) -> Vec<f64> {
 }
 
 /// The demo plays on wall-clock time, so a zoomed view that should start at frame 0 needs it
-/// paused there, past the release glide of the seeking click.
+/// paused and restarted there; `r` seeks without involving the pointer gestures.
 fn paused_at_start() -> Harness {
     let mut h = Harness::new();
     pause_at_start(&mut h);
@@ -2289,8 +2454,7 @@ fn paused_at_start() -> Harness {
 
 fn pause_at_start(h: &mut Harness) {
     h.frame(vec![key(egui::Key::Space)]);
-    let wave = h.rect(Id::unique(WAVEFORM_ID));
-    h.click(pos2(wave.left(), wave.center().y));
+    h.frame(vec![text("r")]);
     h.settle();
     h.settle();
     h.take_log();
@@ -2315,13 +2479,17 @@ fn minimap_windows(h: &mut Harness) -> usize {
 
 #[test]
 fn the_minimap_stays_under_the_waveform_at_every_zoom() {
-    let mut h = Harness::new();
+    let mut h = paused_at_start();
+    // Seek to the middle: at whole-file zoom the centred view then covers the whole file.
+    h.frontend
+        .app
+        .dispatch(Input::Action(Action::SeekToFraction(0.5)));
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let strip = minimap(&h).expect("at whole zoom");
     assert_eq!(strip.height(), MINIMAP_MIN_HEIGHT);
     assert!(strip.top() >= wave.bottom(), "{strip:?} under {wave:?}");
     assert!(wave.height() >= MINIMAP_MIN_HEIGHT, "{wave:?}");
-    assert_eq!(minimap_windows(&mut h), 0, "nothing to mark at whole zoom");
+    assert_eq!(minimap_windows(&mut h), 0, "the whole file needs no mark");
 
     for (zoom, windows) in [("+", 1), ("0", 0)] {
         h.frame(vec![text(zoom)]);
@@ -2419,12 +2587,14 @@ fn clicking_the_minimap_seeks_to_that_share_of_the_whole_file() {
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let strip = minimap(&h).expect("zoomed");
     h.take_log();
+    h.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
     h.click(pos2(wave.right() - 1.0, wave.center().y));
     let main = holds(&h.take_log());
     assert!(
-        main.len() == 1 && (main[0] - 0.25).abs() < 0.01,
+        main.len() == 1 && (main[0] - 0.125).abs() < 0.01,
         "the waveform maps through the zoomed view: {main:?}"
     );
+    h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
     h.click(pos2(strip.left() + 0.75 * strip.width(), strip.center().y));
     let mini = seeks(&h.take_log());
     assert!(
@@ -2489,14 +2659,14 @@ fn a_zoomed_waveform_shows_the_times_of_its_visible_range() {
         .clone()
         .expect("demo file");
     let rate = np.sample_rate.unwrap();
-    let quarter = format::time((np.frames.unwrap() as f64 / 4.0).round() as u64, rate);
+    let eighth = format::time((np.frames.unwrap() as f64 / 8.0).round() as u64, rate);
     let mut h = paused_at_start();
-    assert!(!rendered_text(&h.frame(vec![])).contains(&quarter));
+    assert!(!rendered_text(&h.frame(vec![])).contains(&eighth));
     h.frame(vec![text("++")]);
     let shown = rendered_text(&h.frame(vec![]));
     assert!(
-        shown.contains("0:00.000") && shown.contains(&quarter),
-        "a quarter of the file from the start: {shown}"
+        shown.contains("0:00.000") && shown.contains(&eighth),
+        "an eighth of the file shows right of the cursor at the start: {shown}"
     );
 }
 

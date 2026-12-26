@@ -230,26 +230,26 @@ fn paint_playhead(painter: &Painter, rect: Rect, playhead: Option<f32>, colors: 
     }
 }
 
-/// Where `visible` lies across a whole-file strip `[left, left + width]`: at least
-/// [`MIN_WINDOW_WIDTH`] wide and inside the strip.
+/// Where `visible` lies across a whole-file strip `[left, left + width]`: the part of the file
+/// the view shows, at least [`MIN_WINDOW_WIDTH`] wide and inside the strip. A view past an end
+/// marks only up to that end; one fully past an end collapses to a mark at it.
 pub(crate) fn window(visible: Visible, total: f64, left: f32, width: f32) -> Rangef {
     let right = left + width;
     let x = |frame: f64| left + (frame / total * f64::from(width)) as f32;
-    let (mut min, mut max) = (x(visible.start), x(visible.end()));
+    let (a, b) = (
+        x(visible.start).clamp(left, right),
+        x(visible.end()).clamp(left, right),
+    );
+    let (mut min, mut max) = (a.min(b), a.max(b));
     if max - min < MIN_WINDOW_WIDTH {
-        let centre = (min + max) / 2.0;
-        min = centre - MIN_WINDOW_WIDTH / 2.0;
-        max = centre + MIN_WINDOW_WIDTH / 2.0;
+        let half = MIN_WINDOW_WIDTH / 2.0;
+        let lo = left + half;
+        let hi = (right - half).max(lo);
+        let centre = ((min + max) / 2.0).clamp(lo, hi);
+        min = centre - half;
+        max = centre + half;
     }
-    if min < left {
-        max += left - min;
-        min = left;
-    }
-    if max > right {
-        min -= max - right;
-        max = right;
-    }
-    Rangef::new(min.max(left), max)
+    Rangef::new(min, max)
 }
 
 pub(crate) fn paint_window(painter: &Painter, rect: Rect, x: Rangef, colors: &Colors) {
@@ -355,11 +355,13 @@ pub(crate) fn paint_loop_points(
     }
 }
 
-/// The times of the first and last visible frame in the bottom corners of `rect`.
+/// The times of the first and last visible frame in the bottom corners of `rect`, clamped to
+/// the file: a view dragged past its ends pads with blank and labels the file's edges.
 pub(crate) fn paint_range(
     painter: &Painter,
     rect: Rect,
     visible: Visible,
+    total: f64,
     rate: u32,
     colors: &Colors,
 ) {
@@ -370,7 +372,7 @@ pub(crate) fn paint_range(
         (visible.start, inset.left_bottom(), Align2::LEFT_BOTTOM),
         (visible.end(), inset.right_bottom(), Align2::RIGHT_BOTTOM),
     ] {
-        let text = format::time(frame.round().max(0.0) as u64, rate);
+        let text = format::time(frame.round().clamp(0.0, total) as u64, rate);
         let galley = painter.layout_no_wrap(text, font.clone(), colors.text);
         let at = anchor.anchor_size(corner, galley.size());
         // The backing keeps the time legible over the wave.
@@ -466,5 +468,33 @@ mod tests {
     #[test]
     fn a_window_past_the_file_is_clamped_to_the_strip() {
         assert_eq!(of(-5_000.0, 120_000.0), Rangef::new(10.0, 1010.0));
+    }
+
+    #[test]
+    fn a_window_past_one_end_marks_only_up_to_that_end() {
+        assert_eq!(
+            of(-50_000.0, 100_000.0),
+            Rangef::new(10.0, 510.0),
+            "past the start"
+        );
+        assert_eq!(
+            of(50_000.0, 100_000.0),
+            Rangef::new(510.0, 1010.0),
+            "past the end"
+        );
+    }
+
+    #[test]
+    fn a_window_fully_past_an_end_collapses_to_a_mark_at_it() {
+        assert_eq!(
+            of(-250_000.0, 100_000.0),
+            Rangef::new(10.0, 12.0),
+            "before the start"
+        );
+        assert_eq!(
+            of(150_000.0, 100_000.0),
+            Rangef::new(1008.0, 1010.0),
+            "past the end"
+        );
     }
 }

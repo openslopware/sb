@@ -165,15 +165,32 @@ pub(crate) struct Frontend {
     waveform: WaveformPane,
 }
 
-/// A Shift-drag of the waveform: the frame under the playhead and the pointer at the press, and
-/// the view's scale then. The frame under the pointer stays under it.
+/// A drag of the waveform (ADR-0023): the pointer and the playhead's frame at the press, the
+/// view's start then, the view's scale, and the newest frame the hand puts under the playhead.
+/// The target keeps the press frame under the hand's delta; the view shifts by the same delta,
+/// so dragging past the file's ends keeps moving the waveform into blank padding there.
 #[derive(Clone, Copy, Debug)]
 struct Grab {
     x: f32,
     frame: f64,
+    /// The view's start at the press; the dragged view shifts it by the hand's delta.
+    view_start: f64,
     frames_per_point: f64,
+    /// The newest unclamped frame the hand puts under the playhead.
+    hand: f64,
     /// The last fraction sent.
     sent: Option<f64>,
+}
+
+impl Grab {
+    /// The view while grabbed: the press view shifted by the hand's frame delta, so the
+    /// waveform moves with the hand past the file's ends instead of stopping there.
+    fn view(&self, span: f64) -> Visible {
+        Visible {
+            start: self.view_start + (self.hand - self.frame),
+            frames: span,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -189,13 +206,13 @@ struct WaveformPane {
     view: WaveView,
     /// Waveform keys typed since the last frame, applied once the waveform's width is known.
     keys: Vec<WaveKey>,
-    /// While the pointer is held on the waveform: the range it maps onto and the last fraction
-    /// sent. The range is frozen because each seek recentres the view, which would move the
-    /// frame under a still pointer and seek again every frame.
+    /// While the pointer is Shift-held on the waveform: the range it maps onto and the last
+    /// fraction sent. The range is frozen because each seek recentres the view, which would move
+    /// the frame under a still pointer and seek again every frame.
     scrub: Option<(Visible, f64)>,
     /// After a scrub: the view at release and when, from which it glides back to following.
     release: Option<(Visible, f64)>,
-    /// A touchpad scroll gesture began over the waveform and has not ended (ADR-0025). Only
+    /// A Shift touchpad scroll gesture began over the waveform and has not ended (ADR-0025). Only
     /// backends that report scroll phases (Wayland) start one; wheels never do.
     scroll_gesture: bool,
     /// That gesture is holding a loop, so its end releases it.
@@ -207,10 +224,13 @@ struct WaveformPane {
     /// The range shown while a loop shorter than the view plays; following the looping playhead
     /// would shift the waveform back at every wrap.
     held_view: Option<HeldView>,
-    /// The waveform is grabbed by a Shift-drag (ADR-0023).
+    /// The waveform is grabbed by a drag (ADR-0023).
     grab: Option<Grab>,
-    /// A Shift touchpad scroll gesture grabbed the waveform; its end lets go.
+    /// A plain touchpad scroll gesture began over the waveform and has not ended; its horizontal
+    /// steps grab, once one arrives.
     scroll_grab: bool,
+    /// That gesture has grabbed the waveform, so its end lets go.
+    scroll_grabbing: bool,
     mid: MidCache,
     picture: Picture,
     spectro: SpectroCache,
@@ -934,6 +954,22 @@ fn paint_shelf_row(ui: &Ui, rect: Rect, row: &ShelfRow, color: Color32) {
     }
 }
 
+/// The view shown without a grab: a held range, a release glide, or following the playhead.
+/// Pure; the glide's side effects (ending it, repainting) stay with the match in `transport`.
+/// A new grab anchors at this view so pressing never jumps it.
+fn view_without_grab(
+    held: Option<Visible>,
+    release: Option<(Visible, f64)>,
+    following: Visible,
+    now: f64,
+) -> Visible {
+    match (held, release) {
+        (Some(held), _) => held,
+        (None, Some((from, at))) => from.toward(following, (now - at) / RELEASE_GLIDE_SECONDS),
+        (None, None) => following,
+    }
+}
+
 fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut Vec<Input>) {
     ui.horizontal(|ui| match &view.now_playing {
         Some(np) => {
@@ -1051,7 +1087,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     let minimap_held = minimap
         .as_ref()
         .is_some_and(|(_, r)| r.is_pointer_button_down_on());
-    let grabbed = pane.grab.is_some() || pane.scroll_grab || np.scrubbing;
+    let grabbed = pane.grab.is_some() || pane.scroll_grabbing || np.scrubbing;
     // The playhead takes a jump this short for clock noise.
     let short_loop = np
         .loop_region
@@ -1077,8 +1113,8 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
             };
             if over && phase == Some(TouchPhase::Start) {
                 let shift = matches!(event, Event::MouseWheel { modifiers, .. } if modifiers.shift);
-                pane.scroll_gesture = !shift;
-                pane.scroll_grab = shift;
+                pane.scroll_gesture = shift;
+                pane.scroll_grab = !shift;
             }
             if over && let Some(gesture) = wave_gesture(event, width, share as f32) {
                 match gesture {
@@ -1089,6 +1125,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
                     }
                     Gesture::Seek(Action::SeekByWidthFraction(w)) if pane.scroll_grab => {
                         out.push(Input::Action(Action::RubberBy(w)));
+                        pane.scroll_grabbing = true;
                     }
                     Gesture::Seek(action) => out.push(Input::Action(action)),
                 }
@@ -1097,19 +1134,27 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
                 if pane.scroll_holding {
                     out.push(Input::Action(Action::ScrubRelease));
                 }
-                if pane.scroll_grab {
+                if pane.scroll_grabbing {
                     out.push(Input::Action(Action::RubberRelease));
                 }
                 pane.scroll_gesture = false;
                 pane.scroll_holding = false;
                 pane.scroll_grab = false;
+                pane.scroll_grabbing = false;
             }
         }
     });
     for zoom in zooms {
         pane.view.zoom(zoom, file, width);
     }
-    let following = pane.view.visible(position, file, width);
+    // Unless in loop mode the view centres on the playhead: the cursor stays at the centre and
+    // the file pads with blank past its ends. In loop mode it follows clamped, so a loop can
+    // stand still and the cursor move within it.
+    let following = if view.looping {
+        pane.view.visible(position, file, width)
+    } else {
+        pane.view.centred(position, file, width)
+    };
     pane.hold_view(np, following, reading.rate, now, grabbed);
     let shown = pane.held_view.as_ref().map_or(following, |held| held.view);
     if nudge != 0.0 {
@@ -1117,28 +1162,42 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         out.push(Input::Action(Action::NudgeHold(f)));
     }
 
+    // The view on screen before any grab this frame; a new grab anchors at it and then shifts
+    // it by the hand's frame delta, so the waveform tracks the hand through the file's ends.
+    let anchor = {
+        let held = pane
+            .scrub
+            .map(|(held, _)| held)
+            .or(pane.held_view.as_ref().map(|held| held.view));
+        view_without_grab(held, pane.release, following, now)
+    };
     let shift = ui.input(|i| i.modifiers.shift);
     if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()
-        && (pane.grab.is_some() || (pane.scrub.is_none() && shift))
+        && (pane.grab.is_some() || (pane.scrub.is_none() && !shift))
     {
         let grab = pane.grab.get_or_insert(Grab {
             x: pos.x,
             frame: position,
+            view_start: anchor.start,
             frames_per_point: following.frames / f64::from(width.max(1.0)),
+            hand: position,
             sent: None,
         });
         let frame = grab.frame - f64::from(pos.x - grab.x) * grab.frames_per_point;
+        grab.hand = frame;
         let f = (frame / total.get() as f64).clamp(0.0, 1.0);
         if grab.sent != Some(f) {
             out.push(Input::Action(Action::RubberTo(f)));
             grab.sent = Some(f);
         }
-    } else if pane.grab.take().is_some() {
+    } else if let Some(grab) = pane.grab.take() {
         out.push(Input::Action(Action::RubberRelease));
-        pane.release = Some((following, now));
+        // The glide returns from where the hand left the view, past the file's ends included.
+        pane.release = Some((grab.view(following.frames), now));
     } else if response.is_pointer_button_down_on()
         && let Some(pos) = response.interact_pointer_pos()
+        && (pane.scrub.is_some() || shift)
     {
         let held = pane.scrub.map_or(shown, |(held, _)| held);
         let f = held.frame_at(pos.x, rect.left(), width) / total.get() as f64;
@@ -1166,21 +1225,29 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
         .scrub
         .map(|(held, _)| held)
         .or(pane.held_view.as_ref().map(|held| held.view));
-    let visible = match (held, pane.release) {
-        (Some(held), _) => held,
-        (None, Some((from, at))) => {
+    let dragged = pane.grab.map(|grab| grab.view(following.frames));
+    let visible = if let Some(view) = dragged {
+        view
+    } else {
+        // The glide's side effects, as when it is the shown view.
+        if held.is_none()
+            && let Some((_, at)) = pane.release
+        {
             let along = (now - at) / RELEASE_GLIDE_SECONDS;
             if along >= 1.0 {
                 pane.release = None;
             } else {
                 ui.ctx().request_repaint();
             }
-            from.toward(following, along)
         }
-        (None, None) => following,
+        view_without_grab(held, pane.release, following, now)
     };
 
-    let playhead = visible.x_of(position, rect.left(), width);
+    // While grabbed the playhead marks the hand's target rather than the clamped playback
+    // position: the view shifts with the hand, so the line stays put on screen and comes to
+    // rest over the blank padding once the target runs past the file's ends.
+    let marked = pane.grab.map_or(position, |grab| grab.hand);
+    let playhead = visible.x_of(marked, rect.left(), width);
     match pane.view.mode {
         WaveMode::Waveform => {
             if pane.mid.update(&np.path, np.pcm.as_ref(), MID_BUDGET) {
@@ -1192,10 +1259,13 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
                 mid: pane.mid.level(),
             };
             pane.picture.draw(sources, visible, width.max(0.0) as usize);
+            // A view dragged past the file's ends draws blank there, not "loading": what matters
+            // is whether the file is known, not whether this view has columns to draw.
+            let known = np.peaks.is_some() || np.pcm.is_some();
             waveform::paint(
                 ui.painter(),
                 rect,
-                (!pane.picture.is_empty()).then_some((&pane.picture, visible)),
+                known.then_some((&pane.picture, visible)),
                 Columns::Extremes,
                 Some(playhead),
                 &colors,
@@ -1226,9 +1296,18 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     if let Some(hold) = np.hold {
         waveform::paint_span(ui.painter(), rect, visible, hold, 0.25, &colors);
     }
-    let zoomed = visible.frames < total.get() as f64;
-    if zoomed && let Some(rate) = file.rate {
-        waveform::paint_range(ui.painter(), rect, visible, rate.get(), &colors);
+    // Labels and the minimap window mark the visible range whenever it does not cover the whole
+    // file; with the centred view that includes whole-file zoom away from mid-file.
+    let partial = visible.start > 0.0 || visible.end() < total.get() as f64;
+    if partial && let Some(rate) = file.rate {
+        waveform::paint_range(
+            ui.painter(),
+            rect,
+            visible,
+            total.get() as f64,
+            rate.get(),
+            &colors,
+        );
     }
 
     let Some((strip, _)) = minimap else {
@@ -1253,7 +1332,7 @@ fn transport(ui: &mut Ui, view: &ViewModel, pane: &mut WaveformPane, out: &mut V
     if let Some(points) = np.loop_region {
         waveform::paint_loop_points(ui.painter(), strip, all, points, &colors);
     }
-    if zoomed {
+    if partial {
         let x = waveform::window(visible, total.get() as f64, strip.left(), strip.width());
         waveform::paint_window(ui.painter(), strip, x, &colors);
     }

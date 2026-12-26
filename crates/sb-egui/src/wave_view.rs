@@ -68,6 +68,18 @@ impl WaveView {
         follow(self.span(file, width), position, file.frames)
     }
 
+    /// The view centred on `position` without clamping to the file: the playhead stays at the
+    /// centre and the file pads with blank past its ends, so a track starts at the cursor and
+    /// scrolls in from the right. Used unless in loop mode, where the view follows clamped so
+    /// a loop can stand still and the cursor move within it.
+    pub(crate) fn centred(&self, position: f64, file: Extent, width: f32) -> Visible {
+        let span = self.span(file, width);
+        Visible {
+            start: position - span / 2.0,
+            frames: span,
+        }
+    }
+
     /// Frames across the width for `file`, which leaves the stored seconds as they are.
     fn span(&self, file: Extent, width: f32) -> f64 {
         let frames = match (self.seconds, file.rate) {
@@ -124,8 +136,9 @@ impl Visible {
     }
 }
 
-/// The follow rule: centred on the playhead, clamped to the file, so near either end the view
-/// stops and the playhead moves.
+/// The loop-mode follow rule: centred on the playhead, clamped to the file, so near either end
+/// the view stops and the playhead moves. Outside loop mode the view is centred without
+/// clamping instead ([`WaveView::centred`]) and the playhead never leaves the centre.
 fn follow(span: f64, position: f64, total: NonZeroU64) -> Visible {
     let total = total.get() as f64;
     Visible {
@@ -206,6 +219,38 @@ mod tests {
             view.visible(100_000.0, file(100_000), WIDTH).start,
             99_000.0
         );
+    }
+
+    #[test]
+    fn centred_keeps_the_playhead_at_the_centre_past_the_file_ends() {
+        let view = zoomed(1.0);
+        let n = file(100_000);
+        assert_eq!(
+            view.centred(0.0, n, WIDTH),
+            Visible {
+                start: -500.0,
+                frames: 1000.0
+            },
+            "at the start the view reaches half a span before the file"
+        );
+        assert_eq!(view.centred(50_000.0, n, WIDTH).start, 49_500.0);
+        assert_eq!(
+            view.centred(100_000.0, n, WIDTH),
+            Visible {
+                start: 99_500.0,
+                frames: 1000.0
+            },
+            "at the end it reaches half a span past the file"
+        );
+    }
+
+    #[test]
+    fn centred_scrolls_even_when_the_whole_file_fits() {
+        let view = WaveView::default();
+        let n = file(100_000);
+        assert_eq!(view.centred(0.0, n, WIDTH).start, -50_000.0);
+        assert_eq!(view.centred(50_000.0, n, WIDTH).start, 0.0);
+        assert_eq!(view.centred(100_000.0, n, WIDTH).start, 50_000.0);
     }
 
     #[test]
