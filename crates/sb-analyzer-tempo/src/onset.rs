@@ -104,6 +104,13 @@ impl OnsetDetector {
         &self.values
     }
 
+    /// Takes the values produced so far, leaving the detector empty. The realtime estimator
+    /// ([`crate::live`]) drains them so a long capture does not grow this `Vec` without bound;
+    /// the batch analyzer reads [`values`](Self::values) instead and is unaffected.
+    pub(crate) fn drain_values(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.values)
+    }
+
     fn detect(&mut self) -> f32 {
         for ((bin, &sample), &w) in self.spectrum.iter_mut().zip(&self.frame).zip(&self.window) {
             *bin = Complex::new(sample * w, 0.0);

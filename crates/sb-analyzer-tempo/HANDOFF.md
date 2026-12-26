@@ -2,6 +2,20 @@
 
 ## Done
 
+- **Realtime API (ADR-0044 decision 4)**: `pub mod live` exposes `LiveTempo` (`new`,
+  `push(&[f32])` mono 44.1 kHz any block size, `reading() -> Option<LiveReading>`) — the batch
+  stages reused incrementally on the same lattice: `OnsetDetector` (drained via the new
+  `drain_values` so long captures stay bounded), the adaptive threshold finalized per value
+  once its ±8 context exists (computed by `adaptive_threshold` itself over the context slice,
+  so values are identical to batch), the comb filterbank per completed 512-value window every
+  128 values, a sliding Viterbi decode over the last 16 windows, and fractional refine on the
+  last 4096 thresholded values up to the completing window's end — the reading is a pure
+  function of the window index, so block splits give identical readings. First reading with
+  the first scorable window (~6.04 s = 520 detection values), updates every ~1.5 s; confidence
+  = salience × stability over the recent windows; `None` while the recent windows hold no
+  evidence. Visibility changes: `period::WINDOW`/`WINDOW_HOP`/`THRESHOLD_SPAN` made
+  `pub(crate)`; nothing else. Batch behavior unchanged (provider version stays `5`; the batch
+  tests pass unmodified).
 - `TempoAnalyzerFactory { pub snap_loops: bool }` implements `AnalyzerFactory`. `Default` has
   `snap_loops: true`. Provider id `tempo`, version `5`, `Cost::Moderate`, produces
   `[FacetKind::Tempo]`.

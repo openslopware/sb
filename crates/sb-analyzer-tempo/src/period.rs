@@ -12,12 +12,15 @@ pub(crate) const MAX_PERIOD: usize = 86;
 pub(crate) const PERIODS: usize = MAX_PERIOD - MIN_PERIOD + 1;
 
 /// Analysis window: 512 samples (5.9 s) hold four comb elements of the longest period.
-const WINDOW: usize = 512;
+/// Shared with the realtime estimator ([`crate::live`]), which cuts the same windows
+/// incrementally.
+pub(crate) const WINDOW: usize = 512;
 /// Window step: 128 samples (1.5 s), so consecutive windows share three quarters.
-const WINDOW_HOP: usize = 128;
+pub(crate) const WINDOW_HOP: usize = 128;
 /// Moving-mean span of the adaptive threshold: 16 samples (186 ms), shorter than the
-/// shortest period so beats never raise their own threshold away.
-const THRESHOLD_SPAN: usize = 16;
+/// shortest period so beats never raise their own threshold away. A value is final once
+/// half this span of later values exists ([`crate::live`] finalizes incrementally).
+pub(crate) const THRESHOLD_SPAN: usize = 16;
 /// Comb elements per period: the period and its next three multiples.
 const COMB_ELEMENTS: usize = 4;
 /// The comb's widest element ends here, so no autocorrelation lag beyond it is needed.

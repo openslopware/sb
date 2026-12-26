@@ -23,6 +23,8 @@ mod onset;
 mod period;
 mod viterbi;
 
+pub mod live;
+
 use sb_core::{
     Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Basis, BeatPhase, Channels, Cost, Facet,
     FacetKind, FacetValue, ProviderInfo, Tempo, TempoMap, TempoSpan,
