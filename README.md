@@ -176,6 +176,7 @@ Press `?` in the app for the full list.
 | `v` | Toggle spectrogram |
 | `b` | Hold loop width: ms, 1/4, 1/2, 1 beat, 1, 2, 4 bars |
 | `Ctrl` + `Up` / `Down` | Wider / narrower hold loop, also while it plays |
+| `t` | Tap tempo: tap the external beat, `Enter` applies the matching rate, `Esc` cancels |
 | drag on waveform | Scrub like vinyl; let go to spin back up |
 | `q` | Quit |
 

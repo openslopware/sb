@@ -1,0 +1,9 @@
+views {
+  dynamic view adr_0043 {
+    title 'ADR-0043: tap tempo matches the loaded track's rate to an external beat'
+    user -> sb.egui 't opens the tap-tempo modal; each further t taps the beat'
+    sb.egui -> sb.app 'OpenTapTempo / TapTempo / ApplyTapTempo, Esc cancels'
+    sb.app -> sb.audio 'SetRate: tapped ÷ source tempo under the playhead, clamped 0.25–4.0'
+    sb.app -> sb.egui 'Modal::TapTempo: taps, estimated BPM, track BPM, rate, key labels'
+  }
+}

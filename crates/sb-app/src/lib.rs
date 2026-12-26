@@ -11,6 +11,7 @@ mod rubber;
 mod search;
 mod seek;
 mod shelves;
+mod tap_tempo;
 mod tree;
 
 pub use app::{App, Ports, Startup};

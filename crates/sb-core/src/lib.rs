@@ -65,8 +65,8 @@ pub use index::{
 pub use input::{Action, Input, Key, KeyPress, Mods, Pane};
 pub use pcm::Pcm;
 pub use ports::{
-    Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, Player, ScrubFeel,
-    SettingsStore, ShelfStore, StoreError, SystemClock,
+    Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, MAX_RATE, MIN_RATE,
+    Player, ScrubFeel, SettingsStore, ShelfStore, StoreError, SystemClock,
 };
 pub use search::find as find_match;
 pub use session::{Session, ShelfCursor, ShelvesSession, TreeSession};

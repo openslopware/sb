@@ -124,6 +124,11 @@ pub trait Library {
 /// The sound is always where the caller put the playhead (ADR-0024). Every call that moves it
 /// jumps there or, as `scrub` does, follows within a stated limit; it never plays its way there
 /// from further off.
+/// The playback rate's supported range (ADR-0040): `set_rate` clamps to it.
+pub const MIN_RATE: f32 = 0.25;
+/// The playback rate's supported range (ADR-0040): `set_rate` clamps to it.
+pub const MAX_RATE: f32 = 4.0;
+
 pub trait Player {
     fn load(&mut self, path: &Path, play: bool);
     fn play(&mut self);
@@ -139,7 +144,7 @@ pub trait Player {
     /// frame. 1.0 is normal speed, 0.5 half speed (double duration), 2.0 double
     /// speed. Pitch follows speed, as on a turntable — the same semantics `scrub`
     /// documents. The read position stays continuous across a change, so it is
-    /// click-free. Clamps to 0.25..=4.0. While scrubbing, the rate is suspended
+    /// click-free. Clamps to [`MIN_RATE`]..=[`MAX_RATE`]. While scrubbing, the rate is suspended
     /// and `scrub_end` resumes it. Every call returns immediately.
     fn set_rate(&mut self, rate: f32);
     fn position(&self) -> Option<Frame>;

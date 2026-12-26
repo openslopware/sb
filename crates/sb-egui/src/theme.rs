@@ -143,7 +143,7 @@ impl Palette {
 
 pub(crate) const PALETTE_JSON: &str = include_str!("../assets/catppuccin-palette.json");
 pub(crate) const PILL_FONT_FAMILY: &str = "samplebrowser-pill";
-const DEFAULT_PILL_FONT_SIZE: f32 = 10.0;
+pub(crate) const DEFAULT_PILL_FONT_SIZE: f32 = 10.0;
 
 static VENDORED: LazyLock<[Palette; 4]> = LazyLock::new(|| {
     #[derive(Deserialize)]

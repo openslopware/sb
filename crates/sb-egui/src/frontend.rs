@@ -75,6 +75,13 @@ const PILL_PAD_Y: f32 = 2.0;
 const PILL_COLORS: [ColorName; 3] = [ColorName::Sky, ColorName::Green, ColorName::Peach];
 /// The badge fill alpha; status buttons paint at their own alphas (see `pill_button`).
 const PILL_FILL: f32 = 0.24;
+/// The tap-tempo modal's BPM pill font scale against the body text it replaces
+/// (ADR-0043): live-performance readable, far above the rate fader's 1.5x pill.
+const TAP_BPM_FONT_SCALE: f32 = 4.0;
+/// Vertical padding between a modal's sections.
+const MODAL_SECTION_PAD: f32 = 12.0;
+/// Inner margin inside a hint modal's frame, so content never touches the border.
+const MODAL_INNER_PAD: f32 = 20.0;
 /// Status-button fills: dim while off, colored while on, brighter under the pointer. Deliberately
 /// off the badge alpha so a button never reads as a plain badge.
 const BUTTON_FILL_OFF: f32 = 0.10;
@@ -567,7 +574,7 @@ impl Frontend {
                 tree_pane(ui, &self.theme, view, &mut self.tree, &mut out)
             })
             .inner;
-        modals(ui, view);
+        modals(ui, &self.theme, view);
 
         let page = self.tree.rows_visible(pitch);
         if self.tree.viewport > 0.0 && self.page_size != Some(page) {
@@ -904,6 +911,45 @@ fn paint_pill_at(ui: &Ui, rect: Rect, galley: Arc<egui::Galley>, color: Color32,
         rect.center().y - galley.rect.center().y,
     );
     painter.galley(text_pos, galley, color);
+}
+
+/// The tap-tempo modal's centerpiece (ADR-0043): the estimated BPM in a pill at
+/// least 4x the body text it replaces, tempo-sky like every BPM readout, dimmed
+/// until two taps span an interval. Padding keeps the compact pills' proportion.
+fn tap_bpm_pill(ui: &mut Ui, theme: &Theme, tapped_bpm: Option<f32>) {
+    let body = ui.style().text_styles[&egui::TextStyle::Body].size;
+    let size = TAP_BPM_FONT_SCALE * body.max(theme.pill_font_size.get());
+    let font = theme.pill_font_id_sized(size);
+    let (text, color) = match tapped_bpm {
+        Some(bpm) => (
+            format!("{} BPM", format::bpm(bpm)),
+            theme.color(ColorName::Sky),
+        ),
+        None => ("—.— BPM".to_owned(), theme.color(ColorName::Subtext0)),
+    };
+    let galley = ui.painter().layout_no_wrap(text, font, color);
+    let pad = size / crate::theme::DEFAULT_PILL_FONT_SIZE;
+    let size = vec2(
+        galley.mesh_bounds.width() + 2.0 * PILL_PAD_X * pad,
+        galley.rect.height() + 2.0 * PILL_PAD_Y * pad,
+    );
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    paint_pill_at(ui, rect, galley, color, PILL_FILL);
+}
+
+/// A keyboard shortcut mentioned in the UI: a compact pill in hotkey peach —
+/// the stddev pill's color — so key hints read as keys wherever they appear.
+fn key_pill(ui: &mut Ui, theme: &Theme, label: &str) {
+    let color = theme.color(ColorName::Peach);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme.pill_font_id(), color);
+    let size = vec2(
+        galley.mesh_bounds.width() + 2.0 * PILL_PAD_X,
+        galley.rect.height() + 2.0 * PILL_PAD_Y,
+    );
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    paint_pill_at(ui, rect, galley, color, PILL_FILL);
 }
 
 /// The row name, with the search match inverted in the accent and underlined so it still shows
@@ -1930,7 +1976,7 @@ fn status_line(ui: &mut Ui, view: &ViewModel) {
     ui.add(egui::Label::new(RichText::new(&status.text).color(color)).truncate());
 }
 
-fn modals(ui: &Ui, view: &ViewModel) {
+fn modals(ui: &Ui, theme: &Theme, view: &ViewModel) {
     let ctx = ui.ctx();
     match &view.modal {
         Some(Modal::ShelfPicker {
@@ -1944,19 +1990,88 @@ fn modals(ui: &Ui, view: &ViewModel) {
         }
         Some(Modal::Confirm { text, yes, no }) => {
             egui::Modal::new(Id::unique("confirm")).show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                ui.label(RichText::new(text).strong());
-                ui.horizontal(|ui| {
-                    ui.monospace(yes);
-                    ui.label("yes");
-                    ui.add_space(16.0);
-                    ui.monospace(no);
-                    ui.label("no");
-                });
+                egui::Frame::new()
+                    .inner_margin(MODAL_INNER_PAD)
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.label(RichText::new(text).strong());
+                        ui.add_space(MODAL_SECTION_PAD);
+                        ui.horizontal(|ui| {
+                            key_pill(ui, theme, yes);
+                            ui.label("yes");
+                            ui.add_space(16.0);
+                            key_pill(ui, theme, no);
+                            ui.label("no");
+                        });
+                    });
             });
         }
         // Drawn in the status line, so the highlighted tree stays in view undimmed.
-        Some(Modal::Search { .. }) | None => {}
+        Some(Modal::Search { .. }) => {}
+        Some(Modal::TapTempo {
+            taps,
+            tapped_bpm,
+            track_bpm,
+            rate,
+            tap,
+            apply,
+            cancel,
+        }) => {
+            egui::Modal::new(Id::unique("tap-tempo")).show(ctx, |ui| {
+                egui::Frame::new()
+                    .inner_margin(MODAL_INNER_PAD)
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        // Sections stay clearly separated so the source toggle of the next
+                        // iteration (ADR-0043) slots in without rework.
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(MODAL_SECTION_PAD);
+                            ui.heading("Tap tempo");
+                            ui.add_space(MODAL_SECTION_PAD);
+                            tap_bpm_pill(ui, theme, *tapped_bpm);
+                            ui.add_space(MODAL_SECTION_PAD);
+                            match (track_bpm, rate) {
+                                (Some(track), Some(rate)) => {
+                                    let plural = if *taps == 1 { "tap" } else { "taps" };
+                                    ui.label(format!(
+                                        "{taps} {plural} · track {} BPM → rate {rate:.3} · {} BPM",
+                                        format::bpm(*track),
+                                        format::bpm(track * rate)
+                                    ));
+                                }
+                                (Some(track), None) => {
+                                    let plural = if *taps == 1 { "tap" } else { "taps" };
+                                    ui.label(format!(
+                                        "{taps} {plural} · track {} BPM",
+                                        format::bpm(*track)
+                                    ));
+                                }
+                                (None, _) => {
+                                    ui.label(
+                                        RichText::new(
+                                            "no usable track tempo · Enter closes without applying",
+                                        )
+                                        .color(ui.visuals().warn_fg_color),
+                                    );
+                                }
+                            }
+                            ui.add_space(MODAL_SECTION_PAD);
+                            ui.horizontal(|ui| {
+                                key_pill(ui, theme, tap);
+                                ui.label("tap");
+                                ui.add_space(16.0);
+                                key_pill(ui, theme, apply);
+                                ui.label("apply");
+                                ui.add_space(16.0);
+                                key_pill(ui, theme, cancel);
+                                ui.label("cancel");
+                            });
+                            ui.add_space(MODAL_SECTION_PAD);
+                        });
+                    });
+            });
+        }
+        None => {}
     }
     if let Some(rows) = &view.help {
         egui::Modal::new(Id::unique("help")).show(ctx, |ui| {
@@ -1970,7 +2085,7 @@ fn modals(ui: &Ui, view: &ViewModel) {
                         .map(|(k, d)| (k.as_str(), d.as_str()))
                         .chain(WAVE_HELP)
                     {
-                        ui.monospace(keys);
+                        key_pill(ui, theme, keys);
                         ui.label(description);
                         ui.end_row();
                     }

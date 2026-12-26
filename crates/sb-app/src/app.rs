@@ -8,10 +8,10 @@ use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
     EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo, Frame,
     IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level, Library,
-    ListView, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region,
-    ScanCoverage, ScrubFeel, SearchKind, Session, Settings, SettingsStore, ShelfItem, ShelfName,
-    ShelfRow, ShelfSet, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status,
-    StoreError, Tempo, TempoReading, TreeRow, ViewModel, find_match as find,
+    ListView, MAX_RATE, MIN_RATE, Modal, NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority,
+    Region, ScanCoverage, ScrubFeel, SearchKind, Session, Settings, SettingsStore, ShelfItem,
+    ShelfName, ShelfRow, ShelfSet, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt,
+    Status, StoreError, Tempo, TempoReading, TreeRow, ViewModel, find_match as find,
 };
 
 use crate::hold::{self, Anchor};
@@ -19,6 +19,7 @@ use crate::keymap::{Context, Keymap};
 use crate::rubber::Hand;
 use crate::seek;
 use crate::shelves::{Picker, ShelfPane, ShelfRowId, next_member_after, picker_items};
+use crate::tap_tempo;
 use crate::tree::{RevealSettle, RevealStart, Tree};
 
 /// Everything the core talks to. The composition root builds one adapter per port; the state
@@ -77,6 +78,10 @@ enum Mode {
     /// Deleting this shelf awaits confirmation.
     Confirm(ShelfName),
     Help,
+    /// The tap-tempo modal: the tap times of the current series (ADR-0043).
+    TapTempo {
+        taps: Vec<Instant>,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -389,6 +394,7 @@ impl App {
             (Mode::Search { .. }, _) => &[Context::Search],
             (Mode::Confirm(_), _) => &[Context::Confirm],
             (Mode::Help, _) => &[Context::Help],
+            (Mode::TapTempo { .. }, _) => &[Context::TapTempo],
             (Mode::Browse, Pane::Tree) => &[Context::Tree, Context::Global],
             (Mode::Browse, Pane::Shelves) => &[Context::Shelves, Context::Global],
         }
@@ -439,6 +445,7 @@ impl App {
                 Mode::Picker(_) => self.picker(action),
                 Mode::Search { .. } => self.search_prompt(action),
                 Mode::Confirm(_) => self.confirm(action),
+                Mode::TapTempo { .. } => self.tap_tempo(action),
                 Mode::Help => {
                     if matches!(action, Action::ToggleHelp | Action::Cancel) {
                         self.mode = Mode::Browse;
@@ -467,6 +474,7 @@ impl App {
             Action::TogglePlay => self.toggle_play(),
             Action::Restart => self.restart(),
             Action::Stop | Action::Cancel => self.stop(),
+            Action::OpenTapTempo => self.mode = Mode::TapTempo { taps: Vec::new() },
             Action::ToggleLoop => self.toggle_loop(),
             Action::ToggleAutoplay => {
                 self.settings.autoplay = !self.settings.autoplay;
@@ -546,6 +554,8 @@ impl App {
             | Action::RubberBy(_)
             | Action::RubberRelease
             | Action::SetRate(_)
+            | Action::TapTempo
+            | Action::ApplyTapTempo
             | Action::SearchConfirm => {}
         }
     }
@@ -876,11 +886,44 @@ impl App {
         cur.transport = Transport::Stopped;
     }
 
+    /// The tap-tempo modal (ADR-0043): taps estimate the external beat, Enter
+    /// applies the matching rate, Esc closes without applying.
+    fn tap_tempo(&mut self, action: Action) {
+        match action {
+            Action::TapTempo => {
+                let now = self.ports.clock.now();
+                if let Mode::TapTempo { taps } = &mut self.mode {
+                    tap_tempo::push_tap(taps, now);
+                }
+            }
+            Action::ApplyTapTempo => {
+                if let Some(rate) = self.tap_rate() {
+                    self.set_rate(rate);
+                }
+                self.mode = Mode::Browse;
+            }
+            Action::Cancel => self.mode = Mode::Browse,
+            _ => {}
+        }
+    }
+
+    /// The rate Enter applies in the tap-tempo modal: the tapped tempo over the
+    /// track's source tempo at the playhead, when both exist (ADR-0043).
+    fn tap_rate(&self) -> Option<f32> {
+        let Mode::TapTempo { taps } = &self.mode else {
+            return None;
+        };
+        let tapped = tap_tempo::estimate_bpm(taps)?;
+        let cur = self.current.as_ref()?;
+        let track = hold::bpm_at(&cur.tempo, cur.position.0)?;
+        Some(tap_tempo::matching_rate(tapped, track))
+    }
+
     /// Sets the manual playback rate (ADR-0040): source frames per output frame, pitch
     /// following speed. Clamped to the range the `Player` port accepts; forwarded at once
     /// so the heard audio and the drawn playhead stay together.
     fn set_rate(&mut self, rate: f32) {
-        let rate = rate.clamp(0.25, 4.0);
+        let rate = rate.clamp(MIN_RATE, MAX_RATE);
         let Some(cur) = self.playable() else {
             return;
         };
@@ -2023,6 +2066,27 @@ impl App {
                     no: self
                         .keymap
                         .keys(Context::Confirm, &[Action::ConfirmNo, Action::Cancel]),
+                })
+            }
+            Mode::TapTempo { taps } => {
+                let tapped_bpm = tap_tempo::estimate_bpm(taps);
+                let track_bpm = self
+                    .current
+                    .as_ref()
+                    .and_then(|cur| hold::bpm_at(&cur.tempo, cur.position.0));
+                let rate = tapped_bpm
+                    .zip(track_bpm)
+                    .map(|(tapped, track)| tap_tempo::matching_rate(tapped, track));
+                Some(Modal::TapTempo {
+                    taps: taps.len(),
+                    tapped_bpm,
+                    track_bpm,
+                    rate,
+                    tap: self.keymap.keys(Context::TapTempo, &[Action::TapTempo]),
+                    apply: self
+                        .keymap
+                        .keys(Context::TapTempo, &[Action::ApplyTapTempo]),
+                    cancel: self.keymap.keys(Context::TapTempo, &[Action::Cancel]),
                 })
             }
             Mode::Browse | Mode::Help => None,

@@ -14,6 +14,7 @@ pub(crate) enum Context {
     Search,
     Confirm,
     Help,
+    TapTempo,
 }
 
 struct Binding {
@@ -209,6 +210,12 @@ impl Default for Keymap {
         bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");
         bind(Global, &[ch('?')], ToggleHelp, "help");
         bind(Global, &[ch('q'), ctrl(Key::Char('q'))], Quit, "quit");
+        bind(
+            Global,
+            &[ch('t')],
+            OpenTapTempo,
+            "tap tempo: match the track's rate to a tapped beat",
+        );
 
         for pane in [Tree, Shelves] {
             bind(pane, &[plain(Key::Down), ch('j')], CursorDown, "move down");
@@ -303,6 +310,20 @@ impl Default for Keymap {
         bind(Help, &[ch('?')], ToggleHelp, "close help");
         bind(Help, &[plain(Key::Esc)], Cancel, "close help");
 
+        bind(
+            Context::TapTempo,
+            &[ch('t')],
+            Action::TapTempo,
+            "tap the beat",
+        );
+        bind(
+            Context::TapTempo,
+            &[plain(Key::Enter)],
+            Action::ApplyTapTempo,
+            "apply the matching rate",
+        );
+        bind(Context::TapTempo, &[plain(Key::Esc)], Cancel, "cancel");
+
         Self { bindings }
     }
 }
@@ -395,5 +416,36 @@ mod tests {
             "{rows:?}"
         );
         assert!(rows.contains(&("Shift+Left".into(), "seek back, large step".into())));
+    }
+
+    #[test]
+    fn tap_tempo_keys_are_scoped_to_their_contexts() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.resolve(&[Context::Global], ch('t')),
+            Some(Action::OpenTapTempo)
+        );
+        assert_eq!(
+            map.resolve(&[Context::TapTempo], ch('t')),
+            Some(Action::TapTempo)
+        );
+        assert_eq!(
+            map.resolve(&[Context::TapTempo], plain(Key::Enter)),
+            Some(Action::ApplyTapTempo)
+        );
+        assert_eq!(
+            map.resolve(&[Context::TapTempo], plain(Key::Esc)),
+            Some(Action::Cancel)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Tree], ch('t')),
+            None,
+            "the tree leaves t to Global"
+        );
+        assert_eq!(
+            map.resolve(&[Context::Search], ch('t')),
+            None,
+            "search takes t as text"
+        );
     }
 }

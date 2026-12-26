@@ -126,6 +126,14 @@ pub enum Action {
     /// Manual playback rate (ADR-0040): source frames per output frame, pitch
     /// follows speed. Sent by the rate control; the app clamps and forwards it.
     SetRate(f32),
+    /// Opens the tap-tempo modal (ADR-0043): the first `t` only opens it.
+    OpenTapTempo,
+    /// One tap of the external beat in the tap-tempo modal (ADR-0043). The app
+    /// timestamps it and estimates the tempo from the inter-tap intervals.
+    TapTempo,
+    /// Closes the tap-tempo modal and applies the matching rate to the loaded
+    /// track (ADR-0043); without a computable rate it closes without applying.
+    ApplyTapTempo,
     /// The pointer is held on the waveform at this fraction of the file: loop around it
     /// (ADR-0025). A loop that takes in the playhead leaves it
     /// where it is; else playback starts at the pointer. Sent on press and on every pointer move while held.

@@ -17,7 +17,7 @@ pub(crate) enum Anchor {
 
 /// The tempo at source frame `at`: the detected map's span there, else the detected file
 /// tempo, else the one in the file name.
-fn bpm_at(readings: &[TempoReading], at: u64) -> Option<f32> {
+pub(crate) fn bpm_at(readings: &[TempoReading], at: u64) -> Option<f32> {
     let confident = |c: Option<f32>| c.is_none_or(|c| c >= MIN_CONFIDENCE);
     let usable = |bpm: f32| (bpm.is_finite() && bpm > 0.0).then_some(bpm);
     let signal = readings.iter().find(|r| r.tempo.basis == Basis::Signal);

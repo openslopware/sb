@@ -172,7 +172,7 @@ fn differs(now: f32, file: f32) -> bool {
 
 /// Rounded to one decimal place, always shown (`124.0`, not `124`), so every BPM display —
 /// file and folder pills, the transport tempo pill, the live value — carries the same precision.
-fn bpm(bpm: f32) -> String {
+pub(crate) fn bpm(bpm: f32) -> String {
     format!("{bpm:.1}")
 }
 

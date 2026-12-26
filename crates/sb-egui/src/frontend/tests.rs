@@ -3843,3 +3843,166 @@ fn ctrl_arrows_reach_the_core_while_h_is_down() {
         "and h stays down"
     );
 }
+
+/// A fake app modeling the tap-tempo modal (ADR-0043) for frontend tests: `t`
+/// opens it when closed and taps when open, Enter applies and closes, Esc closes.
+/// The tempo math itself is tested in sb-app; here the estimate is canned.
+struct TapTempoApp {
+    view: ViewModel,
+    log: Rc<RefCell<Vec<Input>>>,
+}
+
+impl TapTempoApp {
+    fn harness() -> Harness {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let view = DemoApp::new().view().clone();
+        Harness::run(
+            Box::new(Self {
+                view,
+                log: log.clone(),
+            }),
+            log,
+            vec2(1200.0, 800.0),
+            MemStateStore::new(),
+        )
+    }
+
+    fn modal(&mut self) -> &mut Modal {
+        self.view.modal.as_mut().expect("modal open")
+    }
+}
+
+impl AppHandle for TapTempoApp {
+    fn dispatch(&mut self, input: Input) {
+        self.log.borrow_mut().push(input.clone());
+        let Input::Key(key) = input else { return };
+        let open = self.view.modal.is_some();
+        match key.key {
+            Key::Char('t') if !open => {
+                self.view.modal = Some(Modal::TapTempo {
+                    taps: 0,
+                    tapped_bpm: None,
+                    track_bpm: Some(120.0),
+                    rate: None,
+                    tap: "t".into(),
+                    apply: "Enter".into(),
+                    cancel: "Esc".into(),
+                });
+            }
+            Key::Char('t') => {
+                let Modal::TapTempo {
+                    taps,
+                    tapped_bpm,
+                    rate,
+                    ..
+                } = self.modal()
+                else {
+                    unreachable!()
+                };
+                *taps += 1;
+                if *taps >= 2 {
+                    *tapped_bpm = Some(120.0);
+                    *rate = Some(1.0);
+                }
+            }
+            Key::Enter | Key::Esc if open => self.view.modal = None,
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        false
+    }
+
+    fn view(&self) -> &ViewModel {
+        &self.view
+    }
+
+    fn should_quit(&self) -> bool {
+        false
+    }
+
+    fn close(&mut self) {}
+}
+
+#[test]
+fn t_opens_the_tap_tempo_modal_and_further_taps_route_as_keys() {
+    let mut h = TapTempoApp::harness();
+    h.take_log();
+    h.frame(vec![text("t")]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Char('t')))],
+        "the opening t reaches the app as a key"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("Tap tempo"), "{shown}");
+    assert!(shown.contains("0 taps"), "{shown}");
+    assert!(shown.contains("track 120.0 BPM"), "{shown}");
+    assert!(
+        shown.contains("—.— BPM"),
+        "the pill shows a dimmed placeholder until two taps: {shown}"
+    );
+
+    h.frame(vec![text("t")]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Char('t')))],
+        "a tap in the modal is a key press too"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("1 tap "), "{shown}");
+
+    h.frame(vec![text("t")]);
+    h.take_log();
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("2 taps · track 120.0 BPM"), "{shown}");
+    assert!(shown.contains("rate 1.000"), "{shown}");
+    assert!(
+        shown.contains("120.0 BPM"),
+        "the big pill shows the estimate: {shown}"
+    );
+    assert!(
+        !shown.contains("—.— BPM"),
+        "the placeholder is gone: {shown}"
+    );
+}
+
+#[test]
+fn enter_and_esc_in_the_tap_tempo_modal_route_as_keys_and_close_it() {
+    let mut h = TapTempoApp::harness();
+    h.frame(vec![text("t")]);
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Enter))],
+        "Enter reaches the app, which applies and closes"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(!shown.contains("Tap tempo"), "closed: {shown}");
+
+    h.frame(vec![text("t")]);
+    h.take_log();
+    h.frame(vec![key(egui::Key::Escape)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Esc))],
+        "Esc reaches the app, which closes without applying"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(!shown.contains("Tap tempo"), "closed: {shown}");
+}
+
+#[test]
+fn the_tap_tempo_modal_takes_text_keys_as_keys_not_text() {
+    let mut h = TapTempoApp::harness();
+    h.frame(vec![text("t")]);
+    h.take_log();
+    h.frame(vec![text("t")]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Char('t')))],
+        "no Input::Text while the modal is open"
+    );
+}

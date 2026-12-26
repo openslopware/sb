@@ -210,6 +210,26 @@ pub enum Modal {
         yes: String,
         no: String,
     },
+    /// The tap-tempo modal (ADR-0043): matching the loaded track's rate to a
+    /// tapped external beat. Playback continues while it is open.
+    TapTempo {
+        /// Taps recorded in the current series; the opening key press does not count.
+        taps: usize,
+        /// The estimated external tempo, once two taps span an interval.
+        tapped_bpm: Option<f32>,
+        /// The loaded track's source tempo at the playhead, when one is usable.
+        track_bpm: Option<f32>,
+        /// The rate Enter applies: tapped ÷ track, clamped to the port range.
+        /// `None` when no estimate or no track tempo exists — Enter then closes
+        /// without applying.
+        rate: Option<f32>,
+        /// Labels of the tap key, e.g. `t`.
+        tap: String,
+        /// Labels of the apply key, e.g. `Enter`.
+        apply: String,
+        /// Labels of the cancel key, e.g. `Esc`.
+        cancel: String,
+    },
 }
 
 /// Which search a [`Modal::Search`] prompt drives (ADR-0030).
