@@ -7,8 +7,13 @@ use gstreamer_app as gst_app;
 
 /// The sink side of the seam: what the deck pumps blocks into.
 pub(crate) trait BlockOutput {
-    /// Bytes currently queued in the output; the pump tops up to the deck's lead.
+    /// Bytes currently queued in the output; the pump tops up to the target level.
     fn level_bytes(&self) -> u64;
+
+    /// How full the pump tops the output up to. `deck_lead` is the deck's own lead; an
+    /// engine that pulls blocks on its own schedule (PipeWire's process callback) answers
+    /// its buffer capacity instead, so one pump fills exactly one buffer.
+    fn target_level_bytes(&self, deck_lead: u64) -> u64;
 
     /// Push one block of interleaved f32 frames at output-timeline frame `out_frame`.
     /// Returns false when the output refused the block (full, flushing, stopped).

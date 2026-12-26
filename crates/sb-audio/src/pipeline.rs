@@ -203,6 +203,10 @@ impl BlockOutput for AppSrcBlockOutput {
         self.src.current_level_bytes()
     }
 
+    fn target_level_bytes(&self, deck_lead: u64) -> u64 {
+        deck_lead
+    }
+
     fn push_block(&mut self, out_frame: u64, frames: u64, rate: u32, samples: &[f32]) -> bool {
         let mut bytes = Vec::with_capacity(samples.len() * 4);
         for sample in samples {

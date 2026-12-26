@@ -544,13 +544,16 @@ impl Deck {
         }
     }
 
-    /// Tops up `appsrc` to the lead. Pushes in cursor order because every caller holds the
-    /// deck lock across the push; a refused push (flushing, stopped) leaves the cursor alone.
+    /// Tops up the output to its target level (the deck's lead for appsrc). Pushes in
+    /// cursor order because every caller holds the deck lock across the push; a refused
+    /// push (full, flushing, stopped) leaves the cursor alone.
     pub fn pump(&mut self, out: &mut dyn BlockOutput) {
         if self.pcm.channels == 0 {
             return;
         }
-        while self.feed.state == FeedState::Running && out.level_bytes() < self.lead_bytes {
+        while self.feed.state == FeedState::Running
+            && out.level_bytes() < out.target_level_bytes(self.lead_bytes)
+        {
             match self.next_step() {
                 Step::Push(frames) => {
                     let pushed = if self.vinyl.is_some() {
