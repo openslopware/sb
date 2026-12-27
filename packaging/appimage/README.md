@@ -61,7 +61,9 @@ docker run --rm -v "$PWD":/repo:ro -v "$PWD"/target/appimage/samplebrowser-*.App
 ```
 
 It installs only X/GL and ffmpeg — no audio libraries — so a pass proves the
-bundle is self-contained on that distro. The Ubuntu 22.04 build was verified this
+bundle is self-contained on that distro. With no PipeWire client config present,
+the live-input adapter logs its designed daemon-less notice (ADR-0044); the smoke
+test tolerates that warning. The Ubuntu 22.04 build was verified this
 way on Debian 12 (glibc 2.36, pass) and Ubuntu 20.04 (glibc 2.31, fails at
 `GLIBC_2.35` as expected); with the 24.04 default the floor is glibc 2.39.
 

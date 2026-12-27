@@ -16,6 +16,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential pkg-config curl ca-certificates patchelf file \
       `# PipeWire client headers + pkg-config files, probed by libspa-sys/pipewire-sys` \
       libpipewire-0.3-dev libspa-0.2-dev \
+      `# pipewire-bin ships /usr/share/pipewire/client.conf; without it` \
+      `# pw_context_new fails outright, so the smoke test's live-input adapter` \
+      `# would log a warning. Context creation must succeed as on a real machine;` \
+      `# the daemon itself is never started.` \
+      pipewire-bin \
       `# libclang: pipewire-sys/libspa-sys generate bindings with bindgen at build time` \
       libclang-dev \
       ffmpeg xvfb xauth python3 \

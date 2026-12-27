@@ -66,7 +66,12 @@ if [[ $status -ne 0 && $status -ne 124 ]]; then
   exit 1
 fi
 
-if grep -Ei "panicked|cannot create|no audio stream|no suitable audio" run.log; then
+# Real failure signatures only: a panic, a file with no decodable audio stream, or
+# the output engine failing to open. The live-input adapter's "cannot create the
+# PipeWire main loop/context" warnings are the designed daemon-less fallback
+# (ADR-0044) — they appear whenever no PipeWire client config exists (e.g.
+# foreign-distro containers) — so "cannot create" must not be matched here.
+if grep -Ei "panicked|no audio stream|cannot open the audio output" run.log; then
   echo "FAILED: errors in the log" >&2
   exit 1
 fi
