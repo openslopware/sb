@@ -1,6 +1,12 @@
+> **SUPERSEDED by ADR-0045** (partial): decision 2's "the GStreamer backend comes first",
+> the Gst backend/probe and the `gst` cargo feature are retracted — the symphonia backend is
+> now the only one compiled. The shared `sb-decode` crate, its streaming API and the
+> pluggable-backend decision stand.
+
 # ADR-0038: One shared decode crate behind playback and analysis
 
-- Status: accepted
+- Status: accepted; the GStreamer backend/probe superseded by ADR-0045 (the crate, API and
+  pluggable backends stand)
 - Date: 2026-12-25
 - View: adr_0038 (`architecture/images/adr/adr_0038.png`)
 - Amends: ADR-0003 (consequence), ADR-0007 (crate table, dependency rule)

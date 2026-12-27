@@ -1,9 +1,14 @@
+> **SUPERSEDED by ADR-0045** (partial): the GStreamer provider roles (`sb-decode-gst`,
+> `GstProbe`), the crate table rows for `sb-decode-gst` and `sb-decode-symphonia`, and the
+> rejected "Drop GStreamer entirely" alternative — now taken — are retracted. The provider
+> roles, engine design, selection policy and dependency rule stand.
+
 # ADR-0007: Composable decoders and analyzers; GStreamer as one provider among others
 
 - Status: accepted; "Playback is out of scope" amended by ADR-0009 (`sb-audio` no longer uses
   `playbin3`; playback still stays outside the provider roles); crate table and dependency rule
   amended by ADR-0038 (shared `sb-decode` support crate; `sb-decode-symphonia` folds in as a
-  backend)
+  backend); GStreamer provider roles and crate rows superseded by ADR-0045
 - Date: 2026-12-20
 - View: adr_0007 (`architecture/images/adr/adr_0007.png`)
 - Amends: ADR-0006 (engine internals: decoding and property extraction move behind traits)

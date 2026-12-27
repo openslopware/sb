@@ -51,8 +51,9 @@ views {
     sb.app -> sb.app 'move cursor, arm 80 ms debounce'
     sb.app -> sb.audio 'load(path) + play'
     sb.app -> sb.analysis.engine 'request(path, [Properties, Peaks], Interactive)'
-    sb.audio -> gst 'decode into memory, start output'
-    sb.analysis.engine -> sb.decode 'stage 1: probe (Discoverer)'
+    sb.audio -> sb.decode 'decode into memory (symphonia backend)'
+    sb.audio -> pipewire 'start output'
+    sb.analysis.engine -> sb.decode 'stage 1: probe (symphonia header read)'
     sb.analysis.engine -> sb.app 'FacetReady(Properties)'
     sb.analysis.engine -> sb.decode 'stage 2: decode once, all specs'
     sb.analysis.engine -> sb.peaks 'feed f32 blocks'
@@ -76,7 +77,7 @@ views {
 
   view roadmap of sb {
     title 'samplebrowser: planned beyond the MVP'
-    include sb.app, sb.analysis, sb.analysis.engine, sb.analysis.cache, element.tag = #planned, tools, gst
+    include sb.app, sb.analysis, sb.analysis.engine, sb.analysis.cache, element.tag = #planned, tools
     exclude * -> * where kind is depends
     style element.tag = #planned {
       color slate
