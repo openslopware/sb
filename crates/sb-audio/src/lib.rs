@@ -14,17 +14,17 @@
 //! when the session daemon is unreachable. Each engine sits behind its cargo feature
 //! (`pipewire-output`, `gst-output`), so a build can compile either one alone.
 
-mod decoder;
 mod deck;
+mod decoder;
 #[cfg(feature = "fake-output")]
 mod fake_output;
 mod output;
-#[cfg(feature = "pipewire-output")]
-mod pipewire_output;
-#[cfg(feature = "pipewire-input")]
-mod pipewire_input;
 #[cfg(feature = "gst-output")]
 mod pipeline;
+#[cfg(feature = "pipewire-input")]
+mod pipewire_input;
+#[cfg(feature = "pipewire-output")]
+mod pipewire_output;
 #[cfg(feature = "gst-output")]
 mod time;
 mod worker;
@@ -51,12 +51,12 @@ use deck::{Deck, Playhead};
 #[cfg(feature = "fake-output")]
 use fake_output::FakeOutput;
 use output::OutputEngine;
-#[cfg(feature = "pipewire-output")]
-use pipewire_output::PipeWireOutput;
-#[cfg(feature = "pipewire-input")]
-pub use pipewire_input::PipeWireLiveInput;
 #[cfg(feature = "gst-output")]
 use pipeline::GstOutput;
+#[cfg(feature = "pipewire-input")]
+pub use pipewire_input::PipeWireLiveInput;
+#[cfg(feature = "pipewire-output")]
+use pipewire_output::PipeWireOutput;
 #[cfg(feature = "gst-output")]
 use time::ns_to_frames;
 use worker::{Command, Gate, Msg, Worker};

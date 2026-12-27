@@ -86,7 +86,10 @@ fn main() {
         }
         if paused_at.is_none() && elapsed >= Duration::from_millis(800) {
             let position = player.position().map_or(0, |f| f.0);
-            println!("[{:5.2}s] pausing at frame {position}", elapsed.as_secs_f64());
+            println!(
+                "[{:5.2}s] pausing at frame {position}",
+                elapsed.as_secs_f64()
+            );
             player.pause();
             paused_at = Some((Instant::now(), position));
         }
@@ -123,7 +126,9 @@ fn main() {
     }
 
     assert!(
-        events.iter().any(|e| matches!(e, AdapterEvent::Loaded { .. })),
+        events
+            .iter()
+            .any(|e| matches!(e, AdapterEvent::Loaded { .. })),
         "never loaded; events: {events:?}"
     );
     assert!(resumed, "never reached the resume point");
@@ -151,7 +156,9 @@ fn main() {
             events.push(e);
         }
         events.extend(queue.drain());
-        if events.iter().any(|e| matches!(e, AdapterEvent::Loaded { .. }))
+        if events
+            .iter()
+            .any(|e| matches!(e, AdapterEvent::Loaded { .. }))
             && player.position().is_some_and(|f| f.0 > 0)
         {
             break;

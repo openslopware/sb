@@ -212,5 +212,8 @@ fn opus_is_unsupported_so_the_fallback_engages() {
         matches!(result, Err(DecodeError::Unsupported(_))),
         "opus must fail as Unsupported, got {result:?}"
     );
-    assert!(sink.begun.is_none(), "the failure must precede the first block");
+    assert!(
+        sink.begun.is_none(),
+        "the failure must precede the first block"
+    );
 }

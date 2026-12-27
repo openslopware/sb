@@ -137,7 +137,14 @@ fn shows_directories_and_audio_files_by_case_insensitive_extension() {
     touch(
         tmp.path(),
         // i.opus: opus is no longer treated as audio (dropped from AUDIO_EXTENSIONS).
-        &["notes.txt", "cover.jpg", "noext", "wav", "x.wav.bak", "i.opus"],
+        &[
+            "notes.txt",
+            "cover.jpg",
+            "noext",
+            "wav",
+            "x.wav.bak",
+            "i.opus",
+        ],
     );
     mkdirs(tmp.path(), &["kits", "empty.wav.d"]);
 

@@ -473,26 +473,24 @@ fn open_stream(
         let process_published = published.clone();
         stream
             .add_local_listener_with_user_data(shared.clone())
-            .state_changed(
-                move |_, s: &mut Rc<RefCell<Shared>>, old, new| {
-                    log::debug!("PipeWire stream state: {old:?} -> {new:?}");
-                    s.borrow_mut().streaming = matches!(new, pw::stream::StreamState::Streaming);
-                    match &new {
-                        pw::stream::StreamState::Error(reason) => {
-                            let epoch = s.borrow().epoch;
-                            let _ = state_tx.send(Msg::OutputError {
-                                epoch,
-                                reason: reason.clone(),
-                            });
-                        }
-                        pw::stream::StreamState::Streaming => {
-                            // The graph runs: announce like the first process callback.
-                            announce(s, &state_tx);
-                        }
-                        _ => {}
+            .state_changed(move |_, s: &mut Rc<RefCell<Shared>>, old, new| {
+                log::debug!("PipeWire stream state: {old:?} -> {new:?}");
+                s.borrow_mut().streaming = matches!(new, pw::stream::StreamState::Streaming);
+                match &new {
+                    pw::stream::StreamState::Error(reason) => {
+                        let epoch = s.borrow().epoch;
+                        let _ = state_tx.send(Msg::OutputError {
+                            epoch,
+                            reason: reason.clone(),
+                        });
                     }
-                },
-            )
+                    pw::stream::StreamState::Streaming => {
+                        // The graph runs: announce like the first process callback.
+                        announce(s, &state_tx);
+                    }
+                    _ => {}
+                }
+            })
             .process(move |stream, s: &mut Rc<RefCell<Shared>>| {
                 process(stream, s, &process_deck, &process_tx, &process_published);
             })

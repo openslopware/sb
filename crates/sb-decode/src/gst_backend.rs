@@ -16,8 +16,8 @@ use sb_core::{
     AudioProps, AudioSpec, BlockSink, CancelToken, Channels, Codec, DecodeError, Region,
 };
 
-use crate::codec::{bit_depth, codec_of};
 use crate::Backend;
+use crate::codec::{bit_depth, codec_of};
 
 /// How often the decode loop wakes to check the cancel token when no data arrives.
 const POLL: Duration = Duration::from_millis(10);

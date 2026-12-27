@@ -537,8 +537,7 @@ impl Library for FakeLibrary {
                     let mut files = 0;
                     let mut errors = u64::from(!state.dirs.contains_key(root));
                     let mut skipped = 0;
-                    for (dir, result) in
-                        state.dirs.iter().filter(|(dir, _)| dir.starts_with(root))
+                    for (dir, result) in state.dirs.iter().filter(|(dir, _)| dir.starts_with(root))
                     {
                         directories += 1;
                         match result {

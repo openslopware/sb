@@ -556,35 +556,37 @@ fn read_checkpoint_row(conn: &Connection) -> Result<Option<CheckpointRow>, Index
         )
         .optional()
         .map_err(sqlite_err)?;
-    row.map(|(generation, coverage, directories, files, errors, skipped)| {
-        let coverage = match coverage {
-            COVERAGE_BUILDING => ScanCoverage::Building,
-            COVERAGE_DEGRADED => ScanCoverage::Degraded,
-            COVERAGE_COMPLETE => {
-                return Err(IndexStoreError::Corrupt(
-                    "a stored checkpoint cannot have Complete coverage".into(),
-                ));
-            }
-            other => {
-                return Err(IndexStoreError::Corrupt(format!(
-                    "unknown checkpoint coverage {other}"
-                )));
-            }
-        };
-        Ok((
-            u64::try_from(generation)
-                .map_err(|_| IndexStoreError::Corrupt("negative generation".into()))?,
-            coverage,
-            u64::try_from(directories)
-                .map_err(|_| IndexStoreError::Corrupt("negative directory count".into()))?,
-            u64::try_from(files)
-                .map_err(|_| IndexStoreError::Corrupt("negative file count".into()))?,
-            u64::try_from(errors)
-                .map_err(|_| IndexStoreError::Corrupt("negative error count".into()))?,
-            u64::try_from(skipped)
-                .map_err(|_| IndexStoreError::Corrupt("negative skip count".into()))?,
-        ))
-    })
+    row.map(
+        |(generation, coverage, directories, files, errors, skipped)| {
+            let coverage = match coverage {
+                COVERAGE_BUILDING => ScanCoverage::Building,
+                COVERAGE_DEGRADED => ScanCoverage::Degraded,
+                COVERAGE_COMPLETE => {
+                    return Err(IndexStoreError::Corrupt(
+                        "a stored checkpoint cannot have Complete coverage".into(),
+                    ));
+                }
+                other => {
+                    return Err(IndexStoreError::Corrupt(format!(
+                        "unknown checkpoint coverage {other}"
+                    )));
+                }
+            };
+            Ok((
+                u64::try_from(generation)
+                    .map_err(|_| IndexStoreError::Corrupt("negative generation".into()))?,
+                coverage,
+                u64::try_from(directories)
+                    .map_err(|_| IndexStoreError::Corrupt("negative directory count".into()))?,
+                u64::try_from(files)
+                    .map_err(|_| IndexStoreError::Corrupt("negative file count".into()))?,
+                u64::try_from(errors)
+                    .map_err(|_| IndexStoreError::Corrupt("negative error count".into()))?,
+                u64::try_from(skipped)
+                    .map_err(|_| IndexStoreError::Corrupt("negative skip count".into()))?,
+            ))
+        },
+    )
     .transpose()
 }
 

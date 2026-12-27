@@ -73,9 +73,13 @@ pub(crate) fn start(
                         path.display()
                     );
                     let mut sink = DeckSink::new(generation, deck, out, tx.clone());
-                    fallback
-                        .expect("checked above")
-                        .decode(&path, &[AudioSpec::NATIVE], None, &mut sink, &token)
+                    fallback.expect("checked above").decode(
+                        &path,
+                        &[AudioSpec::NATIVE],
+                        None,
+                        &mut sink,
+                        &token,
+                    )
                 }
                 other => other,
             };

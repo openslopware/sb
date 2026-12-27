@@ -14,7 +14,9 @@
 use std::fs::File;
 use std::path::Path;
 
-use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
 use sb_core::{
     AudioProps, AudioSpec, BlockSink, CancelToken, Channels, Codec, DecodeError, Region,
 };
@@ -66,7 +68,15 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(spec: usize, audio: &AudioSpec, src_rate: u32, src_channels: usize, n_frames: Option<u64>, codec: &Codec, range: Option<Region>) -> Self {
+    fn new(
+        spec: usize,
+        audio: &AudioSpec,
+        src_rate: u32,
+        src_channels: usize,
+        n_frames: Option<u64>,
+        codec: &Codec,
+        range: Option<Region>,
+    ) -> Self {
         let out_channels = match audio.channels {
             Channels::Mono => 1,
             Channels::Native => src_channels,
@@ -81,7 +91,10 @@ impl Stream {
         };
         let window = match (rate, range) {
             (None, Some(r)) => (r.start().0, r.end().0),
-            (Some(r), Some(region)) => (scale(region.start().0, r, src_rate), scale(region.end().0, r, src_rate)),
+            (Some(r), Some(region)) => (
+                scale(region.start().0, r, src_rate),
+                scale(region.end().0, r, src_rate),
+            ),
             (_, None) => (0, u64::MAX),
         };
         Stream {
@@ -106,7 +119,13 @@ impl Stream {
         }
     }
 
-    fn push(&mut self, samples: &[f32], src_channels: usize, cancel: &CancelToken, sink: &mut dyn BlockSink) -> Result<(), DecodeError> {
+    fn push(
+        &mut self,
+        samples: &[f32],
+        src_channels: usize,
+        cancel: &CancelToken,
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DecodeError> {
         // Channel layout first: mono is the exact channel mean, as the Gst backend computes it.
         let mixed: std::borrow::Cow<'_, [f32]> = if self.out_channels == src_channels {
             std::borrow::Cow::Borrowed(samples)
@@ -125,7 +144,10 @@ impl Stream {
             Some(_) => {
                 self.input.extend_from_slice(data);
                 while self.input.len() / self.out_channels >= RESAMPLE_CHUNK {
-                    let chunk: Vec<f32> = self.input.drain(..RESAMPLE_CHUNK * self.out_channels).collect();
+                    let chunk: Vec<f32> = self
+                        .input
+                        .drain(..RESAMPLE_CHUNK * self.out_channels)
+                        .collect();
                     let out = self.process(&chunk, false)?;
                     self.rotate(out, cancel, sink)?;
                 }
@@ -176,7 +198,12 @@ impl Stream {
     }
 
     /// Hold back one output block: deliver the previous held block, hold the new one.
-    fn rotate(&mut self, out: Vec<f32>, cancel: &CancelToken, sink: &mut dyn BlockSink) -> Result<(), DecodeError> {
+    fn rotate(
+        &mut self,
+        out: Vec<f32>,
+        cancel: &CancelToken,
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DecodeError> {
         if let Some(prev) = self.held.replace(out) {
             self.deliver(&prev, cancel, sink)?;
         }
@@ -184,7 +211,12 @@ impl Stream {
     }
 
     /// Cap-slice, window-slice, then hand whole frames to the sink in cancel-checked chunks.
-    fn deliver(&mut self, data: &[f32], cancel: &CancelToken, sink: &mut dyn BlockSink) -> Result<(), DecodeError> {
+    fn deliver(
+        &mut self,
+        data: &[f32],
+        cancel: &CancelToken,
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DecodeError> {
         let ch = self.out_channels;
         let mut frames = data.len() / ch;
         if let Some(cap) = self.cap {
@@ -213,7 +245,12 @@ impl Stream {
 
     /// EOS: flush the resampler remainder, then trim or zero-pad the held tail so the stream
     /// spans exactly `round(source_frames × rate / src_rate)` frames (Gst backend's finish).
-    fn finish(&mut self, source_frames: u64, cancel: &CancelToken, sink: &mut dyn BlockSink) -> Result<(), DecodeError> {
+    fn finish(
+        &mut self,
+        source_frames: u64,
+        cancel: &CancelToken,
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DecodeError> {
         let Some(_) = self.rate else {
             return Ok(());
         };
@@ -334,7 +371,9 @@ impl Backend for SymphoniaBackend {
             }
             let packet = match reader.next_packet() {
                 Ok(p) => p,
-                Err(SymphError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(SymphError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break;
+                }
                 Err(SymphError::ResetRequired) => break,
                 Err(e) => return Err(DecodeError::Failed(format!("next_packet: {e}"))),
             };

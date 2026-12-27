@@ -12,8 +12,8 @@ use gstreamer as gst;
 use sb_core::{AdapterEvent, EventSink, Frame, Region, ScrubFeel};
 use sb_decode::Engine;
 
-use crate::decoder::{self, DecoderHandle};
 use crate::deck::{self, Deck, Feed, Playhead};
+use crate::decoder::{self, DecoderHandle};
 use crate::output::OutputEngine;
 
 /// How often the worker checks whether the tail of the file has been heard.
@@ -250,10 +250,9 @@ impl Worker {
                     channels,
                     estimate,
                 }) => self.decoder_format(generation, rate, channels, estimate),
-                Some(Msg::DecoderDone {
-                    generation,
-                    result,
-                }) => self.decoder_done(generation, result),
+                Some(Msg::DecoderDone { generation, result }) => {
+                    self.decoder_done(generation, result)
+                }
                 #[cfg(feature = "gst-output")]
                 Some(Msg::Output { epoch, message }) if epoch == self.output.epoch() => {
                     self.output_message(&message);
@@ -720,7 +719,12 @@ impl Open {
         }
     }
 
-    fn set_loop(&mut self, region: Option<Region>, output: &mut dyn OutputEngine, deck: &Mutex<Deck>) {
+    fn set_loop(
+        &mut self,
+        region: Option<Region>,
+        output: &mut dyn OutputEngine,
+        deck: &Mutex<Deck>,
+    ) {
         let mut d = deck::lock(deck);
         d.loop_region = region;
         if d.hold.is_some() || d.is_scrubbing() || self.end == End::Ended {

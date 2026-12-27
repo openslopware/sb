@@ -16,9 +16,9 @@ use sb_core::{
     Settings, SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt,
     StoreError, SystemClock,
 };
-use sb_decode::{Engine as DecodeEngine, SymphoniaProbe};
 #[cfg(feature = "gst-output")]
 use sb_decode::GstProbe;
+use sb_decode::{Engine as DecodeEngine, SymphoniaProbe};
 use sb_egui::Theme;
 use sb_export::FsExporter;
 use sb_extract_filename::FileNameTempo;
