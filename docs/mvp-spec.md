@@ -26,14 +26,17 @@ Architecture: `architecture/` (LikeC4; `npx -y likec4 start architecture`), deci
 8. Persistence: shelves, last root, last-used shelf, and settings.
 9. A help overlay that lists the active key bindings.
 
-### Not in the MVP (backlog)
+### Backlog (not landed)
 
 TUI frontend (the architecture allows it, see ADR-0002), true visible-row filtering on `f` and
-combining it with `/` library results, drag and drop to a DAW, tags, BPM, key and class detection,
-background metadata analysis and a persistent facet index, filtering or sorting by BPM or key
-(all prepared by ADR-0006), multiple roots, format conversion on export, rebindable keys (the keymap
-is a table in code, already structured for it), renaming shelves, and following symlinked directories.
-The persistent filename snapshot is described in §8; it does not include metadata facets.
+combining it with `/` library results, drag and drop to a DAW, tags, key and class detection,
+filtering or sorting by BPM or key, multiple roots, format conversion on export, rebindable keys
+(ADR-0041: bindings are implementation detail today, user settings later), renaming shelves, and
+following symlinked directories.
+
+Landed beyond the original MVP: tempo detection, display and persistence (ADR-0012/0032/0033),
+background library indexing and whole-library search (ADR-0027…0032), and the persistent filename
+snapshot described in §8, with tempo facets persisted alongside it in the same database.
 
 ## 2. Supported files
 
@@ -160,8 +163,8 @@ index, rounded to nearest and clamped to `[0, N]`.
   others are dropped.
 - Frontends pass normalised values only (fraction, width fraction, line count). All position
   arithmetic happens in `sb-app`, so a future TUI behaves identically.
-- Seeks are sample-exact (a `Player` guarantee). The MVP UI can't address single samples yet,
-  because there is no zoom; the contract already can (post-MVP: frame nudge keys, zoomed view).
+- Seeks are sample-exact (a `Player` guarantee). The waveform zoom has landed (ADR-0014, the
+  `+`/`-`/`0` keys); frame nudge keys remain a possible addition.
 
 ## 6. Auditioning and playback
 
@@ -244,8 +247,8 @@ Settings keys: `export_root`, `seek_small`, `seek_large`, `scroll_sensitivity`,
   reports scan coverage and persistence health independently. Only current `Complete` generations use
   index search; `Building` and `Degraded` keep the visible-browser fallback.
 - The browse-root string is not canonicalized in settings, sessions, status, or search reveal. Unix
-  paths use raw OS bytes; Windows uses checked UTF-16LE. Metadata facets, tags, BPM, and artwork are not
-  claimed by this filename snapshot.
+  paths use raw OS bytes; Windows uses checked UTF-16LE. Tempo facets are persisted in the same
+  database (ADR-0032); tags and artwork are not stored.
 
 ## 9. Startup and CLI
 
@@ -288,7 +291,8 @@ keeps the UI and the decode/output backends swappable.
 ### 10.1 Contract sketch (`sb-core`), frozen in Phase 0
 
 This sketch is normative in intent; the initial scaffold may adjust names and signatures, but must
-keep the shape.
+keep the shape. It is the Phase-0 frozen shape: the code in `sb-core` is authoritative where they
+differ (Tempo, Background priority, search modals, live input and more have landed since).
 
 ```rust
 // ---- input ----
@@ -390,10 +394,10 @@ pub enum AdapterEvent {
 }
 
 // ---- analysis: facets and provider roles (ADR-0006, ADR-0007) ----
-pub enum FacetKind  { Peaks, Properties }                 // post-MVP: Tempo, Key, Class
+pub enum FacetKind  { Peaks, Properties }                 // Tempo landed (ADR-0012); Key, Class backlog
 pub enum FacetValue { Peaks(Arc<Peaks>), Properties(AudioProps) }   // each delivered with Provenance
 pub struct Provenance { pub provider: String, pub version: String, pub confidence: Option<f32> }
-pub enum Priority   { Interactive, Background }           // MVP implements Interactive only
+pub enum Priority   { Interactive, Background }           // Background landed (ADR-0032)
 pub struct Peaks { pub min: Vec<f32>, pub max: Vec<f32>, pub frames: u64 } // -1..=1, mono; bucket i covers frames [i*frames/len, (i+1)*frames/len)
 pub struct AudioProps { pub sample_rate: u32, pub channels: u16, pub bit_depth: Option<u16>,
                         pub frames: Option<u64>, pub codec: String }  // codec: normalised short name (wav, aiff, flac, mp3, vorbis, opus, aac, alac)
@@ -428,7 +432,8 @@ pub trait FileAnalyzer: Send + Sync {
     fn info(&self) -> ProviderInfo;
     fn analyze(&self, path: &Path, cancel: &CancelToken) -> Result<Vec<FacetValue>, String>;
 }
-// Which providers run, per facet and stage, given what is known so far. MVP: FirstListed.
+// Which providers run, per facet and stage, given what is known so far. Default: FirstListed;
+// the composition root uses AllListed for Tempo (ADR-0012).
 pub struct Candidate<'a> { pub info: &'a ProviderInfo, pub failed: bool }
 pub trait SelectionPolicy: Send + Sync {
     fn uses_known(&self) -> bool;                         // false → planner need not wait between stages
