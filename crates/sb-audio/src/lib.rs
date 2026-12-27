@@ -44,7 +44,7 @@ pub use pipewire_input::PipeWireLiveInput;
 use pipewire_output::PipeWireOutput;
 use worker::{Command, Gate, Msg, Worker};
 
-/// An output engine could not be initialised or the output pipeline could not be built.
+/// An output engine could not be initialised or the output could not be started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitError(String);
 

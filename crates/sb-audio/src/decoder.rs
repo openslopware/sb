@@ -1,6 +1,6 @@
 //! The decode stage: one `sb-decode` call per load, on its own thread, appending into the deck
 //! (ADR-0038). The worker stays responsive to transport commands while the decode runs; the sink
-//! appends under the deck lock and pumps the output, exactly as the old appsink callbacks did.
+//! appends under the deck lock and pumps the output once the engine has started.
 //! Dropping the handle cancels the decode and joins the thread, so a replaced load's thread is
 //! always stopped before the deck changes hands.
 

@@ -4,7 +4,8 @@
 //!
 //! Writers, all under the one `Mutex<Deck>`:
 //! - the decoder's streaming thread appends samples and pumps;
-//! - the output's `appsrc` thread pumps on `need-data` and applies flush targets on `seek-data`;
+//! - the output engine pumps (PipeWire's process callback, the fake engine's render thread)
+//!   and applies flush targets when it reports a flush;
 //! - the worker resets the deck per load, sets the loop region, flush targets, format and the
 //!   manual rate (ADR-0040);
 //! - the caller writes the playhead (`load`, `seek`, `stop`) so `position()` is right at once.
@@ -46,7 +47,7 @@ pub(crate) enum Playhead {
     Unloaded,
     /// Known without asking the output engine: a seek target, the rewind of `load` or `stop`, the end.
     Exact(Frame),
-    /// Ask the output pipeline, then map its output frame through the feed's spans.
+    /// Ask the output engine, then map its output frame through the feed's spans.
     Rolling,
 }
 
@@ -331,13 +332,13 @@ pub(crate) struct Deck {
     /// A vinyl scrub (ADR-0023); overrides everything else while set.
     vinyl: Option<Vinyl>,
     pub feed: Feed,
-    /// Where the next output flush restarts the feed; taken by `appsrc`'s `seek-data`.
+    /// Where the next output flush restarts the feed; taken when the engine reports the flush.
     pub flush_target: Option<u64>,
-    /// `appsrc` asked for data since the output last started. Pushing before that can lose
-    /// buffers to the start-up flush.
+    /// The output has started pulling since the last reset; the decoder pumps only once this is
+    /// set, because pushing before the start can lose buffers to the start-up flush.
     pub live: bool,
-    /// Output kept queued in `appsrc` ahead of the sink: the delay before a loop change is heard,
-    /// on top of the device buffer.
+    /// Output kept queued in the engine ahead of the sink: the delay before a loop change is
+    /// heard, on top of the device buffer.
     lead_bytes: u64,
     block_frames: u64,
     pub playhead: Playhead,
@@ -576,7 +577,7 @@ impl Deck {
         self.feed.source_frame(out)
     }
 
-    /// Called from `seek-data`, while `appsrc` is flushing and its streaming thread is stopped.
+    /// Called when the engine reports a flush, while the output is flushing and its pump is stopped.
     pub fn apply_flush(&mut self) {
         if let Some(target) = self.flush_target.take() {
             let speed = self.feed.speed;
@@ -589,7 +590,7 @@ impl Deck {
         }
     }
 
-    /// Tops up the output to its target level (the deck's lead for appsrc). Pushes in
+    /// Tops up the output to its target level. Pushes in
     /// cursor order because every caller holds the deck lock across the push; a refused
     /// push (full, flushing, stopped) leaves the cursor alone.
     pub fn pump(&mut self, out: &mut dyn BlockOutput) {

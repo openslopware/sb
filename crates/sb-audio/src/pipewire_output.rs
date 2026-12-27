@@ -251,7 +251,7 @@ impl OutputEngine for PipeWireOutput {
         None
     }
 
-    /// False: no Eos message will arrive; heard frames reaching the tail end is itself
+    /// False: no completion message will arrive; heard frames reaching the tail end is itself
     /// the completion.
     fn end_of_stream(&mut self) -> bool {
         false

@@ -43,7 +43,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// rendering faster than real time is allowed.
 pub trait CaptureOutput: Send {
     /// Interleaved `f32` samples at the source rate and channel count, rendered (passed to the
-    /// output, not merely buffered or prerolled) since the previous call.
+    /// output, not merely buffered or queued) since the previous call.
     fn take(&self) -> Vec<f32>;
     fn channels(&self) -> u16;
 }

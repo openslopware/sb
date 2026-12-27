@@ -63,7 +63,8 @@ fn run(mut cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
-/// SIGINT, SIGTERM and SIGHUP quit the way `q` does, so the clean quit flushes the session and
+/// SIGINT, SIGTERM and SIGHUP quit the way the bound quit key does, so the clean quit flushes
+/// the session and
 /// the UI state. A second signal exits at once, in case the clean quit never gets a frame to run
 /// in.
 fn quit_on_signals(sink: EventSink) -> Result<(), String> {

@@ -220,7 +220,7 @@ fn peak_at(captured: &[f32], ch: usize) -> usize {
 
 /// Loads `path` paused, sets the manual rate and restarts the timeline at frame 0 with a
 /// seek, then plays. The seek's flush applies `Feed::at(0, rate)`, so every read lands on
-/// the rate's sublattice from frame 0 no matter how much preroll the paused output pushed
+/// the rate's sublattice from frame 0 no matter how much the paused output queued
 /// at the old rate before the commands were handled.
 fn play_from_zero_at_rate(rig: &mut Rig, path: &Path, rate: f32) {
     rig.player.load(path, false);

@@ -1,4 +1,4 @@
-//! The worker thread: owns the output pipeline, the decode handles and the lifecycle state
+//! The worker thread: owns the output engine, the decode handles and the lifecycle state
 //! machine. Commands and messages arrive on one channel and are handled in order, so a message
 //! posted before a state change is always handled before anything that change causes.
 
@@ -144,13 +144,13 @@ struct Open {
     rate: u32,
     estimate: Option<u64>,
     playing: bool,
-    /// `Loaded` was emitted (on the output's first preroll).
+    /// `Loaded` was emitted (when the output first started).
     announced: bool,
     flush: Flush,
     end: End,
 }
 
-/// An output flush (or the initial preroll) is complete when the engine reports it
+/// An output flush (or the initial start) is complete when the engine reports it
 /// (`Msg::Flushed`). Seeks arriving meanwhile coalesce into `queued`: the newest wins.
 enum Flush {
     Idle,
@@ -447,7 +447,7 @@ impl Worker {
         });
     }
 
-    /// An output flush (the initial preroll or a seek) completed: finish `Flush::InFlight`,
+    /// An output flush (the initial start or a seek) completed: finish `Flush::InFlight`,
     /// apply a coalesced queued seek, and announce the load once. Called by the engines'
     /// `Msg::Flushed`.
     fn flush_done(&mut self) {
@@ -479,7 +479,8 @@ impl Worker {
             && self.deck().feed.tail_end().is_some()
     }
 
-    /// Ends the output once everything fed has been heard. EOS is held back until then so that
+    /// Ends the output once everything fed has been heard. The end of the feed is held back until
+    /// then so that
     /// a loop region set during the last moments of the file still continues seamlessly.
     fn check_tail(&mut self) {
         if !self.awaiting_tail() {

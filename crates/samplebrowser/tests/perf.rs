@@ -1,4 +1,4 @@
-//! Spec §11 performance targets, measured through the composed app with real adapters.
+//! Performance targets, measured through the composed app with real adapters.
 //!
 //! `cargo test --release -p samplebrowser --test perf -- --ignored --nocapture --test-threads=1`
 //! Run the index measurement alone so its process RSS baseline is not contaminated by another test:
