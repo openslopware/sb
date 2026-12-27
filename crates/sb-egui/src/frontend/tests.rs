@@ -2158,7 +2158,7 @@ fn folder_rows_show_rounded_colored_pills_in_the_trailing_column() {
 
 #[test]
 fn badges_keep_their_fill_and_mask_on_the_cursor_row() {
-    // A narrow window: the file's long name is middle-elided before its tempo badge.
+    // A narrow window: the file's long name is head-elided before its tempo badge.
     let name = "a-very-long-file-name-that-reaches-the-trailing-badges.wav";
     let mut view = tree_with(vec![tree_row(
         name,
@@ -2170,10 +2170,10 @@ fn badges_keep_their_fill_and_mask_on_the_cursor_row() {
     let output = h.frame(vec![]);
     let accent = h.ctx.global_style().visuals.selection.bg_fill;
 
-    // The title is middle-elided before the badge instead of running under it.
+    // The title is head-elided before the badge instead of running under it.
     let leaves = painted_leaves(&output);
     let laid = text_of(&leaves, name).expect("title painted");
-    assert_middle_elided(laid, name, "cursor-row title");
+    assert_head_elided(laid, name, "cursor-row title");
     assert!(
         covered_by(&output, name).is_empty(),
         "elided title still covered"
@@ -4613,17 +4613,24 @@ fn painted_leaves(output: &FullOutput) -> Vec<PaintedLeaf> {
     out
 }
 
-/// Find the leaf for `text`: an exact match, else a kept head prefix (middle elision keeps
-/// the head, so a prefix finds shortened titles too).
+/// Find the leaf for `text`: an exact match, else a kept tail suffix (head elision keeps
+/// the tail, so a suffix finds shortened titles too).
 fn find_text<'a>(leaves: &'a [PaintedLeaf], text: &str) -> Option<&'a PaintedLeaf> {
-    let prefix: String = text.chars().take(4).collect();
+    let suffix: String = text
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     leaves
         .iter()
         .find(|l| l.text.as_deref() == Some(text))
         .or_else(|| {
             leaves
                 .iter()
-                .find(|l| l.text.as_deref().is_some_and(|t| t.starts_with(&prefix)))
+                .find(|l| l.text.as_deref().is_some_and(|t| t.ends_with(&suffix)))
         })
 }
 
@@ -4650,17 +4657,20 @@ fn text_of<'a>(leaves: &'a [PaintedLeaf], text: &str) -> Option<&'a str> {
     find_text(leaves, text).and_then(|l| l.text.as_deref())
 }
 
-/// Assert the laid-out title is middle-elided: a "…" with kept text on both sides.
-fn assert_middle_elided(laid: &str, full: &str, what: &str) {
-    let Some(at) = laid.find('…') else {
-        panic!("{what}: not elided: {laid:?}");
+/// Assert the laid-out title is head-elided: a leading "…" with the tail kept.
+fn assert_head_elided(laid: &str, full: &str, what: &str) {
+    let Some(tail) = laid.strip_prefix('…') else {
+        panic!("{what}: not head-elided: {laid:?}");
     };
-    assert!(at > 0, "{what}: ellipsis at the start: {laid:?}");
+    assert!(!tail.is_empty(), "{what}: ellipsis alone: {laid:?}");
     assert!(
-        at + '…'.len_utf8() < laid.len(),
-        "{what}: ellipsis at the end, not the middle: {laid:?}"
+        tail.len() < full.len(),
+        "{what}: nothing elided: {laid:?} vs {full:?}"
     );
-    assert!(laid.len() < full.len(), "{what}: elided title not shorter");
+    assert!(
+        full.ends_with(tail),
+        "{what}: tail not kept: {laid:?} vs {full:?}"
+    );
 }
 
 fn long_now_playing(name: &str) -> NowPlaying {
@@ -4690,7 +4700,7 @@ fn long_now_playing(name: &str) -> NowPlaying {
 }
 
 #[test]
-fn tree_titles_middle_elide_before_the_badges() {
+fn tree_titles_head_elide_before_the_badges() {
     let long_file = "a-very-long-file-name-that-reaches-the-trailing-badges.wav";
     let long_folder = "another-very-long-folder-name-that-reaches-the-trailing-pills";
     let view = tree_with(vec![
@@ -4711,7 +4721,7 @@ fn tree_titles_middle_elide_before_the_badges() {
         ),
     ]);
     // (width, file title, folder title): None = skipped (no room for even "…"), Some(true) =
-    // middle-elided, Some(false) = full. The harness pane is the window minus the 300pt
+    // head-elided, Some(false) = full. The harness pane is the window minus the 300pt
     // shelves panel, so 600pt is already narrow for it; the folder row carries three pills
     // and stops fitting one step earlier.
     for (width, file_state, folder_state) in [
@@ -4735,7 +4745,7 @@ fn tree_titles_middle_elide_before_the_badges() {
                     let laid =
                         laid.unwrap_or_else(|| panic!("{text:?} at width {width}: title missing"));
                     if elided {
-                        assert_middle_elided(laid, text, &format!("{text:?} at width {width}"));
+                        assert_head_elided(laid, text, &format!("{text:?} at width {width}"));
                     } else {
                         assert_eq!(laid, text, "{text:?} at width {width}: unexpected elision");
                     }
@@ -4752,7 +4762,7 @@ fn tree_titles_middle_elide_before_the_badges() {
 }
 
 #[test]
-fn transport_title_middle_elides_before_position_glyph_and_badges() {
+fn transport_title_head_elides_before_position_glyph_and_badges() {
     let long_track = "Charlie Power – Flow EP – 04 Charlie Power & Wolf Tech – Old Mix.flac";
     let view = ViewModel {
         now_playing: Some(long_now_playing(long_track)),
@@ -4764,7 +4774,7 @@ fn transport_title_middle_elides_before_position_glyph_and_badges() {
         let leaves = painted_leaves(&output);
         let laid = text_of(&leaves, long_track).expect("title painted");
         if elided {
-            assert_middle_elided(laid, long_track, &format!("width {width}"));
+            assert_head_elided(laid, long_track, &format!("width {width}"));
         } else {
             assert_eq!(laid, long_track, "width {width}: unexpected elision");
         }

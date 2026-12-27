@@ -74,10 +74,6 @@ const INDEX_STATUS_MAX_WIDTH: f32 = 520.0;
 const PILL_GAP: f32 = 4.0;
 /// Gap between an elided row title and the trailing badges.
 const TITLE_BADGE_GAP: f32 = 8.0;
-/// Share of the post-ellipsis budget that middle elision gives the head; the tail gets the
-/// rest. Both ends of a track title (artist, track number and name) usually matter more
-/// than the middle.
-const ELIDE_HEAD_SHARE: f32 = 0.5;
 const PILL_PAD_X: f32 = 6.0;
 const PILL_PAD_Y: f32 = 2.0;
 const PILL_COLORS: [ColorName; 3] = [ColorName::Sky, ColorName::Green, ColorName::Peach];
@@ -863,8 +859,8 @@ fn paint_tree_row(
     }
     let badges_left = right;
 
-    // The title, middle-elided with "…" when it would run under the badges: the fit check
-    // against the badges' measured edge is the runtime overlap detection. Below the
+    // The title, head-elided with a leading "…" when it would run under the badges: the fit
+    // check against the badges' measured edge is the runtime overlap detection. Below the
     // ellipsis' own width there is no room for even "…", so the title is skipped; the badge
     // masks stay as a safety net either way.
     let name_x = left + INDENT;
@@ -877,11 +873,11 @@ fn paint_tree_row(
     };
     let mut name_right = name_x;
     if max_width >= measure("…") {
-        let (title, head, tail) = elide_middle(&row.name, max_width, &measure);
+        let (title, tail) = elide_head(&row.name, max_width, &measure);
         let matched = row
             .matched
             .clone()
-            .and_then(|m| map_matched(m, row.name.len(), head, tail));
+            .and_then(|m| map_matched(m, row.name.len(), tail));
         let galley = painter.layout_job(name_job_text(ui, &title, matched, font.clone(), color));
         let name =
             Align2::LEFT_CENTER.anchor_size(egui::pos2(name_x, rect.center().y), galley.size());
@@ -1120,22 +1116,19 @@ fn key_pill(ui: &mut Ui, theme: &Theme, label: &str) {
 
 /// The row name, with the search match inverted in the accent and underlined so it still shows
 /// on the cursor row, whose fill is the accent too.
-/// Middle-elide `text` to fit `max_width`, keeping both ends: head and tail split the budget
-/// left after the "…" by [`ELIDE_HEAD_SHARE`]. Returns the text unchanged (head = whole text,
-/// tail = 0) when it already fits, plus the head and tail byte lengths either way. `measure`
-/// returns the laid-out width of a string in the title font; the fit check against the
-/// trailing elements' measured edge is the runtime overlap detection.
-fn elide_middle(
-    text: &str,
-    max_width: f32,
-    measure: &impl Fn(&str) -> f32,
-) -> (String, usize, usize) {
+/// Head-elide `text` to fit `max_width`, keeping the tail: the first tokens disappear
+/// behind a leading "…". In the tree the folder path already provides artist and album,
+/// so the track name at the end is what identifies the file. Returns the text unchanged
+/// (tail = whole text) when it already fits, plus the kept tail's byte length either way.
+/// `measure` returns the laid-out width of a string in the title font; the fit check
+/// against the trailing elements' measured edge is the runtime overlap detection.
+/// (egui natively elides only at the end — `replace_last_glyph_with_overflow_character`
+/// trims the last glyphs — so keeping the tail is manual.)
+fn elide_head(text: &str, max_width: f32, measure: &impl Fn(&str) -> f32) -> (String, usize) {
     if measure(text) <= max_width {
-        return (text.to_owned(), text.len(), 0);
+        return (text.to_owned(), text.len());
     }
     let budget = (max_width - measure("…")).max(0.0);
-    let head_budget = budget * ELIDE_HEAD_SHARE;
-    let tail_budget = budget - head_budget;
     let bounds: Vec<usize> = text
         .char_indices()
         .map(|(i, _)| i)
@@ -1143,14 +1136,9 @@ fn elide_middle(
         .collect();
     let n = bounds.len() - 1;
     // Widths grow monotonically in the character count, so binary search fits.
-    let head = largest_fit(n, &|k| measure(&text[..bounds[k]]), head_budget);
-    let mut tail = largest_fit(n, &|k| measure(&text[bounds[n - k]..]), tail_budget);
-    if head + tail > n {
-        tail = n - head; // never keep overlapping regions
-    }
+    let tail = largest_fit(n, &|k| measure(&text[bounds[n - k]..]), budget);
     (
-        format!("{}…{}", &text[..bounds[head]], &text[bounds[n - tail]..]),
-        bounds[head],
+        format!("…{}", &text[bounds[n - tail]..]),
         bounds[n] - bounds[n - tail],
     )
 }
@@ -1169,23 +1157,18 @@ fn largest_fit(n: usize, width: &impl Fn(usize) -> f32, budget: f32) -> usize {
     lo
 }
 
-/// Map a search-match byte range through a middle elision: unchanged in the head, shifted in
-/// the tail, dropped when it spans the elided middle.
-fn map_matched(
-    matched: Range<usize>,
-    len: usize,
-    head: usize,
-    tail: usize,
-) -> Option<Range<usize>> {
-    let cut_end = len - tail;
-    if matched.end <= head {
-        Some(matched)
-    } else if matched.start >= cut_end {
-        let shift = head + '…'.len_utf8();
-        Some(matched.start + shift - cut_end..matched.end + shift - cut_end)
-    } else {
-        None
+/// Map a search-match byte range through a head elision: shifted into the kept tail, or
+/// dropped when it lies in the elided head. An unelided text (tail = whole text) passes
+/// through unchanged.
+fn map_matched(matched: Range<usize>, len: usize, tail: usize) -> Option<Range<usize>> {
+    if tail == len {
+        return Some(matched);
     }
+    let cut = len - tail;
+    (matched.start >= cut).then(|| {
+        let shift = '…'.len_utf8();
+        matched.start + shift - cut..matched.end + shift - cut
+    })
 }
 
 fn name_job_text(
@@ -1421,10 +1404,10 @@ fn transport(
             // right alignment inside the panel margin and the glyph→badges gap.
             let trailing = position_w + glyph_w + badges_w + 2.0 * spacing + 8.0;
             let title_max = (ui.available_width() - trailing).max(0.0);
-            // Middle-elide the title to the remaining width; the fit check is the runtime
-            // overlap detection. Below the ellipsis' own width there is no room for even
-            // "…" without pushing into the position text (no mask between flow widgets),
-            // so skip the title.
+            // Head-elide the title to the remaining width, keeping the track name at the
+            // end; the fit check is the runtime overlap detection. Below the ellipsis' own
+            // width there is no room for even "…" without pushing into the position text
+            // (no mask between flow widgets), so skip the title.
             let measure = |s: &str| {
                 WidgetText::from(RichText::new(s).strong())
                     .into_galley(
@@ -1437,7 +1420,7 @@ fn transport(
                     .x
             };
             if title_max >= measure("…") {
-                let (title, _, _) = elide_middle(&np.name, title_max, &measure);
+                let (title, _) = elide_head(&np.name, title_max, &measure);
                 let alloc_w = measure(&title).min(title_max);
                 ui.add_sized(
                     [alloc_w, ui.text_style_height(&TextStyle::Body)],
