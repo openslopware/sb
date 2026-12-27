@@ -159,6 +159,9 @@ impl ListScroll {
 }
 
 /// Rows of context kept above and below the cursor while it moves within the viewport.
+/// Decision record (user, 2026-12-21, formerly docs/plans/centred-cursor.md): vim-style
+/// scrolloff with centring on moves that land outside the viewport, hard-wired (no setting),
+/// applied to the tree and the shelves pane alike.
 pub(crate) const SCROLLOFF: usize = 5;
 
 /// The scroll offset after the cursor moved to row `cursor` of `rows`, or `None` to stay put.
