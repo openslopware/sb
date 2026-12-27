@@ -2,6 +2,14 @@
 
 Spec: [mvp-spec.md](mvp-spec.md). Architecture: `architecture/` (ADR-0001…0008).
 
+> **Historical plan.** The phases below are done. Note (ADR-0045, 2026-12-27): GStreamer was
+> removed from the workspace entirely — the GStreamer parts of the T0 dependency list, T2
+> (`GstPlayer`), T3c (Gst backend/`GstProbe`) and T8 (`gst::init()`, `GstProbe` wiring)
+> descriptions below are retracted history. What shipped instead: the pure-Rust symphonia
+> backend and probe in `sb-decode` (ADR-0038 phase 2), the PipeWire output engine and the
+> fake headless engine in `sb-audio` (ADR-0039), and the player adapter renamed
+> `GstPlayer` → `AudioPlayer` (ADR-0045).
+
 ```
 Phase 0 (1 agent, blocking)   T0 workspace + sb-core contracts + fakes
                                    │

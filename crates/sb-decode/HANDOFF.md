@@ -1,32 +1,32 @@
-# sb-decode handoff (T3c, ADR-0038)
+# sb-decode handoff (T3c, ADR-0038, amended by ADR-0045)
+
+> **Status update (ADR-0045, 2026-12-27): GStreamer removed entirely.** `GstBackend`,
+> `GstProbe`, the caps codec table and the `gst` cargo feature are deleted, along with the
+> `gstreamer*` workspace dependencies. The sections below that describe them (the pipeline
+> diagram, the caps table, the Gst lossy-offset measurements, the "Known gaps (Gst backend)"
+> list) are retained as history. Opus now fails `Unsupported` with no fallback engaging —
+> the accepted coverage loss (ADR-0045 decision 4).
 
 The shared decode support crate behind playback and analysis (ADR-0038). One streaming API,
 `decode(path, specs, range, sink, cancel) -> AudioProps`, with pluggable backends:
 
 - `Engine` wraps a `Backend` plus the provider identity and implements the `sb_core` `Decoder`
-  port for the analysis engine (`Engine::gst()` keeps the `gst-decoder`/`1` identity, so facet
-  cache keys and provider lists are unchanged). `sb-audio` calls `Engine::decode` directly with
+  port for the analysis engine. `sb-audio` calls `Engine::decode` directly with
   `specs = [AudioSpec::NATIVE]` and no range, on its own decode thread (`sb-audio/src/decoder.rs`).
-- `GstBackend` (was `sb-decode-gst`'s `GstDecoder`) turns a file into one PCM stream per
-  requested `AudioSpec` from a single decode. `GstProbe: FileAnalyzer` produces the `Properties`
-  facet through GStreamer's Discoverer without decoding. Both call `gst::init()` lazily, which is
-  idempotent. The crate keeps no other global state.
-- `SymphoniaProbe` (landed, ADR-0038 phase 2): the pure-Rust `Properties` provider — symphonia
-  header probe with `enable_gapless`, sharing `map_codec` / `aiff_comm_frames` /
-  `frames_estimate` / `sample_bit_depth` with the backend via `symphonia_common.rs`. Header-only
-  and interruptible between steps (no uninterruptible Discoverer call). Registered first in the
-  analysis registry with `GstProbe` as fallback (`["symphonia-probe", "gst-probe"]`); new
-  provider id, so facet cache keys do not collide. Lossy `frames` estimates are gapless-adjusted
-  rather than raw container duration.
-- `SymphoniaBackend` (landed, ADR-0038 phase 2): pure Rust, symphonia 0.5 demux/decode +
-  rubato 0.15 resampling, `enable_gapless: true`. Lossless decodes are bit-identical to the
-  stored signal; MP3 reaches full gapless parity through the flag alone; Ogg Vorbis delivery is
-  capped at the granule-exact `n_frames` (GStreamer delivers one frame over the granule; both
-  inside the documented +0..=+1 tolerance). Resampled specs hold back one rubato output block
-  and trim/zero-pad it at EOS to exactly `round(source_frames × rate / source_rate)`.
-  Opus has no symphonia decoder: the decode fails `Unsupported` before the first block, which
-  is the signal that engages the Gst fallback (analysis registry order; sb-audio's
-  primary/fallback chain).
+- `SymphoniaBackend` (ADR-0038 phase 2, the only backend since ADR-0045): pure Rust, symphonia
+  0.5 demux/decode + rubato 0.15 resampling, `enable_gapless: true`. Lossless decodes are
+  bit-identical to the stored signal; MP3 reaches full gapless parity through the flag alone;
+  Ogg Vorbis delivery is capped at the granule-exact `n_frames`. Resampled specs hold back one
+  rubato output block and trim/zero-pad it at EOS to exactly
+  `round(source_frames × rate / source_rate)`. Opus has no symphonia decoder: the decode fails
+  `Unsupported` before the first block.
+- `SymphoniaProbe` (ADR-0038 phase 2, the only probe since ADR-0045): the pure-Rust
+  `Properties` provider — symphonia header probe with `enable_gapless`, sharing `map_codec` /
+  `aiff_comm_frames` / `frames_estimate` / `sample_bit_depth` with the backend via
+  `symphonia_common.rs`. Header-only and interruptible between steps. Lossy `frames` estimates
+  are gapless-adjusted rather than raw container duration. Provider id `symphonia-probe`.
+- Further backends plug in by implementing the `Backend` trait (kept on purpose, ADR-0045
+  decision 2) — a pure-Rust Opus decoder would be the natural first candidate.
 
 ## Design
 

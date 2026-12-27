@@ -40,9 +40,9 @@ T15's post-MVP persistent filename snapshot is described in §8; it does not inc
 - Extensions (case-insensitive): `wav, wave, aif, aiff, flac, mp3, ogg, oga, m4a` — the single
   definition is `sb_core::AUDIO_EXTENSIONS` (opus dropped 2026-12-25: not a common
   music-sample format, no pure-Rust decoder).
-- Everything the decoder and player adapters can handle plays (decode is symphonia-primary
-  with a GStreamer fallback since ADR-0038; see ADR-0003, ADR-0007). Files that fail to decode
-  show an error in the status
+- Everything the decoder and player adapters can handle plays (decode is the pure-Rust
+  symphonia backend; GStreamer was removed entirely in ADR-0045 — see ADR-0003, ADR-0007).
+  Files that fail to decode show an error in the status
   line and are skipped by auditioning, without crashing.
 - Hidden entries (`.` prefix) are not shown. Symlinked files are followed; symlinked
   directories are not.
@@ -269,7 +269,7 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `sb-index` | root-local/XDG/volatile snapshot stores, SQLite, locks and migrations (T15) | `sb-core` |
 | `sb-audio` | `Player` adapter (in-memory decode, ADR-0009) | `sb-core` |
 | `sb-analysis` | `Analysis` adapter, pure Rust: registry, staged planner, `FirstListed` policy, facet cache, fan-out | `sb-core` |
-| `sb-decode` | shared decode support crate (ADR-0038): `Engine` over pluggable backends — pure-Rust symphonia backend (primary) + Gst backend (fallback; one decode, tee + appsink per `AudioSpec`) and `GstProbe` (Discoverer → `Properties`) | `sb-core` |
+| `sb-decode` | shared decode support crate (ADR-0038, amended by ADR-0045): `Engine` over pluggable backends — the pure-Rust symphonia backend and `SymphoniaProbe` (header read → `Properties`) are the built-in ones; further backends implement the `Backend` trait | `sb-core` |
 | `sb-analyzer-peaks` | `Analyzer` plugin: waveform min/max buckets, pure Rust | `sb-core` |
 | `sb-stores` | `ShelfStore` + `SettingsStore` + `StateStore` adapters (formerly `sb-shelves`) | `sb-core` |
 | `sb-export` | `Exporter` adapter | `sb-core` |
@@ -278,7 +278,7 @@ See `architecture/images/runtime.png` and `crates.png`.
 Rule: **no crate other than `samplebrowser` depends on more than `sb-core`**, except on designated
 *support crates* that themselves depend only on `sb-core` (`sb-index` from T15; `sb-decode` from
 ADR-0038; `sb-proc` later, see ADR-0007). Dev-dependencies are excepted. This is what lets each crate be one agent's task and
-keeps the UI and the GStreamer backend swappable.
+keeps the UI and the decode/output backends swappable.
 
 ### 10.1 Contract sketch (`sb-core`), frozen in Phase 0
 
@@ -406,7 +406,7 @@ pub trait Decoder: Send + Sync {
               sink: &mut dyn BlockSink, cancel: &CancelToken) -> Result<AudioProps, DecodeError>;
     // blocks arrive in order from range.start (or frame 0); frame numbering per ADR-0008
 }
-// Filter: PCM → facet. Pure DSP, no GStreamer.
+// Filter: PCM → facet. Pure DSP, no backend dependencies.
 pub trait Analyzer: Send {
     fn kind(&self) -> FacetKind;
     fn version(&self) -> u32;
@@ -448,15 +448,15 @@ pub struct Settings { /* §8 keys, with defaults */ }
   `cargo test --workspace`.
 - `sb-app` is tested entirely against fakes and `ManualClock`: navigation, debounce, seek
   math, picker, shelf flows, export events, persistence calls.
-- Analyzers are tested on synthetic sample blocks without GStreamer. The analysis engine
-  (planner, policy, fallback, cancellation, cache) is tested with fake decoders and analyzers,
-  without GStreamer.
+- Analyzers are tested on synthetic sample blocks with no backend involved. The analysis
+  engine (planner, policy, fallback, cancellation, cache) is tested with fake decoders and
+  analyzers, with no backend involved.
 - Every `Player` and `Decoder` implementation passes the `sb-core` conformance kit (ADR-0008):
   impulse-at-frame-N fixtures for exact seeks and decoded positions, and a bit-exact gapless loop
   check for players (lossless formats; lossy formats documented per backend).
-- GStreamer adapters have integration tests on generated WAV fixtures (`hound` dev-dependency,
-  no binary files committed), with the sink overridable to `fakesink` (`SB_AUDIO_SINK`), so
-  they run headless and in CI.
+- The audio adapters have integration tests on generated WAV fixtures (`hound` dev-dependency,
+  no binary files committed), rendering into the headless fake engine's capture
+  (`SB_AUDIO_OUTPUT=fake`), so they run headless and in CI.
 - Performance targets (manual check in T8): auditioning starts within 50 ms after the
   debounce for local WAV; expanding a directory with 10k entries doesn't stall the UI; peaks for
   a 10 s WAV arrive within 150 ms; properties within 30 ms.

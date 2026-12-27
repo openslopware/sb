@@ -96,8 +96,9 @@ and exercising the mid-capture error path against a live daemon.
   (start/set_playing/flush/heard_frames/stop/block_output/decoder_output); `PipeWireOutput`
   runs its own thread with a process callback (`pipewire_output.rs`, the pattern to mirror
   for input); `fake-output` engine is the hermetic default in tests (`SB_AUDIO_OUTPUT=fake`);
-  `GstPlayer::with_capture` + `Capture` give bit-exact render capture for tests (needs
-  feature `test-capture`) — render capture only, NOT device input; no input code exists anywhere.
+  `AudioPlayer::with_capture` + `Capture` give bit-exact render capture for tests (needs
+  feature `test-capture`; renamed from `GstPlayer` by ADR-0045) — render capture only, NOT
+  device input; no input code exists anywhere.
 - `sb-analyzer-tempo`: `onset.rs` `OnsetDetector` — `push(&mut self, samples: &[f32])`
   accepts any block size, emits one value per 512 samples (86.13 Hz at 44.1 kHz), values
   depend only on samples; all items `pub(crate)`, modules private. `period.rs`: periods

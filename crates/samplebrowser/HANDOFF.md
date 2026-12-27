@@ -1,4 +1,10 @@
-# samplebrowser handoff (T8, T13, T14, T15, T16, ADR-0035 unit 3)
+# samplebrowser handoff (T8, T13, T14, T15, T16, ADR-0035 unit 3, amended by ADR-0045)
+
+> **Status update (ADR-0045, 2026-12-27): GStreamer removed entirely.** `main.rs` no longer
+> calls `gst::init()`; the player is `AudioPlayer::new` (renamed from `GstPlayer`); the
+> analysis registry wires only `DecodeEngine::symphonia()` and `SymphoniaProbe` (provider list
+> `Properties: ["symphonia-probe"]`); the `gst-output` feature and the `gstreamer` dependency
+> are gone. References to them below are history.
 
 The binary is the real app: `cargo run --release -p samplebrowser -- <sample folder>`.
 
@@ -31,11 +37,10 @@ The binary is the real app: `cargo run --release -p samplebrowser -- <sample fol
   sessions, status events, and search reveal. T16 shares one persistent-tempo engine between app and
   library while retaining that original root for lexical facet paths.
 - `src/main.rs` sets up `env_logger` (`samplebrowser=info,sb_=info`), makes `ROOT` absolute
-  (it is stored as `last_root`) and rejects a non-directory, calls `gst::init`, builds
-  `GstPlayer::new` (an error exits 1 with the message), composes and calls `sb_egui::run`
-  (1280x800, min 640x400).
+  (it is stored as `last_root`) and rejects a non-directory, builds `AudioPlayer::new` (an
+  error exits 1 with the message), composes and calls `sb_egui::run` (1280x800, min 640x400).
 - The player is a `compose` argument, so the tests run the binary's exact wiring with
-  `GstPlayer::with_capture`.
+  `AudioPlayer::with_capture`.
 
 Root: `ROOT`, else `last_root` if it is still a directory, else `$HOME`. Export root:
 `--export-root`, else `settings.export_root`, else `$XDG_MUSIC_DIR/samplebrowser-export`

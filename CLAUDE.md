@@ -26,8 +26,8 @@ ships the change.
 
 ## Contract vocabulary
 
-`sb-core`, `sb-app` and frontends use domain vocabulary only. No backend or toolkit terms (GStreamer
-elements, states, caps, EOS, bus messages, egui types, terminal key codes) appear outside the adapter
+`sb-core`, `sb-app` and frontends use domain vocabulary only. No backend or toolkit terms (output
+engine internals, PipeWire/SPA params, egui types, terminal key codes) appear outside the adapter
 crate that uses that backend. Ports state guarantees; adapters map their backend onto them.
 
 ## ADR lifecycle
@@ -86,7 +86,7 @@ migration `ALTER TABLE` guarded by `column_exists`, old-version fixture DDL cons
 - Probe with digital-silence fixtures (`Content::Impulse` with the click on the last frame) so
   nothing audible reaches the monitors; add temporary `log::debug!` lines and remove them before
   committing.
-- A/B against `SB_AUDIO_OUTPUT=gst` on the same fixture to separate engine-specific from
+- A/B against `SB_AUDIO_OUTPUT=fake` on the same fixture to separate engine-specific from
   chain-specific behavior.
 - Observe from outside: `pw-dump` (negotiated params per node), `pw-top`, and
   `strace -f -e trace=openat` (what a client actually dlopens — `ldd` only shows link-time deps).

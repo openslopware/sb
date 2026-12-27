@@ -1,4 +1,7 @@
 # sb-app handoff (T6, T11, T14, T16, T17, ADR-0035 unit 2)
+> **Status update (ADR-0045, 2026-12-27):** GStreamer was removed from the workspace; the
+> player in the wiring snippet below is `AudioPlayer` (renamed from `GstPlayer`).
+
 
 The application core: a synchronous state machine behind `sb_core::AppHandle`. It owns key
 resolution, seek arithmetic, the audition debounce, the shelf and export flows, and persistence

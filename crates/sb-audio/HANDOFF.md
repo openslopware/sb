@@ -1,16 +1,29 @@
-# sb-audio handoff (T2)
+# sb-audio handoff (T2, amended by ADR-0039, ADR-0044, ADR-0045)
 
-`GstPlayer` implements the `Player` port on GStreamer 1.28 (gstreamer-rs 0.25). It passes
-`sb_core::conformance::check_player` and its own port-level tests, all headless.
+> **Status update (ADR-0045, 2026-12-27): GStreamer removed entirely.** The player adapter is
+> `AudioPlayer` (renamed from `GstPlayer`); the output engines are the rust-native PipeWire
+> engine (ADR-0039, feature `pipewire-output`) and the headless fake engine (feature
+> `fake-output`), both behind the `OutputEngine` seam (`output.rs`). `SB_AUDIO_OUTPUT` selects
+> `pipewire` / `fake` / `auto`; `SB_AUDIO_SINK` and the `gst` value are gone. Decode is the
+> pure-Rust symphonia backend via `sb-decode`; the worker's primary/fallback decode chain
+> keeps the fallback slot for a future second backend. Mechanism descriptions below that
+> reference GStreamer, `appsrc`, ASYNC_DONE or segment seeks are T2-era history (see ADR-0039
+> for the PipeWire engine's mechanisms); the `Player` guarantees and the deck/worker design
+> are unchanged.
+
+`AudioPlayer` implements the `Player` port. It passes `sb_core::conformance::check_player`
+and its own port-level tests, all headless on the fake engine.
 
 ## Public API
 
-- `GstPlayer::new(events: EventSink) -> Result<GstPlayer, InitError>`. Plays to `autoaudiosink`,
-  or to the `gst-launch` description in `SB_AUDIO_SINK` (for example `fakesink sync=true`).
-- `GstPlayer::with_capture(events) -> Result<(GstPlayer, Capture), InitError>`, behind feature
-  `test-capture`. `Capture` implements `sb_core::conformance::CaptureOutput`. It renders in real
-  time at the source rate and channel count.
-- `DEFAULT_SINK`, `InitError`.
+- `AudioPlayer::new(events: EventSink) -> Result<AudioPlayer, InitError>`. Plays through the
+  engine `SB_AUDIO_OUTPUT` selects: `pipewire`, `fake`, or `auto` (PipeWire when compiled in,
+  else the fake engine).
+- `AudioPlayer::with_capture(events) -> Result<(AudioPlayer, Capture), InitError>`, behind
+  feature `test-capture` (with `fake-output`). `Capture` implements
+  `sb_core::conformance::CaptureOutput`. It renders in real time at the source rate and
+  channel count.
+- `InitError`.
 - `PipeWireLiveInput::new(events: EventSink) -> Result<Self, String>` (feature
   `pipewire-input`, in the default set), implementing `sb_core::LiveInput` (ADR-0044): the
   default input device as a live beat source. See "Live input" below.
@@ -23,17 +36,19 @@ decodes into memory first and feeds one long-lived output pipeline from a cursor
 
 - **Decode**, one per `load` (ADR-0038): a `sb-decode` call on its own thread
   (`decoder.rs`), `specs = [AudioSpec::NATIVE]`, no range — F32LE interleaved at the source
-  rate and channel count, decoded as fast as it can into the deck. Since phase 2 the primary
-  backend is the pure-Rust `SymphoniaBackend`, with the Gst backend as fallback when the
-  primary fails before its first block (Opus and any symphonia gap); a failure after the
-  first block is reported as-is, since the worker may have opened the output on that format.
-- **Output**, long-lived: `appsrc ! audioconvert ! audioresample ! <sink>` (`pipeline.rs`).
-  A feed cursor into the decoded samples pushes 10 ms blocks and keeps about 20 ms queued in
-  `appsrc`. Playback starts as soon as the first decoded buffers exist. It does not wait for
+  rate and channel count, decoded as fast as it can into the deck. The backend is the
+  pure-Rust `SymphoniaBackend` (the only one since ADR-0045); the worker's fallback slot
+  stays for a future second backend. A failure after the first block is reported as-is,
+  since the worker may have opened the output on that format.
+- **Output**, long-lived: an engine behind the `OutputEngine` seam (`output.rs`) —
+  `PipeWireOutput` (`pipewire_output.rs`, ADR-0039) on a dedicated thread with a process
+  callback, or `FakeOutput` (`fake_output.rs`) rendering into memory in real time. A feed
+  cursor into the decoded samples pushes 10 ms blocks and keeps about 20 ms queued.
+  Playback starts as soon as the first decoded buffers exist. It does not wait for
   the whole decode.
 
 Seeks, loop wraps and loop changes are all decisions about which decoded frame is pushed next.
-They are exact by construction, and no GStreamer seek precision is involved.
+They are exact by construction, and no demuxer seek precision is involved.
 
 ### Data shapes
 
@@ -68,8 +83,9 @@ They are exact by construction, and no GStreamer seek precision is involved.
 - **Decode thread** (one per load, `decoder.rs`). It runs the `sb-decode` call; its `BlockSink`
   appends samples to the deck (checking the generation) and pumps. Dropping the handle cancels
   the decode and joins the thread before the deck is reset.
-- **`appsrc` streaming thread.** It pumps on `need-data`. On `seek-data` it moves the feed to
-  the flush target, while `appsrc` is flushing and its task is stopped.
+- **Output engine thread** (PipeWire) / render thread (fake). The engine pulls blocks on its
+  own schedule (process callback / real-time render); a flush moves the feed to the flush
+  target and posts `Msg::Flushed`.
 
 Every pump pushes while holding the deck lock, so buffers leave in cursor order. A refused push
 (flushing or stopped) leaves the cursor where it was.

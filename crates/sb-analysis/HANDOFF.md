@@ -1,4 +1,8 @@
 # sb-analysis handoff (T3a, T16, T17)
+> **Status update (ADR-0045, 2026-12-27):** GStreamer was removed from the workspace; the
+> "How T8 registers providers" snippet below (historical) now reads `Engine::symphonia()` /
+> `SymphoniaProbe` with provider list `["symphonia-probe"]` — see `samplebrowser/src/lib.rs`.
+
 
 The `Analysis` adapter: a pure-Rust engine over a `Registry` of decoders, stream analyzers and
 file analyzers, with the `FirstListed` policy, an LRU facet cache and an Interactive lane.
