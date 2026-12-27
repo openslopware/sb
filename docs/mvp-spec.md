@@ -30,10 +30,10 @@ Architecture: `architecture/` (LikeC4; `npx -y likec4 start architecture`), deci
 
 TUI frontend (the architecture allows it, see ADR-0002), true visible-row filtering on `f` and
 combining it with `/` library results, drag and drop to a DAW, tags, BPM, key and class detection,
-background metadata analysis and a persistent facet index (T16), filtering or sorting by BPM or key
+background metadata analysis and a persistent facet index, filtering or sorting by BPM or key
 (all prepared by ADR-0006), multiple roots, format conversion on export, rebindable keys (the keymap
 is a table in code, already structured for it), renaming shelves, and following symlinked directories.
-T15's post-MVP persistent filename snapshot is described in §8; it does not include metadata facets.
+The persistent filename snapshot is described in §8; it does not include metadata facets.
 
 ## 2. Supported files
 
@@ -213,7 +213,7 @@ index, rounded to nearest and clamped to `[0, N]`.
 | Shelves | `$XDG_DATA_HOME/samplebrowser/shelves.json` | JSON, `{"version":2,…}` (ADR-0035) |
 | Settings, last root, theme | `--config PATH`, else `$XDG_CONFIG_HOME/samplebrowser/config.toml` | TOML, edited by the user and the app (ADR-0010) |
 | Session, last-used shelf, pane layout, waveform zoom/mode | `$XDG_STATE_HOME/samplebrowser/state.toml` | TOML, written only by the app (ADR-0016/0035/0036) |
-| Filename index snapshots (post-MVP T15) | `<root>/.samplebrowser/index.sqlite`, with XDG cache fallback | SQLite, root-relative nodes and file stamps (ADR-0028/0031) |
+| Filename index snapshots | `<root>/.samplebrowser/index.sqlite`, with XDG cache fallback | SQLite, root-relative nodes and file stamps (ADR-0028/0031) |
 
 - JSON/TOML writes are atomic: write a temp file in the same dir, fsync, rename. SQLite uses short
   transactions, WAL, and `VACUUM INTO` for consistent live backups.
@@ -233,7 +233,7 @@ index, rounded to nearest and clamped to `[0, N]`.
 Settings keys: `export_root`, `seek_small`, `seek_large`, `scroll_sensitivity`,
 `invert_scroll`, `autoplay`, `loop`, `play_next`, `audition_debounce_ms`, `last_root`.
 
-### Post-MVP filename index persistence (T15)
+### Filename index persistence
 
 - The root-local database travels with a copied library and uses validated relative paths plus size
   and exact mtime stamps. XDG fallback is keyed by canonical root and is not portable. Interprocess
@@ -242,10 +242,10 @@ Settings keys: `export_root`, `seek_small`, `seek_large`, `scroll_sensitivity`,
 - Full trees load on the index worker, never the frontend. A `Building` checkpoint resumes its generation
   and counters; `Degraded` retries in a fresh generation without deleting retained subtrees. Status
   reports scan coverage and persistence health independently. Only current `Complete` generations use
-  index search; `Building` and `Degraded` keep the T14 visible-browser fallback.
+  index search; `Building` and `Degraded` keep the visible-browser fallback.
 - The browse-root string is not canonicalized in settings, sessions, status, or search reveal. Unix
-  paths use raw OS bytes; Windows uses checked UTF-16LE. Metadata facets, tags, BPM, and artwork remain
-  T16 and are not claimed by this filename snapshot.
+  paths use raw OS bytes; Windows uses checked UTF-16LE. Metadata facets, tags, BPM, and artwork are not
+  claimed by this filename snapshot.
 
 ## 9. Startup and CLI
 
@@ -271,7 +271,7 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `sb-app` | application core / state machine, keymap, seek math, debounce | `sb-core` |
 | `sb-egui` | GUI frontend | `sb-core` |
 | `sb-library` | `Library` adapter (fs) | `sb-core` |
-| `sb-index` | root-local/XDG/volatile snapshot stores, SQLite, locks and migrations (T15) | `sb-core` |
+| `sb-index` | root-local/XDG/volatile snapshot stores, SQLite, locks and migrations | `sb-core` |
 | `sb-audio` | `Player` adapter (in-memory decode, ADR-0009) | `sb-core` |
 | `sb-analysis` | `Analysis` adapter, pure Rust: registry, staged planner, `FirstListed` policy, facet cache, fan-out | `sb-core` |
 | `sb-decode` | shared decode support crate (ADR-0038, amended by ADR-0045): `Engine` over pluggable backends — the pure-Rust symphonia backend and `SymphoniaProbe` (header read → `Properties`) are the built-in ones; further backends implement the `Backend` trait | `sb-core` |
@@ -281,13 +281,14 @@ See `architecture/images/runtime.png` and `crates.png`.
 | `samplebrowser` | binary, composition root | all |
 
 Rule: **no crate other than `samplebrowser` depends on more than `sb-core`**, except on designated
-*support crates* that themselves depend only on `sb-core` (`sb-index` from T15; `sb-decode` from
+*support crates* that themselves depend only on `sb-core` (`sb-index` from ADR-0028/0031; `sb-decode` from
 ADR-0038; `sb-proc` later, see ADR-0007). Dev-dependencies are excepted. This is what lets each crate be one agent's task and
 keeps the UI and the decode/output backends swappable.
 
 ### 10.1 Contract sketch (`sb-core`), frozen in Phase 0
 
-This sketch is normative in intent; T0 may adjust names and signatures, but must keep the shape.
+This sketch is normative in intent; the initial scaffold may adjust names and signatures, but must
+keep the shape.
 
 ```rust
 // ---- input ----
@@ -462,7 +463,7 @@ pub struct Settings { /* §8 keys, with defaults */ }
 - The audio adapters have integration tests on generated WAV fixtures (`hound` dev-dependency,
   no binary files committed), rendering into the headless fake engine's capture
   (`SB_AUDIO_OUTPUT=fake`), so they run headless and in CI.
-- Performance targets (manual check in T8): auditioning starts within 50 ms after the
+- Performance targets (manual check): auditioning starts within 50 ms after the
   debounce for local WAV; expanding a directory with 10k entries doesn't stall the UI; peaks for
   a 10 s WAV arrive within 150 ms; properties within 30 ms.
 

@@ -16,7 +16,7 @@ Only the `samplebrowser` binary depends on more than `sb-core`. Every other crat
 `sb-core`'s `fakes`, `test-signals` and `conformance` features rather than sibling crates.
 
 New external dependencies go into your own crate's `Cargo.toml` with an exact version
-(`foo = "=1.2.3"`, not `workspace = true`); T8 folds them into the workspace.
+(`foo = "=1.2.3"`, not `workspace = true`); the coordinator folds them into the workspace.
 
 ## Contract requests
 
@@ -43,6 +43,9 @@ Statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
 - Mirror the state in the LikeC4 model (`architecture/model.c4`): a tombstoned ADR's elements and
   relationships get `#deprecated`; the replacing ADR's get `#accepted`.
 - A tombstoned ADR is history, not guidance: follow the pointer to the replacing ADR.
+- Purely editorial changes to any ADR are allowed: rewording, or expanding references to removed
+  files, when no functional or architectural decision changes. Decision changes still need a new
+  ADR or a status-line amendment.
 
 ## Building and the gate
 

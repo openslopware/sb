@@ -23,7 +23,7 @@ ability to combine them later.
   release and focus loss end it. `h` is unbound in the app keymap so it cannot also collapse a row.
 - **Backspace owns `CollapseOrParent` in both Tree and Shelves.** Tree keeps its existing Backspace
   binding; Shelves gains the same alias.
-- **`f` inherits the current visible-row search unchanged for T14**: prompt, live substring
+- **`f` inherits the current visible-row search unchanged**: prompt, live substring
   highlighting, confirmed term, and match navigation. Changing `f` to filter visible rows instead
   of highlight/navigate is a separate later feature.
 - **`/` opens whole-library search.** Confirmation uses ADR-0029's source selector: only a current
@@ -44,7 +44,7 @@ ability to combine them later.
 - Visible-row behavior remains available while an index builds and does not depend on query
   delivery. Library-result staleness is rejected by query id and generation before reveal.
 - A single active term drives highlighting and `n`/`N`; simultaneous filters/results are not added
-  in T14. Raw path identity and the shared Unicode matcher remain adapter/app contract concerns.
+  here. Raw path identity and the shared Unicode matcher remain adapter/app contract concerns.
 
 ## Alternatives considered
 

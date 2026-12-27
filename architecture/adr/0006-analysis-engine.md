@@ -101,8 +101,8 @@ the model) and need no contract changes beyond new `FacetKind`/`FacetValue` vari
 - Adding an analysis = one analyzer crate, one enum variant in `sb-core`, and a UI rendering of
   that facet. No new ports, events or scheduling code.
 - MVP cost over `sb-waveform`: the tee/branch-per-spec pipeline and the `Analyzer` SPI, roughly
-  a day. T3 splits into T3a (engine, GStreamer) and T3b (peaks analyzer, pure Rust), which also
-  run in parallel.
+  a day. The work splits into an engine part (GStreamer) and a peaks-analyzer part (pure Rust),
+  which also run in parallel.
 - `FacetKind`/`FacetValue` as closed enums mean a new facet touches `sb-core`. This is
   deliberate: frontends must know how to render each facet anyway, and closed enums keep
   the core exhaustive-matched. A dynamic `HashMap<String, Value>` was rejected for losing that.

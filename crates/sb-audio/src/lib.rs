@@ -1,4 +1,4 @@
-//! Audio output for the [`Player`] port (T2, ADR-0003, ADR-0008, ADR-0039, ADR-0045).
+//! Audio output for the [`Player`] port (ADR-0003, ADR-0008, ADR-0039, ADR-0045).
 //!
 //! Each `load` decodes the file into memory through `sb-decode` (ADR-0038) on its own thread,
 //! and one long-lived output engine is fed from that memory by a cursor the adapter controls.

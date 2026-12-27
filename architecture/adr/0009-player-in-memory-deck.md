@@ -12,7 +12,7 @@ ADR-0003 noted that `sb-audio` would drive one long-lived `playbin3` and loop wi
 ADR-0008 requires gapless, sample-exact looping, and spec §6 requires that toggling loop while a
 file plays takes effect without interrupting it. That toggle is how the MVP's loop key works.
 
-T2 prototyped `playbin3` before writing the adapter:
+An early prototype used `playbin3` before the adapter was written:
 
 - A paused, accurate seek was sample-exact.
 - Segment-seek loops set before playback were bit-exact over five periods.

@@ -134,7 +134,7 @@ present gain.
   cheap to add.
 - MVP cost compared to ADR-0006 as written: one more crate (`sb-decode-gst` split out of
   `sb-analysis`), the `Decoder`/`FileAnalyzer` traits and the preference chain. Roughly half a
-  day. T3a becomes two parallel tasks.
+  day. The engine work becomes two parallel tasks.
 - The staged loop costs a little latency: properties arrive before the decode starts instead of in
   parallel with it. Discoverer is fast (spec target < 30 ms), and the planner may start stage 2
   without waiting when the policy declares it ignores `known` (as `FirstListed` does).

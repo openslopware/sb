@@ -1,4 +1,4 @@
-//! T5: `Exporter` adapter: flat shelf export with clash-free names.
+//! `Exporter` adapter: flat shelf export with clash-free names.
 
 mod plan;
 
