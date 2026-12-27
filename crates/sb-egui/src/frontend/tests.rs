@@ -1128,7 +1128,7 @@ fn the_rate_fader_bpm_is_a_sky_pill() {
     let output = h.frame(vec![]);
     let text = text_rects(&output, "144.0 BPM");
     assert_eq!(text.len(), 1, "recomputed BPM shown once: {text:?}");
-    let pill = rects_with_fill(&output, pill_fill(0))
+    let pill = rects_with_fill(&output, translucent_pill_fill(0))
         .into_iter()
         .find(|pill| pill.rect.contains_rect(text[0]) && pill.rect.left() > wave.right())
         .expect("the slider BPM is a sky pill in the fader strip");
@@ -1971,6 +1971,8 @@ fn text_baselines(output: &FullOutput, wanted: &str) -> Vec<f32> {
     out
 }
 
+/// The opaque fill of the badge colors in `pill_rects`' list: the tint at the badge alpha over
+/// the regular panel background, as `PillStyle::badge_fill` precomputes it.
 fn pill_fill(index: usize) -> Color32 {
     let theme = crate::Theme::default();
     let names = [
@@ -1980,7 +1982,23 @@ fn pill_fill(index: usize) -> Color32 {
         crate::ColorName::Subtext0,
         crate::ColorName::Blue,
     ];
-    theme.color(names[index]).linear_multiply(0.24)
+    theme
+        .color(crate::ColorName::Base)
+        .lerp_to_gamma(theme.color(names[index]), PILL_FILL)
+}
+
+/// The translucent fill of the pills that still blend over their background (the rate fader's
+/// BPM pill): the tint at the badge alpha.
+fn translucent_pill_fill(index: usize) -> Color32 {
+    let theme = crate::Theme::default();
+    let names = [
+        crate::ColorName::Sky,
+        crate::ColorName::Green,
+        crate::ColorName::Peach,
+        crate::ColorName::Subtext0,
+        crate::ColorName::Blue,
+    ];
+    theme.color(names[index]).linear_multiply(PILL_FILL)
 }
 
 /// Rounded rectangle shapes painted for tempo and shelf pills, in emission order.
@@ -2135,6 +2153,136 @@ fn folder_rows_show_rounded_colored_pills_in_the_trailing_column() {
         "badges at {:?} must sit left of the pills at {:?}",
         badges[0],
         range.rect
+    );
+}
+
+#[test]
+fn badges_mask_the_row_title_and_keep_their_fill_on_the_cursor_row() {
+    // A narrow window: the file's long name runs on under its tempo badge.
+    let name = "a-very-long-file-name-that-reaches-the-trailing-badges.wav";
+    let mut view = tree_with(vec![tree_row(
+        name,
+        Some(reading(120.0, Basis::Signal)),
+        &[],
+    )]);
+    view.tree.cursor = Some(0);
+    let mut h = Harness::showing_with_size(view, vec2(600.0, 300.0));
+    let output = h.frame(vec![]);
+    let accent = h.ctx.global_style().visuals.selection.bg_fill;
+
+    let tempo = text_rects(&output, "120.0 BPM");
+    assert_eq!(tempo.len(), 1, "tempo drawn once: {tempo:?}");
+    let title = text_rects(&output, name);
+    assert_eq!(title.len(), 1, "title drawn once: {title:?}");
+    assert!(
+        title[0].right() > tempo[0].left(),
+        "the narrow window must put the title under the badge: {title:?} vs {tempo:?}"
+    );
+
+    // The badge keeps the opaque shade it has on a plain row rather than blending with the
+    // selection color beneath it.
+    let pill = pill_rects(&output)
+        .into_iter()
+        .find(|pill| pill.fill == pill_fill(0) && pill.rect.contains_rect(tempo[0]))
+        .expect("the tempo badge on the cursor row");
+    assert!(
+        !rects_with_fill(&output, translucent_pill_fill(0))
+            .iter()
+            .any(|rect| rect.rect.contains_rect(tempo[0])),
+        "the cursor-row badge must not blend with the selection color"
+    );
+
+    // A mask in the cursor row's background color sits beneath the badge, grown past its
+    // rounded corners so no title glyph peeks through. The row's own selection rect is the
+    // other accent-filled rect around the pill; the mask is the stadium-shaped one.
+    let mask = rects_with_fill(&output, accent)
+        .into_iter()
+        .find(|rect| {
+            rect.rect.contains_rect(pill.rect)
+                && rect.rect.height() > 4.0
+                && rect.corner_radius.nw == (rect.rect.height() / 2.0).round() as u8
+        })
+        .expect("a stadium mask in the cursor row's color under the badge");
+    assert!(
+        mask.rect.width() > pill.rect.width() && mask.rect.height() > pill.rect.height(),
+        "the mask must grow past the pill: {mask:?} vs {pill:?}"
+    );
+}
+
+#[test]
+fn badge_text_centers_its_cap_band_with_one_common_shift_per_font() {
+    // egui snaps baselines to whole pixels, so the line box center can sit off the cap
+    // band by up to ~1.5pt depending on font size and pixel density. Every pill of a font
+    // must take the same measured shift: no-descender text reads centered in its pill at
+    // any density, baselines stay aligned across pills, and descenders keep their hang.
+    let view = tree_with(vec![
+        folder_row(
+            "album",
+            FolderTempo::Summary {
+                min: 120.0,
+                max: 140.0,
+                avg: 130.0,
+                stddev: 10.0,
+            },
+            &[],
+        ),
+        tree_row("kick.wav", Some(reading(120.0, Basis::Signal)), &[]),
+    ]);
+    // (text, pill color index, has a descender)
+    let pills = [
+        ("120.0-140.0 BPM", 0, false),
+        ("avg 130.0", 1, true),
+        ("σ 10.0", 2, false),
+        ("120.0 BPM", 0, false),
+    ];
+
+    let mut offsets = Vec::new();
+    for ppp in [1.0f32, 1.5] {
+        let mut h = Harness::showing(view.clone());
+        h.ctx.set_pixels_per_point(ppp);
+        let output = h.frame(vec![]);
+        let mut row = Vec::new();
+        for (text, color, _) in pills {
+            let ink = text_rects(&output, text);
+            assert_eq!(ink.len(), 1, "{text} drawn once at ppp {ppp}: {ink:?}");
+            let pill = pill_rects(&output)
+                .into_iter()
+                .find(|pill| pill.fill == pill_fill(color) && pill.rect.contains_rect(ink[0]))
+                .unwrap_or_else(|| panic!("no pill around {text:?} at ppp {ppp}"));
+            row.push(pill.rect.center().y - ink[0].center().y);
+        }
+        // One common shift keeps every pill's baseline on the same line.
+        let baselines =
+            ["120.0-140.0 BPM", "avg 130.0", "σ 10.0"].map(|text| text_baselines(&output, text)[0]);
+        assert!(
+            (baselines[0] - baselines[1]).abs() < 0.01
+                && (baselines[1] - baselines[2]).abs() < 0.01,
+            "pill baselines moved apart at ppp {ppp}: {baselines:?}"
+        );
+        offsets.push(row);
+    }
+
+    for (ppp, row) in [1.0f32, 1.5].into_iter().zip(&offsets) {
+        for (offset, (text, _, descender)) in row.iter().zip(&pills) {
+            if *descender {
+                // The 'g' hangs below the centered cap band by its natural depth.
+                assert!(
+                    *offset < -0.5 && *offset > -2.0,
+                    "{text} at ppp {ppp}: descender offset {offset}"
+                );
+            } else {
+                assert!(
+                    offset.abs() < 0.01,
+                    "{text} at ppp {ppp}: cap band off center by {offset}"
+                );
+            }
+        }
+    }
+    // The descender's hang is a property of the font, not of the pixel density.
+    assert!(
+        (offsets[0][1] - offsets[1][1]).abs() < 0.5,
+        "descender hang changed with density: {:?}",
+        [offsets[0][1], offsets[1][1]]
     );
 }
 

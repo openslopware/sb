@@ -74,8 +74,14 @@ const PILL_GAP: f32 = 4.0;
 const PILL_PAD_X: f32 = 6.0;
 const PILL_PAD_Y: f32 = 2.0;
 const PILL_COLORS: [ColorName; 3] = [ColorName::Sky, ColorName::Green, ColorName::Peach];
-/// The badge fill alpha; status buttons paint at their own alphas (see `pill_button`).
+/// The badge fill alpha. The list-row badges precompute it as an opaque shade over the
+/// panel background ([`PillStyle::badge_fill`]) so they read the same on the cursor row;
+/// the pills that still blend over varying backgrounds (tap-tempo, key hints, the rate
+/// fader) paint it as an alpha. Status buttons paint at their own alphas (see `pill_button`).
 const PILL_FILL: f32 = 0.24;
+/// How far the mask behind a list-row badge grows past the pill, so the pill's rounded
+/// corners cannot let the row title beneath peek through.
+const PILL_MASK_PAD: f32 = 1.0;
 /// The tap-tempo modal's BPM pill font scale against the body text it replaces
 /// (ADR-0043): live-performance readable, far above the rate fader's 1.5x pill.
 const TAP_BPM_FONT_SCALE: f32 = 4.0;
@@ -640,7 +646,9 @@ fn pane_frame(ui: &Ui, focused: bool) -> egui::Frame {
 }
 
 /// Draws a virtualised list and returns its row pitch. Clicks become `SelectRow`, double-clicks
-/// `Activate`.
+/// `Activate`. `paint_row` receives the row's text color and its background fill; the background
+/// is painted here for every row so the badges' mask color is exactly what is beneath them, on
+/// the cursor row and off it.
 fn list<T>(
     ui: &mut Ui,
     pane: Pane,
@@ -648,7 +656,7 @@ fn list<T>(
     focused: bool,
     scroll: &mut ListScroll,
     out: &mut Vec<Input>,
-    paint_row: impl Fn(&Ui, Rect, &T, Color32),
+    paint_row: impl Fn(&Ui, Rect, &T, Color32, Color32),
 ) -> f32 {
     let pitch = (ui.text_style_height(&TextStyle::Body) + 4.0).max(scroll.min_pitch);
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -663,16 +671,18 @@ fn list<T>(
             let response = ui.interact(rect, row_id(pane, index), Sense::click());
             let visuals = ui.visuals();
             let mut color = visuals.text_color();
-            if rows.cursor == Some(index) {
-                let fill = if focused {
+            let row_bg = if rows.cursor == Some(index) {
+                if focused {
                     color = visuals.selection.stroke.color;
                     visuals.selection.bg_fill
                 } else {
                     visuals.widgets.inactive.weak_bg_fill
-                };
-                ui.painter().rect_filled(rect, 2.0, fill);
-            }
-            paint_row(ui, rect, &rows.rows[index], color);
+                }
+            } else {
+                visuals.panel_fill
+            };
+            ui.painter().rect_filled(rect, 2.0, row_bg);
+            paint_row(ui, rect, &rows.rows[index], color, row_bg);
             if response.double_clicked() {
                 out.push(Input::Action(Action::Activate));
             } else if response.clicked() {
@@ -688,8 +698,24 @@ fn list<T>(
     pitch
 }
 
-fn pill_height(galley: &egui::Galley, min_height: f32) -> f32 {
-    let logical_y = galley.rect.center().y;
+/// The common vertical text shift for a pill font: how far the cap band — digits and
+/// capitals, what pill text is mostly made of — sits from the line box center, measured
+/// from a no-descender reference layout in that font at the current pixel density. Every
+/// pill of the same font gets the same shift, so baselines stay aligned across pills
+/// while the cap band reads centered; descenders keep their natural hang below it. The
+/// shift is needed because egui snaps baselines to whole pixels, which can put the line
+/// box center up to ~1.5pt off the cap band depending on font size and pixel density.
+fn text_shift(ui: &Ui, font: &FontId) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap("0".to_owned(), font.clone(), Color32::WHITE);
+    galley.mesh_bounds.center().y - galley.rect.center().y
+}
+
+/// The pill's height: enough for the galley's ink plus [`PILL_PAD_Y`] around the shifted
+/// text position ([`text_shift`]), at least `min_height`.
+fn pill_height(galley: &egui::Galley, min_height: f32, shift: f32) -> f32 {
+    let logical_y = galley.rect.center().y + shift;
     let mesh = galley.mesh_bounds;
     let half_height = (min_height / 2.0)
         .max(logical_y - mesh.top() + PILL_PAD_Y)
@@ -702,6 +728,8 @@ fn pill_height(galley: &egui::Galley, min_height: f32) -> f32 {
 struct PillStyle {
     theme: Theme,
     font: FontId,
+    /// The common [`text_shift`] for this font, applied to every pill painted with it.
+    text_shift: f32,
     widths: [f32; 3],
     indexing_width: f32,
     file_width: f32,
@@ -713,6 +741,7 @@ impl PillStyle {
     fn new(ui: &Ui, theme: &Theme) -> Self {
         let painter = ui.painter();
         let font = theme.pill_font_id();
+        let text_shift = text_shift(ui, &font);
         let measure =
             |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
         let samples = [
@@ -724,11 +753,12 @@ impl PillStyle {
             measure(format::PILL_FILE_NAME_SAMPLE),
         ];
         let height = samples.iter().fold(0.0_f32, |height, sample| {
-            height.max(pill_height(sample, 0.0))
+            height.max(pill_height(sample, 0.0, text_shift))
         });
         Self {
             theme: theme.clone(),
             font,
+            text_shift,
             widths: [
                 samples[0].mesh_bounds.width() + 2.0 * PILL_PAD_X,
                 samples[1].mesh_bounds.width() + 2.0 * PILL_PAD_X,
@@ -743,6 +773,16 @@ impl PillStyle {
 
     fn min_pitch(&self) -> f32 {
         self.height + 2.0
+    }
+
+    /// The badge fill as an opaque shade: the tint at [`PILL_FILL`] over the theme's base
+    /// color, which `install` writes as the panel background every list row sits on. A badge
+    /// reads the same on the cursor row as on a plain one instead of blending with the
+    /// selection color beneath it.
+    fn badge_fill(&self, tint: Color32) -> Color32 {
+        self.theme
+            .color(ColorName::Base)
+            .lerp_to_gamma(tint, PILL_FILL)
     }
 }
 
@@ -769,15 +809,22 @@ fn tree_pane(
                 focused,
                 scroll,
                 out,
-                move |ui, rect, row, color| {
-                    paint_tree_row(ui, &pills, rect, row, color);
+                move |ui, rect, row, color, row_bg| {
+                    paint_tree_row(ui, &pills, rect, row, color, row_bg);
                 },
             )
         })
         .inner
 }
 
-fn paint_tree_row(ui: &Ui, pills: &PillStyle, rect: Rect, row: &TreeRow, color: Color32) {
+fn paint_tree_row(
+    ui: &Ui,
+    pills: &PillStyle,
+    rect: Rect,
+    row: &TreeRow,
+    color: Color32,
+    row_bg: Color32,
+) {
     let font = TextStyle::Body.resolve(ui.style());
     let left = rect.left() + 4.0 + INDENT * f32::from(row.depth);
     let marker = match (row.kind, row.expanded) {
@@ -807,7 +854,9 @@ fn paint_tree_row(ui: &Ui, pills: &PillStyle, rect: Rect, row: &TreeRow, color: 
         );
     }
     // Tempo pills are right-aligned at the row's edge, with independent shelf-badge pills before
-    // them. Their measured bounds place the badges without moving the tempo column.
+    // them. Their measured bounds place the badges without moving the tempo column. Each badge
+    // masks the row content beneath it with `row_bg`, so on narrow windows the title stops at
+    // the badge instead of running through it.
     let mut right = rect.right() - 6.0;
     match row.kind {
         EntryKind::File => {
@@ -818,17 +867,28 @@ fn paint_tree_row(ui: &Ui, pills: &PillStyle, rect: Rect, row: &TreeRow, color: 
                     Basis::Signal => pills.file_width,
                     Basis::Name => pills.file_name_width,
                 };
-                right = paint_pill(ui, pills, rect, right, min_width, &text, ColorName::Sky) - 8.0;
+                right = paint_pill(
+                    ui,
+                    pills,
+                    rect,
+                    right,
+                    Badge {
+                        text: &text,
+                        tint: ColorName::Sky,
+                        min_width,
+                    },
+                    row_bg,
+                ) - 8.0;
             }
         }
         EntryKind::Dir => {
             if let Some(tempo) = &row.folder_tempo {
-                right = paint_folder_pills(ui, pills, rect, tempo, right) - 8.0;
+                right = paint_folder_pills(ui, pills, rect, tempo, right, row_bg) - 8.0;
             }
         }
     }
     if !row.shelves.is_empty() {
-        paint_shelf_pills(ui, pills, rect, &row.shelves, right);
+        paint_shelf_pills(ui, pills, rect, &row.shelves, right, row_bg);
     }
 }
 
@@ -838,6 +898,7 @@ fn paint_shelf_pills(
     clip: Rect,
     shelves: &[String],
     mut right: f32,
+    backdrop: Color32,
 ) -> f32 {
     for (index, shelf) in shelves.iter().enumerate().rev() {
         let badge = format!(
@@ -845,7 +906,18 @@ fn paint_shelf_pills(
             glyph::SHELF_BADGE,
             format::abbreviate(shelf, BADGE_CHARS)
         );
-        right = paint_pill(ui, style, clip, right, 0.0, &badge, ColorName::Blue);
+        right = paint_pill(
+            ui,
+            style,
+            clip,
+            right,
+            Badge {
+                text: &badge,
+                tint: ColorName::Blue,
+                min_width: 0.0,
+            },
+            backdrop,
+        );
         if index > 0 {
             right -= PILL_GAP;
         }
@@ -859,6 +931,7 @@ fn paint_folder_pills(
     clip: Rect,
     tempo: &FolderTempo,
     right: f32,
+    backdrop: Color32,
 ) -> f32 {
     match format::folder_tempo(tempo) {
         format::FolderPills::Indexing => paint_pill(
@@ -866,9 +939,12 @@ fn paint_folder_pills(
             style,
             clip,
             right,
-            style.indexing_width,
-            format::PILL_INDEXING,
-            ColorName::Subtext0,
+            Badge {
+                text: format::PILL_INDEXING,
+                tint: ColorName::Subtext0,
+                min_width: style.indexing_width,
+            },
+            backdrop,
         ),
         format::FolderPills::Summary(texts) => {
             let mut left = right;
@@ -878,9 +954,12 @@ fn paint_folder_pills(
                     style,
                     clip,
                     left,
-                    style.widths[index],
-                    &texts[index],
-                    PILL_COLORS[index],
+                    Badge {
+                        text: &texts[index],
+                        tint: PILL_COLORS[index],
+                        min_width: style.widths[index],
+                    },
+                    backdrop,
                 );
                 if index > 0 {
                     left -= PILL_GAP;
@@ -891,39 +970,66 @@ fn paint_folder_pills(
     }
 }
 
+/// One badge to paint right-aligned in a row: its text, tint and minimum width.
+struct Badge<'a> {
+    text: &'a str,
+    tint: ColorName,
+    min_width: f32,
+}
+
 fn paint_pill(
     ui: &Ui,
     style: &PillStyle,
     clip: Rect,
     right: f32,
-    min_width: f32,
-    text: &str,
-    color_name: ColorName,
+    badge: Badge<'_>,
+    backdrop: Color32,
 ) -> f32 {
-    let color = style.theme.color(color_name);
+    let color = style.theme.color(badge.tint);
     let painter = ui.painter_at(clip);
-    let galley = painter.layout_no_wrap(text.to_owned(), style.font.clone(), color);
+    let galley = painter.layout_no_wrap(badge.text.to_owned(), style.font.clone(), color);
     let bounds = galley.mesh_bounds;
-    let width = min_width.max(bounds.width() + 2.0 * PILL_PAD_X);
-    let height = pill_height(&galley, style.height);
+    let width = badge.min_width.max(bounds.width() + 2.0 * PILL_PAD_X);
+    let height = pill_height(&galley, style.height, style.text_shift);
     let rect = Rect::from_min_size(
         egui::pos2(right - width, clip.center().y - height / 2.0),
         egui::vec2(width, height),
     );
-    paint_pill_at(ui, rect, galley, color, PILL_FILL);
+    // Mask the row content beneath the badge with the row's own background — the selection
+    // color on the cursor row — grown past the pill's rounded corners so no glyph peeks
+    // through, then paint the fill as an opaque shade of the tint.
+    let mask = rect.expand(PILL_MASK_PAD);
+    painter.rect_filled(mask, mask.height() / 2.0, backdrop);
+    paint_pill_at(
+        ui,
+        rect,
+        galley,
+        color,
+        style.badge_fill(color),
+        style.text_shift,
+    );
     rect.left()
 }
 
-/// Paint a pill into exactly `rect`, its text laid out in the pill font at `color`. Optical
-/// centering uses tight bounds horizontally, but logical line metrics vertically so descenders do
-/// not move one pill's baseline away from the others.
-fn paint_pill_at(ui: &Ui, rect: Rect, galley: Arc<egui::Galley>, color: Color32, fill: f32) {
+/// Paint a pill into exactly `rect`, its text laid out in the pill font at `color` and its
+/// rounded body filled with exactly `fill`. Optical centering uses tight bounds horizontally;
+/// vertically the text takes the font's common [`text_shift`] so the cap band reads centered
+/// while every pill of the font keeps the same baseline. Callers that want a translucent body
+/// pass `color.linear_multiply(alpha)`.
+fn paint_pill_at(
+    ui: &Ui,
+    rect: Rect,
+    galley: Arc<egui::Galley>,
+    color: Color32,
+    fill: Color32,
+    shift: f32,
+) {
     let painter = ui.painter_at(rect);
     let bounds = galley.mesh_bounds;
-    painter.rect_filled(rect, rect.height() / 2.0, color.linear_multiply(fill));
+    painter.rect_filled(rect, rect.height() / 2.0, fill);
     let text_pos = egui::pos2(
         rect.center().x - bounds.center().x,
-        rect.center().y - galley.rect.center().y,
+        rect.center().y - galley.rect.center().y - shift,
     );
     painter.galley(text_pos, galley, color);
 }
@@ -948,6 +1054,7 @@ fn tap_bpm_pill(ui: &mut Ui, theme: &Theme, bpm: Option<f32>, dim: bool) {
         }
         None => ("—.— BPM".to_owned(), theme.color(ColorName::Subtext0)),
     };
+    let shift = text_shift(ui, &font);
     let galley = ui.painter().layout_no_wrap(text, font, color);
     let pad = size / crate::theme::DEFAULT_PILL_FONT_SIZE;
     let size = vec2(
@@ -955,22 +1062,36 @@ fn tap_bpm_pill(ui: &mut Ui, theme: &Theme, bpm: Option<f32>, dim: bool) {
         galley.rect.height() + 2.0 * PILL_PAD_Y * pad,
     );
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    paint_pill_at(ui, rect, galley, color, PILL_FILL);
+    paint_pill_at(
+        ui,
+        rect,
+        galley,
+        color,
+        color.linear_multiply(PILL_FILL),
+        shift,
+    );
 }
 
 /// A keyboard shortcut mentioned in the UI: a compact pill in hotkey peach —
 /// the stddev pill's color — so key hints read as keys wherever they appear.
 fn key_pill(ui: &mut Ui, theme: &Theme, label: &str) {
     let color = theme.color(ColorName::Peach);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), theme.pill_font_id(), color);
+    let font = theme.pill_font_id();
+    let shift = text_shift(ui, &font);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
     let size = vec2(
         galley.mesh_bounds.width() + 2.0 * PILL_PAD_X,
         galley.rect.height() + 2.0 * PILL_PAD_Y,
     );
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    paint_pill_at(ui, rect, galley, color, PILL_FILL);
+    paint_pill_at(
+        ui,
+        rect,
+        galley,
+        color,
+        color.linear_multiply(PILL_FILL),
+        shift,
+    );
 }
 
 /// The row name, with the search match inverted in the accent and underlined so it still shows
@@ -1014,7 +1135,7 @@ fn shelves_pane(ui: &mut Ui, view: &ViewModel, scroll: &mut ListScroll, out: &mu
     });
 }
 
-fn paint_shelf_row(ui: &Ui, rect: Rect, row: &ShelfRow, color: Color32) {
+fn paint_shelf_row(ui: &Ui, rect: Rect, row: &ShelfRow, color: Color32, _row_bg: Color32) {
     let font = TextStyle::Body.resolve(ui.style());
     let painter = ui.painter_at(rect);
     let y = rect.center().y;
@@ -1112,10 +1233,21 @@ fn transport_badges(ui: &mut Ui, theme: &Theme, np: &NowPlaying, at: u64) {
                 ui.painter()
                     .layout_no_wrap(text.clone(), pills.font.clone(), Color32::WHITE);
             let width = galley.mesh_bounds.width() + 2.0 * PILL_PAD_X;
-            let height = pill_height(&galley, pills.height);
+            let height = pill_height(&galley, pills.height, pills.text_shift);
             let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
             // The measured width and height land the pill exactly on its allocation.
-            paint_pill(ui, &pills, rect, rect.right(), width, text, *color);
+            paint_pill(
+                ui,
+                &pills,
+                rect,
+                rect.right(),
+                Badge {
+                    text,
+                    tint: *color,
+                    min_width: width,
+                },
+                ui.visuals().panel_fill,
+            );
             ui.add_space(PILL_GAP);
         }
     });
@@ -1592,6 +1724,7 @@ fn transport(
     let text_row_h = ui.text_style_height(&TextStyle::Small) + 2.0;
     let button_h = text_row_h + 6.0;
     let bpm_font = theme.pill_font_id_sized(theme.pill_font_size.get() * RATE_BPM_FONT_SCALE);
+    let bpm_shift = text_shift(ui, &bpm_font);
     // The BPM pill's row must fit the pill font, which can be taller than the text row.
     let bpm_row_h = {
         let sample = ui.painter().layout_no_wrap(
@@ -1599,7 +1732,7 @@ fn transport(
             bpm_font.clone(),
             Color32::WHITE,
         );
-        text_row_h.max(pill_height(&sample, 0.0))
+        text_row_h.max(pill_height(&sample, 0.0, bpm_shift))
     };
     // The rail is exactly slider-width and centered in the strip; the layout
     // alone does not center it reliably.
@@ -1695,12 +1828,19 @@ fn transport(
             color,
         );
         let width = galley.mesh_bounds.width() + 2.0 * PILL_PAD_X;
-        let height = pill_height(&galley, 0.0);
+        let height = pill_height(&galley, 0.0, bpm_shift);
         let rect = Rect::from_center_size(
             egui::pos2(center_x, top + bpm_row_h / 2.0),
             vec2(width, height),
         );
-        paint_pill_at(ui, rect, galley, color, PILL_FILL);
+        paint_pill_at(
+            ui,
+            rect,
+            galley,
+            color,
+            color.linear_multiply(PILL_FILL),
+            bpm_shift,
+        );
     }
     // The center detent's tick, where 1.00x sits.
     let mid_y = track.center().y;
@@ -1757,7 +1897,7 @@ fn pill_button(
         .painter()
         .layout_no_wrap(text.to_owned(), pills.font.clone(), color);
     let width = galley.mesh_bounds.width() + 2.0 * PILL_PAD_X;
-    let height = pill_height(&galley, pills.height);
+    let height = pill_height(&galley, pills.height, pills.text_shift);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let response = ui.interact(rect, status_button_id(name), Sense::click());
     let response = response.on_hover_text(pill_tooltip(name));
@@ -1773,7 +1913,14 @@ fn pill_button(
         (true, false) => BUTTON_FILL_ON,
         (true, true) => BUTTON_FILL_ON + BUTTON_FILL_HOVER,
     };
-    paint_pill_at(ui, rect, galley, color, fill);
+    paint_pill_at(
+        ui,
+        rect,
+        galley,
+        color,
+        color.linear_multiply(fill),
+        pills.text_shift,
+    );
 }
 
 fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
@@ -2211,9 +2358,11 @@ fn tempo_source_segment(
     } else {
         theme.color(ColorName::Subtext0)
     };
+    let key_font = theme.pill_font_id();
+    let key_shift = text_shift(ui, &key_font);
     let key_galley = ui
         .painter()
-        .layout_no_wrap(key.to_owned(), theme.pill_font_id(), key_color);
+        .layout_no_wrap(key.to_owned(), key_font, key_color);
     let text_galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         TextStyle::Body.resolve(ui.style()),
@@ -2221,7 +2370,7 @@ fn tempo_source_segment(
     );
     let key_size = vec2(
         key_galley.mesh_bounds.width() + 2.0 * PILL_PAD_X,
-        pill_height(&key_galley, 0.0),
+        pill_height(&key_galley, 0.0, key_shift),
     );
     let gap = 6.0;
     let pad_x = 8.0;
@@ -2256,7 +2405,14 @@ fn tempo_source_segment(
         egui::pos2(rect.left() + pad_x, rect.center().y - key_size.y / 2.0),
         key_size,
     );
-    paint_pill_at(ui, key_rect, key_galley, key_color, PILL_FILL);
+    paint_pill_at(
+        ui,
+        key_rect,
+        key_galley,
+        key_color,
+        key_color.linear_multiply(PILL_FILL),
+        key_shift,
+    );
     let text_pos = egui::pos2(
         key_rect.right() + gap,
         rect.center().y - text_galley.rect.center().y,
