@@ -488,8 +488,10 @@ and composition · **Depends:** T15
   generation floor invalidates old rows before deletion; once persisted, it keeps them invalid after
   reopen even when deletion fails. Normal scans keep the floor for restart reuse. Clear is a
   destructive barrier across primary/fallback stores, and failure degrades the current scan without
-  becoming a persisted traversal error. The conditional double-meta-write-plus-delete reopen limit is
-  documented in `sb-index/HANDOFF.md`.
+  becoming a persisted traversal error. The conditional double-meta-write-plus-delete reopen limit:
+  if both facet-floor metadata writes fail and the facet deletion also fails, the persisted floor
+  can remain unchanged, making old rows reachable after reopen; a successful metadata retry or
+  deletion removes the ambiguity.
 - Share one engine between app and library. Path-keyed tempo events populate `TreeRow.tempo` without
   changing sort/selection; static rows show file BPM only, never a playhead-map suffix. The app drains
   at most 512 adapter events per tick and keeps animating until the queue is empty.

@@ -274,8 +274,7 @@ untouched; corrupt stores that can be classified without recovery are quarantine
 Acceptance testing and the first independent review found a retained-tree publication bug and
 persistence edge cases. The retained merge now runs before both Complete and Degraded outcomes. Follow-up fixes cover read-only
 probing, `NOFOLLOW` path handling, generation-floor reconciliation and runtime health, stale writes,
-raw-path aliases, checked Windows UTF-16LE, and XDG lock-health priority. Known limits are documented
-in `crates/sb-index/HANDOFF.md`: independent per-store generation histories, runtime memory-only
+raw-path aliases, checked Windows UTF-16LE, and XDG lock-health priority. Known limits: independent per-store generation histories, runtime memory-only
 failover, preserved crash-left WAL/SHM/hot journals requiring external recovery before root-local
 reuse, cooperative rather than joined lock release, no watcher/facets yet, and no guarantee against
 hostile parent-directory races or hard-linked DB files.

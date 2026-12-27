@@ -133,7 +133,7 @@ and the conformance kit proves the API shape is implementable over symphonia.
   first block. Verification: the sb-decode symphonia suite (conformance, lossy tolerance,
   bit-exactness, resampled exactness, props, broken files, opus-unsupported) and the full
   sb-audio suite with symphonia primary (bit-for-bit player tests, lossy offsets, an Opus
-  fallback test) — all green. Known limitations are documented in `crates/sb-decode/HANDOFF.md`
+  fallback test) — all green. Known limitations are documented in the `sb-decode` crate docs
   (container-length trust for resampled EOS targets, rubato drift bound, decode-to-EOF ranges).
   Unrelated pre-existing flake: sb-index selection lock tests are timing-sensitive under full
   parallel workspace load (reproduces on master).

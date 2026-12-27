@@ -1,8 +1,7 @@
 # ADR-0012: Tempo from the signal and from the file name, both kept
 
 - Status: accepted; loop-snap tolerance amended in implementation to a quarter beat instead of
-  2 % (a relative tolerance snapped 30 s of 174 BPM clicks to 176; see
-  `crates/sb-analyzer-tempo/HANDOFF.md`)
+  2 % (a relative tolerance snapped 30 s of 174 BPM clicks to 176; see the appendix)
 - Date: 2026-12-20
 - View: adr_0012 (`architecture/images/adr/adr_0012.png`)
 - Extends: ADR-0006, ADR-0007 (first facet with several providers and a confidence)
@@ -82,7 +81,7 @@ detected from claimed without knowing provider ids. The engine copies `Facet.con
   5. files too short for two beats at the slowest tempo fail with a message (one-shots).
   `basis: Signal`. Provider version `1`; any change to the algorithm or its constants bumps it.
 - **Clean room:** implementers work from the papers only and do not read qm-dsp, Mixxx, BTrack or
-  any other GPL implementation. `sb-analyzer-tempo/HANDOFF.md` lists the papers used.
+  any other GPL implementation. The appendix below lists the papers used.
 
 **App and frontend**
 
@@ -122,3 +121,60 @@ detected from claimed without knowing provider ids. The engine copies `Facet.con
 - **Confidence inside `Tempo`:** duplicates `Provenance.confidence`, which ADR-0007 already set
   aside for this.
 - **Tell detected from claimed by provider id:** couples the app to registry ids.
+
+## Appendix: clean-room provenance and constants
+
+Preserved from the former `crates/sb-analyzer-tempo/HANDOFF.md` (agent handoff notes are no
+longer versioned); ADR-0044's realtime reuse of these stages relies on this record.
+
+**Papers.** Implemented from these descriptions only. No implementation's source was read.
+
+- C. Duxbury, J. P. Bello, M. Davies, M. Sandler, "Complex domain onset detection for musical
+  signals", DAFx 2003.
+- J. P. Bello, C. Duxbury, M. Davies, M. Sandler, "On the use of phase and energy for musical
+  onset detection in the complex domain", IEEE Signal Processing Letters 11(6), 2004.
+- M. E. P. Davies, M. D. Plumbley, "Context-dependent beat tracking of musical audio", IEEE
+  Transactions on Audio, Speech and Language Processing 15(3), 2007.
+- A. M. Stark, M. E. P. Davies, M. D. Plumbley, "Real-time beat-synchronous analysis of musical
+  audio", DAFx 2009.
+
+**Constants** (provider version bumps on any change):
+
+| Constant | Value | Justification |
+| --- | --- | --- |
+| `FRAME`, `HOP` | 1024, 512 | ADR-0012. 23.2 ms frames, 11.6 ms resolution, 50 % overlap. |
+| Window | periodic Hann | Sums to a constant at 50 % overlap, so every sample counts equally. |
+| `RESIDUE` | 1e-3 | Frames whose deviation is under 0.1 % of their magnitude hold no onset. A steady tone's rounding residue is about 1e-6 and repeats with its phase step. Real attacks are percent-level. |
+| `MIN_PERIOD`, `MAX_PERIOD` | 22, 86 | 234.9 to 60.1 BPM: one octave either side of 120 BPM. Covers slow loops and drum and bass. Slower tempos read at double, faster at half. |
+| `WINDOW` | 512 (5.9 s) | Holds four comb elements of the longest period (lag 347), leaving at least 165 products per unbiased lag. |
+| `WINDOW_HOP` | 128 (1.5 s) | Tracks tempo change at 1.5 s, windows overlap by three quarters. |
+| `THRESHOLD_SPAN` | 16 (186 ms) | Shorter than the shortest period, so beats do not raise their own threshold away. |
+| `COMB_ELEMENTS` | 4 | The period and three multiples: one 4/4 bar at the beat period. |
+| Element span | `2p-1` lags | Timing spread grows with the multiple. |
+| `PRIOR_MODE` | 43.07 (120 BPM) | The paper's centre of popular tempos. Measured alternatives (110, 100, 130 BPM) scored worse on the development corpus. |
+| `TEMPO_DRIFT` | 1/16 | σ is at least 1.4 samples at the shortest period, so neighbouring integer states that straddle a fractional period cost little. An octave or 3/2 jump costs 8σ or more, so the octave is chosen jointly for the stream. |
+| `LIKELIHOOD_FLOOR` | 1e-6 | One window without evidence for a period cannot veto it. |
+| `REFINE_HORIZON` | 2048 (23.8 s) | 47 multiples at 120 BPM resolve 0.02 samples (0.05 BPM). Longer lags blur under drift and cost linear time. |
+| `REFINE_STEP` | 1/256 sample | Finer than the resolution of the at most 93 multiples. |
+| `MIN_ONSETS` | 172 (2.0 s) | Two beats at the slowest candidate tempo. |
+| `SNAP_TOLERANCE_BEATS`, bar | 0.25 beat, 4 beats | ADR-0012 said 2 %; a relative tolerance let 30 s at 174 BPM (87 beats) snap to 176. Counted in beats, long files only snap when the reading is already on the bar grid. |
+
+**Deviations from the papers** (each came from evidence, not from a single file):
+
+- Unnormalised transitions. Normalising each Gaussian row makes short periods cheaper to stay
+  in (narrower means taller), about 0.7 nats per window at period 22 against 43. Over 40 windows
+  that outweighed the prior, and drones and pads read at about 240 BPM.
+- Rectified detection function: only bins whose magnitude did not fall. Releases and decays do
+  not start beats. On the corpus the lowest confidence of a correct reading rose from 0.01 to
+  0.18 and the median of wrong readings fell from 0.18 to 0.12.
+- Residue gate (`RESIDUE`): steady 440 Hz and 1 kHz tones read as confident beats without it.
+- Max inside comb elements instead of the mean. The mean divides a peak by the span width, so the
+  one-bar element counts a seventh of the one-lag element. Fixed three loops read at 4/3 (agogo,
+  tamborim, percussion delay) and lost no beat-driven file.
+- Centred, variance-normalised autocorrelation. The thresholded function is non-negative, so its
+  mean put a floor under every lag, about a third of the peak on a 70 BPM click track in noise.
+  The comb's 70-over-140 contrast fell to 1.31 to 1.51, under the prior's 1.51 preference for 140.
+  Centred, it is 1.54 to 1.83. Dividing by the variance turns the comb into a coefficient, which
+  is the salience.
+- Refinement is not in the papers. Integer periods are 2.8 BPM apart at 120 BPM, so the
+  ±0.5 BPM requirement needs it.

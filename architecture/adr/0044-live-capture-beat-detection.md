@@ -75,7 +75,7 @@ implementation review checkpoint (the ADR-0040 lifecycle).
    behind an env flag, mirroring `SB_PIPEWIRE_TEST=1`.
 4. **Realtime DSP: reuse sb-analyzer-tempo's stages through a new public realtime API.**
    The batch analyzer's stages are reused, not reimplemented (provenance:
-   `crates/sb-analyzer-tempo/HANDOFF.md` — clean-room from Duxbury et al. 2003, Bello et
+   ADR-0012's appendix — clean-room from Duxbury et al. 2003, Bello et
    al. 2004, Davies & Plumbley 2007, Stark et al. 2009):
    - **Onset stage**: `OnsetDetector` is already streaming and block-size independent; it
      is hard-coded to 44.1 kHz mono (hence decision 2's adapter-internal conversion).
@@ -152,7 +152,7 @@ implementation review checkpoint (the ADR-0040 lifecycle).
   detect-and-display with Enter-to-accept is the default; auto-apply is an explicit
   separate mode.
 - **A new realtime estimator from scratch** — rejected: the in-house stages are reusable;
-  provenance and constants live in `sb-analyzer-tempo/HANDOFF.md`.
+  provenance and constants live in ADR-0012's appendix.
 - **egui_plot for the BPM plot** — rejected: raw `Painter` primitives match the existing
   widgets and add no dependency.
 - **cpal for capture** — rejected per ADR-0039's output reasoning: no quantum/latency

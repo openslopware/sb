@@ -7,6 +7,21 @@
 //! one; further backends (ADR-0045 retired the GStreamer backend) implement the same trait.
 //!
 //! The crate keeps no global state.
+//!
+//! ## Known limitations
+//!
+//! - Resampled delivery trusts the container length for its EOS target; a container that
+//!   under-reports its length (e.g. CBR MP3 without a Xing tag) can truncate a resampled stream
+//!   early. Lossless containers are exact and conformance-checked.
+//! - Rubato's EOS trim bounds cumulative rounding drift to under one output block at the
+//!   1024-frame chunk size; larger drift would leave a resampled stream slightly long
+//!   (documented, untested).
+//! - Range decodes run from frame 0 to EOF and drop frames outside the range.
+//! - AIFF frame estimates read the COMM chunk's `numSampleFrames` directly: symphonia 0.5.5
+//!   derives `n_frames` from the raw SSND length, over-reporting by `8 / block_size` frames.
+//!   The decoded audio itself is exact.
+//! - Opus has no symphonia decoder (and no fallback backend since ADR-0045); AIFF-C, WavPack
+//!   and Musepack are not enabled.
 
 mod symphonia_backend;
 mod symphonia_common;
