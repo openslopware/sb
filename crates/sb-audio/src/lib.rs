@@ -1,4 +1,4 @@
-//! Audio output for the [`Player`] port (T2, ADR-0003, ADR-0008, ADR-0039).
+//! Audio output for the [`Player`] port (T2, ADR-0003, ADR-0008, ADR-0039, ADR-0045).
 //!
 //! Each `load` decodes the file into memory through `sb-decode` (ADR-0038) on its own thread,
 //! and one long-lived output engine is fed from that memory by a cursor the adapter controls.
@@ -7,63 +7,42 @@
 //! sink, without interrupting playback. `HANDOFF.md` shows why demuxer segment seeks cannot do
 //! that.
 //!
-//! The output engine is selected by `SB_AUDIO_OUTPUT` (ADR-0039): `pipewire` for the
-//! rust-native PipeWire engine, `gst` for the GStreamer pipeline (`autoaudiosink`, or the
-//! `gst-launch` description in `SB_AUDIO_SINK`, for example `fakesink sync=true` to run
-//! headless). Unset or `auto` prefers PipeWire when compiled in, falling back to GStreamer
-//! when the session daemon is unreachable. Each engine sits behind its cargo feature
-//! (`pipewire-output`, `gst-output`), so a build can compile either one alone.
+//! The output engine is selected by `SB_AUDIO_OUTPUT` (ADR-0039, amended by ADR-0045):
+//! `pipewire` for the rust-native PipeWire engine, `fake` for the headless in-memory engine
+//! (tests and headless runs). Unset or `auto` prefers PipeWire when compiled in. Each engine
+//! sits behind its cargo feature (`pipewire-output`, `fake-output`), so a build can compile
+//! either one alone; the `OutputEngine` seam keeps further engines pluggable.
 
 mod deck;
 mod decoder;
 #[cfg(feature = "fake-output")]
 mod fake_output;
 mod output;
-#[cfg(feature = "gst-output")]
-mod pipeline;
 #[cfg(feature = "pipewire-input")]
 mod pipewire_input;
 #[cfg(feature = "pipewire-output")]
 mod pipewire_output;
-#[cfg(feature = "gst-output")]
-mod time;
 mod worker;
-
-#[cfg(all(feature = "test-capture", feature = "gst-output"))]
-mod capture;
 
 use std::fmt;
 use std::path::Path;
-#[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-#[cfg(feature = "gst-output")]
-use gstreamer as gst;
-#[cfg(feature = "gst-output")]
-use gstreamer::prelude::*;
 use sb_core::{EventSink, Frame, Pcm, Player, Region, ScrubFeel};
 
 use deck::{Deck, Playhead};
 #[cfg(feature = "fake-output")]
 use fake_output::FakeOutput;
 use output::OutputEngine;
-#[cfg(feature = "gst-output")]
-use pipeline::GstOutput;
 #[cfg(feature = "pipewire-input")]
 pub use pipewire_input::PipeWireLiveInput;
 #[cfg(feature = "pipewire-output")]
 use pipewire_output::PipeWireOutput;
-#[cfg(feature = "gst-output")]
-use time::ns_to_frames;
 use worker::{Command, Gate, Msg, Worker};
-
-/// The output sink used when `SB_AUDIO_SINK` is unset.
-#[cfg(feature = "gst-output")]
-pub const DEFAULT_SINK: &str = "autoaudiosink";
 
 /// An output engine could not be initialised or the output pipeline could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,57 +59,33 @@ impl std::error::Error for InitError {}
 /// The [`Player`] adapter. Every method returns immediately; one worker thread drives the
 /// output engine and reports through the [`EventSink`]. Dropping the player stops the
 /// worker and releases the audio device.
-pub struct GstPlayer {
+pub struct AudioPlayer {
     tx: Sender<Msg>,
     deck: Arc<Mutex<Deck>>,
     gate: Arc<Gate>,
-    position: PositionSource,
+    /// The engine's published playhead: heard frames, interpolated with the wall clock
+    /// between the engine's updates.
+    heard: Arc<AtomicU64>,
     generation: u64,
     seq: u64,
     worker: Option<JoinHandle<()>>,
 }
 
-/// Where `position()` reads the heard output frame from.
-enum PositionSource {
-    /// The Gst pipeline clock.
-    #[cfg(feature = "gst-output")]
-    Gst(gst::Pipeline),
-    /// An engine's published playhead (PipeWire, fake): heard frames, interpolated with
-    /// the wall clock between the engine's updates.
-    #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
-    Heard(Arc<AtomicU64>),
-}
-
-impl GstPlayer {
+impl AudioPlayer {
     /// Plays through the output engine `SB_AUDIO_OUTPUT` selects: `pipewire` for the
-    /// rust-native PipeWire engine (falling back to GStreamer when the daemon is
-    /// unreachable), `gst` for the GStreamer pipeline, `fake` for the headless fake engine
-    /// (feature `fake-output`), `auto` (the default when unset) for PipeWire when compiled
-    /// in, else GStreamer, else the fake engine.
+    /// rust-native PipeWire engine, `fake` for the headless fake engine (feature
+    /// `fake-output`), `auto` (the default when unset) for PipeWire when compiled in, else
+    /// the fake engine.
     pub fn new(events: EventSink) -> Result<Self, InitError> {
         let choice = std::env::var("SB_AUDIO_OUTPUT").unwrap_or_else(|_| "auto".to_owned());
         match choice.as_str() {
-            "gst" => gst_player(events),
-            "pipewire" => pipewire_player(events.clone()).or_else(|e| {
-                log::warn!("{e}; falling back to the GStreamer output");
-                gst_player(events)
-            }),
+            "pipewire" => pipewire_player(events),
             "fake" => fake_player(events),
             "auto" => auto_player(events),
             other => Err(InitError(format!(
-                "unknown SB_AUDIO_OUTPUT {other:?}; expected auto, gst, pipewire or fake"
+                "unknown SB_AUDIO_OUTPUT {other:?}; expected auto, pipewire or fake"
             ))),
         }
-    }
-
-    #[cfg(feature = "gst-output")]
-    fn with_sink(events: EventSink, sink: gst::Element) -> Result<Self, InitError> {
-        let (tx, rx) = mpsc::channel();
-        let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
-        let gate = Arc::new(Gate::new(events));
-        let output = GstOutput::new(sink, deck.clone(), tx.clone()).map_err(InitError)?;
-        let position = PositionSource::Gst(output.pipeline.clone());
-        Self::spawn(rx, tx, deck, gate, Box::new(output), position)
     }
 
     #[cfg(feature = "pipewire-output")]
@@ -139,8 +94,8 @@ impl GstPlayer {
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
         let gate = Arc::new(Gate::new(events));
         let output = PipeWireOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
-        let position = PositionSource::Heard(output.position());
-        Self::spawn(rx, tx, deck, gate, Box::new(output), position)
+        let heard = output.position();
+        Self::spawn(rx, tx, deck, gate, Box::new(output), heard)
     }
 
     #[cfg(feature = "fake-output")]
@@ -149,8 +104,8 @@ impl GstPlayer {
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
         let gate = Arc::new(Gate::new(events));
         let output = FakeOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
-        let position = PositionSource::Heard(output.heard());
-        Self::spawn(rx, tx, deck, gate, Box::new(output), position)
+        let heard = output.heard();
+        Self::spawn(rx, tx, deck, gate, Box::new(output), heard)
     }
 
     fn spawn(
@@ -159,7 +114,7 @@ impl GstPlayer {
         deck: Arc<Mutex<Deck>>,
         gate: Arc<Gate>,
         output: Box<dyn OutputEngine>,
-        position: PositionSource,
+        heard: Arc<AtomicU64>,
     ) -> Result<Self, InitError> {
         let worker = Worker::new(
             rx,
@@ -168,7 +123,7 @@ impl GstPlayer {
             gate.clone(),
             output,
             sb_decode::Engine::symphonia(),
-            fallback_engine(),
+            None,
         );
         let worker = std::thread::Builder::new()
             .name("sb-audio".into())
@@ -178,7 +133,7 @@ impl GstPlayer {
             tx,
             deck,
             gate,
-            position,
+            heard,
             generation: 0,
             seq: 0,
             worker: Some(worker),
@@ -203,68 +158,44 @@ impl GstPlayer {
     }
 }
 
-/// The GStreamer output: `autoaudiosink` or the `SB_AUDIO_SINK` description.
-#[cfg(feature = "gst-output")]
-fn gst_player(events: EventSink) -> Result<GstPlayer, InitError> {
-    init()?;
-    let description = std::env::var("SB_AUDIO_SINK").unwrap_or_else(|_| DEFAULT_SINK.to_owned());
-    let sink = gst::parse::bin_from_description(&description, true)
-        .map_err(|e| InitError(format!("SB_AUDIO_SINK {description:?}: {e}")))?;
-    GstPlayer::with_sink(events, sink.upcast())
-}
-
-#[cfg(not(feature = "gst-output"))]
-fn gst_player(_events: EventSink) -> Result<GstPlayer, InitError> {
-    Err(InitError(
-        "the GStreamer output is not compiled in (feature gst-output)".to_owned(),
-    ))
-}
-
 /// The PipeWire output; Err when the session daemon is unreachable, so the caller can fall
 /// back to another engine.
 #[cfg(feature = "pipewire-output")]
-fn pipewire_player(events: EventSink) -> Result<GstPlayer, InitError> {
-    GstPlayer::with_pipewire(events)
+fn pipewire_player(events: EventSink) -> Result<AudioPlayer, InitError> {
+    AudioPlayer::with_pipewire(events)
 }
 
 #[cfg(not(feature = "pipewire-output"))]
-fn pipewire_player(_events: EventSink) -> Result<GstPlayer, InitError> {
+fn pipewire_player(_events: EventSink) -> Result<AudioPlayer, InitError> {
     Err(InitError(
         "the PipeWire output is not compiled in (feature pipewire-output)".to_owned(),
     ))
 }
 
 /// The headless fake output engine (feature `fake-output`): renders into memory in real
-/// time, for tests and gst-free runs.
+/// time, for tests and headless runs.
 #[cfg(feature = "fake-output")]
-fn fake_player(events: EventSink) -> Result<GstPlayer, InitError> {
-    GstPlayer::with_fake(events)
+fn fake_player(events: EventSink) -> Result<AudioPlayer, InitError> {
+    AudioPlayer::with_fake(events)
 }
 
 #[cfg(not(feature = "fake-output"))]
-fn fake_player(_events: EventSink) -> Result<GstPlayer, InitError> {
+fn fake_player(_events: EventSink) -> Result<AudioPlayer, InitError> {
     Err(InitError(
         "the fake output is not compiled in (feature fake-output)".to_owned(),
     ))
 }
 
 /// One output-engine constructor, tried in order by the `auto` selection.
-type Construct = fn(EventSink) -> Result<GstPlayer, InitError>;
+type Construct = fn(EventSink) -> Result<AudioPlayer, InitError>;
 
-/// The `auto` selection: PipeWire primary when compiled in (GStreamer fallback on init
-/// failure), GStreamer when that is the only device engine compiled in, and the fake
-/// engine only when no device engine is compiled in at all (headless builds).
-fn auto_player(events: EventSink) -> Result<GstPlayer, InitError> {
+/// The `auto` selection: PipeWire primary when compiled in, and the fake engine only when
+/// no device engine is compiled in at all (headless builds).
+fn auto_player(events: EventSink) -> Result<AudioPlayer, InitError> {
     let candidates: &[Construct] = &[
         #[cfg(feature = "pipewire-output")]
         pipewire_player,
-        #[cfg(feature = "gst-output")]
-        gst_player,
-        #[cfg(all(
-            not(feature = "pipewire-output"),
-            not(feature = "gst-output"),
-            feature = "fake-output"
-        ))]
+        #[cfg(all(not(feature = "pipewire-output"), feature = "fake-output"))]
         fake_player,
     ];
     let mut last_err = None;
@@ -280,42 +211,18 @@ fn auto_player(events: EventSink) -> Result<GstPlayer, InitError> {
     Err(last_err.unwrap_or_else(|| InitError("no output engine is compiled in".to_owned())))
 }
 
-/// The decode fallback behind the symphonia primary: the Gst backend when compiled in.
-#[cfg(feature = "gst-output")]
-fn fallback_engine() -> Option<sb_decode::Engine> {
-    Some(sb_decode::Engine::gst())
-}
-
-#[cfg(not(feature = "gst-output"))]
-fn fallback_engine() -> Option<sb_decode::Engine> {
-    None
-}
-
 /// What a test player rendered, for the engine `SB_AUDIO_OUTPUT` selected.
-#[cfg(all(
-    feature = "test-capture",
-    any(feature = "gst-output", feature = "fake-output")
-))]
+#[cfg(all(feature = "test-capture", feature = "fake-output"))]
 pub enum Capture {
-    /// The GStreamer engine's appsink capture.
-    #[cfg(feature = "gst-output")]
-    Gst(capture::GstCapture),
     /// The fake engine's rendered buffer.
-    #[cfg(feature = "fake-output")]
     Fake(fake_output::FakeCapture),
 }
 
-#[cfg(all(
-    feature = "test-capture",
-    any(feature = "gst-output", feature = "fake-output")
-))]
+#[cfg(all(feature = "test-capture", feature = "fake-output"))]
 impl Capture {
     /// Everything rendered since the previous call.
     pub fn take(&self) -> Vec<f32> {
         match self {
-            #[cfg(feature = "gst-output")]
-            Self::Gst(capture) => capture.take(),
-            #[cfg(feature = "fake-output")]
             Self::Fake(capture) => capture.take(),
         }
     }
@@ -323,18 +230,12 @@ impl Capture {
     /// 0 until the output has negotiated a format for the current file.
     pub fn channels(&self) -> u16 {
         match self {
-            #[cfg(feature = "gst-output")]
-            Self::Gst(capture) => capture.channels(),
-            #[cfg(feature = "fake-output")]
             Self::Fake(capture) => capture.channels(),
         }
     }
 }
 
-#[cfg(all(
-    feature = "test-capture",
-    any(feature = "gst-output", feature = "fake-output")
-))]
+#[cfg(all(feature = "test-capture", feature = "fake-output"))]
 impl sb_core::conformance::CaptureOutput for Capture {
     fn take(&self) -> Vec<f32> {
         Capture::take(self)
@@ -345,70 +246,41 @@ impl sb_core::conformance::CaptureOutput for Capture {
     }
 }
 
-#[cfg(all(feature = "test-capture", feature = "gst-output"))]
-fn gst_capture_player(events: EventSink) -> Result<(GstPlayer, Capture), InitError> {
-    let (player, capture) = GstPlayer::with_gst_capture(events)?;
-    Ok((player, Capture::Gst(capture)))
-}
-
-#[cfg(all(feature = "test-capture", not(feature = "gst-output")))]
-fn gst_capture_player(_events: EventSink) -> Result<(GstPlayer, Capture), InitError> {
-    Err(InitError(
-        "the GStreamer output is not compiled in (feature gst-output)".to_owned(),
-    ))
-}
-
 #[cfg(all(feature = "test-capture", feature = "fake-output"))]
-fn fake_capture_player(events: EventSink) -> Result<(GstPlayer, Capture), InitError> {
+fn fake_capture_player(events: EventSink) -> Result<(AudioPlayer, Capture), InitError> {
     let (tx, rx) = mpsc::channel();
     let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
     let gate = Arc::new(Gate::new(events));
     let output = FakeOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
     let capture = output.capture();
-    let position = PositionSource::Heard(output.heard());
-    let player = GstPlayer::spawn(rx, tx, deck, gate, Box::new(output), position)?;
+    let heard = output.heard();
+    let player = AudioPlayer::spawn(rx, tx, deck, gate, Box::new(output), heard)?;
     Ok((player, Capture::Fake(capture)))
 }
 
-#[cfg(all(feature = "test-capture", not(feature = "fake-output")))]
-fn fake_capture_player(_events: EventSink) -> Result<(GstPlayer, Capture), InitError> {
-    Err(InitError(
-        "the fake output is not compiled in (feature fake-output)".to_owned(),
-    ))
-}
-
-#[cfg(all(
-    feature = "test-capture",
-    any(feature = "gst-output", feature = "fake-output")
-))]
-impl GstPlayer {
+#[cfg(all(feature = "test-capture", feature = "fake-output"))]
+impl AudioPlayer {
     /// A player that renders into the returned [`Capture`] instead of an audio device,
     /// through the engine `SB_AUDIO_OUTPUT` selects: `fake` (the default when unset — the
-    /// hermetic headless engine, no audio daemon and no GStreamer needed) or `gst` for the
-    /// GStreamer appsink capture. The PipeWire engine has no capture; the live-session
-    /// tests use `SB_PIPEWIRE_TEST=1` with `SB_AUDIO_OUTPUT=pipewire` instead.
+    /// hermetic headless engine, no audio daemon needed). The PipeWire engine has no
+    /// capture; the live-session tests use `SB_PIPEWIRE_TEST=1` with
+    /// `SB_AUDIO_OUTPUT=pipewire` instead.
     pub fn with_capture(events: EventSink) -> Result<(Self, Capture), InitError> {
         let choice = std::env::var("SB_AUDIO_OUTPUT").unwrap_or_else(|_| "fake".to_owned());
         match choice.as_str() {
             "fake" | "auto" => fake_capture_player(events),
-            "gst" => gst_capture_player(events),
             "pipewire" => Err(InitError(
                 "the PipeWire output has no test capture; use the SB_PIPEWIRE_TEST=1 live tests"
                     .to_owned(),
             )),
             other => Err(InitError(format!(
-                "unknown SB_AUDIO_OUTPUT {other:?}; expected fake or gst"
+                "unknown SB_AUDIO_OUTPUT {other:?}; expected fake, auto or pipewire"
             ))),
         }
     }
 }
 
-#[cfg(feature = "gst-output")]
-fn init() -> Result<(), InitError> {
-    gst::init().map_err(|e| InitError(format!("GStreamer: {e}")))
-}
-
-impl Player for GstPlayer {
+impl Player for AudioPlayer {
     fn load(&mut self, path: &Path, play: bool) {
         self.generation = self.gate.advance();
         let seq = self.next_seq(Some(Playhead::Exact(Frame(0))));
@@ -486,17 +358,7 @@ impl Player for GstPlayer {
             Playhead::Unloaded => None,
             Playhead::Exact(frame) => Some(frame),
             Playhead::Rolling => {
-                let out = match &self.position {
-                    #[cfg(feature = "gst-output")]
-                    PositionSource::Gst(pipeline) => {
-                        let rate = deck::lock(&self.deck).pcm.rate;
-                        pipeline
-                            .query_position::<gst::ClockTime>()
-                            .map_or(0, |t| ns_to_frames(t.nseconds(), rate))
-                    }
-                    #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
-                    PositionSource::Heard(heard) => heard.load(Ordering::Relaxed),
-                };
+                let out = self.heard.load(Ordering::Relaxed);
                 Some(Frame(deck::lock(&self.deck).source_frame(out)))
             }
         }
@@ -511,7 +373,7 @@ impl Player for GstPlayer {
     }
 }
 
-impl Drop for GstPlayer {
+impl Drop for AudioPlayer {
     fn drop(&mut self) {
         let _ = self.tx.send(Msg::Shutdown);
         if let Some(worker) = self.worker.take() {

@@ -1,5 +1,5 @@
-//! The pure-Rust properties probe: symphonia header reading, no decoding (ADR-0038 phase 2).
-//! Primary `Properties` provider; `GstProbe` remains the fallback in the registry.
+//! The pure-Rust properties probe: symphonia header reading, no decoding (ADR-0038 phase 2;
+//! the only `Properties` probe since ADR-0045 retired `GstProbe`).
 
 use std::fs::File;
 use std::path::Path;
@@ -15,11 +15,10 @@ use symphonia::core::probe::Hint;
 
 use crate::symphonia_common::{frames_estimate, map_codec, sample_bit_depth};
 
-/// The [`FileAnalyzer`] producing the `Properties` facet without GStreamer.
+/// The [`FileAnalyzer`] producing the `Properties` facet, header-only.
 ///
 /// Header-only: symphonia's format probe reads container headers and never decodes, so this is
-/// cheap and interruptible between steps (unlike `GstProbe`'s uninterruptible Discoverer call,
-/// which needs a timeout). `frames` is the gapless-aware container length — exact for lossless
+/// cheap and interruptible between steps. `frames` is the gapless-aware container length — exact for lossless
 /// formats, an estimate for lossy ones.
 #[derive(Clone, Debug, Default)]
 pub struct SymphoniaProbe;

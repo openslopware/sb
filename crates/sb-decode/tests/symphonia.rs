@@ -1,5 +1,6 @@
-//! The pure-Rust symphonia backend against the same checks the Gst backend runs
-//! (ADR-0038 phase 2). Measured on symphonia 0.5.5 with `enable_gapless: true`.
+//! The pure-Rust symphonia backend against the shared decoder conformance checks
+//! (ADR-0038 phase 2; the only backend since ADR-0045 retired the GStreamer one).
+//! Measured on symphonia 0.5.5 with `enable_gapless: true`.
 
 use std::path::Path;
 
@@ -63,7 +64,8 @@ fn passes_the_conformance_kit() {
 /// `(impulse offset, decoded length - source length)` allowed per lossy format, in frames.
 /// Measured on symphonia 0.5.5 with `enable_gapless`: MP3 (lame, gapless tag) is exact; Ogg
 /// Vorbis (ffmpeg) places the impulse exactly and delivery is capped at the granule-exact
-/// length (source +0; GStreamer delivers source +1 — both inside the shared +0..=+1 tolerance).
+/// length (source +0; the retired GStreamer backend delivered source +1 — both inside the
+/// shared +0..=+1 tolerance).
 fn lossy_tolerance(format: Format) -> (i64, i64) {
     match format {
         Format::Mp3 => (0, 0),
@@ -186,10 +188,11 @@ fn broken_files_fail_without_panicking() {
     }
 }
 
-/// Opus has no symphonia decoder: the decode must fail with `Unsupported` before the first
-/// block, which is the signal that engages the Gst fallback (ADR-0038 phase 2 wiring).
+/// Opus has no symphonia decoder (ADR-0045 accepted this coverage loss with the GStreamer
+/// removal): the decode must fail with `Unsupported` before the first block, and no fallback
+/// backend exists to engage.
 #[test]
-fn opus_is_unsupported_so_the_fallback_engages() {
+fn opus_is_unsupported_with_no_fallback_backend() {
     use std::process::{Command, Stdio};
     let dir = tempfile::tempdir().unwrap();
     let fixtures = FixtureDir::new().unwrap();

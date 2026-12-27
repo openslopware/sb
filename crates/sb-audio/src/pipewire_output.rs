@@ -1,5 +1,5 @@
-//! The PipeWire output engine (ADR-0039): a rust-native output on a dedicated thread,
-//! with the GStreamer output as fallback.
+//! The PipeWire output engine (ADR-0039, primary since ADR-0045): a rust-native output on a
+//! dedicated thread.
 //!
 //! pipewire-rs types are entirely `!Send`/`!Sync`, so the mainloop, context, core and
 //! stream are created inside the output thread and never leave it. Every callback
@@ -101,7 +101,8 @@ struct Shared {
 /// The playhead the UI reads: the heard counter plus the wall-clock time since the last
 /// process-callback boundary, frozen while paused. The negotiated buffering can hold ~256 ms
 /// between callbacks (ADR-0039 spike), so the raw counter alone would step the playhead in
-/// quarter-second jumps; the estimate interpolates like the gst clock query does. Clamped to
+/// quarter-second jumps; the estimate interpolates with the wall clock between boundaries.
+/// Clamped to
 /// half a second of run-ahead so a late callback cannot run the estimate away. Like the fake
 /// engine's `due`, but the raw counter stays authoritative for the worker's tail watch.
 fn due(s: &Shared) -> u64 {
@@ -158,7 +159,7 @@ pub(crate) struct PipeWireOutput {
 
 impl PipeWireOutput {
     /// Spawns the output thread and connects to the session daemon. Returns Err when the
-    /// daemon is unreachable, so the caller can fall back to the Gst output.
+    /// daemon is unreachable, so the caller can fall back to another output engine.
     pub fn new(deck: Arc<Mutex<Deck>>, tx: Sender<Msg>) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (init_tx, init_rx) = std::sync::mpsc::channel();
@@ -596,7 +597,7 @@ fn open_stream(
 }
 
 /// Posts the initial `Msg::Flushed` for the current stream, once: the output is running,
-/// which completes the worker's opening flush like the gst preroll's ASYNC_DONE.
+/// which completes the worker's opening flush.
 fn announce(shared: &Rc<RefCell<Shared>>, tx: &Sender<Msg>) {
     let epoch = {
         let mut s = shared.borrow_mut();
@@ -686,7 +687,7 @@ fn process(
     }
 
     // Silence-fill the rest: paused, starved or at the tail the buffer plays out silent,
-    // which keeps the stream clock regular (the gst clock likewise runs on wall time).
+    // which keeps the stream clock regular (it runs on wall time).
     slice[written..].fill(0);
     let chunk = data.chunk_mut();
     *chunk.offset_mut() = 0;

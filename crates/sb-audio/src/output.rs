@@ -1,5 +1,5 @@
 //! The output-engine seam (ADR-0039): the deck pumps blocks into a [`BlockOutput`], and
-//! output engines (GstOutput, PipeWireOutput) implement it plus the worker-facing
+//! output engines (PipeWireOutput, FakeOutput) implement it plus the worker-facing
 //! [`OutputEngine`] operations. Keeping this seam output-agnostic lets the deck, feed and
 //! worker machinery stay unchanged when the output engine changes, and lets a build compile
 //! any subset of the engines.
@@ -59,7 +59,7 @@ pub(crate) trait OutputEngine: Send {
     fn decoder_output(&self) -> Option<DecoderOutput>;
 
     /// Signals the end of the feed. Returns true when playback completion arrives as an
-    /// output message (the Gst Eos); false when the engine reports heard frames only and
+    /// output message from the engine; false when the engine reports heard frames only and
     /// hearing the tail end is itself the completion.
     fn end_of_stream(&mut self) -> bool;
 }

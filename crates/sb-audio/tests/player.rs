@@ -1,13 +1,13 @@
-//! `GstPlayer` behaviour through the `Player` port, rendered into a real-time capture.
+//! `AudioPlayer` behaviour through the `Player` port, rendered into a real-time capture.
 //!
 //! The engine comes from `SB_AUDIO_OUTPUT`: `fake` (the default forced below — hermetic, no
-//! audio daemon and no GStreamer needed), `gst` for the GStreamer appsink capture. Tests that
-//! cannot run faithfully on an engine stay on another via that variable.
+//! audio daemon needed). Tests that cannot run faithfully on an engine stay on another via
+//! that variable.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sb_audio::{Capture, GstPlayer};
+use sb_audio::{AudioPlayer, Capture};
 use sb_core::conformance::{Content, Fixture, FixtureDir, FixtureSpec, Format};
 use sb_core::{AdapterEvent, EventQueue, Frame, Player, Region, event_channel};
 
@@ -27,7 +27,7 @@ fn force_test_engine() {
 }
 
 struct Rig {
-    player: GstPlayer,
+    player: AudioPlayer,
     capture: Capture,
     queue: EventQueue,
     events: Vec<AdapterEvent>,
@@ -38,7 +38,7 @@ impl Rig {
     fn new() -> Self {
         force_test_engine();
         let (sink, queue, _wake) = event_channel();
-        let (player, capture) = GstPlayer::with_capture(sink).expect("player");
+        let (player, capture) = AudioPlayer::with_capture(sink).expect("player");
         Self {
             player,
             capture,
@@ -683,13 +683,10 @@ fn lossy_files_play_and_their_impulse_offset_is_reported() {
     }
 }
 
-/// Opus has no symphonia decoder, so this file can only play through the Gst fallback
-/// (ADR-0038 phase 2), which the gst-free build does not compile. Opus decodes at 48 kHz
-/// regardless of the source rate, so the impulse at 22051/44100 s lands near frame 24001
-/// at 48 kHz.
-#[cfg(feature = "gst-output")]
+/// Opus has no symphonia decoder and no fallback backend exists (ADR-0045 accepted this
+/// coverage loss with the GStreamer removal): the load must fail with `PlayerError`.
 #[test]
-fn opus_files_play_through_the_gstreamer_fallback() {
+fn opus_files_are_rejected_without_a_fallback_backend() {
     use std::process::{Command, Stdio};
     let dir = FixtureDir::new().unwrap();
     let f = fixture(
@@ -716,37 +713,12 @@ fn opus_files_play_through_the_gstreamer_fallback() {
     }
     let mut rig = Rig::new();
     rig.player.load(&opus, true);
-    let loaded = rig.wait_loaded(&opus);
-    let AdapterEvent::Loaded {
-        frames,
-        sample_rate,
-        ..
-    } = loaded
-    else {
-        panic!("opus must load through the fallback, got {loaded:?}");
-    };
-    assert_eq!(sample_rate, 48_000, "opus decodes at 48 kHz");
-    rig.wait_event("PlaybackEnded", |e| {
-        matches!(e, AdapterEvent::PlaybackEnded { .. })
-    });
-    rig.pump();
-    let peak = rig
-        .captured
-        .chunks(2)
-        .enumerate()
-        .max_by(|a, b| a.1[0].abs().total_cmp(&b.1[0].abs()))
-        .map(|(i, _)| i as i64)
-        .unwrap();
-    let rendered = rig.captured.len() / 2;
-    eprintln!("opus: {frames:?}; rendered {rendered} frames; impulse at {peak}");
+    let event = rig.wait_loaded(&opus);
     assert!(
-        (peak - 24_001).abs() <= 64,
-        "opus impulse at {peak}, expected near 24001 (priming removed)"
+        matches!(event, AdapterEvent::PlayerError { .. }),
+        "opus must fail to load, got {event:?}"
     );
-    assert!(
-        (rendered as i64 - 48_000).abs() <= 256,
-        "opus rendered {rendered} frames, expected near 48000"
-    );
+    assert_eq!(rig.player.position(), None, "nothing loaded");
 }
 
 #[test]

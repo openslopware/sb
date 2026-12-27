@@ -44,7 +44,7 @@ pub(crate) fn lock(deck: &Mutex<Deck>) -> MutexGuard<'_, Deck> {
 pub(crate) enum Playhead {
     /// Nothing loaded, or the load failed.
     Unloaded,
-    /// Known without asking GStreamer: a seek target, the rewind of `load` or `stop`, the end.
+    /// Known without asking the output engine: a seek target, the rewind of `load` or `stop`, the end.
     Exact(Frame),
     /// Ask the output pipeline, then map its output frame through the feed's spans.
     Rolling,

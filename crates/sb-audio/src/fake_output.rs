@@ -1,16 +1,16 @@
 //! The fake output engine (ADR-0039, option A): a headless output on the same seam, for CI
-//! and gst-free test runs. Blocks pushed into it queue up exactly like the Gst appsrc (the
-//! pump tops the queue up to the deck's lead); a render thread "plays" the queue in real
+//! and headless test runs. Blocks pushed into it queue up exactly like a streaming appsrc
+//! (the pump tops the queue up to the deck's lead); a render thread "plays" the queue in real
 //! time at the stream rate, appending the rendered frames to a captured buffer and advancing
 //! the heard-frames counter with the wall clock, so timing-dependent behaviour (loop changes
 //! while playing, pause, seek) is exercised as it would be on real output.
 //!
-//! Semantics mirror the Gst engine the player tests were written against: a pause freezes
-//! the heard counter and the capture (a paused pipeline clock), a flush restarts the
+//! Semantics mirror the appsrc-based engine the player tests were written against: a pause
+//! freezes the heard counter and the capture (a paused pipeline clock), a flush restarts the
 //! timeline at 0 — the queued audio is dropped, the deck's flush target is applied and the
-//! worker is sent `Msg::Flushed`, like the gst flush seek's ASYNC_DONE — and the tail playing
-//! out is itself the completion (`end_of_stream` returns false, as with PipeWire). Like the
-//! appsrc, the queue is topped up while paused (preroll) but only rendered while playing.
+//! worker is sent `Msg::Flushed` — and the tail playing out is itself the completion
+//! (`end_of_stream` returns false, as with PipeWire). Like an appsrc, the queue is topped up
+//! while paused (preroll) but only rendered while playing.
 //!
 //! Lock order, everywhere: the deck lock first, then the shared mutex — the pump path holds
 //! the deck lock and `push_block` takes the shared mutex, so the shared mutex is a leaf and
@@ -153,8 +153,8 @@ impl OutputEngine for FakeOutput {
             s.started = true;
             self.heard_pub.store(0, Ordering::Relaxed);
         }
-        // The output is running: complete the worker's opening flush like the gst
-        // preroll's ASYNC_DONE or the PipeWire engine's first process callback.
+        // The output is running: complete the worker's opening flush, like the PipeWire
+        // engine's first process callback does.
         let _ = self.tx.send(Msg::Flushed { epoch });
         true
     }
@@ -177,8 +177,8 @@ impl OutputEngine for FakeOutput {
         true
     }
 
-    /// Restarts the timeline at 0 like the Gst flush seek: the queued audio is dropped, the
-    /// deck's flush target is applied and the worker is sent `Msg::Flushed`.
+    /// Restarts the timeline at 0: the queued audio is dropped, the deck's flush target is
+    /// applied and the worker is sent `Msg::Flushed`.
     fn flush(&mut self) -> bool {
         let epoch = self.epoch.load(Ordering::SeqCst);
         {

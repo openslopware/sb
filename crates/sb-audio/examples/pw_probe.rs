@@ -5,14 +5,13 @@
 //! Run with the session daemon up:
 //!   cargo run -p sb-audio --example pw_probe
 //! `RUST_LOG=sb_audio=debug` shows the stream state transitions. The probe sets
-//! SB_AUDIO_OUTPUT=pipewire itself and points SB_AUDIO_SINK at a bogus element: if the
-//! engine fell back to GStreamer, player creation would fail, so a passing run proves the
-//! PipeWire engine played the file. `pw-dump` during playback shows the samplebrowser
+//! SB_AUDIO_OUTPUT=pipewire itself: an explicit engine choice never falls back to another
+//! engine, so a passing run proves the PipeWire engine played the file. `pw-dump` during playback shows the samplebrowser
 //! node.
 
 use std::time::{Duration, Instant};
 
-use sb_audio::GstPlayer;
+use sb_audio::AudioPlayer;
 use sb_core::conformance::{Content, FixtureDir, FixtureSpec, Format};
 use sb_core::{AdapterEvent, Frame, Player, event_channel};
 
@@ -21,8 +20,6 @@ fn main() {
         .init();
     // SAFETY: single-threaded here, before the player spawns its threads.
     unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "pipewire") };
-    // SAFETY: as above. A bogus sink makes any GStreamer fallback fail loudly.
-    unsafe { std::env::set_var("SB_AUDIO_SINK", "no-such-element-pw-probe") };
 
     let dir = FixtureDir::new().expect("fixture dir");
     let spec = FixtureSpec {
@@ -42,7 +39,7 @@ fn main() {
     );
 
     let (sink, queue, _wake) = event_channel();
-    let mut player = GstPlayer::new(sink).expect("player on the PipeWire engine");
+    let mut player = AudioPlayer::new(sink).expect("player on the PipeWire engine");
     player.load(&fixture.path, true);
 
     let started = Instant::now();

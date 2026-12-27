@@ -7,15 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["gst-output", "pipewire-output", "pipewire-input", "fake-output"]
-# The GStreamer output engine (pipeline.rs) and its appsink test capture.
-gst-output = [
-    "dep:gstreamer",
-    "dep:gstreamer-app",
-    "dep:gstreamer-audio",
-    "sb-decode/gst",
-]
-# The rust-native PipeWire output engine (ADR-0039).
+default = ["pipewire-output", "pipewire-input", "fake-output"]
+# The rust-native PipeWire output engine (ADR-0039, primary since ADR-0045).
 pipewire-output = ["dep:pipewire", "dep:spa-sys"]
 # The PipeWire live input adapter (ADR-0044): captures the default input device and
 # reports level buckets, detected-tempo readings and error notices.
@@ -26,20 +19,17 @@ pipewire-input = [
     "dep:rubato",
 ]
 # The headless fake output engine (ADR-0039 option A): renders into memory in real time,
-# for tests and gst-free runs. Always enabled for this crate's own tests via the
+# for tests and headless runs. Always enabled for this crate's own tests via the
 # dev-dependency below.
 fake-output = []
-# `GstPlayer::with_capture`: render into a `CaptureOutput` instead of an audio device.
+# `AudioPlayer::with_capture`: render into a `CaptureOutput` instead of an audio device.
 test-capture = ["sb-core/conformance"]
 
 [dependencies]
 sb-core.workspace = true
-sb-decode = { workspace = true, default-features = false }
+sb-decode.workspace = true
 sb-analyzer-tempo = { workspace = true, optional = true }
 rubato = { workspace = true, optional = true }
-gstreamer = { workspace = true, optional = true }
-gstreamer-app = { workspace = true, optional = true }
-gstreamer-audio = { workspace = true, optional = true }
 pipewire = { workspace = true, optional = true }
 spa-sys = { workspace = true, optional = true }
 log.workspace = true
@@ -58,10 +48,6 @@ required-features = ["test-capture"]
 [[test]]
 name = "conformance"
 required-features = ["test-capture"]
-
-[[test]]
-name = "device_sink"
-required-features = ["gst-output"]
 
 [[test]]
 name = "pipewire_live"
