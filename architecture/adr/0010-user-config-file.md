@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-20
 - View: adr_0010 (`architecture/images/adr/adr_0010.png`)
-- Amends: spec §8 (persistence of settings)
+- Amends: the settings-persistence behavior (later consolidated by ADR-0035/0036)
 
 ## Context
 

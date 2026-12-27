@@ -16,8 +16,6 @@ use sb_core::{
     Settings, SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt,
     StoreError, SystemClock,
 };
-#[cfg(feature = "gst-output")]
-use sb_decode::GstProbe;
 use sb_decode::{Engine as DecodeEngine, SymphoniaProbe};
 use sb_egui::Theme;
 use sb_export::FsExporter;
@@ -29,7 +27,7 @@ use serde::de::DeserializeOwned;
 /// Peak buckets per file: enough for one column per pixel on a 4K-wide waveform.
 const PEAK_BUCKETS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
-/// `samplebrowser [ROOT] [--export-root DIR] [--config FILE] [--reindex]` (spec §9).
+/// `samplebrowser [ROOT] [--export-root DIR] [--config FILE] [--reindex]`.
 #[derive(Debug, Default, Parser)]
 #[command(version, about = "Keyboard-first audio sample browser")]
 pub struct Cli {
@@ -74,7 +72,7 @@ pub struct Locations {
 }
 
 impl Locations {
-    /// The XDG locations of spec §8. `None` when the platform knows no home directory.
+    /// The XDG locations. `None` when the platform knows no home directory.
     pub fn platform() -> Option<Self> {
         let user = directories::UserDirs::new()?;
         let home = user.home_dir().to_path_buf();
@@ -98,25 +96,17 @@ impl Locations {
 }
 
 fn analysis_registry() -> Registry {
-    // ADR-0038 phase 2: the pure-Rust backend first, GStreamer as the fallback when compiled
-    // in (the engine tries the next decoder on failure — that is what covers any symphonia
-    // gap). Properties: pure-Rust probe first, Discoverer as the fallback (the policy
-    // re-ask on failure picks the next provider, same as decoders).
+    // ADR-0038, amended by ADR-0045: the pure-Rust symphonia backend and probe are the only
+    // ones compiled; the registry's fallback chains stay for future providers (the engine
+    // tries the next decoder on failure, and the policy re-ask picks the next probe).
     let builder = Registry::builder().decoder(Arc::new(DecodeEngine::symphonia()));
-    #[cfg(feature = "gst-output")]
-    let builder = builder.decoder(Arc::new(DecodeEngine::gst()));
     let builder = builder.file_analyzer(Arc::new(SymphoniaProbe::new()));
-    #[cfg(feature = "gst-output")]
-    let builder = builder.file_analyzer(Arc::new(GstProbe::new()));
     let builder = builder
         .file_analyzer(Arc::new(FileNameTempo))
         .analyzer(Arc::new(PeaksAnalyzerFactory {
             buckets: PEAK_BUCKETS,
         }))
         .analyzer(Arc::new(TempoAnalyzerFactory::default()));
-    #[cfg(feature = "gst-output")]
-    let probe_providers = ["symphonia-probe", "gst-probe"];
-    #[cfg(not(feature = "gst-output"))]
     let probe_providers = ["symphonia-probe"];
     builder
         .providers(FacetKind::Properties, probe_providers)
@@ -130,8 +120,9 @@ fn analysis_policy() -> Arc<dyn SelectionPolicy> {
     Arc::new(ByKind::new(FirstListed).with(FacetKind::Tempo, AllListed))
 }
 
-/// The analysis engine: `symphonia-probe` for properties (gst-probe fallback), `peaks` for the waveform, and for tempo both
-/// `filename` and `tempo`, so the name's claim and the detected value both reach the app.
+/// The analysis engine: `symphonia-probe` for properties, `peaks` for the waveform, and for
+/// tempo both `filename` and `tempo`, so the name's claim and the detected value both reach
+/// the app.
 pub fn analysis(sink: EventSink) -> Engine {
     Engine::new(sink, analysis_registry(), analysis_policy())
 }

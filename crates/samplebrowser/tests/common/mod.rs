@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use samplebrowser::{Cli, Locations, compose};
 use sb_app::App;
-use sb_audio::{Capture, GstPlayer};
+use sb_audio::{AudioPlayer, Capture};
 use sb_core::conformance::{Content, FixtureSpec, Format, write_fixture};
 use sb_core::{
     Action, AppHandle, EntryKind, EventSink, Input, Key, KeyPress, Mods, ShelfRow, ShelvesState,
@@ -30,7 +30,7 @@ pub struct Driver {
 impl Driver {
     pub fn start(cli: Cli, locations: &Locations) -> Self {
         let (sink, queue, _wake) = sb_core::event_channel();
-        let (player, capture) = GstPlayer::with_capture(sink.clone()).expect("player");
+        let (player, capture) = AudioPlayer::with_capture(sink.clone()).expect("player");
         // The same shared store main constructs (ADR-0036); no frontend runs here, so only the
         // app's slices ever reach it.
         let state = Arc::new(TomlStateStore::new(&locations.state));

@@ -14,13 +14,13 @@ Format: `- [ ] <crate>: <what> — <why>`
   `start()` returns `()` and never blocks — failures arrive as `LiveInputError` events
   (ADR-0005 conformance); see the ADR-0044 landing status note.
 
-- [x] T17, sb-core, sb-analysis, sb-app, sb-egui: directory-only `TreeRow.folder_tempo` and request
+- [x] sb-core, sb-analysis, sb-app, sb-egui: directory-only `TreeRow.folder_tempo` and request
   priority on `FacetReady` — folder rows show min/max/avg/stddev BPM for direct child audio files
   using only index-driven Background facets. Each folder shows `indexing...` until its first
   displayable reading, then live partial stats even while other folders or global tempo work are
   still pending; settled folders without readings and empty folders show nothing. Interactive
   audition readings are excluded; no recursive listing or UI-thread store query is needed.
-- [x] T17 readiness follow-up, sb-core, sb-analysis, sb-library, sb-app: document and test the
+- [x] Readiness follow-up: sb-core, sb-analysis, sb-library, sb-app: document and test the
   `Analysis::cancel_background` emission barrier — the real reporter holds the lane lock through
   emission, and the library cancels older Background work before publishing a newer generation, so
   cleared folder/file readings cannot be restored by a late old Background event. No event-shape
@@ -29,45 +29,45 @@ Format: `- [ ] <crate>: <what> — <why>`
   and `IndexStatus.tempo_total`/`tempo_completed` — the status bar reports settled/total tempo requests
   through the existing 250 ms throttle; failures count as settled, Interactive work is excluded, and
   superseded attempts are not double-counted.
-- [x] T16 low-confidence follow-up, sb-analyzer-tempo, sb-analysis, sb-index, sb-app, sb-egui,
+- [x] Low-confidence follow-up: sb-analyzer-tempo, sb-analysis, sb-index, sb-app, sb-egui,
   sb-core: completed estimates below confidence 0.1 use the existing `Ok(Facet)` + `Facet.confidence`
   and `FacetStore` path — no `sb-core` shape or SQLite schema change is needed; `TreeRow.tempo`'s doc
   now records its displayable-reading/Name-fallback selection. Unchanged files hit the persistent
   cache, genuine errors remain retryable, and existing UI/hold confidence floors still suppress them.
-- [x] T16 follow-up, sb-library, sb-analysis, sb-app, sb-egui: generation-scoped
+- [x] Follow-up: sb-library, sb-analysis, sb-app, sb-egui: generation-scoped
   `IndexStatus.tempo_running` and `Analysis::background_idle()` — the status bar distinguishes a
   Complete filename snapshot from BPM analysis still running or queued, without disabling search or
   counting interactive audition work.
-- [x] T16, sb-analysis, sb-index: root-relative `FacetFile`/`FacetKey` and an injectable, thread-safe
+- [x] sb-analysis, sb-index: root-relative `FacetFile`/`FacetKey` and an injectable, thread-safe
   `FacetStore` shared with `IndexSnapshotStore`, including clear and Complete-only retention — tempo
   persists with exact file stamps and provider versions without frontend I/O or sibling-crate
   dependencies.
-- [x] T16, sb-library: inject the existing `Analysis` port for Complete-only background tempo
+- [x] sb-library: inject the existing `Analysis` port for Complete-only background tempo
   enumeration and worker-side reindex reset — older or partial snapshots schedule no decoding, and
   interactive work retains preemption.
-- [x] T16, sb-app, sb-egui: optional per-row `TempoReading` fed by path-keyed facet events, with
+- [x] sb-app, sb-egui: optional per-row `TempoReading` fed by path-keyed facet events, with
   bounded adapter-event draining — available BPM appears without changing ordering or stalling on
   a large cache warm-up.
 
-- [x] T15, sb-library, sb-index: root-bound `IndexSnapshotStore` with relative nodes/stamps,
+- [x] sb-library, sb-index: root-bound `IndexSnapshotStore` with relative nodes/stamps,
   consistent active+checkpoint loads, working+retained checkpoint state, cheap generation/resume
   metadata, and nonfatal health reporting — persistent resume must not block the frontend or lose
   unscanned subtrees.
-- [x] T15, sb-core fakes: scriptable in-memory snapshot state, load/write failures, and
+- [x] sb-core fakes: scriptable in-memory snapshot state, load/write failures, and
   checkpoint/publication logs — deterministic restart, retention, and fallback tests.
-- [x] T15, samplebrowser, sb-library: inject a canonical-root-keyed store while preserving the
+- [x] samplebrowser, sb-library: inject a canonical-root-keyed store while preserving the
   exact browse-root echo and legacy session/settings keys — symlinked and relative aliases must
   not break restore, status filtering, or search reveal.
-- [x] T14, sb-library, sb-app: non-blocking latest-wins `Library::search` with app-issued query
+- [x] sb-library, sb-app: non-blocking latest-wins `Library::search` with app-issued query
   ids, current-Complete generation checks, deterministic bounded hits, and `IndexSearched` results
   — whole-library filename search must not use partial/older snapshots or flood the UI thread.
-- [x] T14, sb-app, sb-egui: `OpenLibrarySearch`, kind-tagged `Modal::Search`, and one shared
+- [x] sb-app, sb-egui: `OpenLibrarySearch`, kind-tagged `Modal::Search`, and one shared
   Unicode filename matcher in `sb-core` — `/` opens library search, `f` keeps visible-row search,
   and adapter hits must have the same whole-character match ranges as browser highlighting.
-- [x] T14, sb-core fakes: scriptable search queries/results with hold/release and enable/disable
+- [x] sb-core fakes: scriptable search queries/results with hold/release and enable/disable
   controls — deterministic source-switching, query-storm, stale-result, and reveal tests.
 
-- [x] T10, sb-library, sb-app: cooperative drop/cancellation and observation semantics — cancel at
+- [x] sb-library, sb-app: cooperative drop/cancellation and observation semantics — cancel at
   directory/transaction boundaries, keep `DirListed` unchanged, emit adapter-internal observations
   for actual reads only, and let generations invalidate superseded scans without a terminal event.
   Deduplicated calls do not invent fresh observations; urgent observations refresh working state but

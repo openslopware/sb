@@ -1126,7 +1126,7 @@ impl App {
         }
     }
 
-    /// Records the target; the player gets one seek per tick (spec §5: a burst is coalesced).
+    /// Records the target; the player gets one seek per tick (a burst is coalesced).
     fn seek(&mut self, action: &Action) {
         let settings = &self.settings;
         let Some(cur) = self.current.as_mut() else {

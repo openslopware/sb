@@ -1,4 +1,4 @@
-.PHONY: check fix run c4 appimage appimage-nogst appimage-docker help
+.PHONY: check fix run c4 appimage appimage-docker help
 
 # Ubuntu baseline for appimage-docker; older means wider glibc compatibility.
 # 24.04 = glibc 2.39 (default), 26.04 = 2.43. 22.04 cannot build: libspa 0.10
@@ -21,20 +21,14 @@ c4: ## Browse the architecture model with LikeC4
 	npx -y likec4 start architecture
 
 appimage: ## Build the release binary, pack an AppImage into target/appimage/ and smoke-test it
-	cargo build --release -p samplebrowser
+	cargo build --release -p samplebrowser --features fake-output
 	packaging/appimage/make-appimage.sh
 	packaging/appimage/verify-appimage.sh
-
-appimage-nogst: ## Build the release binary WITHOUT GStreamer (PipeWire output), pack and smoke-test a gst-free AppImage
-	cargo build --release -p samplebrowser --no-default-features --features pipewire-output,pipewire-input,fake-output
-	GST_FREE=1 packaging/appimage/make-appimage.sh
-	GST_FREE=1 packaging/appimage/verify-appimage.sh
 
 appimage-docker: ## Build the AppImage on Ubuntu $(UBUNTU) in Docker (override: make appimage-docker UBUNTU=26.04)
 	mkdir -p target/appimage
 	docker build --build-arg UBUNTU_VERSION=$(UBUNTU) \
 		--build-arg VCS_REF=$$(git rev-parse --short HEAD) \
-		--build-arg WITH_LIBAV=$${WITH_LIBAV:-0} \
 		-f packaging/appimage/Dockerfile -t samplebrowser-appimage:ubuntu$(UBUNTU) .
 	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR)/target/appimage:/out \
 		samplebrowser-appimage:ubuntu$(UBUNTU) sh -c 'cp /build/target/appimage/*.AppImage /out/'

@@ -24,12 +24,13 @@ model {
   }
 
   gst = external 'GStreamer' {
-    description 'Decoding, resampling and audio output (gstreamer 1.28, gstreamer-rs)'
+    #deprecated
+    description 'Retired by ADR-0045: was decoding, resampling and audio output (gstreamer-rs); removed from the workspace entirely'
     technology 'GStreamer 1.x'
   }
 
   sink = external 'Audio server' {
-    description 'PipeWire / PulseAudio, reached through autoaudiosink'
+    description 'PipeWire / PulseAudio, reached through the PipeWire output engine'
     technology 'PipeWire'
   }
 
@@ -142,12 +143,13 @@ model {
 
     audio = container 'sb-audio' {
       #accepted
-      description 'Player adapter: decodes each file into memory and feeds one long-lived output pipeline from its own cursor, so seeks, loop wraps and loop changes are sample-exact and gapless; latency-compensated position. GStreamer terms stay inside this crate.'
-      technology 'gstreamer-rs, appsrc deck'
+      description 'Player adapter (AudioPlayer): decodes each file into memory and feeds one long-lived output engine from its own cursor, so seeks, loop wraps and loop changes are sample-exact and gapless; latency-compensated position. Output engines plug into the OutputEngine seam: PipeWire (device) and fake (headless). Backend terms stay inside this crate.'
+      technology 'Rust, pipewire-rs'
       link ./adr/0003-independent-decoding.md 'ADR-0003'
       link ./adr/0008-sample-frame-timeline.md 'ADR-0008'
       link ./adr/0009-player-in-memory-deck.md 'ADR-0009'
-      metadata { adr 'ADR-0003, ADR-0008, ADR-0009' }
+      link ./adr/0045-remove-gstreamer.md 'ADR-0045'
+      metadata { adr 'ADR-0003, ADR-0008, ADR-0009, ADR-0045' }
     }
 
     analysis = container 'sb-analysis' {
@@ -192,10 +194,11 @@ model {
     }
     decode = container 'sb-decode (support crate)' {
       #accepted
-      description 'Shared decode support crate: one streaming decode API (path, specs, range, sink, cancel -> AudioProps) with pluggable backends. Landed: Gst and pure-Rust symphonia backends (symphonia primary, Gst fallback) plus symphonia/Gst probes. Used by sb-audio and the analysis Decoder/FileAnalyzer providers.'
-      technology 'Rust; gstreamer-rs + symphonia backends'
+      description 'Shared decode support crate: one streaming decode API (path, specs, range, sink, cancel -> AudioProps) with pluggable backends. The pure-Rust symphonia backend and probe are the built-in ones since ADR-0045 retired the GStreamer backend/probe; further backends implement the Backend trait. Used by sb-audio and the analysis Decoder/FileAnalyzer providers.'
+      technology 'Rust; symphonia backend'
       link ./adr/0038-shared-decode-crate.md 'ADR-0038'
-      metadata { adr 'ADR-0038' }
+      link ./adr/0045-remove-gstreamer.md 'ADR-0045'
+      metadata { adr 'ADR-0038, ADR-0045' }
     }
     decodeSym = container 'sb-decode-symphonia (optional)' {
       #deprecated
@@ -648,14 +651,17 @@ model {
     link ./adr/0028-portable-root-local-index.md 'ADR-0028'
     metadata { adr 'ADR-0028' }
   }
-  sb.audio -> pipewire 'output via pipewire-rs (primary)' {
+  sb.audio -> pipewire 'output via pipewire-rs (device engine)' {
     #accepted
     link ./adr/0039-pipewire-output.md 'ADR-0039'
+    link ./adr/0045-remove-gstreamer.md 'ADR-0045'
     metadata { adr 'ADR-0039' }
   }
   sb.audio -> gst 'output fallback; position clock' {
-    #accepted
+    #deprecated
+    description 'Retired by ADR-0045: the GStreamer output engine was removed'
     link ./adr/0039-pipewire-output.md 'ADR-0039'
+    link ./adr/0045-remove-gstreamer.md 'ADR-0045'
     metadata { adr 'ADR-0039' }
   }
   sb.audio -> pipewire 'input from the default source via pipewire-rs' {
@@ -840,8 +846,12 @@ model {
   sb.analysis.engine -> sb.classify 'feeds f32 blocks' {
     technology 'Analyzer SPI'
   }
-  gst -> sink 'plays audio'
-  gst -> fs 'reads audio files'
+  gst -> sink 'plays audio' {
+    #deprecated
+  }
+  gst -> fs 'reads audio files' {
+    #deprecated
+  }
   sb.shelves -> sb.shelfDb 'load / atomic save'
   sb.shelves -> sb.configFile 'load / merge own keys in place'
   sb.export -> fs 'reads sources'
@@ -880,14 +890,17 @@ model {
     link ./adr/0038-shared-decode-crate.md 'ADR-0038'
     metadata { adr 'ADR-0038' }
   }
-  sb.decode -> symph 'symphonia backend (primary)' {
+  sb.decode -> symph 'symphonia backend (the only one since ADR-0045)' {
     #accepted
     link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    link ./adr/0045-remove-gstreamer.md 'ADR-0045'
     metadata { adr 'ADR-0038' }
   }
   sb.decode -> gst 'Gst backend: uridecodebin, Discoverer' {
-    #accepted
+    #deprecated
+    description 'Retired by ADR-0045: the GStreamer decode backend and probe were removed'
     link ./adr/0038-shared-decode-crate.md 'ADR-0038'
+    link ./adr/0045-remove-gstreamer.md 'ADR-0045'
     metadata { adr 'ADR-0038' }
   }
   sb.proc -[depends]-> sb.core 'support crate'

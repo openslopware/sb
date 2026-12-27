@@ -1,4 +1,4 @@
-//! The real app over real adapters (GStreamer player rendering into a capture, filesystem
+//! The real app over real adapters (the player rendering into a capture, filesystem
 //! library, analysis engine, stores and exporter on a tempdir), driven by scripted keys.
 
 mod common;

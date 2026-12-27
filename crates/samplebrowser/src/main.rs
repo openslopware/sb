@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use samplebrowser::{Cli, Locations, compose, load_theme};
-use sb_audio::GstPlayer;
+use sb_audio::AudioPlayer;
 use sb_core::{AdapterEvent, EventSink};
 use sb_stores::TomlStateStore;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -38,11 +38,9 @@ fn run(mut cli: Cli) -> Result<(), String> {
     // and saves its UI slices through it, and the adapter debounces the disk writes.
     let state = Arc::new(TomlStateStore::new(&locations.state));
 
-    #[cfg(feature = "gst-output")]
-    gstreamer::init().map_err(|e| format!("GStreamer is not available: {e}"))?;
     let (sink, queue, wake) = sb_core::event_channel();
     let player =
-        GstPlayer::new(sink.clone()).map_err(|e| format!("cannot open the audio output: {e}"))?;
+        AudioPlayer::new(sink.clone()).map_err(|e| format!("cannot open the audio output: {e}"))?;
     quit_on_signals(sink.clone())?;
     let app = compose(
         cli,
@@ -65,7 +63,8 @@ fn run(mut cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
-/// SIGINT, SIGTERM and SIGHUP quit the way `q` does, so the clean quit flushes the session and
+/// SIGINT, SIGTERM and SIGHUP quit the way the bound quit key does, so the clean quit flushes
+/// the session and
 /// the UI state. A second signal exits at once, in case the clean quit never gets a frame to run
 /// in.
 fn quit_on_signals(sink: EventSink) -> Result<(), String> {

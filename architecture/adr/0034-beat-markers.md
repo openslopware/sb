@@ -122,7 +122,7 @@ the frontend) are unchanged.
 
 ## Amendment (2026-12-26): grid mode extrapolates into unconfident spans
 
-Grid mode (setting `grid_mode`, `m` key, status-bar pill) fills spans below the confidence floor
+Grid mode (setting `grid_mode`, a bound key, status-bar pill) fills spans below the confidence floor
 with markers: each such span inherits the grid of the nearest confident span, extended into it,
 so beats keep falling on a real measured grid instead of stopping at the confidence boundary.
 It applies only when the track's overall tempo confidence reaches the floor; confident spans
@@ -132,7 +132,7 @@ invalidation. Extrapolated beats carry indices re-based from the first beat in r
 
 ## Amendment (2026-12-26): offbeat toggle shifts every grid by half a beat
 
-For tracks whose detected grid lands on the offbeat (ska, dub), an `offbeat` setting (`o` key,
+For tracks whose detected grid lands on the offbeat (ska, dub), an `offbeat` setting (a bound key,
 status-bar pill) shifts every grid by half a beat. The shift is applied where beats are
 generated (`TempoMap::for_each_beat`), per span period, so confident and grid-mode-extrapolated
 grids shift together and any future consumer (the deferred snapping ADR) inherits it. Beat

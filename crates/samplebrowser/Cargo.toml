@@ -7,16 +7,14 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["gst-output", "pipewire-output", "pipewire-input"]
-# The GStreamer output engine and decode backend/probe.
-gst-output = ["sb-audio/gst-output", "sb-decode/gst", "dep:gstreamer"]
-# The rust-native PipeWire output engine (ADR-0039).
+default = ["pipewire-output", "pipewire-input"]
+# The rust-native PipeWire output engine (ADR-0039, primary since ADR-0045).
 pipewire-output = ["sb-audio/pipewire-output"]
 # The rust-native PipeWire input adapter: the default input device as a live beat
 # source for the tempo dialog (ADR-0044).
 pipewire-input = ["sb-audio/pipewire-input"]
-# The headless in-memory output engine (tests, and the gst-free package build's
-# self-smoke-test). Not in default.
+# The headless in-memory output engine (tests, and the AppImage build's self-smoke-test,
+# which runs the app with SB_AUDIO_OUTPUT=fake). Not in default.
 fake-output = ["sb-audio/fake-output"]
 
 [dependencies]
@@ -27,7 +25,7 @@ sb-library.workspace = true
 sb-index.workspace = true
 sb-audio = { workspace = true, default-features = false }
 sb-analysis.workspace = true
-sb-decode = { workspace = true, default-features = false }
+sb-decode.workspace = true
 sb-analyzer-peaks.workspace = true
 sb-analyzer-tempo.workspace = true
 sb-extract-filename.workspace = true
@@ -36,7 +34,6 @@ sb-export.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 log.workspace = true
-gstreamer = { workspace = true, optional = true }
 directories.workspace = true
 serde.workspace = true
 toml.workspace = true

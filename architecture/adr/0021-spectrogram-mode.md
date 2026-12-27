@@ -45,7 +45,8 @@ about 127 MB.
 - The picture is rebuilt into one texture every frame. Caching file-anchored tiles is deferred
   until jank is seen.
 
-**Toggle.** `v` switches the zoomable view between waveform and spectrogram. Like the zoom keys,
+**Toggle.** A bound key switches the zoomable view between waveform and spectrogram (current
+bindings in the sb-egui frontend). Like the zoom bindings,
 the frontend owns it. The mode is saved as `[waveform] mode = "waveform" | "spectrogram"` in
 `state.toml` next to `zoom_seconds` (ADR-0016), so it survives restarts; the default is
 `waveform`.

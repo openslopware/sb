@@ -9,6 +9,10 @@
 //! each round with failed providers marked; once it picks nothing new the facet is settled, and
 //! `FacetFailed` is emitted only if no provider produced it.
 //!
+//! Only successful facets are cached. A provider that fails is marked failed for that request
+//! (the policy picks the next), but the failure is not negatively cached, so a provider that
+//! always fails runs again on every request before its fallback.
+//!
 //! Threads: the caller of [`Engine`]'s `Analysis` methods only updates the scheduling lanes.
 //! One worker thread owns the registry and the cache and runs one request at a time. When the
 //! policy ignores `known`, the decode runs on a scoped second thread alongside the cheap file

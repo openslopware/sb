@@ -17,11 +17,13 @@ The desired behavior is simpler: a Complete index answers whole-library searches
 - Only when the current scan state is `Complete` does search use the asynchronous, latest-wins index query. Results are bounded and carry a query id and the completed index generation. Selecting a hit still reveals it through urgent ancestor listings before moving the cursor.
 - Starting a rescan immediately switches the source back to browser state and invalidates in-flight index queries. Results from an older generation are dropped.
 - The current scan state wins even if an older Complete snapshot remains published: `Building` or `Degraded` means browser state, not fallback to the older index.
-- The key binding or mode that exposes whole-library search remains a T14 UI decision; this ADR defines only the source selection.
+- The key binding or mode that exposes whole-library search remains a UI decision (settled by
+  ADR-0030); this ADR defines only the source selection.
 
 ## Consequences
 
-- T14 does not need a partial-index coverage enum. It needs an explicit source selector and generation/query-id invalidation when the source changes.
+- The search implementation does not need a partial-index coverage enum. It needs an explicit
+  source selector and generation/query-id invalidation when the source changes.
 - Browser-state search keeps its current synchronous behavior and coverage. Index search starts only after an error-free traversal, so its results have a well-defined generation.
 - A Complete index can still be older than urgent browser observations. Reveal revalidates the ancestor listings; a vanished hit must be handled without moving the cursor to a nonexistent row.
 - ADR-0027's ownership, independent-worker, traversal, and status decisions are unchanged.

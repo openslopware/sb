@@ -1,0 +1,11 @@
+views {
+  view adr_0045 {
+    title 'ADR-0045: remove GStreamer entirely'
+    include sb.audio, sb.decode, sb.core, gst, symph, pipewire
+    exclude * -> *
+    include sb.audio -> pipewire where metadata.adr is 'ADR-0039',
+      sb.audio -> gst,
+      sb.decode -> symph,
+      sb.decode -> gst
+  }
+}

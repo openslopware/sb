@@ -5,11 +5,10 @@
 //! is on, so MP3 priming/padding is trimmed by the demuxer and container lengths are
 //! gapless-aware. Vorbis still over-delivers its final packet past the last granule, so native
 //! delivery is capped at the gapless-aware `n_frames` for Vorbis (the granule is authoritative
-//! there; other codecs deliver as decoded, like the Gst backend). Resampled streams hold back
+//! there; other codecs deliver as decoded). Resampled streams hold back
 //! one output block and trim or zero-pad it at EOS to exactly
-//! `round(source_frames × rate / source_rate)` frames, mirroring the Gst backend's
-//! `Branch::finish`. Range decodes run from frame 0 to EOF and drop frames outside the range,
-//! the same documented gap as the Gst backend.
+//! `round(source_frames × rate / source_rate)` frames. Range decodes run from frame 0 to EOF
+//! and drop frames outside the range, a documented gap.
 
 use std::fs::File;
 use std::path::Path;
@@ -111,7 +110,7 @@ impl Stream {
         }
     }
 
-    /// A source frame position in this stream's frames, rounded to nearest (Gst backend's scale).
+    /// A source frame position in this stream's frames, rounded to nearest.
     fn scale_to(&self, frame: u64) -> u64 {
         match self.rate {
             None => frame,
@@ -126,7 +125,7 @@ impl Stream {
         cancel: &CancelToken,
         sink: &mut dyn BlockSink,
     ) -> Result<(), DecodeError> {
-        // Channel layout first: mono is the exact channel mean, as the Gst backend computes it.
+        // Channel layout first: mono is the exact channel mean.
         let mixed: std::borrow::Cow<'_, [f32]> = if self.out_channels == src_channels {
             std::borrow::Cow::Borrowed(samples)
         } else {
@@ -244,7 +243,7 @@ impl Stream {
     }
 
     /// EOS: flush the resampler remainder, then trim or zero-pad the held tail so the stream
-    /// spans exactly `round(source_frames × rate / src_rate)` frames (Gst backend's finish).
+    /// spans exactly `round(source_frames × rate / src_rate)` frames.
     fn finish(
         &mut self,
         source_frames: u64,

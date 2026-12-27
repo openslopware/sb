@@ -8,7 +8,7 @@
 
 ## Context
 
-T14 proved the volatile worker and Complete-only search source. T15 must persist that worker without making startup wait for a full tree load, losing retained subtrees on restart, or reusing a generation after a crash. ADR-0028's trait signatures were explicitly schematic. The current app also filters every index event and query by the exact browse-root string, while persistence must be keyed by canonical root.
+The volatile worker and Complete-only search source are proven (ADR-0029/0030). Persistence must keep that worker without making startup wait for a full tree load, losing retained subtrees on restart, or reusing a generation after a crash. ADR-0028's trait signatures were explicitly schematic. The current app also filters every index event and query by the exact browse-root string, while persistence must be keyed by canonical root.
 
 ## Decision
 
@@ -38,9 +38,10 @@ T14 proved the volatile worker and Complete-only search source. T15 must persist
 ## Consequences
 
 - Startup performs bounded store selection and metadata reads, not a full snapshot load. Large checkpoint writes can still contend for disk with interactive reads; worker independence does not eliminate filesystem contention.
-- Root-local writing supersedes T13's temporary no-root-writes constraint. Scan exclusion now protects the app-owned database and its sidecars.
+- Root-local writing supersedes the temporary no-root-writes constraint. Scan exclusion now protects the app-owned database and its sidecars.
 - Checkpoints can contain two trees during a rescan, increasing temporary memory and write volume. This is intentional to avoid data loss; later compaction must preserve the same recovery invariants.
-- T16 can enumerate `LibrarySnapshot` and attach facets to the existing node stamp without changing path identity or persist the runtime root.
+- Facet persistence can enumerate `LibrarySnapshot` and attach facets to the existing node stamp
+  without changing path identity or persisting the runtime root.
 
 ## Alternatives considered
 

@@ -1,2 +1,5 @@
 /target
 .idea/
+
+# Agent handoff notes are temporary artifacts, not versioned
+HANDOFF.md

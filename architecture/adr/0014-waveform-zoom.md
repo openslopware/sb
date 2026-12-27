@@ -17,7 +17,7 @@
 
 The user wants to zoom into the waveform down to single samples. While zoomed, the view follows
 the playback cursor and keeps it centred, except near the start and end of the file, where the
-view stops and the cursor moves. Zoom by ctrl+wheel, two-finger vertical scroll and pinch, and by
+view stops and the cursor moves. Zoom by bound wheel, scroll and pinch gestures, and by bound
 keys. Selecting another file resets the view.
 
 Two constraints shape it:
@@ -37,13 +37,13 @@ Two constraints shape it:
 - Follow rule: the visible range is centred on the playback position and clamped to the file, so
   near either end the view stops and the cursor moves. This holds whether playing, paused or
   seeking. Zoom is anchored on the cursor.
-- Gestures over the waveform:
-  - zoom: ctrl+wheel (any unit), vertical scroll in points (trackpad two-finger), pinch;
-  - seek: wheel in lines without ctrl (mouse wheel), horizontal scroll in points.
+- Gestures over the waveform (current bindings in the sb-egui frontend):
+  - zoom: a modified wheel (any unit), a vertical scroll in points, pinch;
+  - seek: an unmodified wheel in lines, a horizontal scroll in points.
   The deepest zoom is a few pixels per sample; the shallowest is the full file.
-- Keys, handled by the frontend before key routing: `+` and `=` zoom in, `-` zoom out, `0` full
-  view. They are free in the app keymap today; the frontend appends them to the help overlay.
-- Seeks stay whole-file actions. A click becomes `SeekToFraction` of the whole file computed from
+- Zoom keys, handled by the frontend before key routing (current bindings in the frontend).
+  They are free in the app keymap today; the frontend appends them to the help overlay.
+- Seeks stay whole-file actions. A pointer press becomes `SeekToFraction` of the whole file computed from
   the visible range. A scroll seek scales `SeekByWidthFraction` by visible frames / total frames,
   so one width of scrolling moves by one visible width.
 

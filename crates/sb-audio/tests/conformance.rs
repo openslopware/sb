@@ -1,4 +1,4 @@
-use sb_audio::GstPlayer;
+use sb_audio::AudioPlayer;
 use sb_core::conformance::{CaptureOutput, check_player};
 use sb_core::{EventSink, Player};
 
@@ -16,7 +16,7 @@ fn force_test_engine() {
 
 fn make(sink: EventSink) -> (Box<dyn Player>, Box<dyn CaptureOutput>) {
     force_test_engine();
-    let (player, capture) = GstPlayer::with_capture(sink).expect("player with capture");
+    let (player, capture) = AudioPlayer::with_capture(sink).expect("player with capture");
     (Box::new(player), Box::new(capture))
 }
 

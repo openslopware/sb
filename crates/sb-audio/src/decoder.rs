@@ -1,6 +1,6 @@
 //! The decode stage: one `sb-decode` call per load, on its own thread, appending into the deck
 //! (ADR-0038). The worker stays responsive to transport commands while the decode runs; the sink
-//! appends under the deck lock and pumps the output, exactly as the old appsink callbacks did.
+//! appends under the deck lock and pumps the output once the engine has started.
 //! Dropping the handle cancels the decode and joins the thread, so a replaced load's thread is
 //! always stopped before the deck changes hands.
 
@@ -37,8 +37,9 @@ impl Drop for DecoderHandle {
 }
 
 /// Starts decoding `path` at the source rate and channel count into the deck, trying `primary`
-/// first and `fallback` when the primary fails before its first block (ADR-0038 phase 2: the
-/// pure-Rust backend leads, GStreamer covers its gaps such as Opus). A failure after the first
+/// first and `fallback` when the primary fails before its first block (ADR-0038: the pure-Rust
+/// backend leads; the fallback slot stays for a future second backend — ADR-0045 retired the
+/// GStreamer one, so none is compiled today). A failure after the first
 /// block is reported as-is: the worker may already have opened the output on that format.
 /// `DecoderFormat` and `DecoderDone` report progress to the worker, tagged with `generation`.
 /// `out` is the block sink the decode thread pumps into after each append; `None` when the

@@ -1,16 +1,15 @@
 //! The fake output engine (ADR-0039, option A): a headless output on the same seam, for CI
-//! and gst-free test runs. Blocks pushed into it queue up exactly like the Gst appsrc (the
-//! pump tops the queue up to the deck's lead); a render thread "plays" the queue in real
+//! and headless test runs. Blocks pushed into it queue up until the render thread plays them
+//! (the pump tops the queue up to the deck's lead); a render thread "plays" the queue in real
 //! time at the stream rate, appending the rendered frames to a captured buffer and advancing
 //! the heard-frames counter with the wall clock, so timing-dependent behaviour (loop changes
 //! while playing, pause, seek) is exercised as it would be on real output.
 //!
-//! Semantics mirror the Gst engine the player tests were written against: a pause freezes
-//! the heard counter and the capture (a paused pipeline clock), a flush restarts the
-//! timeline at 0 — the queued audio is dropped, the deck's flush target is applied and the
-//! worker is sent `Msg::Flushed`, like the gst flush seek's ASYNC_DONE — and the tail playing
-//! out is itself the completion (`end_of_stream` returns false, as with PipeWire). Like the
-//! appsrc, the queue is topped up while paused (preroll) but only rendered while playing.
+//! Semantics mirror a real output engine: a pause freezes the heard counter and the capture
+//! (a paused output clock), a flush restarts the timeline at 0 — the queued audio is dropped,
+//! the deck's flush target is applied and the worker is sent `Msg::Flushed` — and the tail
+//! playing out is itself the completion (`end_of_stream` returns false, as with PipeWire).
+//! The queue is topped up while paused but only rendered while playing.
 //!
 //! Lock order, everywhere: the deck lock first, then the shared mutex — the pump path holds
 //! the deck lock and `push_block` takes the shared mutex, so the shared mutex is a leaf and
@@ -37,14 +36,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// State shared between the worker thread (engine operations), the render thread and the
 /// test's capture reads.
 struct Shared {
-    /// Pushed but not yet rendered samples, in output-timeline order (the appsrc queue).
+    /// Pushed but not yet rendered samples, in output-timeline order.
     queue: VecDeque<f32>,
     /// Everything rendered since the last `take`.
     captured: Vec<f32>,
     rate: u32,
     channels: u16,
     /// The render thread consumes and advances `heard` only while playing; a pause freezes
-    /// both, like a paused pipeline clock.
+    /// both, like a paused output clock.
     playing: bool,
     /// Output-timeline frames heard so far, published to `position()` through `heard_pub`.
     heard: u64,
@@ -153,8 +152,8 @@ impl OutputEngine for FakeOutput {
             s.started = true;
             self.heard_pub.store(0, Ordering::Relaxed);
         }
-        // The output is running: complete the worker's opening flush like the gst
-        // preroll's ASYNC_DONE or the PipeWire engine's first process callback.
+        // The output is running: complete the worker's opening flush, like the PipeWire
+        // engine's first process callback does.
         let _ = self.tx.send(Msg::Flushed { epoch });
         true
     }
@@ -177,8 +176,8 @@ impl OutputEngine for FakeOutput {
         true
     }
 
-    /// Restarts the timeline at 0 like the Gst flush seek: the queued audio is dropped, the
-    /// deck's flush target is applied and the worker is sent `Msg::Flushed`.
+    /// Restarts the timeline at 0: the queued audio is dropped, the deck's flush target is
+    /// applied and the worker is sent `Msg::Flushed`.
     fn flush(&mut self) -> bool {
         let epoch = self.epoch.load(Ordering::SeqCst);
         {
@@ -226,7 +225,7 @@ impl OutputEngine for FakeOutput {
         None
     }
 
-    /// False: no Eos message will arrive; hearing the tail end is itself the completion.
+    /// False: no completion message will arrive; hearing the tail end is itself the completion.
     fn end_of_stream(&mut self) -> bool {
         false
     }
@@ -243,7 +242,7 @@ impl Drop for FakeOutput {
 
 /// The render thread body: every TICK, move the frames the wall clock has reached from the
 /// queue into the captured buffer and advance the heard counter, then top the queue up from
-/// the deck (the appsrc need-data pump). Runs until the engine is dropped.
+/// the deck (the top-up pump). Runs until the engine is dropped.
 fn render_thread(
     shared: Arc<Mutex<Shared>>,
     heard_pub: Arc<AtomicU64>,
@@ -271,7 +270,7 @@ fn render_thread(
             s.started
         };
         if started {
-            // The need-data pump: top the queue up to the deck's lead. Takes the deck lock
+            // The top-up pump: top the queue up to the deck's lead. Takes the deck lock
             // first; push_block then takes the shared mutex (the documented lock order).
             let mut deck = deck::lock(&deck);
             deck.live = true;
@@ -284,7 +283,7 @@ fn render_thread(
     }
 }
 
-/// The fake engine's block sink: appends pushed blocks to the shared queue, like the appsrc.
+/// The fake engine's block sink: appends pushed blocks to the shared queue.
 /// A cloneable handle; the worker-thread pumps and the render thread's top-up pump both go
 /// through it.
 struct FakeBlockOutput {
@@ -297,7 +296,7 @@ impl BlockOutput for FakeBlockOutput {
     }
 
     fn target_level_bytes(&self, deck_lead: u64) -> u64 {
-        // Like the appsrc: top the queue up to the deck's own lead.
+        // Top the queue up to the deck's own lead.
         deck_lead
     }
 

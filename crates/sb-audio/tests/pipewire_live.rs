@@ -3,9 +3,8 @@
 //!
 //!   SB_PIPEWIRE_TEST=1 cargo test -p sb-audio --all-features --test pipewire_live
 //!
-//! The tests pin `SB_AUDIO_OUTPUT=pipewire` and point `SB_AUDIO_SINK` at a bogus element:
-//! if the engine fell back to GStreamer, player creation would fail, so a passing run proves
-//! the PipeWire engine played the file. Its own test binary, because the variables are
+//! The tests pin `SB_AUDIO_OUTPUT=pipewire`: an explicit engine choice never falls back to
+//! another engine, so a passing run proves the PipeWire engine played the file. Its own test binary, because the variables are
 //! process-wide; both tests set the same values before their players spawn. Timing is
 //! generous: the session chain adds real output latency, and the pause command reaches the
 //! engine asynchronously, so the frozen position is captured only after the pause has taken
@@ -13,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use sb_audio::GstPlayer;
+use sb_audio::AudioPlayer;
 use sb_core::conformance::{Content, FixtureDir, FixtureSpec, Format};
 use sb_core::{AdapterEvent, Player, event_channel};
 
@@ -25,10 +24,8 @@ fn plays_through_the_session_daemon() {
         eprintln!("skipping: SB_PIPEWIRE_TEST is not 1 (needs the live session daemon)");
         return;
     }
-    // SAFETY: both tests in this binary set the same values before their players spawn.
+    // SAFETY: both tests in this binary set the same value before their players spawn.
     unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "pipewire") };
-    // SAFETY: as above. A bogus sink makes any GStreamer fallback fail loudly.
-    unsafe { std::env::set_var("SB_AUDIO_SINK", "no-such-element-pw-live") };
 
     let dir = FixtureDir::new().expect("fixture dir");
     let spec = FixtureSpec {
@@ -41,7 +38,7 @@ fn plays_through_the_session_daemon() {
     let fixture = dir.write("pw-live", spec).expect("fixture");
 
     let (sink, queue, _wake) = event_channel();
-    let mut player = GstPlayer::new(sink).expect("player on the PipeWire engine");
+    let mut player = AudioPlayer::new(sink).expect("player on the PipeWire engine");
     player.load(&fixture.path, true);
 
     enum Phase {
@@ -148,10 +145,8 @@ fn position_tracks_wall_clock_at_a_non_graph_rate() {
         eprintln!("skipping: SB_PIPEWIRE_TEST is not 1 (needs the live session daemon)");
         return;
     }
-    // SAFETY: both tests in this binary set the same values before their players spawn.
+    // SAFETY: both tests in this binary set the same value before their players spawn.
     unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "pipewire") };
-    // SAFETY: as above. A bogus sink makes any GStreamer fallback fail loudly.
-    unsafe { std::env::set_var("SB_AUDIO_SINK", "no-such-element-pw-live") };
 
     let dir = FixtureDir::new().expect("fixture dir");
     let spec = FixtureSpec {
@@ -164,7 +159,7 @@ fn position_tracks_wall_clock_at_a_non_graph_rate() {
     let fixture = dir.write("pw-live-96k", spec).expect("fixture");
 
     let (sink, queue, _wake) = event_channel();
-    let mut player = GstPlayer::new(sink).expect("player on the PipeWire engine");
+    let mut player = AudioPlayer::new(sink).expect("player on the PipeWire engine");
     player.load(&fixture.path, true);
 
     // Sample (position, wall instant) pairs while playing. Once two samples span at least

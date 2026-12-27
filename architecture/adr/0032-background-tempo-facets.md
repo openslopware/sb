@@ -7,10 +7,10 @@
 
 ## Context
 
-T15 persists filename snapshots, but tempo is computed only for the auditioned file and cached in a
-256-file process-local LRU. The browser cannot show BPM for the other files, and a restart loses the
-work. T16 starts with tempo only; tags, artwork, watchers, and multi-writer facet merging remain
-separate decisions. A large library must not make startup wait for decoding, a cache warm-up must not
+Filename snapshots are persisted, but tempo is computed only for the auditioned file and cached in
+a 256-file process-local LRU. The browser cannot show BPM for the other files, and a restart loses
+the work. This ADR starts with tempo only; tags, artwork, watchers, and multi-writer facet merging
+remain separate decisions. A large library must not make startup wait for decoding, a cache warm-up must not
 flood the frontend, and `--reindex` must not clear a large store on the UI thread.
 
 ## Decision

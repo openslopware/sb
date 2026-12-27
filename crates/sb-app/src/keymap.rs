@@ -1,4 +1,4 @@
-//! The keymap: one table from `(Context, KeyPress)` to `Action` (spec §4). It also produces the
+//! The keymap: one table from `(Context, KeyPress)` to `Action`. It also produces the
 //! help overlay, so the two cannot drift apart.
 
 use sb_core::{Action, Key, KeyPress, Mods, TempoSource};
@@ -139,7 +139,8 @@ const fn ch(c: char) -> KeyPress {
 }
 
 impl Default for Keymap {
-    /// The default bindings of spec §4. Confirm keys (`y`/`Enter`, `n`) are not in the spec.
+    /// The default bindings. The confirm keys (`y`/`Enter`, `n`) are extras beyond the browse
+    /// bindings; this table is the source of truth for current bindings.
     fn default() -> Self {
         use Action::*;
         use Context::*;

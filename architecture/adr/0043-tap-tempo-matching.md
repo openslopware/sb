@@ -5,7 +5,7 @@
 - View: adr_0043 (`architecture/images/adr/adr_0043.png`)
 - Builds on: ADR-0040 (manual playback rate — this lands its reserved tempo-match),
   ADR-0017 and ADR-0034 (tempo readings and beat grids), ADR-0041 (bindings are
-  customization — the `t` binding itself lives in code, tests and the README, not here)
+  customization — the binding itself lives in code, tests and the README, not here)
 
 ## Context
 
@@ -17,8 +17,8 @@ beat detection. This ADR lands the first.
 
 ## Decision
 
-1. **Tap series as the tempo source.** `t` in browse mode opens the tap-tempo modal; the
-   opening press only opens it. Each further `t` records a tap on the app clock. Taps
+1. **Tap series as the tempo source.** The bound key in browse mode opens the tap-tempo modal;
+   the opening press only opens it. Each further press records a tap on the app clock. Taps
    closer than 100 ms count as one (key repeats arrive faster than any human tap, and
    `Input::Key` carries no repeat flag to filter them by); a gap over 2 s starts a new
    series. The estimate is 60 / the mean inter-tap interval, available from two taps.
@@ -29,9 +29,9 @@ beat detection. This ADR lands the first.
    0.25–4.0), sent as the existing `Action::SetRate`. Varispeed semantics stay: pitch
    follows speed; pitch correction remains reserved per ADR-0040 decision 4.
 3. **Modal contract.** `Modal::TapTempo` carries the tap count, the estimated BPM, the
-   track's BPM, the rate Enter would apply, and the key labels. Enter applies the rate
-   and closes; without a computable rate (fewer than two taps, or no usable track tempo)
-   it closes without applying. Esc closes without applying. Playback continues while the
+   track's BPM, the rate the confirm key would apply, and the key labels. The confirm key
+   applies the rate and closes; without a computable rate (fewer than two taps, or no usable
+   track tempo) it closes without applying. The cancel key closes without applying. Playback continues while the
    modal is open, and the modal context takes all keyboard input. Presentation: title
    above, the estimated BPM as a pill of at least 4x the body text in the middle (tempo
    sky, dimmed placeholder until an estimate exists), track/rate info and the key hints
@@ -48,13 +48,13 @@ beat detection. This ADR lands the first.
 - The applied rate resets per load, like every rate change (ADR-0040 status note); the
   rate fader pins outside its ±25 %/±50 % travel while the BPM pill stays correct.
 - `Input::Key` carries no repeat flag, so the 100 ms floor guards key repeats rather
-  than the frontend filtering them; holding `t` down can still register a stray tap
+  than the frontend filtering them; holding the tap key down can still register a stray tap
   after the platform's repeat delay.
 - No port changes: `set_rate` already existed, so the conformance kit is untouched.
 
 ## Alternatives considered
 
-- **The opening `t` counts as the first tap** — rejected: the window should be open
+- **The opening press counts as the first tap** — rejected: the window should be open
   before tapping starts, so a mispress while opening costs nothing.
 - **Pitch-correct matching (key-lock) from the start** — rejected per ADR-0040: varispeed
   now, key-lock later keeps every command's meaning stable.

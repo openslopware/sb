@@ -8,7 +8,7 @@ use sb_core::Codec;
 use symphonia::core::codecs::CodecType;
 
 /// symphonia `CodecType` → the normalised `sb_core` codec, with the container extension
-/// disambiguating raw PCM (WAV vs AIFF). Mirrors the Gst backend's caps-chain table.
+/// disambiguating raw PCM (WAV vs AIFF).
 pub(crate) fn map_codec(id: CodecType, path: &Path) -> Codec {
     use symphonia::core::codecs::*;
     let ext = path
@@ -31,8 +31,7 @@ pub(crate) fn map_codec(id: CodecType, path: &Path) -> Codec {
     }
 }
 
-/// The AIFF COMM chunk's `numSampleFrames`, the authoritative frame count (what GStreamer's
-/// aiffparse reports). symphonia 0.5.5 instead derives `n_frames` from the raw SSND chunk
+/// The AIFF COMM chunk's `numSampleFrames`, the authoritative frame count. symphonia 0.5.5 instead derives `n_frames` from the raw SSND chunk
 /// length, which includes the 8 offset/blockSize bytes, over-reporting by `8 / block_size`
 /// frames; the decoded audio itself is exact. Returns `None` when the header cannot be parsed.
 pub(crate) fn aiff_comm_frames(path: &Path) -> Option<u64> {
@@ -71,8 +70,7 @@ pub(crate) fn frames_estimate(codec: &Codec, path: &Path, n_frames: Option<u64>)
     }
 }
 
-/// Sample width as stored: known only for lossless codecs, whose decoded depth is the stored
-/// one (the same rule the Gst backend applies).
+/// Sample width as stored: known only for lossless codecs, whose decoded depth is the stored one.
 pub(crate) fn sample_bit_depth(codec: &Codec, bits_per_sample: Option<u32>) -> Option<u16> {
     match codec {
         Codec::Wav | Codec::Aiff | Codec::Flac | Codec::Alac => {

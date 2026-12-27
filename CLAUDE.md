@@ -1,11 +1,11 @@
 # samplebrowser
 
-Keyboard-first audio sample browser in Rust. Spec in `docs/mvp-spec.md`, tasks in `docs/tasks.md`,
-decisions in `architecture/adr/`.
+Keyboard-first audio sample browser in Rust. Decisions in `architecture/adr/`, behavior
+documented in code doc comments.
 
 ## Crate ownership
 
-Each Phase 1 task owns exactly one crate directory under `crates/` (see `docs/tasks.md`). Edit only
+Each task owns exactly one crate directory under `crates/`. Edit only
 your own crate. `sb-core`, the root `Cargo.toml`, `Makefile` and other crates belong to the
 coordinator.
 
@@ -16,7 +16,7 @@ Only the `samplebrowser` binary depends on more than `sb-core`. Every other crat
 `sb-core`'s `fakes`, `test-signals` and `conformance` features rather than sibling crates.
 
 New external dependencies go into your own crate's `Cargo.toml` with an exact version
-(`foo = "=1.2.3"`, not `workspace = true`), noted in your `HANDOFF.md`; T8 folds them into the workspace.
+(`foo = "=1.2.3"`, not `workspace = true`); the coordinator folds them into the workspace.
 
 ## Contract requests
 
@@ -26,8 +26,8 @@ ships the change.
 
 ## Contract vocabulary
 
-`sb-core`, `sb-app` and frontends use domain vocabulary only. No backend or toolkit terms (GStreamer
-elements, states, caps, EOS, bus messages, egui types, terminal key codes) appear outside the adapter
+`sb-core`, `sb-app` and frontends use domain vocabulary only. No backend or toolkit terms (output
+engine internals, PipeWire/SPA params, egui types, terminal key codes) appear outside the adapter
 crate that uses that backend. Ports state guarantees; adapters map their backend onto them.
 
 ## ADR lifecycle
@@ -43,6 +43,12 @@ Statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
 - Mirror the state in the LikeC4 model (`architecture/model.c4`): a tombstoned ADR's elements and
   relationships get `#deprecated`; the replacing ADR's get `#accepted`.
 - A tombstoned ADR is history, not guidance: follow the pointer to the replacing ADR.
+- Purely editorial changes to any ADR are allowed: rewording, or expanding references to removed
+  files, when no functional or architectural decision changes. Decision changes still need a new
+  ADR or a status-line amendment.
+- ADRs never name specific keys or gesture bindings: a feature is stated as bound to a key or
+  gesture, not which one. Current bindings live in `crates/sb-app/src/keymap.rs` (keys) and the
+  sb-egui frontend (gestures); both change often (ADR-0041).
 
 ## Building and the gate
 
@@ -86,7 +92,7 @@ migration `ALTER TABLE` guarded by `column_exists`, old-version fixture DDL cons
 - Probe with digital-silence fixtures (`Content::Impulse` with the click on the last frame) so
   nothing audible reaches the monitors; add temporary `log::debug!` lines and remove them before
   committing.
-- A/B against `SB_AUDIO_OUTPUT=gst` on the same fixture to separate engine-specific from
+- A/B against `SB_AUDIO_OUTPUT=fake` on the same fixture to separate engine-specific from
   chain-specific behavior.
 - Observe from outside: `pw-dump` (negotiated params per node), `pw-top`, and
   `strace -f -e trace=openat` (what a client actually dlopens — `ldd` only shows link-time deps).
@@ -99,6 +105,12 @@ Any timeout watching a counter updated at process-callback boundaries must excee
 period with margin. The PipeWire heard counter refreshes only at boundaries (~256 ms apart with
 daemon-default buffering); `TAIL_STALL` was 100 ms against that and cut file tails mid-gap.
 Measure the period first (temporary boundary logs), then set the constant.
+
+### Builds fail when the disk is nearly full
+
+- A release gate once stopped at a linker bus error with 141 MiB free. Check `df -h` first;
+  stale `CARGO_TARGET_DIR=target/<task>` directories accumulate across agent sessions and are
+  the usual cause. Clean them, then retry; `CARGO_INCREMENTAL=0` also reduces peak usage.
 
 ### SPA pods
 

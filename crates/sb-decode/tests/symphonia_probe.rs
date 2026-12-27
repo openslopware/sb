@@ -1,4 +1,5 @@
-//! The pure-Rust symphonia probe against the same checks GstProbe runs (ADR-0038 phase 2).
+//! The pure-Rust symphonia probe against the shared probe checks (ADR-0038 phase 2; the only
+//! probe since ADR-0045 retired `GstProbe`).
 
 use std::path::Path;
 

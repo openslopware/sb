@@ -1,6 +1,12 @@
+> **SUPERSEDED by ADR-0045** (partial): the `GstOutput` fallback engine, the `gst-output`
+> cargo feature and the GStreamer fallbacks in the engine selection are removed; requirement
+> 2 (a build with no GStreamer references at all) is fulfilled and is now the only build. The
+> output-engine seam, the PipeWire engine and the latency decisions stand.
+
 # ADR-0039: Rust-native playback output through PipeWire, GStreamer output as fallback
 
-- Status: accepted
+- Status: accepted; the GStreamer output engine superseded by ADR-0045 (the seam, PipeWire
+  engine and latency decisions stand)
 - Date: 2026-12-25
 - View: adr_0039 (`architecture/images/adr/adr_0039.png`)
 - Extends: ADR-0009 (in-memory deck), ADR-0038 (shared decode crate), ADR-0003
@@ -86,7 +92,7 @@ timing, and every call returning immediately.
    `update_params`) is the dominant lever; a hand-rolled pod stalled negotiation and
    needs a proper pod builder.
 
-## Spike findings (preliminary, 2026-12-25 — see spike/PIPEWIRE_SPIKE.md)
+## Spike findings (preliminary, 2026-12-25; raw logs were experiment output, not retained)
 
 - The requested `node.latency` quantum **is honored** (all timings multiples of the
   requested 256), but buffers negotiate at **48 quanta** (~256 ms) per process call, so

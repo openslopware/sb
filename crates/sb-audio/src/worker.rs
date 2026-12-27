@@ -1,4 +1,4 @@
-//! The worker thread: owns the output pipeline, the decode handles and the lifecycle state
+//! The worker thread: owns the output engine, the decode handles and the lifecycle state
 //! machine. Commands and messages arrive on one channel and are handled in order, so a message
 //! posted before a state change is always handled before anything that change causes.
 
@@ -7,8 +7,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "gst-output")]
-use gstreamer as gst;
 use sb_core::{AdapterEvent, EventSink, Frame, Region, ScrubFeel};
 use sb_decode::Engine;
 
@@ -48,14 +46,8 @@ pub(crate) enum Msg {
         generation: u64,
         result: Result<(), String>,
     },
-    /// A Gst bus message from the output pipeline (feature `gst-output`).
-    #[cfg(feature = "gst-output")]
-    Output {
-        epoch: u64,
-        message: gst::Message,
-    },
     /// A heard-frames engine (PipeWire, fake) applied a flush (or started streaming):
-    /// completes the opening or a seek flush like the gst ASYNC_DONE.
+    /// completes the opening or a seek flush.
     #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
     Flushed {
         epoch: u64,
@@ -94,7 +86,7 @@ pub(crate) enum Command {
     ScrubEnd(Duration),
 }
 
-/// Emits events only for the newest load. `GstPlayer::load` advances the generation under the
+/// Emits events only for the newest load. `AudioPlayer::load` advances the generation under the
 /// same lock, so once `load` returns no event for a replaced file can be emitted.
 pub(crate) struct Gate {
     current: Mutex<u64>,
@@ -152,14 +144,14 @@ struct Open {
     rate: u32,
     estimate: Option<u64>,
     playing: bool,
-    /// `Loaded` was emitted (on the output's first preroll).
+    /// `Loaded` was emitted (when the output first started).
     announced: bool,
     flush: Flush,
     end: End,
 }
 
-/// An output flush (or the initial preroll) is complete when the pipeline posts ASYNC_DONE.
-/// Seeks arriving meanwhile coalesce into `queued`: the newest wins.
+/// An output flush (or the initial start) is complete when the engine reports it
+/// (`Msg::Flushed`). Seeks arriving meanwhile coalesce into `queued`: the newest wins.
 enum Flush {
     Idle,
     InFlight { queued: Option<Frame> },
@@ -168,7 +160,8 @@ enum Flush {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
     Feeding,
-    /// EOS was pushed into the output; the sink posts EOS once it has rendered everything.
+    /// The engine was signalled end-of-stream; completion arrives as an output message once
+    /// it has rendered everything.
     Draining,
     /// `PlaybackEnded` was emitted.
     Ended,
@@ -180,8 +173,8 @@ pub(crate) struct Worker {
     deck: Arc<Mutex<Deck>>,
     gate: Arc<Gate>,
     output: Box<dyn OutputEngine>,
-    /// Decode backends, tried in order (ADR-0038 phase 2: pure Rust first, GStreamer fallback
-    /// when compiled in).
+    /// Decode backends, tried in order (ADR-0038): the pure-Rust symphonia engine first; the
+    /// fallback slot stays for a future second backend (ADR-0045 retired the GStreamer one).
     primary: Engine,
     fallback: Option<Engine>,
     phase: Phase,
@@ -252,10 +245,6 @@ impl Worker {
                 }) => self.decoder_format(generation, rate, channels, estimate),
                 Some(Msg::DecoderDone { generation, result }) => {
                     self.decoder_done(generation, result)
-                }
-                #[cfg(feature = "gst-output")]
-                Some(Msg::Output { epoch, message }) if epoch == self.output.epoch() => {
-                    self.output_message(&message);
                 }
                 #[cfg(any(feature = "pipewire-output", feature = "fake-output"))]
                 Some(Msg::Flushed { epoch }) if epoch == self.output.epoch() => {
@@ -458,31 +447,9 @@ impl Worker {
         });
     }
 
-    #[cfg(feature = "gst-output")]
-    fn output_message(&mut self, message: &gst::Message) {
-        match message.view() {
-            gst::MessageView::AsyncDone(_) => self.flush_done(),
-            gst::MessageView::Eos(_) => {
-                let Phase::Open(open) = &mut self.phase else {
-                    return;
-                };
-                if open.end != End::Draining {
-                    return;
-                }
-                playback_ended(&mut *self.output, &self.deck, &self.gate, self.seq, open);
-            }
-            gst::MessageView::Error(e) => {
-                if let Some(track) = self.current_track().cloned() {
-                    self.fail(&track, &format!("audio output: {}", e.error()));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// An output flush (the initial preroll or a seek) completed: finish `Flush::InFlight`,
-    /// apply a coalesced queued seek, and announce the load once. Called by the gst
-    /// ASYNC_DONE message and by the PipeWire engine's `Msg::Flushed`.
+    /// An output flush (the initial start or a seek) completed: finish `Flush::InFlight`,
+    /// apply a coalesced queued seek, and announce the load once. Called by the engines'
+    /// `Msg::Flushed`.
     fn flush_done(&mut self) {
         let Phase::Open(open) = &mut self.phase else {
             return;
@@ -512,7 +479,8 @@ impl Worker {
             && self.deck().feed.tail_end().is_some()
     }
 
-    /// Ends the output once everything fed has been heard. EOS is held back until then so that
+    /// Ends the output once everything fed has been heard. The end of the feed is held back until
+    /// then so that
     /// a loop region set during the last moments of the file still continues seamlessly.
     fn check_tail(&mut self) {
         if !self.awaiting_tail() {
@@ -542,7 +510,7 @@ impl Worker {
             };
         if heard >= out_end || stalled {
             if self.output.end_of_stream() {
-                // Completion arrives as the output's Eos message.
+                // Completion arrives as an output message from the engine.
                 open.end = End::Draining;
             } else {
                 // The engine reports heard frames only: the tail playing out is itself the
@@ -573,9 +541,8 @@ fn clamp(frame: Frame, length: Option<u64>) -> Frame {
     Frame(length.map_or(frame.0, |n| frame.0.min(n)))
 }
 
-/// The tail played out: end playback and report it. Shared by the Gst Eos message and by
-/// engines that report heard frames only (PipeWire), where hearing the tail end is itself
-/// the completion.
+/// The tail played out: end playback and report it. Used by engines that report heard
+/// frames only (PipeWire, fake), where hearing the tail end is itself the completion.
 fn playback_ended(
     output: &mut dyn OutputEngine,
     deck: &Mutex<Deck>,

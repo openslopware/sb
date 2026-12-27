@@ -1,6 +1,12 @@
+> **SUPERSEDED by ADR-0045** (partial): decision 2's "the GStreamer backend comes first",
+> the Gst backend/probe and the `gst` cargo feature are retracted — the symphonia backend is
+> now the only one compiled. The shared `sb-decode` crate, its streaming API and the
+> pluggable-backend decision stand.
+
 # ADR-0038: One shared decode crate behind playback and analysis
 
-- Status: accepted
+- Status: accepted; the GStreamer backend/probe superseded by ADR-0045 (the crate, API and
+  pluggable backends stand)
 - Date: 2026-12-25
 - View: adr_0038 (`architecture/images/adr/adr_0038.png`)
 - Amends: ADR-0003 (consequence), ADR-0007 (crate table, dependency rule)
@@ -26,7 +32,7 @@ resampling (analysis) versus streaming append into the `Deck` with early playbac
 (playback; seeks happen over decoded memory, never in the decoder).
 
 Forces: behavior parity must be provable (the conformance kits `check_player` and
-`check_decoder` guard both adapters); the support-crate dependency rule (mvp-spec §10,
+`check_decoder` guard both adapters); the support-crate dependency rule (CLAUDE.md,
 ADR-0007) already has precedent for shared libraries (`sb-proc`, `sb-index`); the extraction
 must not force a backend switch.
 
@@ -54,18 +60,17 @@ must not force a backend switch.
   independently, share no runtime state, and their backends remain replaceable. Its
   "share no code beyond backend initialisation" *consequence* is amended: the two
   workstreams now couple on one crate's API, which is the real cost of this decision.
-- mvp-spec §10 and ADR-0007's amended dependency rule gain `sb-decode` as a designated
+- CLAUDE.md's dependency rule and ADR-0007's amendment gain `sb-decode` as a designated
   support crate; ADR-0007's crate table row for `sb-decode-symphonia` is amended accordingly.
 - ADR-0037 benefits directly: the player process can drop GStreamer for decoding (audio
   output remains a separate decision).
 - Resampling for non-native specs moves behind the shared API: the Gst backend keeps
   `audioresample`; the symphonia backend must reproduce the exact-length guarantees in Rust.
 
-## Spike evidence (2026-12-25, worktree `vibe/symphonia-spike`, `spike/` crate)
+## Spike evidence (2026-12-25, since-removed experiment crate)
 
 Measured with symphonia 0.5.5 + rubato 0.15 against the sb-core conformance kit and the
-same fixtures GStreamer was measured on (full output: `spike/RESULTS.md` on the spike
-branch):
+same fixtures GStreamer was measured on (raw logs were experiment output, not retained):
 
 - **Lossless parity: PASS.** `check_decoder` passes in full — WAV16, WAV float, AIFF16 and
   FLAC16 whole and range decodes, mono + native in one decode, begin-before-blocks, cancel.
@@ -127,7 +132,7 @@ and the conformance kit proves the API shape is implementable over symphonia.
   first block. Verification: the sb-decode symphonia suite (conformance, lossy tolerance,
   bit-exactness, resampled exactness, props, broken files, opus-unsupported) and the full
   sb-audio suite with symphonia primary (bit-for-bit player tests, lossy offsets, an Opus
-  fallback test) — all green. Known limitations are documented in `crates/sb-decode/HANDOFF.md`
+  fallback test) — all green. Known limitations are documented in the `sb-decode` crate docs
   (container-length trust for resampled EOS targets, rubato drift bound, decode-to-EOF ranges).
   Unrelated pre-existing flake: sb-index selection lock tests are timing-sensitive under full
   parallel workspace load (reproduces on master).

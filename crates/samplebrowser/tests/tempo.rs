@@ -1,4 +1,4 @@
-//! Tempo through the real wiring: GStreamer decode, the tempo analyzer and the file-name parser,
+//! Tempo through the real wiring: symphonia decode, the tempo analyzer and the file-name parser,
 //! both readings reaching the view model.
 
 mod common;

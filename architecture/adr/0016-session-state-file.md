@@ -55,15 +55,16 @@ large, changes constantly and is never hand-edited, so it does not belong in `co
 
 - Restarting in a root restores the view; other roots keep their own entries.
 - Like `[layout]`, state is saved only on a clean close. SIGINT, SIGTERM and SIGHUP count as
-  one: the composition root turns them into `AdapterEvent::QuitRequested`, which quits like `q`.
+  one: the composition root turns them into `AdapterEvent::QuitRequested`, which quits like the
+bound quit key.
   A crash or SIGKILL loses the session.
 - Restoring a deep tree lists several directories at start. The listings are concurrent, so the
   cursor may land a moment after the window opens.
 - `Session` lives in the core contracts and uses domain terms only, so a TUI frontend restores
   the same state. The zoom stays in `sb-egui`; a TUI would keep its own.
 - `[layout]` could later move into the state file without another file format.
-- `sb-shelves` now holds three stores. Splitting settings and session persistence out of it is
-  recorded as architectural debt in `docs/tasks.md`.
+- `sb-shelves` now holds three stores. Splitting settings and session persistence out of it was
+  later done by ADR-0035 (`sb-stores`).
 
 ## Alternatives considered
 

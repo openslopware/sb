@@ -1,4 +1,4 @@
-//! Filesystem [`Library`] adapter (spec §2, ADR-0027…0029).
+//! Filesystem [`Library`] adapter (ADR-0027…0029).
 
 mod arena;
 mod index;

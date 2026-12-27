@@ -1,8 +1,8 @@
 # ADR-0022: Holding the pointer on the waveform loops around it with a crossfade
 
 - Status: superseded by ADR-0025 (releasing, pressing and moving no longer reposition the playhead
-  needlessly); amended 2026-12-21 (touchpad scroll holds; `b` cycles widths up to 4 bars, see
-  Amendments)
+  needlessly); amended 2026-12-21 (touchpad scroll holds; a bound key cycles widths up to 4 bars,
+  see Amendments)
 - Date: 2026-12-21
 - View: adr_0022 (`architecture/images/adr/adr_0022.png`)
 - Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0012 and
@@ -25,8 +25,8 @@ like the mouse.
 
 ## Decision
 
-**Gesture (`sb-egui`).** While the primary button is held on the zoomable waveform, playback is a
-loop centred on the pointer. It starts on press; dragging moves it. On release, playback continues
+**Gesture (`sb-egui`).** While a bound press gesture holds on the zoomable waveform, playback is a
+loop centred on the pointer (current bindings in the sb-egui frontend). It starts on press; dragging moves it. On release, playback continues
 from the release point and plays, also when it was paused before the press. The minimap keeps
 seeking only. Rubberband (vinyl-like) scrubbing, when built, goes behind a modifier key.
 
@@ -37,7 +37,7 @@ the playhead bypasses smoothing, as during today's drag.
 **Width (`sb-app`).** The app turns the pointer into a region: centred on the pointer, clamped to
 the file. The width comes from settings:
 
-- `scrub_loop_unit = "ms" | "beats"`, toggled with `b` and saved like `loop` and `autoplay`;
+- `scrub_loop_unit = "ms" | "beats"`, cycled by a bound key and saved like `loop` and `autoplay`;
 - `scrub_loop_ms = 80`;
 - `scrub_loop_beats = 0.25` (a sixteenth note), converted with the tempo under the pointer: the
   tempo map's span there, else the file's BPM. With no usable tempo (no facet, or below the
@@ -74,7 +74,7 @@ source frame within the loop, as for an ordinary loop wrap.
   wrap, move, release and hold while paused.
 - Beat widths follow the live tempo map, so a held loop in a tempo-changing file matches the
   local tempo.
-- Settings grow four keys; `b` becomes a global key.
+- Settings grow four keys; the width cycle gains a global key binding.
 - A tui frontend has no pointer; the port is there if it wants a key-driven hold.
 
 ## Alternatives considered
@@ -88,7 +88,7 @@ source frame within the loop, as for an ordinary loop wrap.
 - **Width in milliseconds only:** rejected; beat-sized loops stay musical across tempos.
 - **Rubberband scrubbing on plain drag:** deferred behind a modifier.
 - **Reusing `set_loop` plus `seek`:** a seek flushes and cuts the audio, and `set_loop` has no
-  crossfade or phase-keeping move; the user's `L` loop would also have to be saved and restored by
+  crossfade or phase-keeping move; the user's loop mode would also have to be saved and restored by
   the app.
 - **Touchpad hold by resting two fingers:** not reported by winit on Linux.
 
@@ -100,7 +100,8 @@ the first event of a gesture, `Move` after, `End` from the compositor's axis sto
 lift. Fingers resting on the pad send nothing and do not end the gesture. Mouse wheels report
 discrete steps with no reliable end.
 
-A horizontal two-finger scroll over the zoomable waveform that began with `Start` now holds:
+A bound horizontal scroll gesture over the zoomable waveform that began with a `Start` phase now
+holds:
 `Action::ScrubScroll(width fraction)` starts a hold at the playhead or moves the running one by
 the distance a scroll seek would move (with `scroll_sensitivity` and `invert_scroll`), and the
 `End` or `Cancel` phase sends `Action::ScrubScrollEnd`, which releases at the held frame as a
@@ -113,10 +114,10 @@ nudge, rest". A lost `End` leaves the loop running until the next gesture ends.
 Rejected: a modifier for scroll holds (the user wants plain scrolling to hold), and a setting
 choosing between hold and seek (no second use for it yet).
 
-## Amendment (2026-12-21): `b` cycles through beat widths
+## Amendment (2026-12-21): a bound key cycles through beat widths
 
 A quarter beat is 83–125 ms at 120–180 BPM, so toggling between `scrub_loop_ms = 80` and 1/4 beat
-was barely audible. `b` now steps through `scrub_loop_ms`, 1/4, 1/2 and 1 beat, then back to
+was barely audible. The key now steps through `scrub_loop_ms`, 1/4, 1/2 and 1 beat, then back to
 milliseconds, saving `scrub_loop_unit` and `scrub_loop_beats`. A configured beat width between
 steps moves to the next larger one; one above the last step moves to milliseconds.
 

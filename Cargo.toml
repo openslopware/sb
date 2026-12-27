@@ -34,10 +34,6 @@ toml = "1.2.3"
 toml_edit = "0.25.22"
 fontdb = "0.24.0"
 directories = "6.0.0"
-gstreamer = "0.25.4"
-gstreamer-app = "0.25.2"
-gstreamer-audio = "0.25.4"
-gstreamer-pbutils = "0.25.4"
 # No version features: the code uses only baseline PipeWire 0.3 APIs, and version
 # features gate bindings that need newer headers than the Ubuntu 22.04 packaging
 # baseline ships (0.3.48). v1_2_0 was enabled defensively but gates only

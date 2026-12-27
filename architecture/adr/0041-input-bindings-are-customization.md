@@ -1,6 +1,8 @@
 # ADR-0041: Input bindings are customization, not architecture
 
-- Status: accepted
+- Status: accepted; amended 2026-12-27 (specific key and gesture mentions removed from ADR
+  bodies; `crates/sb-app/src/keymap.rs` and the sb-egui frontend are the source of truth for
+  current bindings)
 - Date: 2026-12-26
 - View: adr_0041 (`architecture/images/adr/adr_0041.png`)
 - Builds on: ADR-0010 (user config file), ADR-0023 (vinyl scrubbing), ADR-0025 (hold loops)
@@ -19,13 +21,13 @@ tool users rebind keys without the architecture changing.
 - **Key and gesture bindings are implementation detail.** They live in the frontend (`sb-egui`)
   and the app keymap, are covered by tests, and are documented for users in the README key table
   and the in-app help. They will become user settings (ADR-0010 config) later.
-- **Bindings get no ADRs, no LikeC4 elements and no supersession notes.** Rebining them is a code
+- **Bindings get no ADRs, no LikeC4 elements and no supersession notes.** Rebinding them is a code
   change, not an architectural decision; the current remapping and future ones touch code, tests
   and the README only.
 - **ADRs record mechanisms and contracts** — what a hold loop is, what vinyl scrubbing is, the
   player ports, the state stores — never which key or gesture triggers them.
-- Binding descriptions inside older ADRs (ADR-0022…0026, ADR-0030) are historical context, not
-  guidance; their mechanism and port decisions still stand.
+- Binding descriptions inside older ADRs (ADR-0022…0026, ADR-0030) were removed on
+  2026-12-27; their mechanism and port decisions still stand.
 
 ## Consequences
 
