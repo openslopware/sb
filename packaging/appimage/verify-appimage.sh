@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Smoke-test a built AppImage without touching the host audio setup:
 # extract it, generate one file per supported format, run the app headless under
-# Xvfb, and check that every file got analysed (a row in the index's facets table
-# proves the bundle decoded it). GStreamer bundles run with SB_AUDIO_SINK=fakesink;
-# gst-free bundles (no usr/lib/gstreamer-1.0 in the AppDir) run with the headless
-# fake output engine (SB_AUDIO_OUTPUT=fake) instead.
+# Xvfb on the fake output engine (SB_AUDIO_OUTPUT=fake), and check that every
+# file got analysed (a row in the index's facets table proves the bundle
+# decoded it).
 #
 # Usage: packaging/appimage/verify-appimage.sh [path/to/samplebrowser-*.AppImage]
 # With no argument, verifies the newest AppImage in target/appimage/.
@@ -34,10 +33,10 @@ mkdir -p samples home
 # facets are persisted to the index (peaks and properties stay in an in-memory LRU,
 # see sb-analysis's TieredFacetStore), so a tempo row per file is the end-to-end
 # proof that the bundle decoded it.
-# One file per extension in sb_core::AUDIO_EXTENSIONS that ffmpeg can encode here
-# (m4a needs libav, which is only bundled with WITH_LIBAV=1, so it is not generated).
-# Opus was dropped from AUDIO_EXTENSIONS, so no opus file is generated or expected.
-for spec in "wav:pcm_s16le" "flac:flac" "mp3:libmp3lame" "ogg:libvorbis" "aiff:pcm_s16be"; do
+# One file per extension in sb_core::AUDIO_EXTENSIONS that ffmpeg can encode here.
+# Opus was dropped from AUDIO_EXTENSIONS (no symphonia decoder, ADR-0045), so no
+# opus file is generated or expected.
+for spec in "wav:pcm_s16le" "flac:flac" "mp3:libmp3lame" "ogg:libvorbis" "aiff:pcm_s16be" "m4a:aac"; do
   ext=${spec%%:*}
   codec=${spec##*:}
   ffmpeg -v error -f lavfi \
@@ -46,15 +45,8 @@ for spec in "wav:pcm_s16le" "flac:flac" "mp3:libmp3lame" "ogg:libvorbis" "aiff:p
 done
 echo "generated: $(ls samples)"
 
-# GStreamer bundles play through a fakesink; gst-free bundles through the fake
-# output engine (no audio device and no GStreamer needed for the smoke test).
-if [[ -d $work/appdir/usr/lib/gstreamer-1.0 ]]; then
-  export SB_AUDIO_OUTPUT=gst
-  export SB_AUDIO_SINK="fakesink sync=true"
-else
-  export SB_AUDIO_OUTPUT=fake
-  unset SB_AUDIO_SINK
-fi
+# The headless fake output engine: no audio device needed for the smoke test.
+export SB_AUDIO_OUTPUT=fake
 
 set +e
 xvfb-run -a env \
@@ -74,7 +66,7 @@ if [[ $status -ne 0 && $status -ne 124 ]]; then
   exit 1
 fi
 
-if grep -Ei "panicked|cannot create|no audio stream|GStreamer is not available|no suitable audio" run.log; then
+if grep -Ei "panicked|cannot create|no audio stream|no suitable audio" run.log; then
   echo "FAILED: errors in the log" >&2
   exit 1
 fi

@@ -9,5 +9,4 @@ apt-get install -y -qq --no-install-recommends \
   libxi6 libxcursor1 libxrandr2 libgl1 libegl1 libgl1-mesa-dri libglx-mesa0 \
   >/dev/null 2>&1
 echo "glibc: $(ldd --version | head -1)"
-echo "gstreamer installed: $(dpkg -l | grep -c gstreamer || true) packages"
 /repo/packaging/appimage/verify-appimage.sh /app/sb.AppImage
