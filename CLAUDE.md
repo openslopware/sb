@@ -16,7 +16,7 @@ Only the `samplebrowser` binary depends on more than `sb-core`. Every other crat
 `sb-core`'s `fakes`, `test-signals` and `conformance` features rather than sibling crates.
 
 New external dependencies go into your own crate's `Cargo.toml` with an exact version
-(`foo = "=1.2.3"`, not `workspace = true`), noted in your `HANDOFF.md`; T8 folds them into the workspace.
+(`foo = "=1.2.3"`, not `workspace = true`); T8 folds them into the workspace.
 
 ## Contract requests
 

@@ -4,7 +4,7 @@
 //! and one long-lived output engine is fed from that memory by a cursor the adapter controls.
 //! Seeks, loop wraps and loop changes are therefore decisions about which decoded frame is
 //! pushed next. They are sample-exact by construction and take effect about 20 ms ahead of the
-//! sink, without interrupting playback. `HANDOFF.md` shows why demuxer segment seeks cannot do
+//! sink, without interrupting playback. ADR-0009 shows why demuxer segment seeks cannot do
 //! that.
 //!
 //! The output engine is selected by `SB_AUDIO_OUTPUT` (ADR-0039, amended by ADR-0045):

@@ -1,4 +1,5 @@
-//! Tempo [`Analyzer`] (ADR-0012), implemented from the published algorithms (see `HANDOFF.md`).
+//! Tempo [`Analyzer`] (ADR-0012), implemented from the published algorithms (papers and
+//! constants in ADR-0012's appendix).
 //!
 //! 1. [`onset`]: mono PCM at 44.1 kHz, streamed into a complex-domain onset detection function.
 //! 2. [`period`]: the thresholded detection function, cut into overlapping windows, each scored
