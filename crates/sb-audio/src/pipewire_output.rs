@@ -9,7 +9,9 @@
 //! thread publishes the heard output frames through two atomics: the raw counter (read by
 //! the worker's tail watch) and the wall-clock-interpolated playhead (read by
 //! `position()`, smooth between the negotiated ~256 ms process-callback boundaries) —
-//! and posts `Msg::Flushed` and `Msg::OutputError` back.
+//! and posts `Msg::Flushed` and `Msg::OutputError` back. Heard frames integrate
+//! `pw_time` ticks scaled by `pw_time.rate`: ticks run at the graph clock rate, which
+//! differs from the stream rate whenever the graph resamples (see `frames_per_tick`).
 //!
 //! All pumping happens in the stream's process callback — the pull model: the server
 //! dequeues a buffer and the callback fills it from the deck — so worker-side and
@@ -69,21 +71,25 @@ struct Shared {
     epoch: u64,
     /// Bytes per frame of the current stream's format.
     stride: usize,
-    /// Frame rate of the current stream, for the wall-clock playhead estimate.
+    /// Frame rate of the current stream: the wall-clock playhead estimate's rate and the
+    /// scale that turns `pw_time` ticks into stream frames (see `frames_per_tick`).
     rate: u32,
     playing: bool,
     /// A Flush command is waiting for the next process-callback boundary.
     flush_pending: bool,
     /// The initial `Msg::Flushed` for the current stream was posted.
     announced: bool,
-    /// Heard frames published for `position()`, on the current output timeline.
-    heard: u64,
-    /// Absolute heard (ticks - delay) at the last refresh, to integrate deltas.
+    /// Heard frames published for `position()`, on the current output timeline (stream-rate
+    /// frames). Kept as f64 because a tick delta scales to a fractional frame count whenever
+    /// the graph clock rate does not divide the stream rate (44.1 kHz on a 48 kHz graph).
+    heard: f64,
+    /// Absolute heard (ticks - delay) at the last refresh, in `pw_time` ticks, to integrate
+    /// deltas.
     last_abs: i64,
     /// Wall-clock anchor of the playhead estimate: while playing, the published position
     /// is `anchor_heard` plus the frames elapsed since `anchor`.
     anchor: Instant,
-    anchor_heard: u64,
+    anchor_heard: f64,
     /// The stream reached Streaming, for the startup watchdog.
     streaming: bool,
     /// When the current Start command was applied, for the startup watchdog.
@@ -100,11 +106,26 @@ struct Shared {
 /// engine's `due`, but the raw counter stays authoritative for the worker's tail watch.
 fn due(s: &Shared) -> u64 {
     if !s.playing || s.rate == 0 {
-        return s.anchor_heard;
+        return s.anchor_heard as u64;
     }
-    let elapsed = s.anchor.elapsed().as_secs_f64() * f64::from(s.rate);
-    s.anchor_heard
-        .saturating_add((elapsed as u64).min(u64::from(s.rate) / 2))
+    let elapsed = s.anchor.elapsed().as_secs_f64().min(0.5);
+    (s.anchor_heard + elapsed * f64::from(s.rate)) as u64
+}
+
+/// Stream frames per `pw_time` tick. Ticks run at the graph clock rate reported in
+/// `pw_time.rate`, which equals the stream rate only when the graph does not resample: on a
+/// 48 kHz graph (`clock.allowed-rates: [48000]`), a 96 kHz stream ticks at 48000/s, so its
+/// heard frames are twice the tick deltas. Measured on the live session with a silent probe
+/// stream: `pw_time.rate` read 1/48000 at stream rates 44100, 48000 and 96000 alike. Counting
+/// ticks one-to-one published the position at half speed on 96 kHz tracks (and at 48/44.1x on
+/// 44.1 kHz tracks), which made the frontend's playhead smoothing sawtooth against the
+/// readings and the cursor-centred view wobble the whole waveform.
+fn frames_per_tick(stream_rate: u32, tick_rate: spa::utils::Fraction) -> f64 {
+    if tick_rate.num == 0 || tick_rate.denom == 0 {
+        // No usable tick rate reported: fall back to counting ticks as stream frames.
+        return 1.0;
+    }
+    f64::from(stream_rate) * f64::from(tick_rate.num) / f64::from(tick_rate.denom)
 }
 
 /// The stream and its listener, dropped listener-first so no callback outlives the
@@ -282,10 +303,10 @@ fn output_thread(
         playing: false,
         flush_pending: false,
         announced: false,
-        heard: 0,
+        heard: 0.0,
         last_abs: 0,
         anchor: Instant::now(),
-        anchor_heard: 0,
+        anchor_heard: 0.0,
         streaming: false,
         started_at: None,
         pending: Vec::new(),
@@ -372,10 +393,10 @@ fn handle_command(
                 s.playing = play;
                 s.flush_pending = false;
                 s.announced = false;
-                s.heard = 0;
+                s.heard = 0.0;
                 s.last_abs = 0;
                 s.anchor = Instant::now();
-                s.anchor_heard = 0;
+                s.anchor_heard = 0.0;
                 s.streaming = false;
                 s.started_at = Some(Instant::now());
                 s.pending.clear();
@@ -610,10 +631,10 @@ fn process(
             let mut s = shared.borrow_mut();
             s.flush_pending = false;
             s.pending.clear();
-            s.heard = 0;
+            s.heard = 0.0;
             s.last_abs = abs;
             s.anchor = Instant::now();
-            s.anchor_heard = 0;
+            s.anchor_heard = 0.0;
         }
         heard.store(0, Ordering::Relaxed);
         position.store(0, Ordering::Relaxed);
@@ -684,7 +705,8 @@ fn process(
 /// paused the published frames freeze; the absolute clock keeps tracking so a resume
 /// continues seamlessly. The raw counter stays authoritative for the worker's tail watch;
 /// the playhead atomic additionally interpolates the wall clock between callback
-/// boundaries (see `due`).
+/// boundaries (see `due`). Tick deltas are scaled into stream frames by `frames_per_tick`:
+/// `pw_time` ticks run at the graph clock rate, not the stream rate.
 fn refresh_heard(
     stream: &pw::stream::Stream,
     shared: &Rc<RefCell<Shared>>,
@@ -698,7 +720,8 @@ fn refresh_heard(
     let mut s = shared.borrow_mut();
     if abs != s.last_abs {
         if s.playing {
-            s.heard = s.heard.saturating_add((abs - s.last_abs).max(0) as u64);
+            let ticks = (abs - s.last_abs).max(0) as f64;
+            s.heard += ticks * frames_per_tick(s.rate, t.rate());
         }
         s.last_abs = abs;
         // A new process-callback boundary: re-anchor the wall-clock estimate at the
@@ -706,7 +729,7 @@ fn refresh_heard(
         s.anchor = Instant::now();
         s.anchor_heard = s.heard;
     }
-    heard.store(s.heard, Ordering::Relaxed);
+    heard.store(s.heard as u64, Ordering::Relaxed);
     position.store(due(&s), Ordering::Relaxed);
 }
 
@@ -764,5 +787,30 @@ impl BlockOutput for PwBlockOutput<'_> {
             self.pending.extend_from_slice(&samples[n / 4..]);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tick_rate(num: u32, denom: u32) -> spa::utils::Fraction {
+        spa::utils::Fraction { num, denom }
+    }
+
+    #[test]
+    fn ticks_scale_into_stream_frames_at_the_graph_clock_rate() {
+        // A 48 kHz graph (clock.allowed-rates [48000]) resamples every other stream rate.
+        assert_eq!(frames_per_tick(48_000, tick_rate(1, 48_000)), 1.0);
+        assert_eq!(frames_per_tick(96_000, tick_rate(1, 48_000)), 2.0);
+        assert_eq!(frames_per_tick(44_100, tick_rate(1, 48_000)), 0.91875);
+        // A graph running at the stream rate needs no scaling.
+        assert_eq!(frames_per_tick(96_000, tick_rate(1, 96_000)), 1.0);
+    }
+
+    #[test]
+    fn an_unusable_tick_rate_falls_back_to_counting_ticks_as_frames() {
+        assert_eq!(frames_per_tick(96_000, tick_rate(0, 48_000)), 1.0);
+        assert_eq!(frames_per_tick(96_000, tick_rate(1, 0)), 1.0);
     }
 }

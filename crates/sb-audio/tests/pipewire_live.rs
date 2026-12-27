@@ -3,12 +3,13 @@
 //!
 //!   SB_PIPEWIRE_TEST=1 cargo test -p sb-audio --all-features --test pipewire_live
 //!
-//! The test pins `SB_AUDIO_OUTPUT=pipewire` and points `SB_AUDIO_SINK` at a bogus element:
+//! The tests pin `SB_AUDIO_OUTPUT=pipewire` and point `SB_AUDIO_SINK` at a bogus element:
 //! if the engine fell back to GStreamer, player creation would fail, so a passing run proves
 //! the PipeWire engine played the file. Its own test binary, because the variables are
-//! process-wide. Timing is generous: the session chain adds real output latency, and the
-//! pause command reaches the engine asynchronously, so the frozen position is captured only
-//! after the pause has taken effect.
+//! process-wide; both tests set the same values before their players spawn. Timing is
+//! generous: the session chain adds real output latency, and the pause command reaches the
+//! engine asynchronously, so the frozen position is captured only after the pause has taken
+//! effect.
 
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ fn plays_through_the_session_daemon() {
         eprintln!("skipping: SB_PIPEWIRE_TEST is not 1 (needs the live session daemon)");
         return;
     }
-    // SAFETY: the only test in this binary; set before the player spawns its threads.
+    // SAFETY: both tests in this binary set the same values before their players spawn.
     unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "pipewire") };
     // SAFETY: as above. A bogus sink makes any GStreamer fallback fail loudly.
     unsafe { std::env::set_var("SB_AUDIO_SINK", "no-such-element-pw-live") };
@@ -132,4 +133,79 @@ fn plays_through_the_session_daemon() {
         !matches!(phase, Phase::Playing | Phase::Pausing(_)),
         "the position never advanced past 24000"
     );
+}
+
+/// Regression: a stream whose rate differs from the graph clock rate. `pw_time` ticks run
+/// at the graph clock rate (`pw_time.rate`), not the stream rate — on this machine's 48 kHz
+/// graph (`clock.allowed-rates: [48000]`) a 96 kHz stream ticks at 48000/s — so the engine
+/// must scale tick deltas into stream frames. Counting them one-to-one published the
+/// position at half speed on 96 kHz tracks, which made the frontend's playhead smoothing
+/// sawtooth and the cursor-centred waveform wobble. The fixture is digital silence (the
+/// impulse sits on the last frame): nothing audible reaches the monitors.
+#[test]
+fn position_tracks_wall_clock_at_a_non_graph_rate() {
+    if std::env::var("SB_PIPEWIRE_TEST").as_deref() != Ok("1") {
+        eprintln!("skipping: SB_PIPEWIRE_TEST is not 1 (needs the live session daemon)");
+        return;
+    }
+    // SAFETY: both tests in this binary set the same values before their players spawn.
+    unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "pipewire") };
+    // SAFETY: as above. A bogus sink makes any GStreamer fallback fail loudly.
+    unsafe { std::env::set_var("SB_AUDIO_SINK", "no-such-element-pw-live") };
+
+    let dir = FixtureDir::new().expect("fixture dir");
+    let spec = FixtureSpec {
+        format: Format::Wav16,
+        sample_rate: 96_000,
+        channels: 2,
+        frames: 96_000 * 4,
+        content: Content::Impulse { at: 96_000 * 4 - 1 },
+    };
+    let fixture = dir.write("pw-live-96k", spec).expect("fixture");
+
+    let (sink, queue, _wake) = event_channel();
+    let mut player = GstPlayer::new(sink).expect("player on the PipeWire engine");
+    player.load(&fixture.path, true);
+
+    // Sample (position, wall instant) pairs while playing. Once two samples span at least
+    // 500 ms, the position must have advanced at the source rate within 15%: the output
+    // latency shifts both samples equally and cancels in the delta. One-to-one tick
+    // counting would measure 0.5x here.
+    let started = Instant::now();
+    let mut first: Option<(u64, Instant)> = None;
+    loop {
+        assert!(
+            started.elapsed() < TIMEOUT,
+            "timed out waiting for the rate sample"
+        );
+        if let Some(e) = queue.recv_timeout(Duration::from_millis(20)) {
+            if matches!(e, AdapterEvent::PlayerError { .. }) {
+                panic!("player error: {e:?}");
+            }
+            assert!(
+                !matches!(e, AdapterEvent::PlaybackEnded { .. }),
+                "playback ended before the rate could be measured"
+            );
+        }
+        let position = player.position().map_or(0, |f| f.0);
+        if position == 0 {
+            continue;
+        }
+        let now = Instant::now();
+        match first {
+            None => first = Some((position, now)),
+            Some((p0, t0)) if now.duration_since(t0) >= Duration::from_millis(500) => {
+                let wall = now.duration_since(t0).as_secs_f64();
+                let advanced = position.saturating_sub(p0) as f64;
+                let ratio = advanced / (wall * f64::from(spec.sample_rate));
+                assert!(
+                    (0.85..=1.15).contains(&ratio),
+                    "position advanced at {ratio:.2}x the source rate over {wall:.2}s \
+                     ({advanced} frames); pw_time ticks must be scaled by pw_time.rate"
+                );
+                break;
+            }
+            Some(_) => {}
+        }
+    }
 }

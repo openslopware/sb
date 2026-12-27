@@ -77,6 +77,12 @@ migration `ALTER TABLE` guarded by `column_exists`, old-version fixture DDL cons
 
 ### Audio playback issues: silent probes and outside observation
 
+- `pw_time` ticks run at the **graph clock rate** (`pw_time.rate`), not the stream rate:
+  on a 48 kHz graph (`clock.allowed-rates: [48000]`) a 96 kHz stream ticks at 48000/s.
+  Counting ticks as stream frames publishes the position at the wrong speed (0.5x at
+  96 kHz), which makes the frontend's playhead smoothing sawtooth and the cursor-centred
+  waveform wobble. Scale tick deltas by `stream_rate * rate.num / rate.denom`; verify with
+  a silent probe stream printing `Time::rate()` and tick deltas at several `--rate`s.
 - Probe with digital-silence fixtures (`Content::Impulse` with the click on the last frame) so
   nothing audible reaches the monitors; add temporary `log::debug!` lines and remove them before
   committing.
