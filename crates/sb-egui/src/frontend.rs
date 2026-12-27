@@ -2,18 +2,19 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, CentralPanel, Color32, CursorIcon, Event, FontId, Id, Modifiers, MouseWheelUnit, Panel,
-    PointerButton, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TouchPhase,
-    Ui, ViewportCommand, vec2,
+    Align2, CentralPanel, Color32, CursorIcon, Event, FontFamily, FontId, FontSelection, Id, Label,
+    Modifiers, MouseWheelUnit, Panel, PointerButton, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextStyle, TextWrapMode, TouchPhase, Ui, ViewportCommand, WidgetText, vec2,
 };
 use sb_core::{
-    Action, AppHandle, Basis, EntryKind, FolderTempo, IndexPersistence, IndexStatus, Input, Level,
-    ListView, LivePeak, LiveTempo, LiveTempoPoint, Modal, NowPlaying, Pane, Peaks, PickerItem,
-    PlayState, Region, ScanCoverage, SearchKind, ShelfRow, StateKey, StateStore, StateStoreExt,
-    TempoSource, TreeRow, ViewModel,
+    Action, AppHandle, Basis, EntryKind, IndexPersistence, IndexStatus, Input, Level, ListView,
+    LivePeak, LiveTempo, LiveTempoPoint, Modal, NowPlaying, Pane, Peaks, PickerItem, PlayState,
+    Region, ScanCoverage, SearchKind, ShelfRow, StateKey, StateStore, StateStoreExt, TempoSource,
+    TreeRow, ViewModel,
 };
 
 use std::num::{NonZeroU32, NonZeroU64};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,6 +72,12 @@ const INDENT: f32 = 16.0;
 const BADGE_CHARS: usize = 12;
 const INDEX_STATUS_MAX_WIDTH: f32 = 520.0;
 const PILL_GAP: f32 = 4.0;
+/// Gap between an elided row title and the trailing badges.
+const TITLE_BADGE_GAP: f32 = 8.0;
+/// Share of the post-ellipsis budget that middle elision gives the head; the tail gets the
+/// rest. Both ends of a track title (artist, track number and name) usually matter more
+/// than the middle.
+const ELIDE_HEAD_SHARE: f32 = 0.5;
 const PILL_PAD_X: f32 = 6.0;
 const PILL_PAD_Y: f32 = 2.0;
 const PILL_COLORS: [ColorName; 3] = [ColorName::Sky, ColorName::Green, ColorName::Peach];
@@ -840,24 +847,80 @@ fn paint_tree_row(
         font.clone(),
         color,
     );
-    let galley = painter.layout_job(name_job(ui, row, font.clone(), color));
-    let name =
-        Align2::LEFT_CENTER.anchor_size(egui::pos2(left + INDENT, rect.center().y), galley.size());
-    painter.galley(name.min, galley, color);
+    // Measure the trailing badges right-to-left first, so the title can be elided before
+    // them instead of running underneath.
+    let mut right = rect.right() - 6.0;
+    let mut placed = Vec::new();
+    for badge in row_badges(pills, row) {
+        right -= badge.gap_before;
+        let tint = pills.theme.color(badge.tint);
+        let galley = painter.layout_no_wrap(badge.text.clone(), pills.font.clone(), tint);
+        let width = badge
+            .min_width
+            .max(galley.mesh_bounds.width() + 2.0 * PILL_PAD_X);
+        right -= width;
+        placed.push((right, width, galley, badge.tint));
+    }
+    let badges_left = right;
+
+    // The title, middle-elided with "…" when it would run under the badges: the fit check
+    // against the badges' measured edge is the runtime overlap detection. Below the
+    // ellipsis' own width there is no room for even "…", so the title is skipped; the badge
+    // masks stay as a safety net either way.
+    let name_x = left + INDENT;
+    let max_width = (badges_left - TITLE_BADGE_GAP - name_x).max(0.0);
+    let measure = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), color)
+            .size()
+            .x
+    };
+    let mut name_right = name_x;
+    if max_width >= measure("…") {
+        let (title, head, tail) = elide_middle(&row.name, max_width, &measure);
+        let matched = row
+            .matched
+            .clone()
+            .and_then(|m| map_matched(m, row.name.len(), head, tail));
+        let galley = painter.layout_job(name_job_text(ui, &title, matched, font.clone(), color));
+        let name =
+            Align2::LEFT_CENTER.anchor_size(egui::pos2(name_x, rect.center().y), galley.size());
+        painter.galley(name.min, galley, color);
+        name_right = name.right();
+    }
     if row.loading {
         painter.text(
-            egui::pos2(name.right() + 8.0, rect.center().y),
+            egui::pos2(name_right + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             format!("{} loading", glyph::LOADING),
             font.clone(),
             ui.visuals().weak_text_color(),
         );
     }
-    // Tempo pills are right-aligned at the row's edge, with independent shelf-badge pills before
-    // them. Their measured bounds place the badges without moving the tempo column. Each badge
-    // masks the row content beneath it with `row_bg`, so on narrow windows the title stops at
-    // the badge instead of running through it.
-    let mut right = rect.right() - 6.0;
+
+    for (x_left, width, galley, tint) in placed {
+        let height = pill_height(&galley, pills.height, pills.text_shift);
+        let badge_rect = Rect::from_min_size(
+            egui::pos2(x_left, rect.center().y - height / 2.0),
+            egui::vec2(width, height),
+        );
+        paint_badge(ui, pills, rect, badge_rect, &galley, tint, row_bg);
+    }
+}
+
+/// One trailing badge of a tree row: text, tint, minimum width, and the gap before it
+/// (towards the previously placed, rightward badge).
+struct RowBadge {
+    text: String,
+    tint: ColorName,
+    min_width: f32,
+    gap_before: f32,
+}
+
+/// The row's trailing badges in paint order (rightmost first) with their gaps: 4pt within
+/// a group, 8pt between the tempo column and the shelf badges.
+fn row_badges(pills: &PillStyle, row: &TreeRow) -> Vec<RowBadge> {
+    let mut badges = Vec::new();
     match row.kind {
         EntryKind::File => {
             if let Some(reading) = &row.tempo
@@ -867,114 +930,85 @@ fn paint_tree_row(
                     Basis::Signal => pills.file_width,
                     Basis::Name => pills.file_name_width,
                 };
-                right = paint_pill(
-                    ui,
-                    pills,
-                    rect,
-                    right,
-                    Badge {
-                        text: &text,
-                        tint: ColorName::Sky,
-                        min_width,
-                    },
-                    row_bg,
-                ) - 8.0;
+                badges.push(RowBadge {
+                    text,
+                    tint: ColorName::Sky,
+                    min_width,
+                    gap_before: 0.0,
+                });
             }
         }
         EntryKind::Dir => {
             if let Some(tempo) = &row.folder_tempo {
-                right = paint_folder_pills(ui, pills, rect, tempo, right, row_bg) - 8.0;
-            }
-        }
-    }
-    if !row.shelves.is_empty() {
-        paint_shelf_pills(ui, pills, rect, &row.shelves, right, row_bg);
-    }
-}
-
-fn paint_shelf_pills(
-    ui: &Ui,
-    style: &PillStyle,
-    clip: Rect,
-    shelves: &[String],
-    mut right: f32,
-    backdrop: Color32,
-) -> f32 {
-    for (index, shelf) in shelves.iter().enumerate().rev() {
-        let badge = format!(
-            "{}{}",
-            glyph::SHELF_BADGE,
-            format::abbreviate(shelf, BADGE_CHARS)
-        );
-        right = paint_pill(
-            ui,
-            style,
-            clip,
-            right,
-            Badge {
-                text: &badge,
-                tint: ColorName::Blue,
-                min_width: 0.0,
-            },
-            backdrop,
-        );
-        if index > 0 {
-            right -= PILL_GAP;
-        }
-    }
-    right
-}
-
-fn paint_folder_pills(
-    ui: &Ui,
-    style: &PillStyle,
-    clip: Rect,
-    tempo: &FolderTempo,
-    right: f32,
-    backdrop: Color32,
-) -> f32 {
-    match format::folder_tempo(tempo) {
-        format::FolderPills::Indexing => paint_pill(
-            ui,
-            style,
-            clip,
-            right,
-            Badge {
-                text: format::PILL_INDEXING,
-                tint: ColorName::Subtext0,
-                min_width: style.indexing_width,
-            },
-            backdrop,
-        ),
-        format::FolderPills::Summary(texts) => {
-            let mut left = right;
-            for index in (0..3).rev() {
-                left = paint_pill(
-                    ui,
-                    style,
-                    clip,
-                    left,
-                    Badge {
-                        text: &texts[index],
-                        tint: PILL_COLORS[index],
-                        min_width: style.widths[index],
-                    },
-                    backdrop,
-                );
-                if index > 0 {
-                    left -= PILL_GAP;
+                match format::folder_tempo(tempo) {
+                    format::FolderPills::Indexing => badges.push(RowBadge {
+                        text: format::PILL_INDEXING.to_owned(),
+                        tint: ColorName::Subtext0,
+                        min_width: pills.indexing_width,
+                        gap_before: 0.0,
+                    }),
+                    format::FolderPills::Summary(texts) => {
+                        for index in (0..3).rev() {
+                            badges.push(RowBadge {
+                                text: texts[index].clone(),
+                                tint: PILL_COLORS[index],
+                                min_width: pills.widths[index],
+                                gap_before: if index == 2 { 0.0 } else { PILL_GAP },
+                            });
+                        }
+                    }
                 }
             }
-            left
         }
     }
+    let tempo_gap = if badges.is_empty() { 0.0 } else { 8.0 };
+    let last = row.shelves.len().saturating_sub(1);
+    for (index, shelf) in row.shelves.iter().enumerate().rev() {
+        badges.push(RowBadge {
+            text: format!(
+                "{}{}",
+                glyph::SHELF_BADGE,
+                format::abbreviate(shelf, BADGE_CHARS)
+            ),
+            tint: ColorName::Blue,
+            min_width: 0.0,
+            gap_before: if index == last { tempo_gap } else { PILL_GAP },
+        });
+    }
+    badges
 }
 
-/// One badge to paint right-aligned in a row: its text, tint and minimum width.
+/// One badge to paint right-aligned: its text, tint and minimum width.
 struct Badge<'a> {
     text: &'a str,
     tint: ColorName,
     min_width: f32,
+}
+
+/// Paint one badge into `rect`, masking the row content beneath it with the row's own
+/// background — the selection color on the cursor row — grown past the pill's rounded
+/// corners so no glyph peeks through, then painting the fill as an opaque shade of the tint.
+fn paint_badge(
+    ui: &Ui,
+    style: &PillStyle,
+    clip: Rect,
+    rect: Rect,
+    galley: &Arc<egui::Galley>,
+    tint: ColorName,
+    backdrop: Color32,
+) {
+    let color = style.theme.color(tint);
+    let mask = rect.expand(PILL_MASK_PAD);
+    ui.painter_at(clip)
+        .rect_filled(mask, mask.height() / 2.0, backdrop);
+    paint_pill_at(
+        ui,
+        rect,
+        galley.clone(),
+        color,
+        style.badge_fill(color),
+        style.text_shift,
+    );
 }
 
 fn paint_pill(
@@ -986,28 +1020,18 @@ fn paint_pill(
     backdrop: Color32,
 ) -> f32 {
     let color = style.theme.color(badge.tint);
-    let painter = ui.painter_at(clip);
-    let galley = painter.layout_no_wrap(badge.text.to_owned(), style.font.clone(), color);
-    let bounds = galley.mesh_bounds;
-    let width = badge.min_width.max(bounds.width() + 2.0 * PILL_PAD_X);
+    let galley =
+        ui.painter_at(clip)
+            .layout_no_wrap(badge.text.to_owned(), style.font.clone(), color);
+    let width = badge
+        .min_width
+        .max(galley.mesh_bounds.width() + 2.0 * PILL_PAD_X);
     let height = pill_height(&galley, style.height, style.text_shift);
     let rect = Rect::from_min_size(
         egui::pos2(right - width, clip.center().y - height / 2.0),
         egui::vec2(width, height),
     );
-    // Mask the row content beneath the badge with the row's own background — the selection
-    // color on the cursor row — grown past the pill's rounded corners so no glyph peeks
-    // through, then paint the fill as an opaque shade of the tint.
-    let mask = rect.expand(PILL_MASK_PAD);
-    painter.rect_filled(mask, mask.height() / 2.0, backdrop);
-    paint_pill_at(
-        ui,
-        rect,
-        galley,
-        color,
-        style.badge_fill(color),
-        style.text_shift,
-    );
+    paint_badge(ui, style, clip, rect, &galley, badge.tint, backdrop);
     rect.left()
 }
 
@@ -1096,11 +1120,85 @@ fn key_pill(ui: &mut Ui, theme: &Theme, label: &str) {
 
 /// The row name, with the search match inverted in the accent and underlined so it still shows
 /// on the cursor row, whose fill is the accent too.
-fn name_job(ui: &Ui, row: &TreeRow, font: FontId, color: Color32) -> LayoutJob {
+/// Middle-elide `text` to fit `max_width`, keeping both ends: head and tail split the budget
+/// left after the "…" by [`ELIDE_HEAD_SHARE`]. Returns the text unchanged (head = whole text,
+/// tail = 0) when it already fits, plus the head and tail byte lengths either way. `measure`
+/// returns the laid-out width of a string in the title font; the fit check against the
+/// trailing elements' measured edge is the runtime overlap detection.
+fn elide_middle(
+    text: &str,
+    max_width: f32,
+    measure: &impl Fn(&str) -> f32,
+) -> (String, usize, usize) {
+    if measure(text) <= max_width {
+        return (text.to_owned(), text.len(), 0);
+    }
+    let budget = (max_width - measure("…")).max(0.0);
+    let head_budget = budget * ELIDE_HEAD_SHARE;
+    let tail_budget = budget - head_budget;
+    let bounds: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let n = bounds.len() - 1;
+    // Widths grow monotonically in the character count, so binary search fits.
+    let head = largest_fit(n, &|k| measure(&text[..bounds[k]]), head_budget);
+    let mut tail = largest_fit(n, &|k| measure(&text[bounds[n - k]..]), tail_budget);
+    if head + tail > n {
+        tail = n - head; // never keep overlapping regions
+    }
+    (
+        format!("{}…{}", &text[..bounds[head]], &text[bounds[n - tail]..]),
+        bounds[head],
+        bounds[n] - bounds[n - tail],
+    )
+}
+
+/// Largest k in 0..=n with `width(k)` <= `budget`.
+fn largest_fit(n: usize, width: &impl Fn(usize) -> f32, budget: f32) -> usize {
+    let (mut lo, mut hi) = (0usize, n);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// Map a search-match byte range through a middle elision: unchanged in the head, shifted in
+/// the tail, dropped when it spans the elided middle.
+fn map_matched(
+    matched: Range<usize>,
+    len: usize,
+    head: usize,
+    tail: usize,
+) -> Option<Range<usize>> {
+    let cut_end = len - tail;
+    if matched.end <= head {
+        Some(matched)
+    } else if matched.start >= cut_end {
+        let shift = head + '…'.len_utf8();
+        Some(matched.start + shift - cut_end..matched.end + shift - cut_end)
+    } else {
+        None
+    }
+}
+
+fn name_job_text(
+    ui: &Ui,
+    text: &str,
+    matched: Option<Range<usize>>,
+    font: FontId,
+    color: Color32,
+) -> LayoutJob {
     let plain = TextFormat::simple(font, color);
     let mut job = LayoutJob::default();
-    let Some(matched) = row.matched.clone() else {
-        job.append(&row.name, 0.0, plain);
+    let Some(matched) = matched else {
+        job.append(text, 0.0, plain);
         return job;
     };
     let selection = ui.visuals().selection;
@@ -1110,9 +1208,9 @@ fn name_job(ui: &Ui, row: &TreeRow, font: FontId, color: Color32) -> LayoutJob {
         underline: Stroke::new(1.0, color),
         ..plain.clone()
     };
-    job.append(&row.name[..matched.start], 0.0, plain.clone());
-    job.append(&row.name[matched.clone()], 0.0, hit);
-    job.append(&row.name[matched.end..], 0.0, plain);
+    job.append(&text[..matched.start], 0.0, plain.clone());
+    job.append(&text[matched.clone()], 0.0, hit);
+    job.append(&text[matched.end..], 0.0, plain);
     job
 }
 
@@ -1207,9 +1305,9 @@ fn view_without_grab(
     }
 }
 
-/// The transport line's right-aligned badges: one pill per audio property (sample rate, bit
-/// depth, channels, codec), then the tempo pill rightmost, matching the file rows' BPM badge.
-fn transport_badges(ui: &mut Ui, theme: &Theme, np: &NowPlaying, at: u64) {
+/// The transport line's badge texts: one per audio property (sample rate, bit depth,
+/// channels, codec), then the tempo, matching the file rows' BPM badge.
+fn transport_badge_texts(np: &NowPlaying, at: u64) -> Vec<(String, ColorName)> {
     let mut badges: Vec<(String, ColorName)> = np
         .properties
         .as_ref()
@@ -1223,6 +1321,32 @@ fn transport_badges(ui: &mut Ui, theme: &Theme, np: &NowPlaying, at: u64) {
     if let Some(tempo) = format::tempo(&np.tempo, at) {
         badges.push((tempo, ColorName::Sky));
     }
+    badges
+}
+
+/// The width the transport badges occupy, so the title can be elided before them. Matches
+/// transport_badges' layout: each pill is its ink plus padding, with PILL_GAP plus the
+/// layout's item spacing between pills.
+fn measure_transport_badges(ui: &Ui, theme: &Theme, np: &NowPlaying, at: u64) -> f32 {
+    let pills = PillStyle::new(ui, theme);
+    let badges = transport_badge_texts(np, at);
+    let gap = PILL_GAP + ui.spacing().item_spacing.x;
+    let gaps = gap * badges.len().saturating_sub(1) as f32;
+    badges
+        .iter()
+        .map(|(text, tint)| {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(text.clone(), pills.font.clone(), theme.color(*tint));
+            galley.mesh_bounds.width() + 2.0 * PILL_PAD_X
+        })
+        .sum::<f32>()
+        + gaps
+}
+
+/// The transport line's right-aligned badges, painted from [`transport_badge_texts`].
+fn transport_badges(ui: &mut Ui, theme: &Theme, np: &NowPlaying, at: u64) {
+    let badges = transport_badge_texts(np, at);
     if badges.is_empty() {
         return;
     }
@@ -1262,18 +1386,66 @@ fn transport(
 ) {
     ui.horizontal(|ui| match &view.now_playing {
         Some(np) => {
-            ui.label(RichText::new(&np.name).strong());
-            ui.monospace(format::position(np));
-            ui.label(match np.state {
-                PlayState::Playing => glyph::PLAYING,
-                PlayState::Paused => glyph::PAUSED,
-                PlayState::Stopped => glyph::STOPPED,
-            });
             // Last frame's playhead: this frame's is drawn below, after this line is laid out.
             let at = pane
                 .playhead
                 .drawn(&np.path)
                 .map_or(np.position.0, |f| f as u64);
+            // Measure the trailing content first, so the title can be elided before it
+            // instead of running under the position, the state glyph and the badges.
+            let body = TextStyle::Body.resolve(ui.style());
+            let text_color = ui.visuals().text_color();
+            let position_text = format::position(np);
+            let position_w = ui
+                .painter()
+                .layout_no_wrap(
+                    position_text.clone(),
+                    FontId::new(body.size, FontFamily::Monospace),
+                    text_color,
+                )
+                .size()
+                .x;
+            let state_glyph = match np.state {
+                PlayState::Playing => glyph::PLAYING,
+                PlayState::Paused => glyph::PAUSED,
+                PlayState::Stopped => glyph::STOPPED,
+            };
+            let glyph_w = ui
+                .painter()
+                .layout_no_wrap(state_glyph.to_owned(), body.clone(), text_color)
+                .size()
+                .x;
+            let badges_w = measure_transport_badges(ui, theme, np, at);
+            let spacing = ui.spacing().item_spacing.x;
+            // Two flow gaps (title→position, position→glyph) plus slack for the badges'
+            // right alignment inside the panel margin and the glyph→badges gap.
+            let trailing = position_w + glyph_w + badges_w + 2.0 * spacing + 8.0;
+            let title_max = (ui.available_width() - trailing).max(0.0);
+            // Middle-elide the title to the remaining width; the fit check is the runtime
+            // overlap detection. Below the ellipsis' own width there is no room for even
+            // "…" without pushing into the position text (no mask between flow widgets),
+            // so skip the title.
+            let measure = |s: &str| {
+                WidgetText::from(RichText::new(s).strong())
+                    .into_galley(
+                        ui,
+                        Some(TextWrapMode::Extend),
+                        f32::INFINITY,
+                        FontSelection::Default,
+                    )
+                    .size()
+                    .x
+            };
+            if title_max >= measure("…") {
+                let (title, _, _) = elide_middle(&np.name, title_max, &measure);
+                let alloc_w = measure(&title).min(title_max);
+                ui.add_sized(
+                    [alloc_w, ui.text_style_height(&TextStyle::Body)],
+                    Label::new(RichText::new(title).strong()).truncate(),
+                );
+            }
+            ui.monospace(position_text);
+            ui.label(state_glyph);
             transport_badges(ui, theme, np, at);
         }
         None => {

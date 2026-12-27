@@ -2157,8 +2157,8 @@ fn folder_rows_show_rounded_colored_pills_in_the_trailing_column() {
 }
 
 #[test]
-fn badges_mask_the_row_title_and_keep_their_fill_on_the_cursor_row() {
-    // A narrow window: the file's long name runs on under its tempo badge.
+fn badges_keep_their_fill_and_mask_on_the_cursor_row() {
+    // A narrow window: the file's long name is middle-elided before its tempo badge.
     let name = "a-very-long-file-name-that-reaches-the-trailing-badges.wav";
     let mut view = tree_with(vec![tree_row(
         name,
@@ -2170,15 +2170,17 @@ fn badges_mask_the_row_title_and_keep_their_fill_on_the_cursor_row() {
     let output = h.frame(vec![]);
     let accent = h.ctx.global_style().visuals.selection.bg_fill;
 
-    let tempo = text_rects(&output, "120.0 BPM");
-    assert_eq!(tempo.len(), 1, "tempo drawn once: {tempo:?}");
-    let title = text_rects(&output, name);
-    assert_eq!(title.len(), 1, "title drawn once: {title:?}");
+    // The title is middle-elided before the badge instead of running under it.
+    let leaves = painted_leaves(&output);
+    let laid = text_of(&leaves, name).expect("title painted");
+    assert_middle_elided(laid, name, "cursor-row title");
     assert!(
-        title[0].right() > tempo[0].left(),
-        "the narrow window must put the title under the badge: {title:?} vs {tempo:?}"
+        covered_by(&output, name).is_empty(),
+        "elided title still covered"
     );
 
+    let tempo = text_rects(&output, "120.0 BPM");
+    assert_eq!(tempo.len(), 1, "tempo drawn once: {tempo:?}");
     // The badge keeps the opaque shade it has on a plain row rather than blending with the
     // selection color beneath it.
     let pill = pill_rects(&output)
@@ -2192,21 +2194,17 @@ fn badges_mask_the_row_title_and_keep_their_fill_on_the_cursor_row() {
         "the cursor-row badge must not blend with the selection color"
     );
 
-    // A mask in the cursor row's background color sits beneath the badge, grown past its
-    // rounded corners so no title glyph peeks through. The row's own selection rect is the
-    // other accent-filled rect around the pill; the mask is the stadium-shaped one.
-    let mask = rects_with_fill(&output, accent)
-        .into_iter()
-        .find(|rect| {
-            rect.rect.contains_rect(pill.rect)
-                && rect.rect.height() > 4.0
-                && rect.corner_radius.nw == (rect.rect.height() / 2.0).round() as u8
-        })
-        .expect("a stadium mask in the cursor row's color under the badge");
-    assert!(
-        mask.rect.width() > pill.rect.width() && mask.rect.height() > pill.rect.height(),
-        "the mask must grow past the pill: {mask:?} vs {pill:?}"
-    );
+    // The mask safety net still paints in the cursor row's background color before the badge.
+    let pill_leaf = leaves
+        .iter()
+        .find(|l| l.fill == Some(pill_fill(0)) && l.rect == pill.rect)
+        .expect("pill fill leaf");
+    let masked = leaves.iter().any(|m| {
+        m.order < pill_leaf.order
+            && m.fill == Some(accent)
+            && m.rect.contains_rect(pill.rect.expand(0.5))
+    });
+    assert!(masked, "no accent-colored mask before the cursor-row badge");
 }
 
 #[test]
@@ -4557,4 +4555,283 @@ fn settled(source: TempoSource, live: Option<LiveTempo>, notice: Option<&str>) -
         h.frame(vec![]);
     }
     h
+}
+
+// ---------------------------------------------------------------------------
+// Title-coverage detection: what is painted over a text, in paint order.
+// ---------------------------------------------------------------------------
+
+/// A painted text or rect leaf, in emission order, with its clip rect.
+struct PaintedLeaf {
+    order: usize,
+    text: Option<String>,
+    fill: Option<Color32>,
+    rect: Rect,
+    clip: Rect,
+}
+
+impl PaintedLeaf {
+    fn desc(&self) -> String {
+        if let Some(text) = &self.text {
+            format!("text {text:?}")
+        } else if let Some(fill) = &self.fill {
+            format!("rect fill {fill:?}")
+        } else {
+            "shape".to_owned()
+        }
+    }
+}
+
+/// Every painted text/rect leaf in emission order (later leaves paint over earlier ones).
+fn painted_leaves(output: &FullOutput) -> Vec<PaintedLeaf> {
+    fn walk(shape: &Shape, clip: Rect, order: &mut usize, out: &mut Vec<PaintedLeaf>) {
+        match shape {
+            Shape::Text(t) => out.push(PaintedLeaf {
+                order: *order,
+                text: Some(t.galley.text().to_owned()),
+                fill: None,
+                rect: t.visual_bounding_rect(),
+                clip,
+            }),
+            Shape::Rect(r) => out.push(PaintedLeaf {
+                order: *order,
+                text: None,
+                fill: Some(r.fill),
+                rect: r.rect,
+                clip,
+            }),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, order, out)),
+            _ => {}
+        }
+        *order += 1;
+    }
+    let mut out = Vec::new();
+    let mut order = 0;
+    for clipped in &output.shapes {
+        walk(&clipped.shape, clipped.clip_rect, &mut order, &mut out);
+    }
+    out
+}
+
+/// Find the leaf for `text`: an exact match, else a kept head prefix (middle elision keeps
+/// the head, so a prefix finds shortened titles too).
+fn find_text<'a>(leaves: &'a [PaintedLeaf], text: &str) -> Option<&'a PaintedLeaf> {
+    let prefix: String = text.chars().take(4).collect();
+    leaves
+        .iter()
+        .find(|l| l.text.as_deref() == Some(text))
+        .or_else(|| {
+            leaves
+                .iter()
+                .find(|l| l.text.as_deref().is_some_and(|t| t.starts_with(&prefix)))
+        })
+}
+
+fn intersects(a: Rect, b: Rect) -> bool {
+    a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
+}
+
+/// Everything painted after `text` whose clipped rect intersects its clipped ink: what
+/// covers the text, in paint order.
+fn covered_by(output: &FullOutput, text: &str) -> Vec<PaintedLeaf> {
+    let leaves = painted_leaves(output);
+    let Some((order, ink)) = find_text(&leaves, text).map(|l| (l.order, l.rect.intersect(l.clip)))
+    else {
+        return Vec::new();
+    };
+    leaves
+        .into_iter()
+        .filter(|l| l.order > order && intersects(ink, l.rect.intersect(l.clip)))
+        .collect()
+}
+
+/// The laid-out text of `text`'s leaf (the elided string when it was shortened).
+fn text_of<'a>(leaves: &'a [PaintedLeaf], text: &str) -> Option<&'a str> {
+    find_text(leaves, text).and_then(|l| l.text.as_deref())
+}
+
+/// Assert the laid-out title is middle-elided: a "…" with kept text on both sides.
+fn assert_middle_elided(laid: &str, full: &str, what: &str) {
+    let Some(at) = laid.find('…') else {
+        panic!("{what}: not elided: {laid:?}");
+    };
+    assert!(at > 0, "{what}: ellipsis at the start: {laid:?}");
+    assert!(
+        at + '…'.len_utf8() < laid.len(),
+        "{what}: ellipsis at the end, not the middle: {laid:?}"
+    );
+    assert!(laid.len() < full.len(), "{what}: elided title not shorter");
+}
+
+fn long_now_playing(name: &str) -> NowPlaying {
+    NowPlaying {
+        path: PathBuf::from("/x.wav"),
+        name: name.into(),
+        state: PlayState::Playing,
+        position: Frame(22_050),
+        rate: 1.0,
+        frames: Some(44_100),
+        sample_rate: Some(44_100),
+        properties: Some(sb_core::AudioProps {
+            sample_rate: 44_100,
+            channels: 2,
+            bit_depth: Some(24),
+            frames: Some(44_100),
+            codec: sb_core::Codec::Wav,
+        }),
+        peaks: None,
+        tempo: vec![reading(120.0, Basis::Signal)],
+        pcm: None,
+        hold: None,
+        loop_region: None,
+        hand: None,
+        scrubbing: false,
+    }
+}
+
+#[test]
+fn tree_titles_middle_elide_before_the_badges() {
+    let long_file = "a-very-long-file-name-that-reaches-the-trailing-badges.wav";
+    let long_folder = "another-very-long-folder-name-that-reaches-the-trailing-pills";
+    let view = tree_with(vec![
+        tree_row(
+            long_file,
+            Some(reading(120.0, Basis::Signal)),
+            &["one shots"],
+        ),
+        folder_row(
+            long_folder,
+            FolderTempo::Summary {
+                min: 120.0,
+                max: 140.0,
+                avg: 130.0,
+                stddev: 10.0,
+            },
+            &[],
+        ),
+    ]);
+    // (width, file title, folder title): None = skipped (no room for even "…"), Some(true) =
+    // middle-elided, Some(false) = full. The harness pane is the window minus the 300pt
+    // shelves panel, so 600pt is already narrow for it; the folder row carries three pills
+    // and stops fitting one step earlier.
+    for (width, file_state, folder_state) in [
+        (600.0, Some(true), None),
+        (700.0, Some(true), Some(true)),
+        (900.0, Some(false), Some(true)),
+        (1000.0, Some(false), Some(false)),
+        (1400.0, Some(false), Some(false)),
+    ] {
+        let mut h = Harness::showing_with_size(view.clone(), vec2(width, 300.0));
+        let output = h.frame(vec![]);
+        let leaves = painted_leaves(&output);
+        for (text, state) in [(long_file, file_state), (long_folder, folder_state)] {
+            let laid = text_of(&leaves, text);
+            match state {
+                None => assert!(
+                    laid.is_none(),
+                    "{text:?} at width {width}: title should be skipped, got {laid:?}"
+                ),
+                Some(elided) => {
+                    let laid =
+                        laid.unwrap_or_else(|| panic!("{text:?} at width {width}: title missing"));
+                    if elided {
+                        assert_middle_elided(laid, text, &format!("{text:?} at width {width}"));
+                    } else {
+                        assert_eq!(laid, text, "{text:?} at width {width}: unexpected elision");
+                    }
+                    let covering = covered_by(&output, text);
+                    assert!(
+                        covering.is_empty(),
+                        "{text:?} at width {width} covered by {:?}",
+                        covering.iter().map(|l| l.desc()).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn transport_title_middle_elides_before_position_glyph_and_badges() {
+    let long_track = "Charlie Power – Flow EP – 04 Charlie Power & Wolf Tech – Old Mix.flac";
+    let view = ViewModel {
+        now_playing: Some(long_now_playing(long_track)),
+        ..ViewModel::default()
+    };
+    for (width, elided) in [(600.0, true), (700.0, true), (900.0, true), (1000.0, false)] {
+        let mut h = Harness::showing_with_size(view.clone(), vec2(width, 300.0));
+        let output = h.frame(vec![]);
+        let leaves = painted_leaves(&output);
+        let laid = text_of(&leaves, long_track).expect("title painted");
+        if elided {
+            assert_middle_elided(laid, long_track, &format!("width {width}"));
+        } else {
+            assert_eq!(laid, long_track, "width {width}: unexpected elision");
+        }
+        for text in [long_track, "0:00.500 / 0:01.000", "▶"] {
+            let covering = covered_by(&output, text);
+            assert!(
+                covering.is_empty(),
+                "{text:?} at width {width} covered by {:?}",
+                covering.iter().map(|l| l.desc()).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// Wherever something covers a text, a background-colored mask must be painted between
+/// them — the safety net that keeps any residual overlap a clean cut instead of mush.
+#[test]
+fn any_title_coverage_is_masked() {
+    let long_file = "a-very-long-file-name-that-reaches-the-trailing-badges.wav";
+    let long_track = "Charlie Power – Flow EP – 04 Charlie Power & Wolf Tech – Old Mix.flac";
+    let tree = tree_with(vec![tree_row(
+        long_file,
+        Some(reading(120.0, Basis::Signal)),
+        &["one shots"],
+    )]);
+    let transport = ViewModel {
+        now_playing: Some(long_now_playing(long_track)),
+        ..ViewModel::default()
+    };
+    for step in 0..=20 {
+        let width = 400.0 + 50.0 * step as f32;
+        for (view, texts) in [
+            (tree.clone(), vec![long_file]),
+            (
+                transport.clone(),
+                vec![long_track, "0:00.500 / 0:01.000", "▶"],
+            ),
+        ] {
+            let mut h = Harness::showing_with_size(view, vec2(width, 300.0));
+            let output = h.frame(vec![]);
+            let background = h.ctx.global_style().visuals.panel_fill;
+            let leaves = painted_leaves(&output);
+            for text in texts {
+                let Some(target) = find_text(&leaves, text) else {
+                    continue;
+                };
+                let ink = target.rect.intersect(target.clip);
+                for leaf in leaves
+                    .iter()
+                    .filter(|l| l.order > target.order && intersects(ink, l.rect.intersect(l.clip)))
+                {
+                    let hit = ink.intersect(leaf.rect.intersect(leaf.clip));
+                    let is_mask = leaf.fill == Some(background);
+                    let masked = leaves.iter().any(|m| {
+                        m.order > target.order
+                            && m.order < leaf.order
+                            && m.fill == Some(background)
+                            && m.rect.contains_rect(hit)
+                    });
+                    assert!(
+                        masked || is_mask,
+                        "{text:?} at width {width} covered unmasked by {} over {:?}",
+                        leaf.desc(),
+                        hit
+                    );
+                }
+            }
+        }
+    }
 }
