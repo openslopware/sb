@@ -63,13 +63,6 @@ cargo build --release -p samplebrowser
 ./target/release/samplebrowser ~/samples    # needs a running PipeWire session
 ```
 
-Prove a build has no GStreamer in it (both commands print nothing):
-
-```sh
-cargo tree -p samplebrowser | grep -i gstreamer
-ldd target/release/samplebrowser | grep -i gst
-```
-
 ### Choosing the output engine at runtime
 
 `SB_AUDIO_OUTPUT` selects the output engine: `auto` (the default — PipeWire when
