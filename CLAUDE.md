@@ -1,11 +1,11 @@
 # samplebrowser
 
-Keyboard-first audio sample browser in Rust. Spec in `docs/mvp-spec.md`, tasks in `docs/tasks.md`,
-decisions in `architecture/adr/`.
+Keyboard-first audio sample browser in Rust. Spec in `docs/mvp-spec.md`, decisions in
+`architecture/adr/`.
 
 ## Crate ownership
 
-Each Phase 1 task owns exactly one crate directory under `crates/` (see `docs/tasks.md`). Edit only
+Each task owns exactly one crate directory under `crates/`. Edit only
 your own crate. `sb-core`, the root `Cargo.toml`, `Makefile` and other crates belong to the
 coordinator.
 

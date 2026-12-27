@@ -67,11 +67,10 @@ must not force a backend switch.
 - Resampling for non-native specs moves behind the shared API: the Gst backend keeps
   `audioresample`; the symphonia backend must reproduce the exact-length guarantees in Rust.
 
-## Spike evidence (2026-12-25, worktree `vibe/symphonia-spike`, `spike/` crate)
+## Spike evidence (2026-12-25, since-removed experiment crate)
 
 Measured with symphonia 0.5.5 + rubato 0.15 against the sb-core conformance kit and the
-same fixtures GStreamer was measured on (full output: `spike/RESULTS.md` on the spike
-branch):
+same fixtures GStreamer was measured on (raw logs were experiment output, not retained):
 
 - **Lossless parity: PASS.** `check_decoder` passes in full — WAV16, WAV float, AIFF16 and
   FLAC16 whole and range decodes, mono + native in one decode, begin-before-blocks, cancel.

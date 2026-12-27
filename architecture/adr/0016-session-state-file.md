@@ -62,8 +62,8 @@ large, changes constantly and is never hand-edited, so it does not belong in `co
 - `Session` lives in the core contracts and uses domain terms only, so a TUI frontend restores
   the same state. The zoom stays in `sb-egui`; a TUI would keep its own.
 - `[layout]` could later move into the state file without another file format.
-- `sb-shelves` now holds three stores. Splitting settings and session persistence out of it is
-  recorded as architectural debt in `docs/tasks.md`.
+- `sb-shelves` now holds three stores. Splitting settings and session persistence out of it was
+  later done by ADR-0035 (`sb-stores`).
 
 ## Alternatives considered
 

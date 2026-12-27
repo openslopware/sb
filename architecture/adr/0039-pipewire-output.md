@@ -92,7 +92,7 @@ timing, and every call returning immediately.
    `update_params`) is the dominant lever; a hand-rolled pod stalled negotiation and
    needs a proper pod builder.
 
-## Spike findings (preliminary, 2026-12-25 — see spike/PIPEWIRE_SPIKE.md)
+## Spike findings (preliminary, 2026-12-25; raw logs were experiment output, not retained)
 
 - The requested `node.latency` quantum **is honored** (all timings multiples of the
   requested 256), but buffers negotiate at **48 quanta** (~256 ms) per process call, so

@@ -6,7 +6,7 @@ flat copies. The mouse and touchpad are supported where they make sense: clickin
 in the waveform, and two-finger scrolling to seek.
 
 Architecture: `architecture/` (LikeC4; `npx -y likec4 start architecture`), decisions in
-`architecture/adr/`. Task breakdown: [tasks.md](tasks.md).
+`architecture/adr/`.
 
 ## 1. Scope
 
@@ -90,7 +90,7 @@ Letters are case-sensitive; `S` means Shift+s.
 | `L` | toggle loop |
 | `h` (hold) | loop from the playhead; arrows nudge, Enter keeps the region (handled by the frontend) |
 | `a` | toggle play on select (TOML key `autoplay`) |
-| `A` | toggle play next: when a file ends, play the next file of its folder (tree focused) or of the shelf under the cursor (shelves focused); stops at the end; loop wins |
+| `A` | toggle play next: when a file ends, play the next file of the folder or shelf it was started from; stops at the end; loop wins |
 | `+`/`=`, `-`, `0` | zoom the waveform in, out, whole (handled by the frontend) |
 | `Tab` | switch focus Tree ↔ Shelves |
 | `?` | help overlay |
@@ -169,6 +169,11 @@ index, rounded to nearest and clamped to `[0, N]`.
   it expires, the file is loaded and played from 0 (if autoplay is on) and peaks are requested.
   Holding `Down` therefore doesn't start a load per row.
 - Loading a new file stops the previous one. One file plays at a time.
+- With play on select off, moving the cursor keeps a playing or paused file loaded: a file that
+  has played since it was loaded is *held*, and the pending audition is dropped (no load, no
+  analysis request). `Enter` on a row switches files. The now-playing panel always shows the
+  player's file. A file that never played (an unplayed preview), or was stopped, ended or failed
+  to load, is not held, so the cursor then loads the new row paused.
 - At the end of the file playback stops and the playhead stays at the end. With loop on, the
   app sets the whole file as the player's loop region; the player loops gaplessly (ADR-0008).
   Toggling loop while playing takes effect without interrupting playback.
