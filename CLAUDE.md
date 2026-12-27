@@ -100,6 +100,12 @@ period with margin. The PipeWire heard counter refreshes only at boundaries (~25
 daemon-default buffering); `TAIL_STALL` was 100 ms against that and cut file tails mid-gap.
 Measure the period first (temporary boundary logs), then set the constant.
 
+### Builds fail when the disk is nearly full
+
+- A release gate once stopped at a linker bus error with 141 MiB free. Check `df -h` first;
+  stale `CARGO_TARGET_DIR=target/<task>` directories accumulate across agent sessions and are
+  the usual cause. Clean them, then retry; `CARGO_INCREMENTAL=0` also reduces peak usage.
+
 ### SPA pods
 
 Read `/usr/include/spa-0.2/spa/param/*.h` for required keys and value types before hand-building
