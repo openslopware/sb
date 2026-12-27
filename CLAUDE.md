@@ -46,6 +46,9 @@ Statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
 - Purely editorial changes to any ADR are allowed: rewording, or expanding references to removed
   files, when no functional or architectural decision changes. Decision changes still need a new
   ADR or a status-line amendment.
+- ADRs never name specific keys or gesture bindings: a feature is stated as bound to a key or
+  gesture, not which one. Current bindings live in `crates/sb-app/src/keymap.rs` (keys) and the
+  sb-egui frontend (gestures); both change often (ADR-0041).
 
 ## Building and the gate
 

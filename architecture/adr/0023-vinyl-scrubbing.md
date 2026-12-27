@@ -1,4 +1,4 @@
-# ADR-0023: Shift-dragging the waveform scrubs it like vinyl
+# ADR-0023: A bound grab gesture scrubs the waveform like vinyl
 
 - Status: accepted; amended 2026-12-21 (absolute scrub targets, see Amendment) and 2026-12-26
   (a grab from paused or stopped stays so, see Amendment);
@@ -22,11 +22,12 @@ taken from those steps directly would change in jumps every 16 ms and be heard a
 
 ## Decision
 
-**Gesture (`sb-egui`).** Shift plus a primary-button drag on the zoomable waveform grabs it,
-without a jump: the frame under the pointer stays under the pointer, so dragging right rewinds and
-dragging left plays forward. Shift plus a horizontal two-finger scroll that began with a `Start`
-phase (ADR-0022) moves the waveform with the fingers the same way; lifting the fingers lets go.
-Without Shift, presses and scrolls hold-to-loop as before (ADR-0022).
+**Gesture (`sb-egui`).** A bound drag gesture on the zoomable waveform grabs it, without a jump:
+the frame under the pointer stays under the pointer, so dragging right rewinds and dragging left
+plays forward. The equivalent bound scroll gesture — one that began with a `Start` phase
+(ADR-0022) — moves the waveform with the fingers the same way; lifting the fingers lets go.
+Unmodified presses and scrolls hold-to-loop as before (ADR-0022). Current bindings live in the
+sb-egui frontend.
 
 While grabbed, the view and the playhead are drawn from the hand, not from the player: the target
 frame sits at the centre the follow rule (ADR-0014) would put the playhead at, and the view
@@ -71,8 +72,8 @@ to source frames gains a speed per span, so `position()` stays right at any spee
   time-stretching.
 - The `Player` port grows two methods and a value type; the fake player and the conformance kit
   gain cases for following a moving target, the speed limit, reverse playback and spin-up.
-- Shift becomes a waveform modifier; Shift plus wheel or a scroll without phases (X11) keeps
-  seeking.
+- The grab modifier becomes a waveform modifier; the modified wheel or a scroll without phases
+  (X11) keeps seeking.
 - A tui frontend has no pointer; the port is there if it wants a key-driven jog.
 
 ## Alternatives considered
@@ -126,7 +127,7 @@ sending `scrub` targets, so the hand is heard, but leaves the transport alone wh
 The transport at the release decides how it rests — pausing mid-drag rests paused. On release
 the app ends the sound and rests the playhead where the hand is: the player gets `stop` then
 `seek` to that frame, and no `scrub_end` spin-up follows; a paused grab rests paused, a stopped
-or ended one rests stopped. Play continues from there when the user asks for it. Pressing play
-during the grab turns it into a playing grab, and releasing then spins up as before. Grabs from
+or ended one rests stopped. Play continues from there when the user asks for it. Starting
+playback during the grab turns it into a playing grab, and releasing then spins up as before. Grabs from
 playing are unchanged, and so is hold-to-loop (ADR-0025), which still starts playback from
 paused or stopped.

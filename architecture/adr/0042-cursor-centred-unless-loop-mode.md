@@ -1,7 +1,7 @@
 # ADR-0042: The cursor stays at the centre unless in loop mode
 
-- Status: accepted; amended 2026-12-26 (a scroll grab tracks its hand like a drag; a Shift+scroll
-  hold stands the view still, see Amendments)
+- Status: accepted; amended 2026-12-26 (a scroll grab tracks its hand like a drag; a modified
+  scroll hold stands the view still, see Amendments)
 - Date: 2026-12-26
 - View: adr_0042 (`architecture/images/adr/adr_0042.png`)
 - Supersedes: the follow-rule bullet of ADR-0014's Decision ("Frontend owns the view")
@@ -30,8 +30,8 @@ gesture bindings (ADR-0041), there is one viewing model, now and later — no se
   the centre through the file's ends, resting over the blank padding; the audio target stays
   clamped to the file.
 - **In loop mode the view follows clamped and loop views stand still**, so the cursor can move
-  within the loop. Holds (the `h` key, shift+drag) likewise stand the view still while their
-  loop plays — they are loop-playing states.
+  within the loop. Holds (the bound hold key, the bound drag gesture) likewise stand the view
+  still while their loop plays — they are loop-playing states.
 - Time labels and the minimap window mark the visible range whenever it does not cover the
   whole file; the minimap window clips to the file rather than shifting, and a view fully past
   an end collapses to a mark at that end.
@@ -55,8 +55,8 @@ gesture bindings (ADR-0041), there is one viewing model, now and later — no se
 
 ## Amendment (2026-12-26): a scroll grab tracks its hand like a drag
 
-The grab bullet covered scrubbing generally, but only the mouse drag implemented it: a two-finger
-scroll grab sent relative targets that the app clamped to the file, so the view centred on the
+The grab bullet covered scrubbing generally, but only the drag gesture implemented it: a scroll
+grab sent relative targets that the app clamped to the file, so the view centred on the
 clamped position and froze half a screen past the end — and in loop mode did not pad at all.
 
 A scroll grab now works like a drag. The app accumulates the hand unclamped (scroll sensitivity
@@ -66,13 +66,13 @@ by the hand's delta, marking the playhead at the hand, in every mode including l
 release the view glides back from where the hand left it, as after a drag. Scrolling back from
 past an end keeps the overshoot, so the audio re-enters the file only once the hand does.
 
-## Amendment (2026-12-26): a Shift+scroll hold stands the view still like the other holds
+## Amendment (2026-12-26): a modified scroll hold stands the view still like the other holds
 
-The hold bullet named the `h` key and Shift+drag, but the Shift+two-finger scroll hold (ADR-0025)
+The hold bullet named the hold key and the drag gesture, but the modified scroll hold (ADR-0025)
 was left following the playhead: outside loop mode the view centres on the cursor, so the
 waveform scrolled under a stationary cursor and jumped back at every loop wrap, where a mouse
 hold stands the waveform still and moves the cursor within the loop. A scroll hold now engages
-the same held view as the `h` key: the waveform stands still and the cursor moves within the
+the same held view as the hold key: the waveform stands still and the cursor moves within the
 loop, the view shifts only as far as the scrolled loop needs to stay in view (a scroll has no
 pointer position to keep it on screen, unlike a drag), and it glides back to following when the
 fingers lift.

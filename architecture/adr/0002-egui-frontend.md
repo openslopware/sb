@@ -6,8 +6,8 @@
 
 ## Context
 
-The MVP needs keyboard-first navigation, a waveform preview with click-to-seek, and two-finger
-touchpad scrolling that seeks smoothly. A TUI prototype was considered as a way to iterate faster.
+The MVP needs keyboard-first navigation, a waveform preview with pointer seeking, and touchpad
+scrolling that seeks smoothly. A TUI prototype was considered as a way to iterate faster.
 
 ## Decision
 

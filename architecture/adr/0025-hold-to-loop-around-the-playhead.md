@@ -1,13 +1,13 @@
 # ADR-0025: A hold loops around the pointer and moves the playhead only when it must
 
-- Status: accepted; amended 2026-12-22 (`f` loops from the playhead on, see Amendment) and
-  2026-12-26 (the right mouse button also holds, see Amendment)
+- Status: accepted; amended 2026-12-22 (a bound key loops from the playhead on, see Amendment)
+  and 2026-12-26 (an additional mouse button also holds, see Amendment)
 - Date: 2026-12-22
 - View: adr_0025 (`architecture/images/adr/adr_0025.png`)
 - Supersedes: ADR-0022 (hold-to-loop scrubbing)
 - Builds on: ADR-0009 (the player feeds the output from its own decoded copy), ADR-0012 and
   ADR-0017 (tempo and tempo map), ADR-0014 (waveform gestures)
-- Superseded by: ADR-0030 for the hold keyboard binding only (`f` → `h`); gesture and audio decisions remain accepted
+- Superseded by: ADR-0030 for the hold keyboard binding only (the key was remapped); gesture and audio decisions remain accepted
 
 ## Context
 
@@ -39,11 +39,12 @@ always plays, also when playback was paused before.
 A click is a press and a release, so it seeks only when the playhead lies outside the loop a hold
 there would play: more than half a loop width away. The minimap always seeks.
 
-**Gestures (`sb-egui`).** The primary button held on the zoomable waveform holds, and dragging moves
-the loop. A horizontal two-finger scroll that began with `Start` holds too: the loop is centred on
-the playhead plus the scrolled distance (with `scroll_sensitivity` and `invert_scroll`), and lifting
-the fingers releases. Scrolls without a `Start` phase seek; vertical scrolls zoom. With Shift, both
-gestures scrub like vinyl instead (ADR-0023).
+**Gestures (`sb-egui`).** A bound button held on the zoomable waveform holds, and dragging moves
+the loop. A bound horizontal scroll gesture that began with a `Start` phase holds too: the loop is
+centred on the playhead plus the scrolled distance (with `scroll_sensitivity` and `invert_scroll`),
+and lifting the fingers releases. Scrolls without a `Start` phase seek; vertical scrolls zoom. With
+the bound modifier, both gestures scrub like vinyl instead (ADR-0023). Current bindings live in the
+sb-egui frontend.
 
 The frontend emits `Action::ScrubHold(fraction)` on press and on every pointer step,
 `Action::ScrubScroll(width fraction)` for scroll steps, and `Action::ScrubRelease` at the end of
@@ -55,8 +56,8 @@ either. While held, the waveform shades the looped span.
 - beats use the tempo under the pointer: the tempo map's span there, else the file's BPM, else the
   one in the file name. Without a usable tempo the width is `scrub_loop_ms`, and the status bar says
   so;
-- `b` steps through `scrub_loop_ms`, 1/4, 1/2 and 1 beat, then 1, 2 and 4 bars, and saves the
-  setting. A configured beat width between steps moves to the next larger one. A bar is 4 beats: the
+- A bound key steps through `scrub_loop_ms`, 1/4, 1/2 and 1 beat, then 1, 2 and 4 bars, and saves
+  the setting. A configured beat width between steps moves to the next larger one. A bar is 4 beats: the
   app detects no time signature;
 - `scrub_crossfade_ms = 20`, capped at half the width.
 
@@ -113,10 +114,10 @@ Not built:
 - **Reusing `set_loop` plus `seek`:** a seek flushes and cuts the audio, and the user's own loop would
   have to be saved and restored.
 
-## Amendment (2026-12-22): `f` loops from the playhead on
+## Amendment (2026-12-22): a bound key loops from the playhead on
 
-Holding `f` holds a loop as the pointer does, but the loop starts at the playhead instead of being
-centred on the pointer. Letting go plays on from the playhead. Width, crossfade and the player calls
+Holding the bound key holds a loop as the pointer does, but the loop starts at the playhead instead
+of being centred on the pointer. Letting go plays on from the playhead. Width, crossfade and the player calls
 are the same; the frontend sends `Action::HoldFromPlayhead` on the press and `Action::ScrubRelease`
 on the release.
 
@@ -124,27 +125,27 @@ on the release.
   to the loop's end before the first wrap. If the loop is shorter than that lead, it jumps to the
   start at once.
 - Less than one width before the end of the file, the loop shifts back to stay inside it.
-- A touchpad scroll while `f` is down moves the loop's start.
-- Left and Right while `f` holds a loop move it by 2 % of the visible range, or 0.4 % with Shift,
-  instead of seeking. The frontend sends `Action::NudgeHold(fraction of the file)`, as only it knows
+- A touchpad scroll while the key is down moves the loop's start.
+- While the hold key is down, the bound nudge keys move the loop by 2 % of the visible range, or
+  0.4 % with the bound modifier, instead of seeking. The frontend sends `Action::NudgeHold(fraction of the file)`, as only it knows
   the zoom. The playhead follows the rule above.
-- A zoomed view stands still while `f` holds, shifts only as far as a moved loop needs to stay in
+- A zoomed view stands still while the hold key is down, shifts only as far as a moved loop needs to stay in
   view, and glides back to following afterwards.
 - Losing the window's focus lets go, as the key's release may not be delivered.
-- `Ctrl+Up` and `Ctrl+Down` step the width through the same sizes as `b`, wider and narrower,
-  stopping at either end. A new width, also from `b`, applies to a running hold at once: a loop held
-  by `f` keeps its start, one held by the pointer its centre.
+- Two further bound keys step the width through the same sizes as the cycle key, wider and
+  narrower, stopping at either end. A new width, also from the cycle key, applies to a running hold
+  at once: a loop held by the key keeps its start, one held by the pointer its centre.
 
-## Amendment (2026-12-26): the right mouse button also holds a loop
+## Amendment (2026-12-26): an additional mouse button also holds a loop
 
-The Gestures paragraph above predates the plain/Shift reversal: a plain primary drag (and a plain
-two-finger scroll) now scrubs like vinyl (ADR-0023), and Shift is what holds. The hold
+The Gestures paragraph above predates the plain/modifier reversal: an unmodified primary drag (and
+an unmodified scroll) now scrubs like vinyl (ADR-0023), and the modifier is what holds. The hold
 activations are now:
 
-- **Mouse:** Shift + primary-button drag on the zoomable waveform, or the right (secondary)
-  button pressed on it — press holds around the pointer, dragging moves the loop, releasing plays
-  on from the playhead. egui's interaction state is button-agnostic, so the frontend asks the
-  pointer which button is down; before this amendment a right-drag accidentally started a vinyl
+- **Mouse:** the modified drag gesture on the zoomable waveform, or the additional bound button
+  pressed on it — press holds around the pointer, dragging moves the loop, releasing plays on from
+  the playhead. egui's interaction state is button-agnostic, so the frontend asks the pointer which
+  button is down; before this amendment the additional-button drag accidentally started a vinyl
   grab, which it no longer does.
-- **Touchpad:** unchanged — Shift + a horizontal two-finger scroll that began with a `Start`
-  phase holds, and lifting the fingers releases.
+- **Touchpad:** unchanged — the modified horizontal scroll gesture that began with a `Start` phase
+  holds, and lifting the fingers releases.

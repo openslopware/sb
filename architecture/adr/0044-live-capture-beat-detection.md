@@ -17,9 +17,9 @@ the **default audio input device** as a DSP beat-detection tempo source inside t
 tempo dialog, with a capture waveform and a detected-BPM-over-time plot.
 
 Product decisions were settled with the user on 2026-12-26: the dialog always opens in tap
-mode; live mode defaults to detect-and-display with Enter-to-accept; auto-apply is a
-separate explicit mode behind a second press of the mode toggle; Esc in auto-apply reverts
-the rate; the plot shows detected BPM plus the track-tempo reference; mode switches must
+mode; live mode defaults to detect-and-display with confirm-to-accept; auto-apply is a
+separate explicit mode behind a second press of the mode toggle; the cancel key in auto-apply
+reverts the rate; the plot shows detected BPM plus the track-tempo reference; mode switches must
 also be clickable (keyboard first, mouse must work). The technical shape below is the
 design-pass recommendation and is pending review; status stays proposed until the
 implementation review checkpoint (the ADR-0040 lifecycle).
@@ -30,17 +30,17 @@ implementation review checkpoint (the ADR-0040 lifecycle).
    live modes alongside tap:
    - **Tap** — unchanged from ADR-0043.
    - **Live** — detect and display: capture runs, the detected BPM, the capture waveform
-     and the BPM plot are shown; Enter accepts (decision 6).
+     and the BPM plot are shown; the confirm key accepts (decision 6).
    - **Live-apply** — auto-apply: the rate continuously follows the detected BPM while
      the mode is active (decision 6).
    Mode switching: the dialog always opens in tap mode. The mode toggle moves tap → live;
-   inside the live modes the same toggle switches between live and live-apply; the tap key
-   returns to tap mode from any state. A switch press never records a tap, and a tap series
+   inside the live modes the same toggle switches between live and live-apply; the tap-mode
+   binding returns to tap mode from any state. A switch press never records a tap, and a tap series
    survives mode switches (ADR-0043's 2 s gap rule still resets a stale series). Every mode
    switch is also clickable in the dialog (a mode-selector row); both paths send the same
    `Action`. Capture runs only while a live mode is active — leaving the live modes or
-   closing the dialog stops it. The key bindings themselves live in code, tests and the
-   README key table per ADR-0041, not here.
+   closing the dialog stops it. The key bindings themselves live in `crates/sb-app/src/keymap.rs`,
+   the sb-egui frontend, tests and the README key table per ADR-0041, not here.
 2. **One new sb-core port: the live input as a beat source** (coordinator-owned; planned
    here at coordinator level rather than through a task-crate request). A new port trait
    (sketched `LiveInput`) in `sb-core/src/ports.rs` next to `Player`:
@@ -110,14 +110,14 @@ implementation review checkpoint (the ADR-0040 lifecycle).
      modal grows beyond its current 420 pt max width in live modes.
 6. **Apply semantics per mode** (settled with the user):
    - **Tap**: unchanged (ADR-0043).
-   - **Live**: Enter snapshots the current detected BPM — rate = detected ÷ track tempo
-     under the playhead (the `hold::bpm_at` preference), clamped to `MIN_RATE..=MAX_RATE`,
+   - **Live**: the confirm key snapshots the current detected BPM — rate = detected ÷ track
+     tempo under the playhead (the `hold::bpm_at` preference), clamped to `MIN_RATE..=MAX_RATE`,
      via the existing `Action::SetRate`; without a confident reading or a usable track
      tempo it closes without applying, like tap mode without an estimate.
    - **Live-apply**: each confident reading updates the rate continuously via `SetRate`
      (click-free by construction, ADR-0040); dropouts and low-confidence readings hold the
-     last rate. Esc reverts the rate to the value held when the dialog opened; Enter closes
-     keeping the current rate. Tracking stops when the mode or the dialog closes.
+     last rate. The cancel key reverts the rate to the value held when the dialog opened; the
+     confirm key closes keeping the current rate. Tracking stops when the mode or the dialog closes.
    - The loop-station resume rule (ADR-0026 amendment) is unaffected: the rate persists
      across pause/resume, and auto-apply only runs while the dialog is open. The rate still
      resets per load (ADR-0040).
@@ -149,7 +149,7 @@ implementation review checkpoint (the ADR-0040 lifecycle).
 - **A GStreamer input fallback** — rejected: gst-free direction (ADR-0039); the notice +
   tap mode covers systems without PipeWire.
 - **Continuous tracking as the only live mode** — rejected by product decision:
-  detect-and-display with Enter-to-accept is the default; auto-apply is an explicit
+  detect-and-display with confirm-to-accept is the default; auto-apply is an explicit
   separate mode.
 - **A new realtime estimator from scratch** — rejected: the in-house stages are reusable;
   provenance and constants live in ADR-0012's appendix.
