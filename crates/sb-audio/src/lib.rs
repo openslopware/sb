@@ -248,11 +248,14 @@ fn fake_player(_events: EventSink) -> Result<GstPlayer, InitError> {
     ))
 }
 
+/// One output-engine constructor, tried in order by the `auto` selection.
+type Construct = fn(EventSink) -> Result<GstPlayer, InitError>;
+
 /// The `auto` selection: PipeWire primary when compiled in (GStreamer fallback on init
 /// failure), GStreamer when that is the only device engine compiled in, and the fake
 /// engine only when no device engine is compiled in at all (headless builds).
 fn auto_player(events: EventSink) -> Result<GstPlayer, InitError> {
-    let candidates: &[fn(EventSink) -> Result<GstPlayer, InitError>] = &[
+    let candidates: &[Construct] = &[
         #[cfg(feature = "pipewire-output")]
         pipewire_player,
         #[cfg(feature = "gst-output")]

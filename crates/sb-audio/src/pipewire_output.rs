@@ -135,6 +135,16 @@ type StreamSlot = (
     pw::stream::StreamBox<'static>,
 );
 
+/// The two atomics the output thread publishes the playhead through, always passed
+/// together: the raw heard counter (read by the worker's tail watch) and the
+/// wall-clock-interpolated playhead (read by `position()`).
+#[derive(Clone)]
+struct Published {
+    heard: Arc<AtomicU64>,
+    /// The smoothed playhead; `heard` stays raw for the tail watch.
+    position: Arc<AtomicU64>,
+}
+
 /// The worker-side handle. Every operation just posts a command; the output thread does
 /// the work.
 pub(crate) struct PipeWireOutput {
@@ -156,11 +166,13 @@ impl PipeWireOutput {
         let position = Arc::new(AtomicU64::new(0));
         let epoch = Arc::new(AtomicU64::new(0));
         let thread = {
-            let heard = heard.clone();
-            let position = position.clone();
+            let published = Published {
+                heard: heard.clone(),
+                position: position.clone(),
+            };
             std::thread::Builder::new()
                 .name("sb-audio-pipewire".into())
-                .spawn(move || output_thread(cmd_rx, init_tx, deck, tx, heard, position))
+                .spawn(move || output_thread(cmd_rx, init_tx, deck, tx, published))
                 .map_err(|e| format!("cannot start the PipeWire output thread: {e}"))?
         };
         match init_rx.recv() {
@@ -263,8 +275,7 @@ fn output_thread(
     init: Sender<Result<(), String>>,
     deck: Arc<Mutex<Deck>>,
     tx: Sender<Msg>,
-    heard: Arc<AtomicU64>,
-    position: Arc<AtomicU64>,
+    published: Published,
 ) {
     pw::init();
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
@@ -319,13 +330,12 @@ fn output_thread(
         let slot = slot.clone();
         let deck = deck.clone();
         let tx = tx.clone();
-        let heard = heard.clone();
-        let position = position.clone();
+        let published = published.clone();
         mainloop.loop_().add_timer(move |_expirations| {
             loop {
                 match cmd.try_recv() {
                     Ok(command) => {
-                        handle_command(command, core, &shared, &slot, &deck, &tx, &heard, &position)
+                        handle_command(command, core, &shared, &slot, &deck, &tx, &published)
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -354,7 +364,7 @@ fn output_thread(
                 });
             }
             if let Some((_, stream)) = &*slot.borrow() {
-                refresh_heard(stream, &shared, &heard, &position);
+                refresh_heard(stream, &shared, &published);
             }
         })
     };
@@ -373,8 +383,7 @@ fn handle_command(
     slot: &Rc<RefCell<Option<StreamSlot>>>,
     deck: &Arc<Mutex<Deck>>,
     tx: &Sender<Msg>,
-    heard: &Arc<AtomicU64>,
-    position: &Arc<AtomicU64>,
+    published: &Published,
 ) {
     match command {
         Command::Start {
@@ -401,12 +410,12 @@ fn handle_command(
                 s.started_at = Some(Instant::now());
                 s.pending.clear();
             }
-            heard.store(0, Ordering::Relaxed);
-            position.store(0, Ordering::Relaxed);
+            published.heard.store(0, Ordering::Relaxed);
+            published.position.store(0, Ordering::Relaxed);
             log::debug!(
                 "PipeWire start: {rate} Hz, {channels} ch, lead {lead_bytes} B, play={play}"
             );
-            match open_stream(core, rate, channels, shared, deck, tx, heard, position) {
+            match open_stream(core, rate, channels, shared, deck, tx, published) {
                 Ok(stream) => *slot.borrow_mut() = Some(stream),
                 Err(reason) => {
                     log::warn!("PipeWire output: {reason}");
@@ -437,8 +446,7 @@ fn open_stream(
     shared: &Rc<RefCell<Shared>>,
     deck: &Arc<Mutex<Deck>>,
     tx: &Sender<Msg>,
-    heard: &Arc<AtomicU64>,
-    position: &Arc<AtomicU64>,
+    published: &Published,
 ) -> Result<StreamSlot, String> {
     let quantum = std::env::var("SB_PIPEWIRE_QUANTUM")
         .ok()
@@ -462,8 +470,7 @@ fn open_stream(
         let state_tx = tx.clone();
         let process_deck = deck.clone();
         let process_tx = tx.clone();
-        let process_heard = heard.clone();
-        let process_position = position.clone();
+        let process_published = published.clone();
         stream
             .add_local_listener_with_user_data(shared.clone())
             .state_changed(
@@ -487,14 +494,7 @@ fn open_stream(
                 },
             )
             .process(move |stream, s: &mut Rc<RefCell<Shared>>| {
-                process(
-                    stream,
-                    s,
-                    &process_deck,
-                    &process_tx,
-                    &process_heard,
-                    &process_position,
-                );
+                process(stream, s, &process_deck, &process_tx, &process_published);
             })
             .register()
             .map_err(|e| format!("cannot register the stream listener: {e}"))?
@@ -557,23 +557,23 @@ fn open_stream(
                 id: spa_sys::SPA_PARAM_Buffers,
                 properties: vec![
                     pw::spa::pod::Property::new(
-                        spa_sys::SPA_PARAM_BUFFERS_buffers as u32,
+                        spa_sys::SPA_PARAM_BUFFERS_buffers,
                         pw::spa::pod::Value::Int(16),
                     ),
                     pw::spa::pod::Property::new(
-                        spa_sys::SPA_PARAM_BUFFERS_blocks as u32,
+                        spa_sys::SPA_PARAM_BUFFERS_blocks,
                         pw::spa::pod::Value::Int(1),
                     ),
                     pw::spa::pod::Property::new(
-                        spa_sys::SPA_PARAM_BUFFERS_size as u32,
+                        spa_sys::SPA_PARAM_BUFFERS_size,
                         pw::spa::pod::Value::Int(size as i32),
                     ),
                     pw::spa::pod::Property::new(
-                        spa_sys::SPA_PARAM_BUFFERS_stride as u32,
+                        spa_sys::SPA_PARAM_BUFFERS_stride,
                         pw::spa::pod::Value::Int(stride as i32),
                     ),
                     pw::spa::pod::Property::new(
-                        spa_sys::SPA_PARAM_BUFFERS_align as u32,
+                        spa_sys::SPA_PARAM_BUFFERS_align,
                         pw::spa::pod::Value::Int(16),
                     ),
                 ],
@@ -619,8 +619,7 @@ fn process(
     shared: &mut Rc<RefCell<Shared>>,
     deck: &Arc<Mutex<Deck>>,
     tx: &Sender<Msg>,
-    heard: &Arc<AtomicU64>,
-    position: &Arc<AtomicU64>,
+    published: &Published,
 ) {
     // A pending flush is applied at this buffer boundary: the feed jumps to its target
     // and the heard timeline restarts. Already-queued old audio plays out, bounded by the
@@ -636,8 +635,8 @@ fn process(
             s.anchor = Instant::now();
             s.anchor_heard = 0.0;
         }
-        heard.store(0, Ordering::Relaxed);
-        position.store(0, Ordering::Relaxed);
+        published.heard.store(0, Ordering::Relaxed);
+        published.position.store(0, Ordering::Relaxed);
         deck::lock(deck).apply_flush();
         let epoch = shared.borrow().epoch;
         let _ = tx.send(Msg::Flushed { epoch });
@@ -696,7 +695,7 @@ fn process(
     *chunk.stride_mut() = stride as i32;
     *chunk.size_mut() = capacity as u32;
 
-    refresh_heard(stream, shared, heard, position);
+    refresh_heard(stream, shared, published);
     announce(shared, tx);
 }
 
@@ -707,12 +706,7 @@ fn process(
 /// the playhead atomic additionally interpolates the wall clock between callback
 /// boundaries (see `due`). Tick deltas are scaled into stream frames by `frames_per_tick`:
 /// `pw_time` ticks run at the graph clock rate, not the stream rate.
-fn refresh_heard(
-    stream: &pw::stream::Stream,
-    shared: &Rc<RefCell<Shared>>,
-    heard: &Arc<AtomicU64>,
-    position: &Arc<AtomicU64>,
-) {
+fn refresh_heard(stream: &pw::stream::Stream, shared: &Rc<RefCell<Shared>>, published: &Published) {
     let Ok(t) = stream.time() else {
         return;
     };
@@ -729,14 +723,15 @@ fn refresh_heard(
         s.anchor = Instant::now();
         s.anchor_heard = s.heard;
     }
-    heard.store(s.heard as u64, Ordering::Relaxed);
-    position.store(due(&s), Ordering::Relaxed);
+    published.heard.store(s.heard as u64, Ordering::Relaxed);
+    published.position.store(due(&s), Ordering::Relaxed);
 }
 
 /// Writes interleaved f32 samples as little-endian bytes.
 fn write_samples(into: &mut [u8], samples: &[f32]) {
-    for (chunk, sample) in into.chunks_exact_mut(4).zip(samples) {
-        chunk.copy_from_slice(&sample.to_le_bytes());
+    let (chunks, _) = into.as_chunks_mut::<4>();
+    for (chunk, sample) in chunks.iter_mut().zip(samples) {
+        *chunk = sample.to_le_bytes();
     }
 }
 
