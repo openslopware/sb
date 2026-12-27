@@ -1,7 +1,7 @@
 # samplebrowser
 
-Keyboard-first audio sample browser in Rust. Spec in `docs/mvp-spec.md`, decisions in
-`architecture/adr/`.
+Keyboard-first audio sample browser in Rust. Decisions in `architecture/adr/`, behavior
+documented in code doc comments.
 
 ## Crate ownership
 

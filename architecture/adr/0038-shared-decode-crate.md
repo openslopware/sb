@@ -32,7 +32,7 @@ resampling (analysis) versus streaming append into the `Deck` with early playbac
 (playback; seeks happen over decoded memory, never in the decoder).
 
 Forces: behavior parity must be provable (the conformance kits `check_player` and
-`check_decoder` guard both adapters); the support-crate dependency rule (mvp-spec §10,
+`check_decoder` guard both adapters); the support-crate dependency rule (CLAUDE.md,
 ADR-0007) already has precedent for shared libraries (`sb-proc`, `sb-index`); the extraction
 must not force a backend switch.
 
@@ -60,7 +60,7 @@ must not force a backend switch.
   independently, share no runtime state, and their backends remain replaceable. Its
   "share no code beyond backend initialisation" *consequence* is amended: the two
   workstreams now couple on one crate's API, which is the real cost of this decision.
-- mvp-spec §10 and ADR-0007's amended dependency rule gain `sb-decode` as a designated
+- CLAUDE.md's dependency rule and ADR-0007's amendment gain `sb-decode` as a designated
   support crate; ADR-0007's crate table row for `sb-decode-symphonia` is amended accordingly.
 - ADR-0037 benefits directly: the player process can drop GStreamer for decoding (audio
   output remains a separate decision).

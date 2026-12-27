@@ -36,7 +36,7 @@ pub mod view;
 pub mod vinyl;
 
 /// Audio file extensions the application treats as sound files, lowercase, matched
-/// case-insensitively (spec §2). The single definition shared by listing, decoding and
+/// case-insensitively. The single definition shared by listing, decoding and
 /// packaging. Opus is deliberately excluded: not a common music-sample format, and no
 /// pure-Rust decoder backs it.
 pub const AUDIO_EXTENSIONS: &[&str] = &[

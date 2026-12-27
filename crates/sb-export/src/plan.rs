@@ -14,7 +14,7 @@ pub enum Planned {
 
 pub(crate) const REGION_UNSUPPORTED: &str = "region export is not supported yet";
 
-/// The flat export plan for `items` (spec §7), a pure function of the shelf contents.
+/// The flat export plan for `items`, a pure function of the shelf contents.
 ///
 /// A member keeps its file name when no earlier member has the same name. A clashing member gets
 /// the smallest `-k` (k ≥ 2) suffix before the extension whose result is neither taken nor the

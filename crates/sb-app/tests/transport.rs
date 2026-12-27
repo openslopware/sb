@@ -25,7 +25,8 @@ fn step(s: &str) -> SeekStep {
     s.parse().unwrap()
 }
 
-/// Expected frames for a 441 000-frame file at 44.1 kHz, derived from spec §5: small step 2% =
+/// Expected frames for a 441 000-frame file at 44.1 kHz, derived from the seek-step defaults:
+/// small step 2% =
 /// 8 820 frames, large 10% = 44 100, fractions of N rounded to nearest, clamped to [0, N].
 #[test]
 fn seek_math_in_frames() {

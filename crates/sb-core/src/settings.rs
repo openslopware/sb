@@ -1,4 +1,4 @@
-//! User settings (spec §8) and the seek-step value type (spec §5).
+//! User settings and the seek-step value type.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_spec() {
+    fn defaults_are_pinned() {
         let s = Settings::default();
         assert_eq!(s.seek_small, step("2%"));
         assert_eq!(s.seek_large, step("10%"));

@@ -1,4 +1,4 @@
-//! Shelves domain logic (spec §7, ADR-0004), shared by `sb-app` and the shelf store.
+//! Shelves domain logic (ADR-0004), shared by `sb-app` and the shelf store.
 //!
 //! The persisted JSON shape is defined here, by `ShelfSet`'s serde implementation, so every store
 //! writes the same format:
@@ -45,7 +45,7 @@ impl ShelfName {
         &self.display
     }
 
-    /// The shelf's export directory name (spec §7): each `/`, each `\0` and each leading `.`
+    /// The shelf's export directory name: each `/`, each `\0` and each leading `.`
     /// becomes `_`.
     pub fn dir_name(&self) -> String {
         let mut leading = true;

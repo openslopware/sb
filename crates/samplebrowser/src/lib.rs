@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 /// Peak buckets per file: enough for one column per pixel on a 4K-wide waveform.
 const PEAK_BUCKETS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
-/// `samplebrowser [ROOT] [--export-root DIR] [--config FILE] [--reindex]` (spec §9).
+/// `samplebrowser [ROOT] [--export-root DIR] [--config FILE] [--reindex]`.
 #[derive(Debug, Default, Parser)]
 #[command(version, about = "Keyboard-first audio sample browser")]
 pub struct Cli {
@@ -72,7 +72,7 @@ pub struct Locations {
 }
 
 impl Locations {
-    /// The XDG locations of spec §8. `None` when the platform knows no home directory.
+    /// The XDG locations. `None` when the platform knows no home directory.
     pub fn platform() -> Option<Self> {
         let user = directories::UserDirs::new()?;
         let home = user.home_dir().to_path_buf();

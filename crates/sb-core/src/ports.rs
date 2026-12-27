@@ -17,7 +17,7 @@ use crate::timeline::{Frame, Region};
 /// Directory listings and background indexing.
 ///
 /// `list` returns at once; the adapter later emits `DirListed { dir, .. }` with the filtered,
-/// sorted entries (spec §2): directories first, then audio files, natural case-insensitive
+/// sorted entries: directories first, then audio files, natural case-insensitive
 /// order, hidden entries and symlinked directories excluded. A request for a directory that is
 /// already pending is not listed twice.
 ///
@@ -218,7 +218,7 @@ pub trait Analysis {
     fn background_pending(&self) -> u64;
 }
 
-/// Shelf export (spec §7). `export` returns at once; the adapter emits throttled
+/// Shelf export. `export` returns at once; the adapter emits throttled
 /// `ExportProgress` events (at most 20 per second) and finally one `ExportDone`.
 pub trait Exporter {
     fn export(&self, job: ExportJob);

@@ -9,8 +9,8 @@
 ## Context
 
 ADR-0003 noted that `sb-audio` would drive one long-lived `playbin3` and loop with segment seeks.
-ADR-0008 requires gapless, sample-exact looping, and spec §6 requires that toggling loop while a
-file plays takes effect without interrupting it. That toggle is how the MVP's loop key works.
+ADR-0008 requires gapless, sample-exact looping, and toggling loop while a file plays must take
+effect without interrupting it. That toggle is how the MVP's loop key works.
 
 An early prototype used `playbin3` before the adapter was written:
 
@@ -50,7 +50,7 @@ decode or state. The in-memory buffer belongs to the player alone.
 ## Alternatives considered
 
 - **One `playbin3` with segment seeks** (ADR-0003's note): bit-exact only when the loop is set
-  before playback, so it fails spec §6.
+  before playback, so it fails that requirement.
 - **Re-seek `playbin3` on loop toggle with a flushing seek**: breaks gaplessness at the toggle and
   still depends on demuxer timing.
 - **Decode once and share the buffer with analysis**: rejected in ADR-0003 and still rejected.

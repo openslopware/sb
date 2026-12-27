@@ -77,7 +77,7 @@ impl Reading {
     }
 }
 
-/// Reads `dir` and returns its visible entries in display order (spec §2).
+/// Reads `dir` and returns its visible entries in display order.
 ///
 /// `Err` only when the directory itself cannot be read. Entry failures are counted as skips for
 /// the index and skipped in the interactive listing.

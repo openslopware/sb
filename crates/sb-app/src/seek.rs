@@ -1,4 +1,4 @@
-//! Seek arithmetic (spec §5), in source frames.
+//! Seek arithmetic, in source frames.
 
 use sb_core::{Action, Frame, Settings};
 
