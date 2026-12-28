@@ -6,9 +6,10 @@ rules; `CLAUDE.md` only redirects here.
 
 ## Git workflow
 
-- New feature work always starts on a fresh branch cut from `master`, named
-  `<type>/<short-name>` (e.g. `feat/waveform-zoom`). Never commit feature work directly to
-  `master` or onto an unrelated branch.
+- New feature work starts on a fresh branch cut from `master`, named
+  `<type>/<short-name>` (e.g. `feat/waveform-zoom`); never commit feature work directly to
+  `master`. Minor related features or cleanups may ride along on the same branch — keep
+  each branch focused on one topic, not on one single change.
 - Every branch ends with a GitHub PR against `master` (`gh pr create`), opened by the agent
   that did the work. Do not merge locally; the PR is the handoff.
 - All commits follow Conventional Commits: `<type>(<scope>): <summary>`, types `feat`, `fix`,
