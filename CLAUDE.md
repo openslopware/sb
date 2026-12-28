@@ -3,6 +3,28 @@
 Keyboard-first audio sample browser in Rust. Decisions in `architecture/adr/`, behavior
 documented in code doc comments.
 
+## Git workflow
+
+- New feature work always starts on a fresh branch cut from `master`, named
+  `<type>/<short-name>` (e.g. `feat/waveform-zoom`). Never commit feature work directly to
+  `master` or onto an unrelated branch.
+- Every branch ends with a GitHub PR against `master` (`gh pr create`), opened by the agent
+  that did the work. Do not merge locally; the PR is the handoff.
+- All commits follow Conventional Commits: `<type>(<scope>): <summary>`, types `feat`, `fix`,
+  `docs`, `style`, `refactor`, `test`, `chore`, `build`, `ci`. Scope is the crate or area
+  (`sb-index`, `appimage`, ...). Breaking changes add `!` and a `BREAKING CHANGE` footer.
+  Version bumps commit as `chore(release): bump to x.y.z`.
+- UX decisions (layout, workflows, key/gesture bindings, visual design) are proposed as a
+  mockup — ASCII, SVG, or generated image — and iterated on until agreed *before*
+  implementation starts. Only the decision they led to is recorded (PR description, ADR, or
+  doc text).
+- Agent working artifacts — bug briefs, spikes, plans, task breakdowns, handoff notes,
+  mockups — are temporary: never commit them. Leave them untracked or gitignored (as
+  `HANDOFF.md` already is); only decisions and their records are versioned.
+- Docs describe current behavior, not history or plans: when a change alters behavior,
+  update or delete the affected docs in the same PR. Never frame landed features as future
+  work; remove or tombstone stale specs instead of letting them drift.
+
 ## Crate ownership
 
 Each task owns exactly one crate directory under `crates/`. Edit only
@@ -119,3 +141,18 @@ a pod. A malformed pod stalls negotiation silently (stream stuck in Paused, no e
 ParamBuffers attempt stalled because the required `buffers` key was missing and `blocks` was
 mistyped as an Id (per the header every key is an Int; `blocks` is data blocks per buffer, 1 for
 interleaved). Gate param offers behind a startup watchdog that fails loudly.
+
+### Container and smoke-test parity
+
+- A build/verify container must replicate what a real user machine has, not what the image
+  happened to pull in transitively: `pw_context_new` fails outright without
+  `/usr/share/pipewire/client.conf`, which the AppImage Dockerfile used to get via the
+  GStreamer packages. Install `pipewire-bin` (ships `client.conf` on 24.04 and 26.04) even
+  though the daemon is never started.
+- Smoke tests match current failure signatures only (`panicked`, `no audio stream`,
+  `cannot open the audio output`). A designed degraded-mode notice — e.g. the ADR-0044
+  live-input daemon-less warning — must not fail the build; grep patterns left over from a
+  removed backend fail releases on healthy output.
+- Prove a smoke-test fix both ways: green on the matrix legs, and failing with the old
+  script / passing with the new one in a container that lacks the subsystem entirely
+  (e.g. a PipeWire-less distro).
