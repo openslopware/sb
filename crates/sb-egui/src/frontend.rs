@@ -92,7 +92,7 @@ const PILL_MASK_PAD: f32 = 1.0;
 /// fader's 1.5x pill without crowding the column.
 const TAP_BPM_FONT_SCALE: f32 = 2.0;
 /// Vertical padding between a pane's or modal's sections. Tight enough that the tempo
-/// pane's live sources fit the player region of an 800 pt window with the file browser
+/// pane's Ext source fits the player region of an 800 pt window with the file browser
 /// shown; a shorter region scrolls.
 const SECTION_PAD: f32 = 8.0;
 /// Inner pad between the tempo pane's frame and its content, on every side. egui
@@ -111,7 +111,7 @@ const LIVE_WAVE_MIN_HEIGHT: f32 = 40.0;
 /// history line and the track reference crowd. In a tall column the plot grows past it.
 const LIVE_PLOT_MIN_HEIGHT: f32 = 64.0;
 /// The share of the flexible visualization height given to the capture wave in the tempo
-/// pane's live sources; the detected-BPM plot takes the rest (it carries the axis labels
+/// pane's Ext source; the detected-BPM plot takes the rest (it carries the axis labels
 /// and the history line, so it gets the larger share).
 const LIVE_WAVE_SHARE: f32 = 0.4;
 /// The window the capture waveform and the BPM plot cover (ADR-0044): the app's
@@ -1328,7 +1328,7 @@ fn paint_pill_at(
 /// The tempo pane's centerpiece (ADR-0043): the estimated BPM in a pill at
 /// twice the body text it replaces, tempo-sky like every BPM readout, dimmed
 /// until two taps span an interval. Padding keeps the compact pills' proportion.
-/// In the live sources (ADR-0044) the pill shows the detected BPM instead, dimmed
+/// In the Ext source (ADR-0044) the pill shows the detected BPM instead, dimmed
 /// while the reading's confidence is below the same floor [`format::MIN_CONFIDENCE`]
 /// that hides low-confidence tempo readouts elsewhere (ADR-0033 semantics).
 fn tap_bpm_pill(ui: &mut Ui, theme: &Theme, bpm: Option<f32>, dim: bool) {
@@ -2615,14 +2615,19 @@ pub(crate) fn tempo_source_button_id(source: TempoSource) -> Id {
     Id::unique(("tempo-source", source))
 }
 
-/// The tooltip of a mode-selector segment: the source's shortcuts with the pane's
-/// dynamic key labels, so the text cannot drift from the keymap. Known to tests.
-/// The mode-switch keys themselves show as key pills on the segments, so each
-/// tooltip covers what the segment's source does with the remaining keys.
+/// The click target of the auto-apply flag pill, stable across frames and known to tests.
+pub(crate) fn tempo_auto_apply_button_id() -> Id {
+    Id::unique("tempo-auto-apply")
+}
+
+/// The tooltip of a source pill: the source's shortcuts with the pane's dynamic key
+/// labels, so the text cannot drift from the keymap. Known to tests. The keys
+/// themselves show as key pills on the pills, so each tooltip covers what the
+/// source does with the remaining keys.
 pub(crate) fn tempo_source_tooltip(pane: &TempoPane, source: TempoSource) -> String {
-    let (tap, live, apply, cancel) = (
+    let (tap, mode, apply, cancel) = (
         pane.tap.as_str(),
-        pane.live_key.as_str(),
+        pane.mode.as_str(),
         pane.apply.as_str(),
         pane.cancel.as_str(),
     );
@@ -2630,17 +2635,21 @@ pub(crate) fn tempo_source_tooltip(pane: &TempoPane, source: TempoSource) -> Str
         TempoSource::Tap => {
             format!("Tap the beat with {tap}. {apply} applies the matching rate, {cancel} cancels.")
         }
-        TempoSource::Live => {
+        TempoSource::Ext => {
             format!(
-                "Detect the beat on the live input with {live}; press {live} again for auto-apply. {apply} applies, {cancel} cancels."
-            )
-        }
-        TempoSource::LiveApply => {
-            format!(
-                "The rate follows the detected beat. {live} returns to detect-only, {apply} keeps the rate, {cancel} reverts."
+                "Detect the beat on the external input. {mode} switches from Tap mode; {tap} returns to Tap mode."
             )
         }
     }
+}
+
+/// The tooltip of the auto-apply flag pill, with the pane's dynamic key labels.
+/// Known to tests.
+pub(crate) fn tempo_auto_apply_tooltip(pane: &TempoPane) -> String {
+    format!(
+        "Auto-apply: while on, the rate follows the tapped or detected beat continuously. Toggle with {}; {} reverts while on.",
+        pane.flag, pane.cancel
+    )
 }
 
 /// The capture waveform's rect, stable across frames and known to tests.
@@ -2653,11 +2662,22 @@ pub(crate) fn live_plot_id() -> Id {
     Id::unique("tempo-live-plot")
 }
 
-/// Render the tempo pane's fixed sections top-aligned: the source selector, the
-/// live-apply label, the BPM pill, the track/rate label and the notice. Returns the
-/// number of inter-section gaps rendered (each `SECTION_PAD + extra_gap` tall).
-/// The active mode shows in the selector's highlight, so no separate heading is
-/// rendered.
+/// The warning shown when no track tempo is usable: with the auto-apply flag on the
+/// apply key keeps the tracked rate — nothing to keep without a track — and with it
+/// off it applies the estimate — nothing to apply.
+fn no_track_tempo_label(pane: &TempoPane) -> &'static str {
+    if pane.auto_apply {
+        "no usable track tempo"
+    } else {
+        "no usable track tempo · Enter applies nothing"
+    }
+}
+
+/// Render the tempo pane's fixed sections top-aligned: the source selector with the
+/// auto-apply flag pill, the auto-apply line while the flag is on, the BPM pill, the
+/// track/rate label and the notice. Returns the number of inter-section gaps rendered
+/// (each `SECTION_PAD + extra_gap` tall). The active source and flag show in the
+/// selector's highlights, so no separate heading is rendered.
 ///
 /// `sense` is [`Sense::hover`] for the invisible measuring pass — no id-clash check, no
 /// clicks, no cursor changes — and [`Sense::click`] for the real render, so the selector
@@ -2674,19 +2694,20 @@ fn tempo_fixed_sections(
     let mut gaps = 0;
     ui.vertical_centered(|ui| {
         tempo_source_selector(ui, theme, pane, out, sense);
-        if pane.source == TempoSource::LiveApply {
+        if pane.auto_apply {
             ui.add_space(gap);
             gaps += 1;
-            ui.label(
-                RichText::new("auto-apply: the rate follows the detected beat")
-                    .color(theme.color(ColorName::Green)),
-            );
+            let text = match pane.source {
+                TempoSource::Tap => "auto-apply: the rate follows the tapped beat",
+                TempoSource::Ext => "auto-apply: the rate follows the detected beat",
+            };
+            ui.label(RichText::new(text).color(theme.color(ColorName::Green)));
         }
         ui.add_space(gap);
         gaps += 1;
         match pane.source {
             TempoSource::Tap => tap_bpm_pill(ui, theme, pane.tapped_bpm, false),
-            _ => {
+            TempoSource::Ext => {
                 let (bpm, dim) = pane.live.as_ref().map_or((None, false), |live| {
                     (
                         live.bpm,
@@ -2719,8 +2740,7 @@ fn tempo_fixed_sections(
                 }
                 (None, _) => {
                     ui.label(
-                        RichText::new("no usable track tempo · Enter applies nothing")
-                            .color(ui.visuals().warn_fg_color),
+                        RichText::new(no_track_tempo_label(pane)).color(ui.visuals().warn_fg_color),
                     );
                 }
             }
@@ -2737,14 +2757,9 @@ fn tempo_fixed_sections(
                     ui.label(format!("track {} BPM", format::bpm(track)));
                 }
                 (None, _) => {
-                    // In live-apply there is no rate to keep without a track
-                    // tempo, so the apply hint would not apply here.
-                    let text = if pane.source == TempoSource::LiveApply {
-                        "no usable track tempo"
-                    } else {
-                        "no usable track tempo · Enter applies nothing"
-                    };
-                    ui.label(RichText::new(text).color(ui.visuals().warn_fg_color));
+                    ui.label(
+                        RichText::new(no_track_tempo_label(pane)).color(ui.visuals().warn_fg_color),
+                    );
                 }
             }
         }
@@ -2757,7 +2772,7 @@ fn tempo_fixed_sections(
     gaps
 }
 
-/// The tempo pane's flexible middle in the live sources (ADR-0044): the capture wave and
+/// The tempo pane's flexible middle in the Ext source (ADR-0044): the capture wave and
 /// the detected-BPM plot at the given heights, each captioned. The same structure is
 /// rendered in the invisible measuring pass (at the minimum heights) and in the real
 /// render, so the measured overhead carries over exactly.
@@ -2793,16 +2808,17 @@ fn measure_invisible<R>(ui: &mut Ui, column: Rect, add: impl FnOnce(&mut Ui) -> 
 }
 
 /// The tempo column inside the player region (ADR-0043, extended by ADR-0044; presented
-/// as a pane since ADR-0047, formerly the tap-tempo modal): one pane, three tempo
-/// sources. The pane consumes the column's full height in every source: the fixed
+/// as a pane since ADR-0047, formerly the tap-tempo modal): one pane, two sources
+/// (Tap, Ext) with an independent auto-apply flag (ADR-0047 amendment). The pane
+/// consumes the column's full height in every state: the fixed
 /// sections (source selector, BPM pill, track/rate label, notice) keep their natural
 /// height and the flexible middle takes all that remains down to the column bottom —
-/// in the live sources the capture wave and the detected-BPM plot share it
+/// in the Ext source the capture wave and the detected-BPM plot share it
 /// ([`LIVE_WAVE_SHARE`] to the wave, each at or above its minimum), in tap mode the
 /// leftover is distributed as even extra spacing between the sections. When the
 /// column is too short for the fixed sections and the flexible minimums, the pane
-/// falls back to one scrolling column, so every section — the plot in the live
-/// sources, the track label in tap mode — stays reachable and nothing is clipped
+/// falls back to one scrolling column, so every section — the plot in the Ext
+/// source, the track label in tap mode — stays reachable and nothing is clipped
 /// unreachably. The pane carries no hotkey legend: the source selector's pills
 /// explain their shortcuts in tooltips ([`tempo_source_tooltip`]).
 ///
@@ -2814,12 +2830,9 @@ fn measure_invisible<R>(ui: &mut Ui, column: Rect, add: impl FnOnce(&mut Ui) -> 
 fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>) {
     let outer = ui.max_rect();
     let column = outer.shrink2(vec2(TEMPO_CONTENT_PAD, TEMPO_CONTENT_PAD));
-    let live_source = pane.source != TempoSource::Tap;
-    let live = if live_source {
-        pane.live.as_ref()
-    } else {
-        None
-    };
+    // The capture wave and the plot show exactly when the pane carries a live
+    // reading — the Ext source, the flag either way (ADR-0047 amendment).
+    let live = pane.live.as_ref();
 
     // Measure the natural heights invisibly before rendering anything for real.
     let (gaps, fixed_h) = measure_invisible(ui, column, |ui| {
@@ -2884,7 +2897,7 @@ fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>
                     // Tap mode has no flexible widgets, so the leftover height goes into
                     // even extra spacing between the fixed sections; live mode keeps the
                     // base spacing and grows the visualizations instead.
-                    let extra_gap = if live_source || gaps == 0 {
+                    let extra_gap = if live.is_some() || gaps == 0 {
                         0.0
                     } else {
                         leftover / gaps as f32
@@ -2985,20 +2998,64 @@ fn tempo_source_segment_parts(
     }
 }
 
-/// One row of the mode selector: its segments' indices, packed width and height.
+/// One row of the source selector: its pills' indices, packed width and height.
 struct SelectorRow {
     segments: Vec<usize>,
     width: f32,
     height: f32,
 }
 
-/// The tempo pane's mode selector (ADR-0044): one clickable segment per tempo
-/// source — Tap, Live, Live-apply — the active one highlighted, each carrying its
-/// key pill so the mouse and keyboard affordances match. Clicking a segment
-/// dispatches `Action::SelectTempoSource`, the same action the mode keys send.
-/// The segments wrap in a narrow column, and every row is centered horizontally:
-/// the wrapped layout left-aligns its rows, which left the selector hugging the
-/// column's left edge while the rest of the pane centers.
+/// One pill of the tempo source selector: a source pill (key pill + label, lit while
+/// that source is active) or the auto-apply flag pill (status-bar toggle language,
+/// lit while the flag is on).
+enum SelectorPill<'a> {
+    Source(TempoSource, &'a str, &'a str),
+    AutoApply,
+}
+
+/// The laid-out parts of the auto-apply flag pill: its size, label galley, color and
+/// text shift, shared by the selector's row layout and the pill render so the two
+/// cannot drift apart.
+struct AutoApplyPillParts {
+    size: Vec2,
+    galley: Arc<Galley>,
+    color: Color32,
+    shift: f32,
+}
+
+fn tempo_auto_apply_pill_parts(ui: &Ui, theme: &Theme, on: bool) -> AutoApplyPillParts {
+    // The status-bar toggle pills' language: dim while off, green while on.
+    let color = theme.color(if on {
+        ColorName::Green
+    } else {
+        ColorName::Subtext0
+    });
+    let font = TextStyle::Body.resolve(ui.style());
+    let shift = text_shift(ui, &font);
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Autoapply".to_owned(), font, color);
+    let size = vec2(
+        galley.mesh_bounds.width() + 2.0 * TEMPO_SEGMENT_PAD_X,
+        galley.rect.height() + 2.0 * TEMPO_SEGMENT_PAD_Y,
+    );
+    AutoApplyPillParts {
+        size,
+        galley,
+        color,
+        shift,
+    }
+}
+
+/// The tempo pane's source selector (ADR-0044, amended by ADR-0047): two source
+/// pills — Tap and EXT — the active one highlighted, each carrying its key pill so
+/// the mouse and keyboard affordances match, plus the auto-apply flag pill in the
+/// status-bar toggle language. Clicking a source pill dispatches
+/// `Action::SelectTempoSource`, the same action the source keys send; clicking the
+/// flag pill dispatches `Action::ToggleAutoApply`. The pills wrap in a narrow
+/// column, and every row is centered horizontally: the wrapped layout left-aligns
+/// its rows, which left the selector hugging the column's left edge while the rest
+/// of the pane centers.
 fn tempo_source_selector(
     ui: &mut Ui,
     theme: &Theme,
@@ -3006,17 +3063,20 @@ fn tempo_source_selector(
     out: &mut Vec<Input>,
     sense: Sense,
 ) {
-    let segments = [
-        (TempoSource::Tap, "Tap", pane.tap.as_str()),
-        (TempoSource::Live, "Live", pane.live_key.as_str()),
-        (TempoSource::LiveApply, "Live-apply", pane.live_key.as_str()),
+    let pills = [
+        SelectorPill::Source(TempoSource::Tap, "Tap", pane.tap.as_str()),
+        SelectorPill::Source(TempoSource::Ext, "EXT", pane.mode.as_str()),
+        SelectorPill::AutoApply,
     ];
     let key_color = theme.color(ColorName::Peach);
     let text_color = ui.visuals().text_color();
-    let sizes: Vec<Vec2> = segments
+    let sizes: Vec<Vec2> = pills
         .iter()
-        .map(|(_, label, key)| {
-            tempo_source_segment_parts(ui, theme, key, label, key_color, text_color).size
+        .map(|pill| match pill {
+            SelectorPill::Source(_, label, key) => {
+                tempo_source_segment_parts(ui, theme, key, label, key_color, text_color).size
+            }
+            SelectorPill::AutoApply => tempo_auto_apply_pill_parts(ui, theme, pane.auto_apply).size,
         })
         .collect();
     // Greedy wrap into rows, the same rule the wrapped layout uses: a segment starts
@@ -3067,14 +3127,29 @@ fn tempo_source_selector(
         for &index in &row.segments {
             let size = sizes[index];
             let rect = Rect::from_min_size(pos2(x, y + (row.height - size.y) / 2.0), size);
-            tempo_source_segment(ui, theme, pane, &segments[index], rect, out, sense);
+            match &pills[index] {
+                SelectorPill::Source(source, label, key) => {
+                    tempo_source_segment(
+                        ui,
+                        theme,
+                        pane,
+                        (*source, *label, *key),
+                        rect,
+                        out,
+                        sense,
+                    );
+                }
+                SelectorPill::AutoApply => {
+                    tempo_auto_apply_pill(ui, theme, pane, rect, out, sense);
+                }
+            }
             x += size.x + TEMPO_SEGMENT_GAP;
         }
         y += row.height + row_gap;
     }
 }
 
-/// One mode-selector segment: the key pill and the source's name inside a
+/// One source pill of the selector: the key pill and the source's name inside a
 /// clickable pill, highlighted while that source is active, painted into `rect`
 /// as laid out by [`tempo_source_selector`], with a tooltip explaining the
 /// source's shortcuts ([`tempo_source_tooltip`]).
@@ -3083,12 +3158,12 @@ fn tempo_source_segment(
     ui: &mut Ui,
     theme: &Theme,
     pane: &TempoPane,
-    segment: &(TempoSource, &str, &str),
+    segment: (TempoSource, &str, &str),
     rect: Rect,
     out: &mut Vec<Input>,
     sense: Sense,
 ) {
-    let (source, label, key) = *segment;
+    let (source, label, key) = segment;
     let on = source == pane.source;
     let key_color = theme.color(ColorName::Peach);
     let text_color = if on {
@@ -3148,7 +3223,48 @@ fn tempo_source_segment(
     painter.galley(text_pos, parts.text_galley, text_color);
 }
 
-/// The capture waveform of the tempo pane's live sources (ADR-0044): the last
+/// The auto-apply flag pill of the selector, painted into `rect` as laid out by
+/// [`tempo_source_selector`]: the status-bar toggle pills' language — dim while the
+/// flag is off, green while on, brightening under the pointer. Clicking dispatches
+/// `Action::ToggleAutoApply`; the tooltip explains the flag ([`tempo_auto_apply_tooltip`]).
+fn tempo_auto_apply_pill(
+    ui: &mut Ui,
+    theme: &Theme,
+    pane: &TempoPane,
+    rect: Rect,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    let on = pane.auto_apply;
+    let parts = tempo_auto_apply_pill_parts(ui, theme, on);
+    let mut response = ui.interact(rect, tempo_auto_apply_button_id(), sense);
+    if sense.senses_click() {
+        // Only the real render attaches the tooltip, as in [`tempo_source_segment`].
+        response = response.on_hover_text(tempo_auto_apply_tooltip(pane));
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        out.push(Input::Action(Action::ToggleAutoApply));
+    }
+    let fill = match (on, response.hovered()) {
+        (false, false) => BUTTON_FILL_OFF,
+        (false, true) => BUTTON_FILL_OFF + BUTTON_FILL_HOVER,
+        (true, false) => BUTTON_FILL_ON,
+        (true, true) => BUTTON_FILL_ON + BUTTON_FILL_HOVER,
+    };
+    paint_pill_at(
+        ui,
+        rect,
+        parts.galley,
+        parts.color,
+        parts.color.linear_multiply(fill),
+        parts.shift,
+    );
+}
+
+/// The capture waveform of the tempo pane's Ext source (ADR-0044): the last
 /// ~30 s of input level peaks as scrolling min/max columns, oldest at the left —
 /// the file waveform's column pattern painted straight from the ViewModel's
 /// snapshot, raw `Painter` primitives; `Picture`/`MidCache` stay file-typed.
@@ -3184,7 +3300,7 @@ fn live_capture_wave(ui: &mut Ui, theme: &Theme, wave: &[LivePeak], height: f32)
     }
 }
 
-/// The detected-BPM-over-time plot of the tempo pane's live sources (ADR-0044):
+/// The detected-BPM-over-time plot of the tempo pane's Ext source (ADR-0044):
 /// the reading history as a line over the same ~30 s window as the capture wave
 /// (age 0 at the right edge), plus a dashed horizontal reference at the track's
 /// tempo when one is usable — visually distinct from the data, in the status green
