@@ -5446,6 +5446,14 @@ impl AppHandle for RecordingApp {
 /// A real-App harness with the production theme installed, plus the fake handles tests
 /// script (the clock drives tap timing, the analysis scripts facet replies).
 fn real_harness(files: &[&str]) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
+    real_harness_with_size(files, vec2(1200.0, 800.0))
+}
+
+/// Like [`real_harness`], over a window of the given size.
+fn real_harness_with_size(
+    files: &[&str],
+    size: Vec2,
+) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
     let RealApp {
         app,
         clock,
@@ -5457,12 +5465,7 @@ fn real_harness(files: &[&str]) -> (Harness, ManualClock, FakeAnalysis, MemState
         inner: app,
         log: log.clone(),
     };
-    let mut h = Harness::run(
-        Box::new(app),
-        log,
-        vec2(1200.0, 800.0),
-        MemStateStore::new(),
-    );
+    let mut h = Harness::run(Box::new(app), log, size, MemStateStore::new());
     crate::install(&h.ctx, &crate::Theme::default());
     h.settle();
     (h, clock, analysis, app_state)
@@ -5935,5 +5938,212 @@ fn the_status_bar_view_pills_toggle_and_persist_the_views() {
             .iter()
             .any(|pill| pill.rect.contains_rect(text[0])),
         "tempo pill is lit again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tempo pane height layout: the pane fills the column, the legend pins to the
+// bottom and wraps between pairs, and short columns scroll (user-directed
+// follow-up to ADR-0047).
+// ---------------------------------------------------------------------------
+
+/// Text rects whose shape lies fully inside its clip rect — actually visible, not
+/// clipped away by a scroll area or panel edge.
+fn visible_text_rects(output: &FullOutput, wanted: &str) -> Vec<Rect> {
+    fn collect(shape: &Shape, clip: Rect, wanted: &str, out: &mut Vec<Rect>) {
+        match shape {
+            Shape::Text(t) if t.galley.text() == wanted => {
+                let rect = t.visual_bounding_rect();
+                if clip.contains_rect(rect) {
+                    out.push(rect);
+                }
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, wanted, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, clipped.clip_rect, wanted, &mut out);
+    }
+    out
+}
+
+#[test]
+fn tap_mode_fills_the_column_with_the_legend_pinned_at_the_bottom() {
+    let (mut h, _, analysis, _) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    let output = h.frame(vec![]);
+    let column = h.frontend.tempo_rect.expect("tempo column");
+
+    // The legend is pinned at the bottom: its last row sits at the column bottom
+    // (minus the pane frame's padding), with no dead gap below it.
+    let cancel = text_rects(&output, "cancel");
+    assert_eq!(cancel.len(), 1, "legend cancel hint drawn once: {cancel:?}");
+    assert!(
+        cancel[0].bottom() > column.bottom() - 16.0 && cancel[0].bottom() <= column.bottom() + 1.0,
+        "legend pinned at the column bottom: {cancel:?} vs {column:?}"
+    );
+    // The content fills downward instead of clustering at the top: the leftover height
+    // is distributed as extra spacing between the sections, so the track label sits
+    // well below the column's middle.
+    let track = text_rects(&output, "0 taps · track 120.0 BPM");
+    assert_eq!(track.len(), 1, "track label drawn once: {track:?}");
+    assert!(
+        track[0].center().y > column.center().y,
+        "tap content fills the column: {track:?} vs {column:?}"
+    );
+    let heading = text_rects(&output, "Tap tempo");
+    assert_eq!(heading.len(), 1, "heading drawn once: {heading:?}");
+    assert!(
+        heading[0].top() < column.top() + 16.0,
+        "content starts at the column top: {heading:?} vs {column:?}"
+    );
+}
+
+#[test]
+fn live_mode_grows_the_capture_wave_and_plot_with_the_column_height() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    // Focus the tempo pane and switch to a live source: p hides the view, t shows and
+    // focuses it, l toggles the source.
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    h.frame(vec![text("l")]);
+    assert_eq!(h.view().tempo.as_ref().unwrap().source, TempoSource::Live);
+    h.settle();
+    let output = h.frame(vec![]);
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let wave_short = h.rect(live_wave_id());
+    let plot_short = h.rect(live_plot_id());
+    // The legend is fully inside the column.
+    for label in ["tap mode", "auto-apply", "apply", "cancel"] {
+        for rect in text_rects(&output, label) {
+            assert!(
+                column.contains_rect(rect.expand(1.0)),
+                "legend {label:?} inside the column: {rect:?} vs {column:?}"
+            );
+        }
+    }
+
+    // A taller window gives a taller column, and the visualizations grow with it.
+    let (mut tall, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 1000.0));
+    play_first_file(&mut tall);
+    tall.frame(vec![text("p")]);
+    tall.frame(vec![text("t")]);
+    tall.frame(vec![text("l")]);
+    tall.settle();
+    let wave_tall = tall.rect(live_wave_id());
+    let plot_tall = tall.rect(live_plot_id());
+    assert!(
+        wave_tall.height() > wave_short.height() + 20.0,
+        "capture wave grows with the column: {wave_short:?} -> {wave_tall:?}"
+    );
+    assert!(
+        plot_tall.height() > plot_short.height() + 20.0,
+        "BPM plot grows with the column: {plot_short:?} -> {plot_tall:?}"
+    );
+}
+
+#[test]
+fn the_legend_wraps_between_pairs_in_a_narrow_column() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    // Narrow the tempo column by dragging its split handle: at ~300pt the last key pill
+    // fits at the end of a legend row while its label does not, so pairs only stay
+    // together if the layout wraps between them.
+    let handle = h.rect(Id::unique(TEMPO_SPLIT_ID)).center();
+    h.move_to(handle);
+    h.press(handle);
+    h.move_to(handle - vec2(60.0, 0.0));
+    h.release();
+    h.settle();
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    assert!(
+        (column.width() - 285.0).abs() < 20.0,
+        "column narrowed by the drag: {column:?}"
+    );
+    let output = h.frame(vec![]);
+    // Every hint pair stays together on one row and fully inside the column.
+    for (key, label) in [
+        ("t", "tap"),
+        ("l", "live"),
+        ("Enter", "apply"),
+        ("Esc", "cancel"),
+    ] {
+        // The selector carries the same key pills near the top; the legend's are below
+        // the column's middle.
+        let pills: Vec<Rect> = text_rects(&output, key)
+            .into_iter()
+            .filter(|r| r.center().y > column.center().y)
+            .collect();
+        let labels = text_rects(&output, label);
+        assert_eq!(pills.len(), 1, "one legend pill for {key:?}: {pills:?}");
+        assert_eq!(
+            labels.len(),
+            1,
+            "one legend label for {label:?}: {labels:?}"
+        );
+        let (pill, label) = (pills[0], labels[0]);
+        assert!(
+            (pill.center().y - label.center().y).abs() < 2.0,
+            "pair {key:?}/{label:?} stays on one row: {pill:?} {label:?}"
+        );
+        for rect in [pill, label] {
+            assert!(
+                column.contains_rect(rect.expand(1.0)),
+                "pair {key:?}/{label:?} fully inside the column: {rect:?} vs {column:?}"
+            );
+        }
+    }
+    // And it did wrap: the pairs span more than one row.
+    let mut rows: Vec<f32> = ["tap", "live", "apply", "cancel"]
+        .iter()
+        .map(|label| text_rects(&output, label)[0].center().y)
+        .collect();
+    rows.sort_by(|a, b| a.total_cmp(b));
+    rows.dedup_by(|a, b| (*a - *b).abs() < 2.0);
+    assert!(
+        rows.len() >= 2,
+        "the legend wrapped to multiple rows: {rows:?}"
+    );
+}
+
+#[test]
+fn a_short_column_scrolls_so_the_legend_stays_reachable() {
+    let (mut h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 400.0));
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    // The column is too short for the fixed sections plus the legend, so the pane falls
+    // back to one scrolling column with the legend last: below the fold at first.
+    let output = h.frame(vec![]);
+    assert!(
+        visible_text_rects(&output, "cancel").is_empty(),
+        "the legend starts below the fold in a short column: {column:?}"
+    );
+    // Scrolling the column down reveals the legend fully inside the column.
+    let at = column.center();
+    for _ in 0..12 {
+        h.wheel(at, MouseWheelUnit::Point, vec2(0.0, -7.0));
+    }
+    let output = h.frame(vec![]);
+    let cancel = visible_text_rects(&output, "cancel");
+    assert_eq!(
+        cancel.len(),
+        1,
+        "the legend is reachable by scrolling: {cancel:?}"
+    );
+    assert!(
+        column.contains_rect(cancel[0].expand(1.0)),
+        "revealed inside the column: {cancel:?} vs {column:?}"
     );
 }
