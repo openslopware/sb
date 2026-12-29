@@ -569,6 +569,7 @@ impl App {
             Action::ToggleHelp => self.mode = Mode::Help,
             Action::FocusSearch => self.search.focused = true,
             Action::SearchDone => self.leave_search(false),
+            Action::ClearSearch => self.set_term(String::new()),
             Action::SearchNext => self.step_search(true),
             Action::SearchPrev => self.step_search(false),
             Action::PickerConfirm
@@ -2330,6 +2331,35 @@ impl App {
             };
             self.keymap.help(&[pane, Context::Global])
         });
+        // Shortcut rows for the search input's tooltip (ADR-0046), labelled from the keymap so
+        // they cannot drift from the bindings.
+        let search_hints = [
+            (
+                self.keymap.keys(Context::Global, &[Action::FocusSearch]),
+                "focus the search input",
+            ),
+            (
+                self.keymap.keys(Context::Search, &[Action::SearchDone]),
+                "go to the file list (keeps term)",
+            ),
+            (
+                self.keymap.keys(Context::Search, &[Action::Cancel]),
+                "clear the term, go to the list",
+            ),
+            (
+                self.keymap.keys(Context::Global, &[Action::ClearSearch]),
+                "clear the term from anywhere",
+            ),
+            (
+                self.keymap
+                    .keys(Context::Tree, &[Action::SearchNext, Action::SearchPrev]),
+                "next / previous match",
+            ),
+        ]
+        .into_iter()
+        .filter(|(keys, _)| !keys.is_empty())
+        .map(|(keys, description)| (keys, description.to_owned()))
+        .collect();
         // A pending audition fires only from `tick`, and the frontend ticks only while animating.
         // So does a queue that a bounded drain has not caught up with yet.
         let animating = self.events_pending
@@ -2347,6 +2377,7 @@ impl App {
                 term: self.search.term.clone(),
                 focused: self.search.focused,
             },
+            search_hints,
             tree,
             shelves,
             now_playing: self.current.as_ref().map(|cur| NowPlaying {

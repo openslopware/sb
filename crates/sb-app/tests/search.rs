@@ -223,6 +223,33 @@ fn a_jump_auditions_the_file_it_lands_on() {
 }
 
 #[test]
+fn ctrl_l_clears_the_term_from_anywhere_and_keeps_focus() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    // From the file list, unfocused: clears the term, focus unchanged.
+    h.ch('/');
+    h.text("kick");
+    h.press(Key::Enter);
+    assert_eq!(h.view().search.term, "kick");
+    assert!(!h.view().search.focused);
+    h.ctrl('l');
+    assert_eq!(h.view().search.term, "");
+    assert!(!h.view().search.focused);
+    assert_eq!(h.view().focus, Pane::Tree);
+    assert_eq!(h.tree().len(), 5, "the filter is gone");
+
+    // While typing: clears the term and keeps the input focused.
+    h.ch('/');
+    h.text("kick");
+    assert!(h.view().search.focused);
+    h.ctrl('l');
+    assert_eq!(h.view().search.term, "");
+    assert!(
+        h.view().search.focused,
+        "Ctrl+L keeps the input focused so typing continues"
+    );
+}
+
+#[test]
 fn a_name_matching_folder_shows_its_children_unfiltered() {
     let files = &[
         "drums/kick_01.wav",

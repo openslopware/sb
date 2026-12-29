@@ -41,17 +41,17 @@ impl Keymap {
         })
     }
 
-    /// Labels of every key bound to one of `actions` in `context`, in table order, joined by `/`.
+    /// Labels of every key bound to one of `actions` in `context`, in table order, joined by `, `.
     pub(crate) fn keys(&self, context: Context, actions: &[Action]) -> String {
         self.bindings
             .iter()
             .filter(|b| b.context == context && actions.contains(&b.action))
             .map(|b| label(b.key))
             .collect::<Vec<_>>()
-            .join("/")
+            .join(", ")
     }
 
-    /// `(keys, description)` rows for `contexts`, one per described action, keys joined by `/`.
+    /// `(keys, description)` rows for `contexts`, one per described action, keys joined by `, `.
     pub(crate) fn help(&self, contexts: &[Context]) -> Vec<(String, String)> {
         let mut rows: Vec<(Context, &str, Vec<String>)> = Vec::new();
         for &context in contexts {
@@ -66,7 +66,7 @@ impl Keymap {
             }
         }
         rows.into_iter()
-            .map(|(_, help, keys)| (keys.join("/"), help.to_owned()))
+            .map(|(_, help, keys)| (keys.join(", "), help.to_owned()))
             .collect()
     }
 }
@@ -213,7 +213,13 @@ impl Default for Keymap {
         bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");
         bind(Global, &[ch('?')], ToggleHelp, "help");
         bind(Global, &[ch('q'), ctrl(Key::Char('q'))], Quit, "quit");
-        bind(Global, &[ch('/')], FocusSearch, "search files");
+        bind(
+            Global,
+            &[ch('/'), ctrl(Key::Char('k'))],
+            FocusSearch,
+            "search files",
+        );
+        bind(Global, &[ctrl(Key::Char('l'))], ClearSearch, "clear search");
         bind(
             Global,
             &[ch('t')],
@@ -304,6 +310,7 @@ impl Default for Keymap {
             "delete the last character",
         );
         bind(Search, &[plain(Key::Esc)], Cancel, "clear the search");
+        bind(Search, &[ctrl(Key::Char('l'))], ClearSearch, "clear search");
 
         bind(Confirm, &[ch('y'), plain(Key::Enter)], ConfirmYes, "yes");
         bind(Confirm, &[ch('n')], ConfirmNo, "no");
@@ -428,11 +435,24 @@ mod tests {
             Some(Action::FocusSearch)
         );
         assert_eq!(
+            map.resolve(&[Context::Global], ctrl(Key::Char('k'))),
+            Some(Action::FocusSearch)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Global], ctrl(Key::Char('l'))),
+            Some(Action::ClearSearch)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Search], ctrl(Key::Char('l'))),
+            Some(Action::ClearSearch)
+        );
+        assert_eq!(
             map.resolve(&[Context::Tree], ch('n')),
             Some(Action::SearchNext)
         );
         let rows = map.help(&[Context::Global]);
-        assert!(rows.contains(&("/".into(), "search files".into())));
+        assert!(rows.contains(&("/, Ctrl+k".into(), "search files".into())));
+        assert!(rows.contains(&("Ctrl+l".into(), "clear search".into())));
         let rows = map.help(&[Context::Tree]);
         assert!(rows.contains(&("n".into(), "next match".into())));
         assert!(rows.contains(&("N".into(), "previous match".into())));
@@ -463,7 +483,7 @@ mod tests {
     fn help_groups_keys_of_one_action() {
         let rows = Keymap::default().help(&[Context::Global]);
         assert!(
-            rows.contains(&("q/Ctrl+q".into(), "quit".into())),
+            rows.contains(&("q, Ctrl+q".into(), "quit".into())),
             "{rows:?}"
         );
         assert!(rows.contains(&("Shift+Left".into(), "seek back, large step".into())));

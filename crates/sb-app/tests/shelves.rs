@@ -425,14 +425,14 @@ fn the_confirm_dialog_names_the_keys_that_answer_it() {
         h
     };
     let (yes, no) = confirm_labels(&open());
-    assert_eq!((yes.as_str(), no.as_str()), ("y/Enter", "n/Esc"));
-    for label in no.split('/') {
+    assert_eq!((yes.as_str(), no.as_str()), ("y, Enter", "n, Esc"));
+    for label in no.split(", ") {
         let mut h = open();
         h.press(key(label));
         assert_eq!(h.view().modal, None, "{label} answers");
         assert_eq!(h.shelf_store.save_count(), 0, "{label} keeps the shelf");
     }
-    for label in yes.split('/') {
+    for label in yes.split(", ") {
         let mut h = open();
         h.press(key(label));
         assert_eq!(h.view().modal, None, "{label} answers");

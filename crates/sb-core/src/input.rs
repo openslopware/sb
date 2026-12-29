@@ -194,6 +194,8 @@ pub enum Action {
     FocusSearch,
     /// Leave the search input for the file list, keeping the term (ADR-0046).
     SearchDone,
+    /// Clear the search term from anywhere, keeping keyboard focus (ADR-0046).
+    ClearSearch,
     /// Cursor to the next / previous row matching the active search term, wrapping.
     SearchNext,
     SearchPrev,

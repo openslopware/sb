@@ -447,7 +447,6 @@ impl Frontend {
             let text_mode =
                 matches!(view.modal, Some(Modal::ShelfPicker { .. })) || view.search.focused;
             let browsing = view.modal.is_none() && view.help.is_none() && !view.search.focused;
-            let no_overlay = view.modal.is_none() && view.help.is_none();
             let looping = view
                 .now_playing
                 .as_ref()
@@ -467,22 +466,6 @@ impl Frontend {
                 let (keys, rest) = split_wave_keys(text);
                 self.waveform.keys.extend(keys);
                 *text = rest;
-            }
-            // Ctrl+K focuses the search input from anywhere (ADR-0046), like the frontend-owned
-            // hold key; the app keymap binds `/` for the same action.
-            if let Event::Key {
-                key: egui::Key::K,
-                pressed: true,
-                modifiers,
-                ..
-            } = event
-                && modifiers.ctrl
-                && !modifiers.alt
-                && !modifiers.shift
-                && no_overlay
-            {
-                self.app.dispatch(Input::Action(Action::FocusSearch));
-                return false;
             }
             match route(event, self.modifiers, text_mode) {
                 Route::Egui => true,
@@ -820,7 +803,7 @@ fn tree_pane(
     let focused = view.focus == Pane::Tree;
     pane_frame(ui, focused)
         .show(ui, |ui| {
-            search_box(ui, view, out);
+            search_box(ui, theme, view, out);
             ui.label(RichText::new(format!("root: {}", view.root.display())).strong());
             if view.tree.rows.is_empty() {
                 ui.weak("No directories or audio files here.");
@@ -846,9 +829,9 @@ fn tree_pane(
 /// this only paints them and turns a click anywhere in the bar into `FocusSearch`; typing
 /// reaches the core through its key routing, not an egui text widget. The bar stretches across
 /// the pane: the frame hugs its content, so the row is padded out to the available width.
-fn search_box(ui: &mut Ui, view: &ViewModel, out: &mut Vec<Input>) {
+fn search_box(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
     let focused = view.search.focused;
-    pane_frame(ui, focused).show(ui, |ui| {
+    let inner = pane_frame(ui, focused).show(ui, |ui| {
         ui.horizontal(|ui| {
             let (text, weak) = match (focused, view.search.term.is_empty()) {
                 (true, true) => ("type to filter…".to_owned(), true),
@@ -874,6 +857,32 @@ fn search_box(ui: &mut Ui, view: &ViewModel, out: &mut Vec<Input>) {
             }
         });
     });
+    // Shortcut tooltip while the input holds keyboard focus (ADR-0046). Driven by the view
+    // state, so Enter, Esc and click-away dismiss it together with the focus; non-interactable
+    // so clicks pass through to the rows beneath.
+    if focused && !view.search_hints.is_empty() {
+        let bar = inner.response.rect;
+        egui::Area::new(egui::Id::unique("search_hints"))
+            .order(egui::Order::Tooltip)
+            .constrain(true)
+            .interactable(false)
+            .anchor(
+                egui::Align2::LEFT_TOP,
+                egui::vec2(bar.left(), bar.bottom() + 4.0),
+            )
+            .show(ui.ctx(), |ui| {
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().panel_fill)
+                    .show(ui, |ui| {
+                        for (keys, description) in &view.search_hints {
+                            ui.horizontal(|ui| {
+                                key_pill(ui, theme, keys);
+                                ui.label(description);
+                            });
+                        }
+                    });
+            });
+    }
 }
 
 fn paint_tree_row(

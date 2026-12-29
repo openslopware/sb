@@ -32,6 +32,10 @@ pub struct ViewModel {
     pub focus: Pane,
     /// The search input above the file list (ADR-0046).
     pub search: SearchBox,
+    /// Shortcut hints for the search input, shown as a tooltip while it holds keyboard focus
+    /// (ADR-0046). `(keys, description)` rows produced from the app keymap, so they cannot
+    /// drift from the real bindings.
+    pub search_hints: Vec<(String, String)>,
     pub tree: ListView<TreeRow>,
     pub shelves: ListView<ShelfRow>,
     pub now_playing: Option<NowPlaying>,
@@ -247,7 +251,7 @@ pub enum Modal {
     },
     Confirm {
         text: String,
-        /// Labels of the keys that answer yes and no, such as `y/Enter` and `n/Esc`.
+        /// Labels of the keys that answer yes and no, such as `y, Enter` and `n, Esc`.
         yes: String,
         no: String,
     },

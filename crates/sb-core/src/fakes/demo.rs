@@ -457,6 +457,7 @@ fn canned_view() -> ViewModel {
         root: root.clone(),
         focus: Pane::Tree,
         search: SearchBox::default(),
+        search_hints: Vec::new(),
         tree: ListView {
             rows: tree,
             cursor: Some(3),

@@ -3097,6 +3097,11 @@ impl AppHandle for WithSearch {
             Input::Text(typed) if self.view.search.focused => {
                 self.view.search.term.push_str(typed);
             }
+            Input::Key(k)
+                if k.key == Key::Char('k') && k.mods.ctrl && !self.view.search.focused =>
+            {
+                self.view.search.focused = true;
+            }
             Input::Action(Action::FocusSearch) => self.view.search.focused = true,
             _ => {}
         }
@@ -3171,7 +3176,11 @@ fn ctrl_k_focuses_the_search_input_from_anywhere() {
     let mut h = search_harness();
     h.take_log();
     h.frame(vec![ctrl_key(egui::Key::K)]);
-    assert_eq!(h.take_log(), vec![Input::Action(Action::FocusSearch)]);
+    assert_eq!(
+        h.take_log(),
+        vec![Input::Key(KeyPress::new(Key::Char('k'), Mods::CTRL))],
+        "Ctrl+K reaches the app keymap like any other binding"
+    );
     h.frame(vec![text("kick")]);
     assert_eq!(h.take_log(), vec![Input::Text("kick".into())]);
 }
@@ -3282,6 +3291,28 @@ fn the_search_box_spans_the_pane_and_clicks_anywhere_focus_it() {
         h.take_log().contains(&Input::Action(Action::FocusSearch)),
         "clicking the empty stretch of the bar focuses the input"
     );
+}
+
+#[test]
+fn the_search_tooltip_lists_shortcuts_only_while_focused() {
+    let mut view = DemoApp::new().view().clone();
+    view.search.term = "kick".into();
+    view.search_hints = vec![
+        ("/, Ctrl+k".into(), "zzfocus zzinput".into()),
+        ("Ctrl+l".into(), "zzclear zzterm".into()),
+    ];
+    view.search.focused = true;
+    let mut h = Harness::showing(view.clone());
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("zzfocus zzinput"), "{shown}");
+    assert!(shown.contains("zzclear zzterm"), "{shown}");
+    assert!(shown.contains("Ctrl+l"), "{shown}");
+
+    view.search.focused = false;
+    let mut h = Harness::showing(view);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(!shown.contains("zzfocus zzinput"), "{shown}");
+    assert!(!shown.contains("zzclear zzterm"), "{shown}");
 }
 
 #[test]
@@ -5021,6 +5052,12 @@ fn cursor_row_stays_rendered_when_content_size_changes() {
         h.frame(vec![]);
     }
     assert_cursor_rendered(&h, "settled");
+
+    // Ctrl+K focuses the search input through the app keymap.
+    h.frame(vec![ctrl_key(egui::Key::K)]);
+    assert!(h.view().search.focused, "Ctrl+K focuses via the keymap");
+    h.frame(vec![key(egui::Key::Escape)]);
+    assert!(!h.view().search.focused);
 
     // Expand 29 dirs in one burst, like one tick draining many listing events.
     for d in 0..29 {
