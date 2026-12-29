@@ -2,10 +2,10 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, CentralPanel, Color32, CursorIcon, Event, FontFamily, FontId, FontSelection, Id, Label,
-    Modifiers, MouseWheelUnit, Panel, PointerButton, Rect, RichText, ScrollArea, Sense, Stroke,
-    StrokeKind, TextStyle, TextWrapMode, TouchPhase, Ui, Vec2, ViewportCommand, WidgetText, pos2,
-    vec2,
+    Align2, CentralPanel, Color32, CursorIcon, Event, FontFamily, FontId, FontSelection, Galley,
+    Id, Label, Modifiers, MouseWheelUnit, Panel, PointerButton, Rect, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextStyle, TextWrapMode, TouchPhase, Ui, Vec2, ViewportCommand, WidgetText,
+    pos2, vec2,
 };
 use sb_core::{
     Action, AppHandle, Basis, EntryKind, IndexPersistence, IndexStatus, Input, Level, ListView,
@@ -88,12 +88,20 @@ const PILL_FILL: f32 = 0.24;
 /// corners cannot let the row title beneath peek through.
 const PILL_MASK_PAD: f32 = 1.0;
 /// The tempo pane's BPM pill font scale against the body text it replaces
-/// (ADR-0043): live-performance readable, far above the rate fader's 1.5x pill.
-const TAP_BPM_FONT_SCALE: f32 = 4.0;
+/// (ADR-0043): live-performance readable at twice the body text, above the rate
+/// fader's 1.5x pill without crowding the column.
+const TAP_BPM_FONT_SCALE: f32 = 2.0;
 /// Vertical padding between a pane's or modal's sections. Tight enough that the tempo
 /// pane's live sources fit the player region of an 800 pt window with the file browser
 /// shown; a shorter region scrolls.
 const SECTION_PAD: f32 = 8.0;
+/// Inner pad between the tempo pane's frame and its content, on every side. egui
+/// rounds a scroll area's content rect to whole physical pixels but leaves its clip
+/// rect unsnapped, so content laid out flush against the clip edge loses up to half a
+/// physical pixel of its edge glyphs at fractional pixel densities (the weak
+/// captions' first letters were cut at 1.25x). The pad keeps every section clear of
+/// the clip edge.
+const TEMPO_CONTENT_PAD: f32 = 4.0;
 /// Inner margin inside a hint modal's frame, so content never touches the border.
 const INNER_PAD: f32 = 20.0;
 /// The capture waveform's minimum height in the tempo pane (ADR-0044): below this the
@@ -1318,7 +1326,7 @@ fn paint_pill_at(
 }
 
 /// The tempo pane's centerpiece (ADR-0043): the estimated BPM in a pill at
-/// least 4x the body text it replaces, tempo-sky like every BPM readout, dimmed
+/// twice the body text it replaces, tempo-sky like every BPM readout, dimmed
 /// until two taps span an interval. Padding keeps the compact pills' proportion.
 /// In the live sources (ADR-0044) the pill shows the detected BPM instead, dimmed
 /// while the reading's confidence is below the same floor [`format::MIN_CONFIDENCE`]
@@ -2617,9 +2625,11 @@ pub(crate) fn live_plot_id() -> Id {
     Id::unique("tempo-live-plot")
 }
 
-/// Render the tempo pane's fixed sections top-aligned: heading, source selector, the
+/// Render the tempo pane's fixed sections top-aligned: the source selector, the
 /// live-apply label, the BPM pill, the track/rate label and the notice. Returns the
 /// number of inter-section gaps rendered (each `SECTION_PAD + extra_gap` tall).
+/// The active mode shows in the selector's highlight, so no separate heading is
+/// rendered.
 ///
 /// `sense` is [`Sense::hover`] for the invisible measuring pass — no id-clash check, no
 /// clicks, no cursor changes — and [`Sense::click`] for the real render, so the selector
@@ -2635,13 +2645,6 @@ fn tempo_fixed_sections(
     let gap = SECTION_PAD + extra_gap;
     let mut gaps = 0;
     ui.vertical_centered(|ui| {
-        ui.heading(match pane.source {
-            TempoSource::Tap => "Tap tempo",
-            TempoSource::Live => "Live tempo",
-            TempoSource::LiveApply => "Live-apply tempo",
-        });
-        ui.add_space(gap);
-        gaps += 1;
         tempo_source_selector(ui, theme, pane, out, sense);
         if pane.source == TempoSource::LiveApply {
             ui.add_space(gap);
@@ -2825,16 +2828,23 @@ fn measure_invisible<R>(ui: &mut Ui, column: Rect, add: impl FnOnce(&mut Ui) -> 
 /// The tempo column inside the player region (ADR-0043, extended by ADR-0044; presented
 /// as a pane since ADR-0047, formerly the tap-tempo modal): one pane, three tempo
 /// sources. The pane consumes the column's full height in every source: the fixed
-/// sections (heading, source selector, BPM pill, track/rate label, notice) keep their
-/// natural height, the hotkey legend is pinned at the bottom, and the flexible middle
-/// takes what remains — in the live sources the capture wave and the detected-BPM plot
+/// sections (source selector, BPM pill, track/rate label, notice) keep their natural
+/// height, the hotkey legend is pinned at the bottom, and the flexible middle takes
+/// what remains — in the live sources the capture wave and the detected-BPM plot
 /// share it ([`LIVE_WAVE_SHARE`] to the wave, each at or above its minimum), in tap mode
 /// the leftover is distributed as even extra spacing between the sections. When the
 /// column is too short for the fixed sections, the legend and the flexible minimums,
 /// the pane falls back to one scrolling column with the legend last, so every section
 /// stays reachable and nothing is clipped unreachably.
+///
+/// All content is inset from the pane frame's inner rect by [`TEMPO_CONTENT_PAD`] on
+/// every side, inside each clipping region: egui rounds a scroll area's content rect
+/// to whole physical pixels but leaves its clip rect unsnapped, so content laid out
+/// flush against the clip edge loses up to half a physical pixel of its edge glyphs at
+/// fractional pixel densities.
 fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>) {
-    let column = ui.max_rect();
+    let outer = ui.max_rect();
+    let column = outer.shrink2(vec2(TEMPO_CONTENT_PAD, TEMPO_CONTENT_PAD));
     let live_source = pane.source != TempoSource::Tap;
     let live = if live_source {
         pane.live.as_ref()
@@ -2862,18 +2872,39 @@ fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>
     };
 
     // The legend is pinned at the bottom; a SECTION_PAD gap separates it from the top
-    // region holding the fixed sections and the flexible middle.
-    let legend_rect = Rect::from_min_max(
-        pos2(column.left(), column.bottom() - legend_h),
-        pos2(column.right(), column.bottom()),
-    );
-    let top_rect = Rect::from_min_max(
+    // region holding the fixed sections and the flexible middle. Each region's
+    // clipping viewport extends TEMPO_CONTENT_PAD past its content on every side, so
+    // the content inside never sits flush against a clip edge.
+    let legend_content =
+        Rect::from_min_max(pos2(column.left(), column.bottom() - legend_h), column.max);
+    let top_content = Rect::from_min_max(
         column.min,
-        pos2(column.right(), legend_rect.top() - SECTION_PAD),
+        pos2(column.right(), legend_content.top() - SECTION_PAD),
     );
+    let pad = vec2(TEMPO_CONTENT_PAD, TEMPO_CONTENT_PAD);
+    let legend_viewport = legend_content.expand2(pad);
+    let top_viewport = top_content.expand2(pad);
     let min_total_h = fixed_h + flexible_min_h + SECTION_PAD + legend_h;
     let leftover = (column.height() - min_total_h).max(0.0);
     let fill = column.height() >= min_total_h;
+
+    // Render `add` in a child ui inset from `ui`'s rect by TEMPO_CONTENT_PAD on every
+    // side, inheriting the parent's clip rect: the inset, not the clip, keeps content
+    // clear of the clip edge (see the fn doc). A scope rather than a bare child ui, so
+    // the used rect reaches the parent and a scroll area measures the content's full
+    // size and can scroll to all of it.
+    fn inset_content<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let max_rect = ui
+            .max_rect()
+            .shrink2(vec2(TEMPO_CONTENT_PAD, TEMPO_CONTENT_PAD));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(max_rect)
+                .layout(*ui.layout()),
+            add,
+        )
+        .inner
+    }
 
     if fill {
         // The top region's content fills it exactly, so the scroll area never shows a
@@ -2881,118 +2912,102 @@ fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>
         // clipping.
         let mut top_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(top_rect)
+                .max_rect(top_viewport)
                 .layout(egui::Layout::top_down(egui::Align::Min))
                 .id_salt("tempo-top"),
         );
-        top_ui.shrink_clip_rect(top_rect);
+        top_ui.shrink_clip_rect(top_viewport);
         ScrollArea::vertical()
             .id_salt("tempo-pane-scroll")
             .show(&mut top_ui, |ui| {
-                // Tap mode has no flexible widgets, so the leftover height goes into even
-                // extra spacing between the fixed sections; live mode keeps the base
-                // spacing and grows the visualizations instead.
-                let extra_gap = if live_source || gaps == 0 {
-                    0.0
-                } else {
-                    leftover / gaps as f32
-                };
-                tempo_fixed_sections(ui, theme, pane, out, Sense::click(), extra_gap);
-                if let Some(live) = live {
-                    // The visualizations share the flexible height: the wave takes
-                    // LIVE_WAVE_SHARE, the plot the rest, each at or above its minimum.
-                    let viz_total = LIVE_WAVE_MIN_HEIGHT + LIVE_PLOT_MIN_HEIGHT + leftover;
-                    let wave_h = (viz_total * LIVE_WAVE_SHARE).clamp(
-                        LIVE_WAVE_MIN_HEIGHT,
-                        (viz_total - LIVE_PLOT_MIN_HEIGHT).max(LIVE_WAVE_MIN_HEIGHT),
-                    );
-                    let plot_h = viz_total - wave_h;
-                    tempo_flexible(ui, theme, live, pane.track_bpm, wave_h, plot_h);
-                }
+                inset_content(ui, |content| {
+                    // Tap mode has no flexible widgets, so the leftover height goes into
+                    // even extra spacing between the fixed sections; live mode keeps the
+                    // base spacing and grows the visualizations instead.
+                    let extra_gap = if live_source || gaps == 0 {
+                        0.0
+                    } else {
+                        leftover / gaps as f32
+                    };
+                    tempo_fixed_sections(content, theme, pane, out, Sense::click(), extra_gap);
+                    if let Some(live) = live {
+                        // The visualizations share the flexible height: the wave takes
+                        // LIVE_WAVE_SHARE, the plot the rest, each at or above its minimum.
+                        let viz_total = LIVE_WAVE_MIN_HEIGHT + LIVE_PLOT_MIN_HEIGHT + leftover;
+                        let wave_h = (viz_total * LIVE_WAVE_SHARE).clamp(
+                            LIVE_WAVE_MIN_HEIGHT,
+                            (viz_total - LIVE_PLOT_MIN_HEIGHT).max(LIVE_WAVE_MIN_HEIGHT),
+                        );
+                        let plot_h = viz_total - wave_h;
+                        tempo_flexible(content, theme, live, pane.track_bpm, wave_h, plot_h);
+                    }
+                });
             });
         // The legend is pinned at the bottom of the column, fully visible.
         let mut legend_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(legend_rect)
+                .max_rect(legend_viewport)
                 .layout(egui::Layout::top_down(egui::Align::Min))
                 .id_salt("tempo-legend"),
         );
-        legend_ui.shrink_clip_rect(legend_rect);
-        tempo_legend(&mut legend_ui, theme, pane);
+        legend_ui.shrink_clip_rect(legend_viewport);
+        inset_content(&mut legend_ui, |content| tempo_legend(content, theme, pane));
     } else {
         // Too short for the fixed sections, the flexible minimums and the legend: one
         // scrolling column with the legend last, so every section stays reachable.
         ScrollArea::vertical()
             .id_salt("tempo-pane-scroll")
             .show(ui, |ui| {
-                tempo_fixed_sections(ui, theme, pane, out, Sense::click(), 0.0);
-                if let Some(live) = live {
-                    tempo_flexible(
-                        ui,
-                        theme,
-                        live,
-                        pane.track_bpm,
-                        LIVE_WAVE_MIN_HEIGHT,
-                        LIVE_PLOT_MIN_HEIGHT,
-                    );
-                }
-                ui.add_space(SECTION_PAD);
-                tempo_legend(ui, theme, pane);
+                inset_content(ui, |content| {
+                    tempo_fixed_sections(content, theme, pane, out, Sense::click(), 0.0);
+                    if let Some(live) = live {
+                        tempo_flexible(
+                            content,
+                            theme,
+                            live,
+                            pane.track_bpm,
+                            LIVE_WAVE_MIN_HEIGHT,
+                            LIVE_PLOT_MIN_HEIGHT,
+                        );
+                    }
+                    content.add_space(SECTION_PAD);
+                    tempo_legend(content, theme, pane);
+                });
             });
     }
     // Child uis do not grow their parent: expand the pane frame's content ui to the
     // column so the focus frame spans the full column height in both modes.
-    ui.expand_to_include_rect(column);
+    ui.expand_to_include_rect(outer);
 }
 
-/// The tempo pane's mode selector (ADR-0044): one clickable segment per tempo
-/// source — Tap, Live, Live-apply — the active one highlighted, each carrying its
-/// key pill so the mouse and keyboard affordances match. Clicking a segment
-/// dispatches `Action::SelectTempoSource`, the same action the mode keys send.
-/// The segments wrap in a narrow column.
-fn tempo_source_selector(
-    ui: &mut Ui,
-    theme: &Theme,
-    pane: &TempoPane,
-    out: &mut Vec<Input>,
-    sense: Sense,
-) {
-    ui.horizontal_wrapped(|ui| {
-        for (index, segment) in [
-            (TempoSource::Tap, "Tap", pane.tap.as_str()),
-            (TempoSource::Live, "Live", pane.live_key.as_str()),
-            (TempoSource::LiveApply, "Live-apply", pane.live_key.as_str()),
-        ]
-        .iter()
-        .enumerate()
-        {
-            if index > 0 {
-                ui.add_space(8.0);
-            }
-            tempo_source_segment(ui, theme, pane.source, segment, out, sense);
-        }
-    });
+/// Horizontal padding inside a mode-selector segment, around the key pill and label.
+const TEMPO_SEGMENT_PAD_X: f32 = 8.0;
+/// Vertical padding inside a mode-selector segment.
+const TEMPO_SEGMENT_PAD_Y: f32 = 4.0;
+/// The gap between a mode-selector segment's key pill and its label.
+const TEMPO_SEGMENT_KEY_GAP: f32 = 6.0;
+/// The gap between mode-selector segments in a row.
+const TEMPO_SEGMENT_GAP: f32 = 8.0;
+
+/// The laid-out parts of one mode-selector segment: its size and the galleys the
+/// render paints. Computed once and shared by the selector's row layout and the
+/// segment render, so the wrapped rows and the painting cannot drift apart.
+struct TempoSegmentParts {
+    size: Vec2,
+    key_galley: Arc<Galley>,
+    text_galley: Arc<Galley>,
+    key_size: Vec2,
+    key_shift: f32,
 }
 
-/// One mode-selector segment: the key pill and the source's name inside a
-/// clickable pill, highlighted while that source is active.
-/// `segment` is (source, label, key) as built by [`tempo_source_selector`].
-fn tempo_source_segment(
-    ui: &mut Ui,
+fn tempo_source_segment_parts(
+    ui: &Ui,
     theme: &Theme,
-    active: TempoSource,
-    segment: &(TempoSource, &str, &str),
-    out: &mut Vec<Input>,
-    sense: Sense,
-) {
-    let (source, label, key) = *segment;
-    let on = source == active;
-    let key_color = theme.color(ColorName::Peach);
-    let text_color = if on {
-        theme.color(ColorName::Sky)
-    } else {
-        theme.color(ColorName::Subtext0)
-    };
+    key: &str,
+    label: &str,
+    key_color: Color32,
+    text_color: Color32,
+) -> TempoSegmentParts {
     let key_font = theme.pill_font_id();
     let key_shift = text_shift(ui, &key_font);
     let key_galley = ui
@@ -3007,12 +3022,131 @@ fn tempo_source_segment(
         key_galley.mesh_bounds.width() + 2.0 * PILL_PAD_X,
         pill_height(&key_galley, 0.0, key_shift),
     );
-    let gap = 6.0;
-    let pad_x = 8.0;
-    let pad_y = 4.0;
-    let width = 2.0 * pad_x + key_size.x + gap + text_galley.mesh_bounds.width();
-    let height = key_size.y.max(text_galley.rect.height()) + 2.0 * pad_y;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let width = 2.0 * TEMPO_SEGMENT_PAD_X
+        + key_size.x
+        + TEMPO_SEGMENT_KEY_GAP
+        + text_galley.mesh_bounds.width();
+    let height = key_size.y.max(text_galley.rect.height()) + 2.0 * TEMPO_SEGMENT_PAD_Y;
+    TempoSegmentParts {
+        size: vec2(width, height),
+        key_galley,
+        text_galley,
+        key_size,
+        key_shift,
+    }
+}
+
+/// One row of the mode selector: its segments' indices, packed width and height.
+struct SelectorRow {
+    segments: Vec<usize>,
+    width: f32,
+    height: f32,
+}
+
+/// The tempo pane's mode selector (ADR-0044): one clickable segment per tempo
+/// source — Tap, Live, Live-apply — the active one highlighted, each carrying its
+/// key pill so the mouse and keyboard affordances match. Clicking a segment
+/// dispatches `Action::SelectTempoSource`, the same action the mode keys send.
+/// The segments wrap in a narrow column, and every row is centered horizontally:
+/// the wrapped layout left-aligns its rows, which left the selector hugging the
+/// column's left edge while the rest of the pane centers.
+fn tempo_source_selector(
+    ui: &mut Ui,
+    theme: &Theme,
+    pane: &TempoPane,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    let segments = [
+        (TempoSource::Tap, "Tap", pane.tap.as_str()),
+        (TempoSource::Live, "Live", pane.live_key.as_str()),
+        (TempoSource::LiveApply, "Live-apply", pane.live_key.as_str()),
+    ];
+    let key_color = theme.color(ColorName::Peach);
+    let text_color = ui.visuals().text_color();
+    let sizes: Vec<Vec2> = segments
+        .iter()
+        .map(|(_, label, key)| {
+            tempo_source_segment_parts(ui, theme, key, label, key_color, text_color).size
+        })
+        .collect();
+    // Greedy wrap into rows, the same rule the wrapped layout uses: a segment starts
+    // a new row when it does not fit the remaining width.
+    let width = ui.available_width();
+    let mut rows: Vec<SelectorRow> = Vec::new();
+    let mut row = SelectorRow {
+        segments: Vec::new(),
+        width: 0.0,
+        height: 0.0,
+    };
+    for (index, size) in sizes.iter().enumerate() {
+        let packed = if row.segments.is_empty() {
+            size.x
+        } else {
+            row.width + TEMPO_SEGMENT_GAP + size.x
+        };
+        if !row.segments.is_empty() && packed > width {
+            rows.push(std::mem::replace(
+                &mut row,
+                SelectorRow {
+                    segments: Vec::new(),
+                    width: 0.0,
+                    height: 0.0,
+                },
+            ));
+        }
+        row.width = if row.segments.is_empty() {
+            size.x
+        } else {
+            row.width + TEMPO_SEGMENT_GAP + size.x
+        };
+        row.height = row.height.max(size.y);
+        row.segments.push(index);
+    }
+    if !row.segments.is_empty() {
+        rows.push(row);
+    }
+    let row_gap = ui.spacing().item_spacing.y;
+    let total_h = rows.iter().map(|row| row.height).sum::<f32>()
+        + row_gap * rows.len().saturating_sub(1) as f32;
+    // Allocate the full width so the parent's centering layout cannot shift the rows,
+    // then center each row inside it.
+    let (bounds, _) = ui.allocate_exact_size(vec2(width.max(0.0), total_h), Sense::hover());
+    let mut y = bounds.top();
+    for row in &rows {
+        let mut x = bounds.center().x - row.width / 2.0;
+        for &index in &row.segments {
+            let size = sizes[index];
+            let rect = Rect::from_min_size(pos2(x, y + (row.height - size.y) / 2.0), size);
+            tempo_source_segment(ui, theme, pane.source, &segments[index], rect, out, sense);
+            x += size.x + TEMPO_SEGMENT_GAP;
+        }
+        y += row.height + row_gap;
+    }
+}
+
+/// One mode-selector segment: the key pill and the source's name inside a
+/// clickable pill, highlighted while that source is active, painted into `rect`
+/// as laid out by [`tempo_source_selector`].
+/// `segment` is (source, label, key) as built by [`tempo_source_selector`].
+fn tempo_source_segment(
+    ui: &mut Ui,
+    theme: &Theme,
+    active: TempoSource,
+    segment: &(TempoSource, &str, &str),
+    rect: Rect,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    let (source, label, key) = *segment;
+    let on = source == active;
+    let key_color = theme.color(ColorName::Peach);
+    let text_color = if on {
+        theme.color(ColorName::Sky)
+    } else {
+        theme.color(ColorName::Subtext0)
+    };
+    let parts = tempo_source_segment_parts(ui, theme, key, label, key_color, text_color);
     let response = ui.interact(rect, tempo_source_button_id(source), sense);
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -3037,22 +3171,25 @@ fn tempo_source_segment(
         );
     }
     let key_rect = Rect::from_min_size(
-        egui::pos2(rect.left() + pad_x, rect.center().y - key_size.y / 2.0),
-        key_size,
+        egui::pos2(
+            rect.left() + TEMPO_SEGMENT_PAD_X,
+            rect.center().y - parts.key_size.y / 2.0,
+        ),
+        parts.key_size,
     );
     paint_pill_at(
         ui,
         key_rect,
-        key_galley,
+        parts.key_galley,
         key_color,
         key_color.linear_multiply(PILL_FILL),
-        key_shift,
+        parts.key_shift,
     );
     let text_pos = egui::pos2(
-        key_rect.right() + gap,
-        rect.center().y - text_galley.rect.center().y,
+        key_rect.right() + TEMPO_SEGMENT_KEY_GAP,
+        rect.center().y - parts.text_galley.rect.center().y,
     );
-    painter.galley(text_pos, text_galley, text_color);
+    painter.galley(text_pos, parts.text_galley, text_color);
 }
 
 /// The capture waveform of the tempo pane's live sources (ADR-0044): the last

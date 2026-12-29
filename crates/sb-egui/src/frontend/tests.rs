@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use egui::epaint::RectShape;
 use egui::{
-    Color32, Context, Event, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
+    Color32, Context, Event, FontId, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
     PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
 };
 use sb_core::fakes::{DemoApp, FakeAnalysis, ManualClock, MemStateStore};
@@ -4454,7 +4454,10 @@ fn t_opens_the_tempo_pane_and_further_taps_route_as_keys() {
         "the opening t reaches the app as a key"
     );
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("Tap tempo"), "{shown}");
+    assert!(
+        shown.contains("Live-apply"),
+        "the pane's mode selector is shown: {shown}"
+    );
     assert!(shown.contains("0 taps"), "{shown}");
     assert!(shown.contains("track 120.0 BPM"), "{shown}");
     assert!(
@@ -4499,7 +4502,7 @@ fn enter_and_esc_with_the_tempo_pane_focused_route_as_keys_and_leave_it_visible(
     );
     let shown = rendered_text(&h.frame(vec![]));
     assert!(
-        shown.contains("Tap tempo"),
+        shown.contains("Live-apply"),
         "apply leaves the pane visible (ADR-0047): {shown}"
     );
 
@@ -4514,7 +4517,7 @@ fn enter_and_esc_with_the_tempo_pane_focused_route_as_keys_and_leave_it_visible(
     );
     let shown = rendered_text(&h.frame(vec![]));
     assert!(
-        shown.contains("Tap tempo"),
+        shown.contains("Live-apply"),
         "cancel leaves the pane visible (ADR-0047): {shown}"
     );
     assert!(
@@ -4751,11 +4754,10 @@ fn the_active_source_is_highlighted_in_the_selector() {
 }
 
 #[test]
-fn the_hints_row_and_headings_match_the_active_source() {
+fn the_hints_row_matches_the_active_source() {
     let mut h = settled(TempoSource::Tap, None, None);
     let output = h.frame(vec![]);
     let shown = rendered_text(&output);
-    assert!(shown.contains("Tap tempo"), "{shown}");
     for hint in ["tap", "live", "apply", "cancel"] {
         assert!(
             !text_rects(&output, hint).is_empty(),
@@ -4771,7 +4773,6 @@ fn the_hints_row_and_headings_match_the_active_source() {
     );
     let output = h.frame(vec![]);
     let shown = rendered_text(&output);
-    assert!(shown.contains("Live tempo"), "{shown}");
     for hint in ["tap mode", "auto-apply", "apply", "cancel"] {
         assert!(
             !text_rects(&output, hint).is_empty(),
@@ -4791,7 +4792,6 @@ fn the_hints_row_and_headings_match_the_active_source() {
     );
     let output = h.frame(vec![]);
     let shown = rendered_text(&output);
-    assert!(shown.contains("Live-apply tempo"), "{shown}");
     for hint in ["tap mode", "detect only", "keep", "revert"] {
         assert!(
             !text_rects(&output, hint).is_empty(),
@@ -5531,7 +5531,7 @@ fn the_tempo_column_sits_left_of_the_waveform_only_while_shown() {
         split.center().x < wave.left(),
         "the column is left of the wave: {split:?} vs {wave:?}"
     );
-    assert!(rendered_text(&h.frame(vec![])).contains("Tap tempo"));
+    assert!(rendered_text(&h.frame(vec![])).contains("Live-apply"));
 
     h.frame(vec![text("p")]);
     h.settle();
@@ -5545,7 +5545,7 @@ fn the_tempo_column_sits_left_of_the_waveform_only_while_shown() {
         reclaimed.left() < wave.left() - 300.0,
         "the wave reclaims the column's width: {wave:?} -> {reclaimed:?}"
     );
-    assert!(!rendered_text(&h.frame(vec![])).contains("Tap tempo"));
+    assert!(!rendered_text(&h.frame(vec![])).contains("Live-apply"));
 }
 
 #[test]
@@ -6004,11 +6004,12 @@ fn tap_mode_fills_the_column_with_the_legend_pinned_at_the_bottom() {
         track[0].center().y > column.center().y,
         "tap content fills the column: {track:?} vs {column:?}"
     );
-    let heading = text_rects(&output, "Tap tempo");
-    assert_eq!(heading.len(), 1, "heading drawn once: {heading:?}");
+    // Content starts at the column top: with the mode heading gone, the source
+    // selector is the first section.
+    let selector = h.rect(tempo_source_button_id(TempoSource::Tap));
     assert!(
-        heading[0].top() < column.top() + 16.0,
-        "content starts at the column top: {heading:?} vs {column:?}"
+        selector.top() < column.top() + 16.0,
+        "content starts at the column top: {selector:?} vs {column:?}"
     );
 }
 
@@ -6121,7 +6122,9 @@ fn the_legend_wraps_between_pairs_in_a_narrow_column() {
 
 #[test]
 fn a_short_column_scrolls_so_the_legend_stays_reachable() {
-    let (mut h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 400.0));
+    // Without the mode heading the fixed sections are shorter, so the window must be
+    // short enough that fixed sections + legend still overflow the column.
+    let (mut h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 320.0));
     let column = h.frontend.tempo_rect.expect("tempo column");
     // The column is too short for the fixed sections plus the legend, so the pane falls
     // back to one scrolling column with the legend last: below the fold at first.
@@ -6146,4 +6149,247 @@ fn a_short_column_scrolls_so_the_legend_stays_reachable() {
         column.contains_rect(cancel[0].expand(1.0)),
         "revealed inside the column: {cancel:?} vs {column:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Tempo pane polish (user-directed follow-up to ADR-0047): the halved BPM pill,
+// the centered mode selector, no mode heading, and no content clipped at the
+// column edges.
+// ---------------------------------------------------------------------------
+
+/// The pill body rect around the tempo pane's BPM text, and the text shape's font
+/// size and galley height — everything the pill's metrics derive from.
+fn bpm_pill_metrics(output: &FullOutput, wanted: &str) -> (Rect, FontId, f32) {
+    fn collect(shape: &Shape, wanted: &str, out: &mut Vec<(Rect, FontId, f32)>) {
+        match shape {
+            Shape::Text(t) if t.galley.text() == wanted => {
+                let font_id = t.galley.job.sections[0].format.font_id.clone();
+                out.push((t.visual_bounding_rect(), font_id, t.galley.rect.height()));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, wanted, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, wanted, &mut out);
+    }
+    assert_eq!(out.len(), 1, "BPM pill text drawn once: {out:?}");
+    out.pop().unwrap()
+}
+
+/// The pill body height the font metrics imply for a galley of `galley_h` at
+/// `font_size`: the galley height plus the vertical padding scaled from the pill
+/// font size, as [`tap_bpm_pill`] computes it.
+fn pill_body_height(galley_h: f32, font_size: f32) -> f32 {
+    let pad = font_size / crate::theme::DEFAULT_PILL_FONT_SIZE;
+    galley_h + 2.0 * PILL_PAD_Y * pad
+}
+
+#[test]
+fn the_bpm_pill_is_half_its_former_height_and_centered() {
+    let mut h = TempoPaneApp::harness(
+        TempoSource::Live,
+        Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        None,
+    );
+    h.settle();
+    let output = h.frame(vec![]);
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let (text, font_id, galley_h) = bpm_pill_metrics(&output, "128.4 BPM");
+    let pill = rects_with_fill(&output, translucent_pill_fill(0))
+        .into_iter()
+        .find(|shape| shape.rect.contains_rect(text))
+        .expect("the BPM pill body around its text");
+
+    // The measured body matches the font metrics at the rendered size, and the
+    // metrics at double that size (the old 4x scale against today's 2x) are twice
+    // as tall — so the pill is half its former height, from metrics, not magic
+    // numbers.
+    let measured = pill.rect.height();
+    let now = pill_body_height(galley_h, font_id.size);
+    let painter = h.ctx.debug_painter();
+    let doubled = painter.layout_no_wrap(
+        "128.4 BPM".to_owned(),
+        FontId::new(font_id.size * 2.0, font_id.family),
+        Color32::WHITE,
+    );
+    let before = pill_body_height(doubled.rect.height(), font_id.size * 2.0);
+    assert!(
+        (measured - now).abs() < 1.5,
+        "pill height matches its font metrics: {measured} vs {now}"
+    );
+    assert!(
+        (now / before - 0.5).abs() < 0.05,
+        "the metrics halve with the font scale: {now} vs {before}"
+    );
+    assert!(
+        (measured / before - 0.5).abs() < 0.08,
+        "the pill is about half its former height: {measured} vs {before}"
+    );
+    // The 2x scale itself is pinned against the body text, measured from a rendered
+    // body label — so reverting the scale constant fails here, not just in ratio.
+    let (_, body_font, _) = bpm_pill_metrics(&output, "cancel");
+    let expected = 2.0 * body_font.size.max(crate::theme::DEFAULT_PILL_FONT_SIZE);
+    assert!(
+        (font_id.size - expected).abs() < 0.01,
+        "the pill font is the 2x scale against the body text: {} vs {expected}",
+        font_id.size
+    );
+    // Centered horizontally in the column (the shared centered layout already did
+    // this; the selector rework must not disturb it).
+    assert!(
+        (pill.rect.center().x - column.center().x).abs() < 2.0,
+        "the pill is centered in the column: {:?} vs {column:?}",
+        pill.rect
+    );
+}
+
+#[test]
+fn the_source_selector_rows_are_centered_in_the_column() {
+    let sources = [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply];
+    let mut h = TempoPaneApp::harness(TempoSource::Tap, None, None);
+    h.settle();
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let rects: Vec<Rect> = sources
+        .iter()
+        .map(|source| h.rect(tempo_source_button_id(*source)))
+        .collect();
+    // One row at the default width, centered: equal gaps on both sides.
+    assert!(
+        rects
+            .iter()
+            .all(|r| (r.center().y - rects[0].center().y).abs() < 2.0),
+        "one selector row at the default width: {rects:?}"
+    );
+    let left = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+    let right = rects
+        .iter()
+        .map(|r| r.right())
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        ((left + right) / 2.0 - column.center().x).abs() < 2.0,
+        "the selector row is centered: left {left} right {right} vs {column:?}"
+    );
+
+    // Narrow the column until the selector wraps; every wrapped row stays centered.
+    let handle = h.rect(Id::unique(TEMPO_SPLIT_ID)).center();
+    h.move_to(handle);
+    h.press(handle);
+    h.move_to(handle - vec2(140.0, 0.0));
+    h.release();
+    h.settle();
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let rects: Vec<Rect> = sources
+        .iter()
+        .map(|source| h.rect(tempo_source_button_id(*source)))
+        .collect();
+    let mut rows: Vec<Vec<Rect>> = Vec::new();
+    for rect in rects {
+        match rows
+            .iter_mut()
+            .find(|row| (row[0].center().y - rect.center().y).abs() < 2.0)
+        {
+            Some(row) => row.push(rect),
+            None => rows.push(vec![rect]),
+        }
+    }
+    assert!(
+        rows.len() >= 2,
+        "the selector wrapped in the narrow column: {rows:?}"
+    );
+    for row in &rows {
+        let left = row.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+        let right = row
+            .iter()
+            .map(|r| r.right())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            ((left + right) / 2.0 - column.center().x).abs() < 2.0,
+            "each wrapped row is centered: {row:?} vs {column:?}"
+        );
+    }
+}
+
+#[test]
+fn the_pane_shows_no_mode_heading() {
+    for source in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
+        let live = (source != TempoSource::Tap)
+            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+        let mut h = TempoPaneApp::harness(source, live, None);
+        h.settle();
+        let output = h.frame(vec![]);
+        let shown = rendered_text(&output);
+        assert!(
+            shown.contains("Live-apply"),
+            "the pane is shown in {source:?} mode: {shown}"
+        );
+        for heading in ["Tap tempo", "Live tempo", "Live-apply tempo"] {
+            assert!(
+                !shown.contains(heading),
+                "no {heading:?} heading in {source:?} mode: {shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_tempo_pane_text_is_clipped_at_the_column_edges() {
+    for ppp in [1.0, 1.25, 1.5] {
+        for source in [TempoSource::Tap, TempoSource::Live] {
+            for narrow in [false, true] {
+                let live = (source != TempoSource::Tap)
+                    .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+                let mut h = TempoPaneApp::harness(source, live, None);
+                h.ctx.set_pixels_per_point(ppp);
+                if narrow {
+                    // A tall window keeps the pane in fill mode at the narrow width.
+                    h.size = vec2(1200.0, 1000.0);
+                    h.settle();
+                    let handle = h.rect(Id::unique(TEMPO_SPLIT_ID)).center();
+                    h.move_to(handle);
+                    h.press(handle);
+                    h.move_to(handle - vec2(140.0, 0.0));
+                    h.release();
+                }
+                h.settle();
+                let output = h.frame(vec![]);
+                let column = h.frontend.tempo_rect.expect("tempo column");
+                // Fill mode: the legend is visible without scrolling, so no tempo
+                // text may be clipped away (a short column legitimately clips below
+                // the fold, which is reachable by scrolling).
+                assert!(
+                    !visible_text_rects(&output, "cancel").is_empty(),
+                    "fill mode at ppp {ppp} {source:?} narrow={narrow}: the legend must be visible"
+                );
+                fn walk(shape: &Shape, clip: Rect, column: Rect, bad: &mut Vec<String>) {
+                    match shape {
+                        Shape::Text(t) => {
+                            let rect = t.visual_bounding_rect();
+                            if column.intersects(rect) && !clip.contains_rect(rect) {
+                                bad.push(format!(
+                                    "{:?}: rect {rect:?} clip {clip:?}",
+                                    t.galley.text()
+                                ));
+                            }
+                        }
+                        Shape::Vec(shapes) => {
+                            for shape in shapes {
+                                walk(shape, clip, column, bad);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut bad = Vec::new();
+                for clipped in &output.shapes {
+                    walk(&clipped.shape, clipped.clip_rect, column, &mut bad);
+                }
+                assert!(
+                    bad.is_empty(),
+                    "clipped tempo text at ppp {ppp} {source:?} narrow={narrow}: {bad:?}"
+                );
+            }
+        }
+    }
 }
