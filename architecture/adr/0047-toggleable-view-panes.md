@@ -41,9 +41,9 @@ keyboard contract collides with browsing and playback bindings.
    working exactly like the Ext plot. The rate preview label above the graphs is factor-only
    — track BPM and corrected target BPM are dropped from it, both remaining visible in the
    graphs and the tempo pill. Its state machine (ADR-0043's tap series, ADR-0044's live capture
-   and readings) survives hide/show. The tap binding resolves globally while the pane is
-   visible, yielding to text entry; the source-toggle, apply and cancel bindings resolve only
-   while the pane holds focus (decision 3). Hiding the pane stops live capture and resets flag
+   and readings) survives hide/show. The tap and apply bindings resolve globally while the
+   pane is visible, yielding to text entry; the source-toggle and cancel bindings resolve
+   only while the pane holds focus (decision 3). Hiding the pane stops live capture and resets flag
    and source to off/Tap (decision 3), preserving the tap series and reading history so a
    re-shown pane resumes where it left off; cancel does the same and additionally clears the
    series and history (a full reset) while leaving the pane visible; apply leaves the pane
@@ -62,10 +62,12 @@ keyboard contract collides with browsing and playback bindings.
    switching Ext back to Tap; a source-toggle binding moves Tap↔Ext, pane-focus-only, taking
    over the removed live-toggle binding's role (that binding leaves the tempo contexts); a
    flag-toggle binding switches the auto-apply flag, resolving globally while the pane is
-   visible, yielding to text entry; the apply binding applies the current estimate with the
-   flag off and keeps the tracked rate with it on; cancel cancels per decision 2. The
-   selector becomes two source pills (Tap, Ext) plus an auto-apply toggle pill, lit while
-   the flag is on.
+   visible, yielding to text entry; the apply binding resolves globally while the pane is
+   visible, yielding to text entry (decision 2), applying the current estimate with the flag
+   off and keeping the tracked rate with it on; the pane's focused contexts carry no apply
+   binding, so the activate binding keeps its file-browser role regardless of pane focus;
+   cancel cancels per decision 2. The selector becomes two source pills (Tap, Ext) plus an
+   auto-apply toggle pill, lit while the flag is on.
 4. **Focus cycles only visible panes** and re-shows the most recently hidden view when none is
    visible; a persisted focus on a hidden view is clamped on restore.
 5. **Visibility is app-owned**, persisted as a global `[views]` table in `state.toml` (default
@@ -91,9 +93,10 @@ keyboard contract collides with browsing and playback bindings.
   previously persisted player-height values (a one-time pane-size reset, the ADR-0036
   no-migration precedent) and gains the tempo column width.
 - The keymap gains the view-toggle bindings in the Global context; the tempo pane's key
-  resolution (tap and flag-toggle global-while-visible, source-toggle/apply/cancel
-  focus-only) keeps those bindings clear of the browsing and stop-playback bindings, and the
-  removed live-toggle binding leaves the tempo contexts.
+  resolution (tap, flag-toggle and apply global-while-visible, yielding to text entry;
+  source-toggle and cancel focus-only) keeps those bindings clear of the browsing and
+  stop-playback bindings, the activate binding keeps its file-browser role regardless of
+  pane focus, and the removed live-toggle binding leaves the tempo contexts.
 - ADR-0046 is superseded in part (always-visible search input); ADR-0043 is superseded in
   part (modal presentation only — the tap-matching mechanism stands); ADR-0044 is superseded
   in part (modal presentation and the three-source model — the live capture mechanism and
@@ -111,8 +114,8 @@ keyboard contract collides with browsing and playback bindings.
 - **Frontend-owned visibility in the `[layout]` slice** — rejected: the keymap must respect
   visibility (a hidden view's bindings must not fire), so visibility is app-owned state, not
   a frontend payload.
-- **All tempo keys global while the pane is visible** — rejected: the source-toggle, apply
-  and cancel bindings collide with browsing and stop-playback bindings; only the tap and
-  flag-toggle bindings resolve globally while visible (the tap yielding to text entry).
+- **All tempo keys global while the pane is visible** — rejected: the source-toggle and
+  cancel bindings collide with browsing and stop-playback bindings and stay focus-only; the
+  tap, flag-toggle and apply bindings resolve globally while visible, yielding to text entry.
 - **Per-root visibility in the root session** — rejected: window layout is global, not per
   root; visibility lives in the global `[views]` table.
