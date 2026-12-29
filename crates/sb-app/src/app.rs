@@ -513,9 +513,10 @@ impl App {
 
     /// The contexts a key press resolves through, most specific first (ADR-0047). Modal
     /// contexts take all input. Text entry (the search input) shadows every pane binding —
-    /// the tap and flag keys included — so typing still works. Otherwise the tap key resolves
-    /// while the tempo pane is visible but unfocused, the auto-apply flag key while the pane
-    /// is visible whatever the focus, then the focused pane's context, then `Global`;
+    /// the tap, flag and apply keys included — so typing still works. Otherwise the tap key
+    /// resolves while the tempo pane is visible but unfocused, the tempo pane's
+    /// global-while-visible keys (auto-apply flag and apply) while the pane is visible
+    /// whatever the focus, then the focused pane's context, then `Global`;
     /// `Global`'s binding of the tap key therefore only fires while the pane is hidden.
     fn contexts(&self) -> Vec<Context> {
         match &self.mode {
@@ -532,7 +533,7 @@ impl App {
             contexts.push(Context::TempoTap);
         }
         if self.views.tempo {
-            contexts.push(Context::TempoFlag);
+            contexts.push(Context::TempoGlobal);
         }
         contexts.push(match self.focus {
             Pane::Tree => Context::Tree,
@@ -778,10 +779,12 @@ impl App {
         self.selected_source().map(|(path, _)| path)
     }
 
-    /// The audio file under the cursor of the focused pane, and where it sits.
+    /// The audio file under the cursor of the focused pane, and where it sits. While the
+    /// tempo pane holds focus, Enter is left to the file browser (ADR-0047 amendment), so
+    /// the tempo focus reads the tree cursor exactly like the tree focus does.
     fn selected_source(&self) -> Option<(PathBuf, Origin)> {
         match self.focus {
-            Pane::Tree => self
+            Pane::Tree | Pane::Tempo => self
                 .tree
                 .selected()
                 .filter(|r| r.entry.kind == EntryKind::File)
@@ -790,16 +793,19 @@ impl App {
                 ShelfRowId::Member(shelf, item) => Some((item.path, Origin::Shelf(shelf))),
                 ShelfRowId::Shelf(_) => None,
             },
-            Pane::Tempo => None,
         }
     }
 
+    /// Activates the focused pane's cursor row. While the tempo pane holds focus, Enter is
+    /// left to the file browser (ADR-0047 amendment): the tree cursor row activates exactly
+    /// as with tree focus — a file plays from the start, a directory toggles — and focus
+    /// itself does not move.
     fn activate(&mut self) {
         if let Some((file, origin)) = self.selected_source() {
             return self.play_from_start(file, origin);
         }
         match self.focus {
-            Pane::Tree => {
+            Pane::Tree | Pane::Tempo => {
                 let on_dir = self
                     .tree
                     .selected()
@@ -820,8 +826,6 @@ impl App {
                     self.save_session();
                 }
             }
-            // The tempo pane has no rows to activate.
-            Pane::Tempo => {}
         }
     }
 
@@ -2627,8 +2631,12 @@ impl App {
                 mode: self.keymap.keys(context, &[Action::ToggleTempoSource]),
                 flag: self
                     .keymap
-                    .keys(Context::TempoFlag, &[Action::ToggleAutoApply]),
-                apply: self.keymap.keys(context, &[Action::ApplyTapTempo]),
+                    .keys(Context::TempoGlobal, &[Action::ToggleAutoApply]),
+                // The apply key resolves globally while the pane is visible (ADR-0047
+                // amendment), so its label comes from that context: "Ctrl+Enter".
+                apply: self
+                    .keymap
+                    .keys(Context::TempoGlobal, &[Action::ApplyTapTempo]),
                 cancel: self.keymap.keys(context, &[Action::Cancel]),
             }
         });

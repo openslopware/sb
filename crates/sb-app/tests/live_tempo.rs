@@ -144,7 +144,7 @@ fn e_toggles_tap_and_ext_while_the_pane_holds_focus() {
     assert_eq!(pane.tap, "t");
     assert_eq!(pane.mode, "e");
     assert_eq!(pane.flag, "Ctrl+a");
-    assert_eq!(pane.apply, "Enter");
+    assert_eq!(pane.apply, "Ctrl+Enter");
     assert_eq!(pane.cancel, "Esc");
     assert_eq!(
         h.live_input.take_calls(),
@@ -519,7 +519,7 @@ fn a_fresh_capture_session_starts_with_empty_rings() {
 }
 
 #[test]
-fn enter_in_ext_applies_the_snapshot_rate_and_keeps_capturing() {
+fn ctrl_enter_in_ext_applies_the_snapshot_rate_and_keeps_capturing() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     to_ext(&mut h);
@@ -528,12 +528,15 @@ fn enter_in_ext_applies_the_snapshot_rate_and_keeps_capturing() {
     assert_eq!(pane.track_bpm, Some(100.0));
     assert_eq!(pane.rate, Some(1.2), "120 detected over 100 track");
     h.player.take_calls();
-    h.press(Key::Enter);
+    h.ctrl_enter();
     let rates = set_rates(&mut h);
     assert_eq!(rates.len(), 1, "expected one SetRate, got {rates:?}");
     assert!((rates[0] - 1.2).abs() < 1e-6, "rate {}", rates[0]);
     let pane = tempo_pane(&h);
-    assert!(h.view().tempo.is_some(), "Enter keeps the pane visible");
+    assert!(
+        h.view().tempo.is_some(),
+        "ctrl+Enter keeps the pane visible"
+    );
     assert_eq!(pane.source, TempoSource::Ext, "the source is unchanged");
     assert!(!pane.auto_apply);
     assert_eq!(
@@ -544,7 +547,7 @@ fn enter_in_ext_applies_the_snapshot_rate_and_keeps_capturing() {
     assert_eq!(
         h.live_input.take_calls(),
         [LiveInputCall::Start],
-        "Enter keeps the capture running (ADR-0047)"
+        "ctrl+Enter keeps the capture running (ADR-0047)"
     );
 }
 
@@ -558,13 +561,13 @@ fn the_ext_rate_clamps_to_the_port_range() {
 }
 
 #[test]
-fn enter_in_ext_without_a_confident_reading_applies_nothing_and_keeps_the_pane() {
+fn ctrl_enter_in_ext_without_a_confident_reading_applies_nothing_and_keeps_the_pane() {
     // No reading at all.
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     to_ext(&mut h);
     h.player.take_calls();
-    h.press(Key::Enter);
+    h.ctrl_enter();
     assert_eq!(set_rates(&mut h), [], "no reading, no rate");
     assert!(h.view().tempo.is_some());
     // A reading below the confidence floor.
@@ -573,14 +576,17 @@ fn enter_in_ext_without_a_confident_reading_applies_nothing_and_keeps_the_pane()
     to_ext(&mut h);
     reading(&mut h, 120.0, 0.05);
     let pane = tempo_pane(&h);
-    assert_eq!(pane.rate, None, "below the floor Enter applies nothing");
+    assert_eq!(
+        pane.rate, None,
+        "below the floor ctrl+Enter applies nothing"
+    );
     assert_eq!(
         pane.live.as_ref().unwrap().bpm,
         Some(120.0),
         "the reading still shows"
     );
     h.player.take_calls();
-    h.press(Key::Enter);
+    h.ctrl_enter();
     assert_eq!(set_rates(&mut h), []);
     assert!(h.view().tempo.is_some());
     // No usable track tempo.
@@ -589,7 +595,7 @@ fn enter_in_ext_without_a_confident_reading_applies_nothing_and_keeps_the_pane()
     reading(&mut h, 120.0, 0.9);
     assert_eq!(tempo_pane(&h).rate, None);
     h.player.take_calls();
-    h.press(Key::Enter);
+    h.ctrl_enter();
     assert_eq!(set_rates(&mut h), []);
     assert!(h.view().tempo.is_some());
 }
@@ -610,9 +616,9 @@ fn ext_auto_follows_each_confident_reading_and_holds_on_dropout() {
     let rates = set_rates(&mut h);
     assert_eq!(rates.len(), 1);
     assert!((rates[0] - 1.5).abs() < 1e-6, "rate {}", rates[0]);
-    // Enter with the flag on keeps the tracked rate even while a rate is computable.
-    h.press(Key::Enter);
-    assert_eq!(set_rates(&mut h), [], "Enter keeps the tracked rate");
+    // ctrl+Enter with the flag on keeps the tracked rate even while a rate is computable.
+    h.ctrl_enter();
+    assert_eq!(set_rates(&mut h), [], "ctrl+Enter keeps the tracked rate");
     // A low-confidence reading holds the last rate.
     reading(&mut h, 200.0, 0.05);
     assert_eq!(set_rates(&mut h), [], "low confidence holds the last rate");
@@ -627,10 +633,13 @@ fn ext_auto_follows_each_confident_reading_and_holds_on_dropout() {
     h.tick();
     assert_eq!(set_rates(&mut h), []);
     assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.5);
-    // Enter with the flag on keeps the tracked rate and changes nothing.
-    h.press(Key::Enter);
+    // ctrl+Enter with the flag on keeps the tracked rate and changes nothing.
+    h.ctrl_enter();
     assert_eq!(set_rates(&mut h), []);
-    assert!(h.view().tempo.is_some(), "Enter keeps the pane visible");
+    assert!(
+        h.view().tempo.is_some(),
+        "ctrl+Enter keeps the pane visible"
+    );
     assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.5);
     assert_eq!(
         h.live_input.take_calls(),
@@ -863,15 +872,15 @@ fn esc_in_tap_clears_the_series_without_applying() {
 }
 
 #[test]
-fn enter_with_the_flag_on_keeps_the_capture_running() {
+fn ctrl_enter_with_the_flag_on_keeps_the_capture_running() {
     let mut h = playing();
     to_ext(&mut h);
     h.ctrl('a');
-    h.press(Key::Enter);
+    h.ctrl_enter();
     assert_eq!(
         h.live_input.take_calls(),
         [LiveInputCall::Start],
-        "Enter no longer closes the pane, so capture runs on (ADR-0047)"
+        "ctrl+Enter applies globally while visible; the pane and capture stay (ADR-0047 amendment)"
     );
     assert!(h.view().tempo.is_some());
     // Hiding the pane stops it.

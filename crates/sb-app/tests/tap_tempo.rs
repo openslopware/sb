@@ -86,7 +86,7 @@ fn the_pane_is_visible_by_default_in_the_tap_source() {
     assert_eq!(pane.tap, "t");
     assert_eq!(pane.mode, "e");
     assert_eq!(pane.flag, "Ctrl+a");
-    assert_eq!(pane.apply, "Enter");
+    assert_eq!(pane.apply, "Ctrl+Enter");
     assert_eq!(pane.cancel, "Esc");
     assert!(pane.tap_marks.is_empty() && pane.tap_estimates.is_empty());
     assert!(h.view().tree_visible && h.view().shelves_visible);
@@ -153,7 +153,7 @@ fn a_long_gap_restarts_the_series() {
 }
 
 #[test]
-fn enter_applies_the_matching_rate_and_keeps_the_pane_visible() {
+fn ctrl_enter_applies_the_matching_rate_and_keeps_the_pane_visible() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     focus_tempo(&mut h);
@@ -162,7 +162,7 @@ fn enter_applies_the_matching_rate_and_keeps_the_pane_visible() {
     assert_eq!(pane.track_bpm, Some(100.0));
     assert_eq!(pane.rate, Some(1.2), "120 tapped over 100 track");
     h.player.take_calls();
-    h.press(Key::Enter);
+    h.ctrl_enter();
     let calls = h.player.take_calls();
     let [PlayerCall::SetRate(rate)] = calls.as_slice() else {
         panic!("expected one SetRate, got {calls:?}");
@@ -177,19 +177,19 @@ fn enter_applies_the_matching_rate_and_keeps_the_pane_visible() {
 }
 
 #[test]
-fn enter_without_an_estimate_applies_nothing_and_keeps_the_pane() {
+fn ctrl_enter_without_an_estimate_applies_nothing_and_keeps_the_pane() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     focus_tempo(&mut h);
     h.ch('t');
     h.player.take_calls();
-    h.press(Key::Enter);
+    h.ctrl_enter();
     assert_eq!(h.player.take_calls(), [], "one tap estimates nothing");
     assert!(h.view().tempo.is_some());
 }
 
 #[test]
-fn enter_without_a_track_tempo_applies_nothing_and_keeps_the_pane() {
+fn ctrl_enter_without_a_track_tempo_applies_nothing_and_keeps_the_pane() {
     let mut h = playing();
     focus_tempo(&mut h);
     tap_at(&mut h, &[0, 500]);
@@ -197,7 +197,7 @@ fn enter_without_a_track_tempo_applies_nothing_and_keeps_the_pane() {
     assert_eq!(pane.track_bpm, None);
     assert_eq!(pane.rate, None);
     h.player.take_calls();
-    h.press(Key::Enter);
+    h.ctrl_enter();
     assert_eq!(h.player.take_calls(), [], "no track tempo, no rate");
     assert!(h.view().tempo.is_some());
 }
@@ -232,7 +232,7 @@ fn the_applied_rate_clamps_to_the_port_range() {
         "600 tapped over 60 track clamps"
     );
     h.player.take_calls();
-    h.press(Key::Enter);
+    h.ctrl_enter();
     assert_eq!(h.player.take_calls(), [PlayerCall::SetRate(4.0)]);
 }
 
@@ -286,9 +286,9 @@ fn tap_auto_sets_the_rate_on_each_tap_without_enter() {
         "an unchanged estimate sets nothing anew"
     );
     assert_eq!(tempo_pane(&h).taps, 3);
-    // Enter with the flag on keeps the tracked rate.
-    h.press(Key::Enter);
-    assert_eq!(set_rates(&mut h), [], "Enter keeps the tracked rate");
+    // ctrl+Enter with the flag on keeps the tracked rate.
+    h.ctrl_enter();
+    assert_eq!(set_rates(&mut h), [], "ctrl+Enter keeps the tracked rate");
     assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.2);
     // A new interval moves the tracked rate: taps at 0/500/1000/1250 ms average
     // 416.7 ms → 144 bpm over the 100 bpm track.
@@ -451,4 +451,110 @@ fn tap_rings_clear_on_cancel_and_survive_hide_and_source_switches() {
     assert_eq!(pane.taps, 0);
     assert!(pane.tap_marks.is_empty() && pane.tap_estimates.is_empty());
     assert!(h.view().tempo.is_some(), "Esc keeps the pane visible");
+}
+
+#[test]
+fn ctrl_enter_applies_while_the_pane_is_visible_and_unfocused() {
+    let mut h = playing();
+    track_tempo(&mut h, 100.0);
+    // Taps resolve while the pane is visible and the tree holds focus.
+    tap_at(&mut h, &[0, 500]);
+    assert_eq!(h.view().focus, Pane::Tree);
+    h.player.take_calls();
+    h.ctrl_enter();
+    let rates = set_rates(&mut h);
+    assert_eq!(rates.len(), 1, "ctrl+Enter applies globally while visible");
+    assert!((rates[0] - 1.2).abs() < 1e-6, "rate {}", rates[0]);
+    assert_eq!(h.view().focus, Pane::Tree, "applying moves no focus");
+}
+
+#[test]
+fn ctrl_enter_is_shadowed_by_search_text_entry() {
+    let mut h = playing();
+    track_tempo(&mut h, 100.0);
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 500]);
+    h.ch('/');
+    assert!(h.view().search.focused);
+    h.player.take_calls();
+    h.ctrl_enter();
+    assert_eq!(
+        set_rates(&mut h),
+        [],
+        "text entry shadows the global apply key"
+    );
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.0);
+    // Leaving the input, the same key applies.
+    h.press(Key::Esc);
+    h.ctrl_enter();
+    let rates = set_rates(&mut h);
+    assert_eq!(rates.len(), 1);
+    assert!((rates[0] - 1.2).abs() < 1e-6);
+}
+
+#[test]
+fn ctrl_enter_does_nothing_while_the_pane_is_hidden() {
+    let mut h = playing();
+    track_tempo(&mut h, 100.0);
+    tap_at(&mut h, &[0, 500]);
+    h.ch('p');
+    assert!(h.view().tempo.is_none());
+    h.player.take_calls();
+    h.ctrl_enter();
+    assert_eq!(
+        set_rates(&mut h),
+        [],
+        "the apply key is excluded while the pane is hidden"
+    );
+}
+
+#[test]
+fn enter_with_tempo_focus_plays_the_tree_cursor_file_from_the_start() {
+    let mut h = setup(FILES).build();
+    h.cursor_to("b.wav");
+    focus_tempo(&mut h);
+    assert_eq!(h.view().focus, Pane::Tempo);
+    h.press(Key::Enter);
+    assert_eq!(
+        h.loads(),
+        [path("b.wav")],
+        "Enter with tempo focus activates the tree cursor row (ADR-0047 amendment)"
+    );
+    assert_eq!(h.view().focus, Pane::Tempo, "focus does not move");
+    // Enter again restarts the playing file rather than reloading it.
+    h.tick();
+    h.player.take_calls();
+    h.press(Key::Enter);
+    assert!(
+        h.loads().is_empty(),
+        "the playing file restarts, not reloads"
+    );
+    assert_eq!(h.view().focus, Pane::Tempo);
+}
+
+#[test]
+fn enter_with_tempo_focus_toggles_the_tree_cursor_directory() {
+    let mut h = setup(&["dir/x.wav", "dir/y.wav", "z.wav"]).build();
+    h.cursor_to("dir");
+    focus_tempo(&mut h);
+    h.press(Key::Enter);
+    h.tick();
+    assert!(
+        h.tree().contains(&"  x.wav".to_string()),
+        "Enter with tempo focus expands the tree cursor directory: {:?}",
+        h.tree()
+    );
+    assert!(
+        h.library_calls()
+            .contains(&common::LibraryCall::List(path("dir"))),
+        "the expansion lists the directory"
+    );
+    assert_eq!(h.view().focus, Pane::Tempo, "focus does not move");
+    h.press(Key::Enter);
+    h.tick();
+    assert_eq!(
+        h.tree(),
+        vec!["dir/".to_string(), "z.wav".to_string()],
+        "Enter again collapses it"
+    );
 }

@@ -505,6 +505,12 @@ impl H {
             .dispatch(Input::Key(KeyPress::new(Key::Char(c), Mods::CTRL)));
     }
 
+    /// ctrl+Return — the tempo pane's global-while-visible apply key (ADR-0047 amendment).
+    pub fn ctrl_enter(&mut self) {
+        self.app
+            .dispatch(Input::Key(KeyPress::new(Key::Enter, Mods::CTRL)));
+    }
+
     pub fn text(&mut self, s: &str) {
         self.app.dispatch(Input::Text(s.into()));
     }
