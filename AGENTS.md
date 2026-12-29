@@ -85,7 +85,8 @@ before handing off. `make fix` applies fmt and clippy fixes.
 ## Debugging playbooks
 
 Lessons from landed increments. Add to this section when a debugging session costs more than an
-hour; delete rules that stop being true.
+hour; delete rules that stop being true. Not every environment error scenario needs an entry —
+prefer failing loudly (e.g. an out-of-disk-space error) over documenting workarounds.
 
 ### Index and scan issues: read the store before the code
 
@@ -129,12 +130,6 @@ Any timeout watching a counter updated at process-callback boundaries must excee
 period with margin. The PipeWire heard counter refreshes only at boundaries (~256 ms apart with
 daemon-default buffering); `TAIL_STALL` was 100 ms against that and cut file tails mid-gap.
 Measure the period first (temporary boundary logs), then set the constant.
-
-### Builds fail when the disk is nearly full
-
-- A release gate once stopped at a linker bus error with 141 MiB free. Check `df -h` first;
-  stale `CARGO_TARGET_DIR=target/<task>` directories accumulate across agent sessions and are
-  the usual cause. Clean them, then retry; `CARGO_INCREMENTAL=0` also reduces peak usage.
 
 ### SPA pods
 
