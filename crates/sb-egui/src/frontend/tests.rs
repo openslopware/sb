@@ -4575,9 +4575,7 @@ struct TempoPaneApp {
 
 impl TempoPaneApp {
     fn harness(source: TempoSource, live: Option<LiveTempo>, notice: Option<&str>) -> Harness {
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut view = DemoApp::new().view().clone();
-        view.tempo = Some(TempoPane {
+        Self::harness_with_pane(TempoPane {
             source,
             taps: 2,
             tapped_bpm: Some(120.0),
@@ -4589,7 +4587,13 @@ impl TempoPaneApp {
             live_key: "l".into(),
             apply: "Enter".into(),
             cancel: "Esc".into(),
-        });
+        })
+    }
+
+    fn harness_with_pane(pane: TempoPane) -> Harness {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut view = DemoApp::new().view().clone();
+        view.tempo = Some(pane);
         view.focus = Pane::Tempo;
         Harness::run(
             Box::new(Self {
@@ -4754,35 +4758,32 @@ fn the_active_source_is_highlighted_in_the_selector() {
 }
 
 #[test]
-fn the_hints_row_matches_the_active_source() {
+fn the_fixed_sections_match_the_active_source() {
+    let auto_apply = "auto-apply: the rate follows the detected beat";
     let mut h = settled(TempoSource::Tap, None, None);
-    let output = h.frame(vec![]);
-    let shown = rendered_text(&output);
-    for hint in ["tap", "live", "apply", "cancel"] {
-        assert!(
-            !text_rects(&output, hint).is_empty(),
-            "tap hint {hint:?}:\n{shown}"
-        );
-    }
-    assert!(text_rects(&output, "tap mode").is_empty(), "{shown}");
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown.contains("2 taps · track 120.0 BPM → rate 1.000 · 120.0 BPM"),
+        "tap track/rate label: {shown}"
+    );
+    assert!(
+        !shown.contains(auto_apply),
+        "no auto-apply line in tap mode: {shown}"
+    );
 
     let mut h = settled(
         TempoSource::Live,
         Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
         None,
     );
-    let output = h.frame(vec![]);
-    let shown = rendered_text(&output);
-    for hint in ["tap mode", "auto-apply", "apply", "cancel"] {
-        assert!(
-            !text_rects(&output, hint).is_empty(),
-            "live hint {hint:?}:\n{shown}"
-        );
-    }
-    assert!(text_rects(&output, "detect only").is_empty(), "{shown}");
+    let shown = rendered_text(&h.frame(vec![]));
     assert!(
-        text_rects(&output, "auto-apply: the rate follows the detected beat").is_empty(),
-        "no auto-apply status line in detect-and-display mode:\n{shown}"
+        shown.contains("track 120.0 BPM → rate 1.000 · 120.0 BPM"),
+        "live track/rate label: {shown}"
+    );
+    assert!(
+        !shown.contains(auto_apply),
+        "no auto-apply status line in detect-and-display mode: {shown}"
     );
 
     let mut h = settled(
@@ -4790,17 +4791,14 @@ fn the_hints_row_matches_the_active_source() {
         Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
         None,
     );
-    let output = h.frame(vec![]);
-    let shown = rendered_text(&output);
-    for hint in ["tap mode", "detect only", "keep", "revert"] {
-        assert!(
-            !text_rects(&output, hint).is_empty(),
-            "live-apply hint {hint:?}:\n{shown}"
-        );
-    }
+    let shown = rendered_text(&h.frame(vec![]));
     assert!(
-        !text_rects(&output, "auto-apply: the rate follows the detected beat").is_empty(),
-        "the auto-apply status line:\n{shown}"
+        shown.contains("track 120.0 BPM → rate 1.000 · 120.0 BPM"),
+        "live-apply track/rate label: {shown}"
+    );
+    assert!(
+        shown.contains(auto_apply),
+        "the auto-apply status line: {shown}"
     );
 }
 
@@ -5970,7 +5968,7 @@ fn visible_text_rects(output: &FullOutput, wanted: &str) -> Vec<Rect> {
 }
 
 #[test]
-fn tap_mode_fills_the_column_with_the_legend_pinned_at_the_bottom() {
+fn tap_mode_fills_the_column_down_to_the_bottom() {
     let (mut h, _, analysis, _) = real_harness(&["a.wav"]);
     analysis.script(
         FacetKind::Tempo,
@@ -5987,19 +5985,15 @@ fn tap_mode_fills_the_column_with_the_legend_pinned_at_the_bottom() {
     let output = h.frame(vec![]);
     let column = h.frontend.tempo_rect.expect("tempo column");
 
-    // The legend is pinned at the bottom: its last row sits at the column bottom
+    // With no legend, the leftover height is distributed as extra spacing between the
+    // sections, so the last section — the track label — reaches the column bottom
     // (minus the pane frame's padding), with no dead gap below it.
-    let cancel = text_rects(&output, "cancel");
-    assert_eq!(cancel.len(), 1, "legend cancel hint drawn once: {cancel:?}");
-    assert!(
-        cancel[0].bottom() > column.bottom() - 16.0 && cancel[0].bottom() <= column.bottom() + 1.0,
-        "legend pinned at the column bottom: {cancel:?} vs {column:?}"
-    );
-    // The content fills downward instead of clustering at the top: the leftover height
-    // is distributed as extra spacing between the sections, so the track label sits
-    // well below the column's middle.
     let track = text_rects(&output, "0 taps · track 120.0 BPM");
     assert_eq!(track.len(), 1, "track label drawn once: {track:?}");
+    assert!(
+        track[0].bottom() > column.bottom() - 16.0 && track[0].bottom() <= column.bottom() + 1.0,
+        "the last section reaches the column bottom: {track:?} vs {column:?}"
+    );
     assert!(
         track[0].center().y > column.center().y,
         "tap content fills the column: {track:?} vs {column:?}"
@@ -6024,19 +6018,17 @@ fn live_mode_grows_the_capture_wave_and_plot_with_the_column_height() {
     h.frame(vec![text("l")]);
     assert_eq!(h.view().tempo.as_ref().unwrap().source, TempoSource::Live);
     h.settle();
-    let output = h.frame(vec![]);
+    h.frame(vec![]);
     let column = h.frontend.tempo_rect.expect("tempo column");
     let wave_short = h.rect(live_wave_id());
     let plot_short = h.rect(live_plot_id());
-    // The legend is fully inside the column.
-    for label in ["tap mode", "auto-apply", "apply", "cancel"] {
-        for rect in text_rects(&output, label) {
-            assert!(
-                column.contains_rect(rect.expand(1.0)),
-                "legend {label:?} inside the column: {rect:?} vs {column:?}"
-            );
-        }
-    }
+    // With no legend, the flexible middle extends to the column bottom: the plot —
+    // the last section — ends at the column bottom minus the pane frame's padding.
+    assert!(
+        plot_short.bottom() > column.bottom() - 16.0
+            && plot_short.bottom() <= column.bottom() + 1.0,
+        "the plot reaches the column bottom: {plot_short:?} vs {column:?}"
+    );
 
     // A taller window gives a taller column, and the visualizations grow with it.
     let (mut tall, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 1000.0));
@@ -6047,6 +6039,12 @@ fn live_mode_grows_the_capture_wave_and_plot_with_the_column_height() {
     tall.settle();
     let wave_tall = tall.rect(live_wave_id());
     let plot_tall = tall.rect(live_plot_id());
+    let tall_column = tall.frontend.tempo_rect.expect("tempo column");
+    assert!(
+        plot_tall.bottom() > tall_column.bottom() - 16.0
+            && plot_tall.bottom() <= tall_column.bottom() + 1.0,
+        "the plot reaches the tall column's bottom: {plot_tall:?} vs {tall_column:?}"
+    );
     assert!(
         wave_tall.height() > wave_short.height() + 20.0,
         "capture wave grows with the column: {wave_short:?} -> {wave_tall:?}"
@@ -6058,96 +6056,35 @@ fn live_mode_grows_the_capture_wave_and_plot_with_the_column_height() {
 }
 
 #[test]
-fn the_legend_wraps_between_pairs_in_a_narrow_column() {
-    let (mut h, _, _, _) = real_harness(&["a.wav"]);
-    // Narrow the tempo column by dragging its split handle: at ~300pt the last key pill
-    // fits at the end of a legend row while its label does not, so pairs only stay
-    // together if the layout wraps between them.
-    let handle = h.rect(Id::unique(TEMPO_SPLIT_ID)).center();
-    h.move_to(handle);
-    h.press(handle);
-    h.move_to(handle - vec2(60.0, 0.0));
-    h.release();
-    h.settle();
+fn a_short_column_scrolls_so_the_last_section_stays_reachable() {
+    // Without the legend the fixed sections are shorter still, so the window must be
+    // short enough that they overflow the column.
+    let (mut h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 240.0));
     let column = h.frontend.tempo_rect.expect("tempo column");
-    assert!(
-        (column.width() - 285.0).abs() < 20.0,
-        "column narrowed by the drag: {column:?}"
-    );
-    let output = h.frame(vec![]);
-    // Every hint pair stays together on one row and fully inside the column.
-    for (key, label) in [
-        ("t", "tap"),
-        ("l", "live"),
-        ("Enter", "apply"),
-        ("Esc", "cancel"),
-    ] {
-        // The selector carries the same key pills near the top; the legend's are below
-        // the column's middle.
-        let pills: Vec<Rect> = text_rects(&output, key)
-            .into_iter()
-            .filter(|r| r.center().y > column.center().y)
-            .collect();
-        let labels = text_rects(&output, label);
-        assert_eq!(pills.len(), 1, "one legend pill for {key:?}: {pills:?}");
-        assert_eq!(
-            labels.len(),
-            1,
-            "one legend label for {label:?}: {labels:?}"
-        );
-        let (pill, label) = (pills[0], labels[0]);
-        assert!(
-            (pill.center().y - label.center().y).abs() < 2.0,
-            "pair {key:?}/{label:?} stays on one row: {pill:?} {label:?}"
-        );
-        for rect in [pill, label] {
-            assert!(
-                column.contains_rect(rect.expand(1.0)),
-                "pair {key:?}/{label:?} fully inside the column: {rect:?} vs {column:?}"
-            );
-        }
-    }
-    // And it did wrap: the pairs span more than one row.
-    let mut rows: Vec<f32> = ["tap", "live", "apply", "cancel"]
-        .iter()
-        .map(|label| text_rects(&output, label)[0].center().y)
-        .collect();
-    rows.sort_by(|a, b| a.total_cmp(b));
-    rows.dedup_by(|a, b| (*a - *b).abs() < 2.0);
-    assert!(
-        rows.len() >= 2,
-        "the legend wrapped to multiple rows: {rows:?}"
-    );
-}
-
-#[test]
-fn a_short_column_scrolls_so_the_legend_stays_reachable() {
-    // Without the mode heading the fixed sections are shorter, so the window must be
-    // short enough that fixed sections + legend still overflow the column.
-    let (mut h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 320.0));
-    let column = h.frontend.tempo_rect.expect("tempo column");
-    // The column is too short for the fixed sections plus the legend, so the pane falls
-    // back to one scrolling column with the legend last: below the fold at first.
+    // Nothing is playing, so the last section is the no-track-tempo label; the column
+    // is too short for the fixed sections, so the pane falls back to one scrolling
+    // column with that label last: below the fold at first.
+    let label = "no usable track tempo · Enter applies nothing";
     let output = h.frame(vec![]);
     assert!(
-        visible_text_rects(&output, "cancel").is_empty(),
-        "the legend starts below the fold in a short column: {column:?}"
+        visible_text_rects(&output, label).is_empty(),
+        "the last section starts below the fold in a short column: {column:?}"
     );
-    // Scrolling the column down reveals the legend fully inside the column.
+    // Scrolling the column down reveals the last section fully inside the column.
     let at = column.center();
     for _ in 0..12 {
         h.wheel(at, MouseWheelUnit::Point, vec2(0.0, -7.0));
     }
     let output = h.frame(vec![]);
-    let cancel = visible_text_rects(&output, "cancel");
+    let shown = visible_text_rects(&output, label);
     assert_eq!(
-        cancel.len(),
+        shown.len(),
         1,
-        "the legend is reachable by scrolling: {cancel:?}"
+        "the last section is reachable by scrolling: {shown:?}"
     );
     assert!(
-        column.contains_rect(cancel[0].expand(1.0)),
-        "revealed inside the column: {cancel:?} vs {column:?}"
+        column.contains_rect(shown[0].expand(1.0)),
+        "revealed inside the column: {shown:?} vs {column:?}"
     );
 }
 
@@ -6174,7 +6111,7 @@ fn bpm_pill_metrics(output: &FullOutput, wanted: &str) -> (Rect, FontId, f32) {
     for clipped in &output.shapes {
         collect(&clipped.shape, wanted, &mut out);
     }
-    assert_eq!(out.len(), 1, "BPM pill text drawn once: {out:?}");
+    assert_eq!(out.len(), 1, "text drawn exactly once: {out:?}");
     out.pop().unwrap()
 }
 
@@ -6229,7 +6166,8 @@ fn the_bpm_pill_is_half_its_former_height_and_centered() {
     );
     // The 2x scale itself is pinned against the body text, measured from a rendered
     // body label — so reverting the scale constant fails here, not just in ratio.
-    let (_, body_font, _) = bpm_pill_metrics(&output, "cancel");
+    // The selector's segment labels are body text and outlived the legend.
+    let (_, body_font, _) = bpm_pill_metrics(&output, "Live-apply");
     let expected = 2.0 * body_font.size.max(crate::theme::DEFAULT_PILL_FONT_SIZE);
     assert!(
         (font_id.size - expected).abs() < 0.01,
@@ -6355,12 +6293,20 @@ fn no_tempo_pane_text_is_clipped_at_the_column_edges() {
                 h.settle();
                 let output = h.frame(vec![]);
                 let column = h.frontend.tempo_rect.expect("tempo column");
-                // Fill mode: the legend is visible without scrolling, so no tempo
-                // text may be clipped away (a short column legitimately clips below
-                // the fold, which is reachable by scrolling).
+                // Fill mode: the last section is visible without scrolling, so no
+                // tempo text may be clipped away (a short column legitimately clips
+                // below the fold, which is reachable by scrolling).
+                let fill_mode = match source {
+                    TempoSource::Tap => !visible_text_rects(
+                        &output,
+                        "2 taps · track 120.0 BPM → rate 1.000 · 120.0 BPM",
+                    )
+                    .is_empty(),
+                    _ => column.contains_rect(h.rect(live_plot_id())),
+                };
                 assert!(
-                    !visible_text_rects(&output, "cancel").is_empty(),
-                    "fill mode at ppp {ppp} {source:?} narrow={narrow}: the legend must be visible"
+                    fill_mode,
+                    "fill mode at ppp {ppp} {source:?} narrow={narrow}: the last section must be visible"
                 );
                 fn walk(shape: &Shape, clip: Rect, column: Rect, bad: &mut Vec<String>) {
                     match shape {
@@ -6390,6 +6336,132 @@ fn no_tempo_pane_text_is_clipped_at_the_column_edges() {
                     "clipped tempo text at ppp {ppp} {source:?} narrow={narrow}: {bad:?}"
                 );
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tempo pane without the hotkey legend (user-directed follow-up): the source
+// selector's pills carry the shortcut explanations as tooltips instead.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_source_selector_pills_explain_their_shortcuts_on_hover() {
+    // Custom key labels prove the tooltip text follows the pane's dynamic labels
+    // rather than hardcoded keys.
+    let pane = |source: TempoSource| TempoPane {
+        source,
+        taps: 2,
+        tapped_bpm: Some(120.0),
+        live: (source != TempoSource::Tap)
+            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        track_bpm: Some(120.0),
+        rate: Some(1.0),
+        notice: None,
+        tap: "x".to_owned(),
+        live_key: "v".to_owned(),
+        apply: "F2".to_owned(),
+        cancel: "Backspace".to_owned(),
+    };
+    for source in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
+        let pane = pane(source);
+        let expected = tempo_source_tooltip(&pane, source);
+        assert!(
+            expected.contains("F2") && expected.contains("Backspace"),
+            "the tooltip carries the dynamic key labels: {expected:?}"
+        );
+        let mut h = TempoPaneApp::harness_with_pane(pane);
+        h.settle();
+        // No tooltip before hovering.
+        let output = h.frame(vec![]);
+        assert!(
+            text_rects(&output, &expected).is_empty(),
+            "no tooltip before hover in {source:?} mode"
+        );
+        // Hover the segment and let egui's tooltip delay elapse (0.5 s of still
+        // pointer at 0.05 s per frame).
+        let rect = h.rect(tempo_source_button_id(source));
+        h.move_to(rect.center());
+        let mut shown = None;
+        for _ in 0..40 {
+            let output = h.frame(vec![]);
+            let rects = text_rects(&output, &expected);
+            if !rects.is_empty() {
+                shown = Some(rects);
+                break;
+            }
+        }
+        let shown =
+            shown.unwrap_or_else(|| panic!("no tooltip on hover in {source:?} mode: {expected:?}"));
+        assert!(
+            shown.iter().all(|r| r.width() > 0.0 && r.height() > 0.0),
+            "the tooltip is painted in {source:?} mode: {shown:?}"
+        );
+    }
+
+    // The wording itself, pinned against the default key labels.
+    let h = TempoPaneApp::harness(TempoSource::Tap, None, None);
+    let pane = h.view().tempo.clone().expect("tempo pane");
+    assert_eq!(
+        tempo_source_tooltip(&pane, TempoSource::Tap),
+        "Tap the beat with t. Enter applies the matching rate, Esc cancels."
+    );
+    assert_eq!(
+        tempo_source_tooltip(&pane, TempoSource::Live),
+        "Detect the beat on the live input with l; press l again for auto-apply. Enter applies, Esc cancels."
+    );
+    assert_eq!(
+        tempo_source_tooltip(&pane, TempoSource::LiveApply),
+        "The rate follows the detected beat. l returns to detect-only, Enter keeps the rate, Esc reverts."
+    );
+}
+
+#[test]
+fn the_pane_shows_no_hotkey_legend() {
+    for source in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
+        let live = (source != TempoSource::Tap)
+            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+        let mut h = TempoPaneApp::harness(source, live, None);
+        h.settle();
+        let output = h.frame(vec![]);
+        let column = h.frontend.tempo_rect.expect("tempo column");
+        // Every visible text inside the column...
+        fn walk(shape: &Shape, clip: Rect, column: Rect, out: &mut Vec<String>) {
+            match shape {
+                Shape::Text(t) => {
+                    let rect = t.visual_bounding_rect();
+                    if column.intersects(rect) && clip.contains_rect(rect) {
+                        out.push(t.galley.text().to_owned());
+                    }
+                }
+                Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, column, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, clipped.clip_rect, column, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "Live-apply"),
+            "the pane is shown in {source:?} mode: {texts:?}"
+        );
+        // ...and none of the old legend's hint texts remain in it.
+        for hint in [
+            "tap",
+            "live",
+            "apply",
+            "cancel",
+            "tap mode",
+            "auto-apply",
+            "detect only",
+            "keep",
+            "revert",
+        ] {
+            assert!(
+                !texts.iter().any(|t| t == hint),
+                "no legend hint {hint:?} in {source:?} mode: {texts:?}"
+            );
         }
     }
 }

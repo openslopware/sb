@@ -2615,6 +2615,34 @@ pub(crate) fn tempo_source_button_id(source: TempoSource) -> Id {
     Id::unique(("tempo-source", source))
 }
 
+/// The tooltip of a mode-selector segment: the source's shortcuts with the pane's
+/// dynamic key labels, so the text cannot drift from the keymap. Known to tests.
+/// The mode-switch keys themselves show as key pills on the segments, so each
+/// tooltip covers what the segment's source does with the remaining keys.
+pub(crate) fn tempo_source_tooltip(pane: &TempoPane, source: TempoSource) -> String {
+    let (tap, live, apply, cancel) = (
+        pane.tap.as_str(),
+        pane.live_key.as_str(),
+        pane.apply.as_str(),
+        pane.cancel.as_str(),
+    );
+    match source {
+        TempoSource::Tap => {
+            format!("Tap the beat with {tap}. {apply} applies the matching rate, {cancel} cancels.")
+        }
+        TempoSource::Live => {
+            format!(
+                "Detect the beat on the live input with {live}; press {live} again for auto-apply. {apply} applies, {cancel} cancels."
+            )
+        }
+        TempoSource::LiveApply => {
+            format!(
+                "The rate follows the detected beat. {live} returns to detect-only, {apply} keeps the rate, {cancel} reverts."
+            )
+        }
+    }
+}
+
 /// The capture waveform's rect, stable across frames and known to tests.
 pub(crate) fn live_wave_id() -> Id {
     Id::unique("tempo-live-wave")
@@ -2749,67 +2777,6 @@ fn tempo_flexible(
     live_tempo_plot(ui, theme, &live.history, track_bpm, plot_h);
 }
 
-/// The size of a legend pair (key pill + label): the pill, the item spacing and the
-/// label's natural width, and the taller of the two heights. Computed from the same
-/// font metrics the widgets use, so the wrapped legend layout can allocate each pair as
-/// one atomic item: pairs wrap between each other, never across a pair.
-fn legend_pair_size(ui: &Ui, theme: &Theme, key: &str, label: &str) -> Vec2 {
-    let pill = key_pill_size(ui, theme, key);
-    let font = TextStyle::Body.resolve(ui.style());
-    let label_galley =
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
-    let label_size = label_galley.size();
-    vec2(
-        pill.x + ui.spacing().item_spacing.x + label_size.x,
-        pill.y.max(label_size.y),
-    )
-}
-
-/// The tempo pane's hotkey legend: one pair (key pill + label) per hint, wrapped between
-/// pairs — each pair is measured and allocated as one atomic item, so the wrapped layout
-/// never splits a pair across lines.
-fn tempo_legend(ui: &mut Ui, theme: &Theme, pane: &TempoPane) {
-    let hints: [(&str, &str); 4] = match pane.source {
-        TempoSource::Tap => [
-            (pane.tap.as_str(), "tap"),
-            (pane.live_key.as_str(), "live"),
-            (pane.apply.as_str(), "apply"),
-            (pane.cancel.as_str(), "cancel"),
-        ],
-        TempoSource::Live => [
-            (pane.tap.as_str(), "tap mode"),
-            (pane.live_key.as_str(), "auto-apply"),
-            (pane.apply.as_str(), "apply"),
-            (pane.cancel.as_str(), "cancel"),
-        ],
-        TempoSource::LiveApply => [
-            (pane.tap.as_str(), "tap mode"),
-            (pane.live_key.as_str(), "detect only"),
-            (pane.apply.as_str(), "keep"),
-            (pane.cancel.as_str(), "revert"),
-        ],
-    };
-    ui.vertical_centered(|ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (index, (key, label)) in hints.iter().enumerate() {
-                if index > 0 {
-                    ui.add_space(16.0);
-                }
-                let pair = legend_pair_size(ui, theme, key, label);
-                let _ = ui.allocate_ui_with_layout(
-                    pair,
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        key_pill(ui, theme, key);
-                        ui.label(*label);
-                    },
-                );
-            }
-        });
-    });
-}
-
 /// Render `add` in an invisible child ui spanning `column` and return its result plus the
 /// content's measured height. Invisible uis paint nothing and take no input, so this is
 /// side-effect free; interactive widgets must use a non-interactive sense in the pass.
@@ -2829,13 +2796,15 @@ fn measure_invisible<R>(ui: &mut Ui, column: Rect, add: impl FnOnce(&mut Ui) -> 
 /// as a pane since ADR-0047, formerly the tap-tempo modal): one pane, three tempo
 /// sources. The pane consumes the column's full height in every source: the fixed
 /// sections (source selector, BPM pill, track/rate label, notice) keep their natural
-/// height, the hotkey legend is pinned at the bottom, and the flexible middle takes
-/// what remains — in the live sources the capture wave and the detected-BPM plot
-/// share it ([`LIVE_WAVE_SHARE`] to the wave, each at or above its minimum), in tap mode
-/// the leftover is distributed as even extra spacing between the sections. When the
-/// column is too short for the fixed sections, the legend and the flexible minimums,
-/// the pane falls back to one scrolling column with the legend last, so every section
-/// stays reachable and nothing is clipped unreachably.
+/// height and the flexible middle takes all that remains down to the column bottom —
+/// in the live sources the capture wave and the detected-BPM plot share it
+/// ([`LIVE_WAVE_SHARE`] to the wave, each at or above its minimum), in tap mode the
+/// leftover is distributed as even extra spacing between the sections. When the
+/// column is too short for the fixed sections and the flexible minimums, the pane
+/// falls back to one scrolling column, so every section — the plot in the live
+/// sources, the track label in tap mode — stays reachable and nothing is clipped
+/// unreachably. The pane carries no hotkey legend: the source selector's pills
+/// explain their shortcuts in tooltips ([`tempo_source_tooltip`]).
 ///
 /// All content is inset from the pane frame's inner rect by [`TEMPO_CONTENT_PAD`] on
 /// every side, inside each clipping region: egui rounds a scroll area's content rect
@@ -2856,7 +2825,6 @@ fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>
     let (gaps, fixed_h) = measure_invisible(ui, column, |ui| {
         tempo_fixed_sections(ui, theme, pane, out, Sense::hover(), 0.0)
     });
-    let (_, legend_h) = measure_invisible(ui, column, |ui| tempo_legend(ui, theme, pane));
     let (_, flexible_min_h) = match live {
         Some(live) => measure_invisible(ui, column, |ui| {
             tempo_flexible(
@@ -2871,20 +2839,12 @@ fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>
         None => ((), 0.0),
     };
 
-    // The legend is pinned at the bottom; a SECTION_PAD gap separates it from the top
-    // region holding the fixed sections and the flexible middle. Each region's
-    // clipping viewport extends TEMPO_CONTENT_PAD past its content on every side, so
-    // the content inside never sits flush against a clip edge.
-    let legend_content =
-        Rect::from_min_max(pos2(column.left(), column.bottom() - legend_h), column.max);
-    let top_content = Rect::from_min_max(
-        column.min,
-        pos2(column.right(), legend_content.top() - SECTION_PAD),
-    );
+    // The content fills the whole column down to its bottom; the clipping viewport
+    // extends TEMPO_CONTENT_PAD past it on every side, so the content inside never
+    // sits flush against a clip edge.
     let pad = vec2(TEMPO_CONTENT_PAD, TEMPO_CONTENT_PAD);
-    let legend_viewport = legend_content.expand2(pad);
-    let top_viewport = top_content.expand2(pad);
-    let min_total_h = fixed_h + flexible_min_h + SECTION_PAD + legend_h;
+    let top_viewport = column.expand2(pad);
+    let min_total_h = fixed_h + flexible_min_h;
     let leftover = (column.height() - min_total_h).max(0.0);
     let fill = column.height() >= min_total_h;
 
@@ -2943,18 +2903,9 @@ fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>
                     }
                 });
             });
-        // The legend is pinned at the bottom of the column, fully visible.
-        let mut legend_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(legend_viewport)
-                .layout(egui::Layout::top_down(egui::Align::Min))
-                .id_salt("tempo-legend"),
-        );
-        legend_ui.shrink_clip_rect(legend_viewport);
-        inset_content(&mut legend_ui, |content| tempo_legend(content, theme, pane));
     } else {
-        // Too short for the fixed sections, the flexible minimums and the legend: one
-        // scrolling column with the legend last, so every section stays reachable.
+        // Too short for the fixed sections and the flexible minimums: one scrolling
+        // column, so every section stays reachable.
         ScrollArea::vertical()
             .id_salt("tempo-pane-scroll")
             .show(ui, |ui| {
@@ -2970,8 +2921,6 @@ fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>
                             LIVE_PLOT_MIN_HEIGHT,
                         );
                     }
-                    content.add_space(SECTION_PAD);
-                    tempo_legend(content, theme, pane);
                 });
             });
     }
@@ -3118,7 +3067,7 @@ fn tempo_source_selector(
         for &index in &row.segments {
             let size = sizes[index];
             let rect = Rect::from_min_size(pos2(x, y + (row.height - size.y) / 2.0), size);
-            tempo_source_segment(ui, theme, pane.source, &segments[index], rect, out, sense);
+            tempo_source_segment(ui, theme, pane, &segments[index], rect, out, sense);
             x += size.x + TEMPO_SEGMENT_GAP;
         }
         y += row.height + row_gap;
@@ -3127,19 +3076,20 @@ fn tempo_source_selector(
 
 /// One mode-selector segment: the key pill and the source's name inside a
 /// clickable pill, highlighted while that source is active, painted into `rect`
-/// as laid out by [`tempo_source_selector`].
+/// as laid out by [`tempo_source_selector`], with a tooltip explaining the
+/// source's shortcuts ([`tempo_source_tooltip`]).
 /// `segment` is (source, label, key) as built by [`tempo_source_selector`].
 fn tempo_source_segment(
     ui: &mut Ui,
     theme: &Theme,
-    active: TempoSource,
+    pane: &TempoPane,
     segment: &(TempoSource, &str, &str),
     rect: Rect,
     out: &mut Vec<Input>,
     sense: Sense,
 ) {
     let (source, label, key) = *segment;
-    let on = source == active;
+    let on = source == pane.source;
     let key_color = theme.color(ColorName::Peach);
     let text_color = if on {
         theme.color(ColorName::Sky)
@@ -3147,7 +3097,13 @@ fn tempo_source_segment(
         theme.color(ColorName::Subtext0)
     };
     let parts = tempo_source_segment_parts(ui, theme, key, label, key_color, text_color);
-    let response = ui.interact(rect, tempo_source_button_id(source), sense);
+    let mut response = ui.interact(rect, tempo_source_button_id(source), sense);
+    if sense.senses_click() {
+        // Only the real render attaches the tooltip: the invisible measuring pass
+        // is disabled, so its response could never hover, and it must not register
+        // the widget's accessibility description twice either.
+        response = response.on_hover_text(tempo_source_tooltip(pane, source));
+    }
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
