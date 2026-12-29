@@ -86,10 +86,6 @@ needed. Tests that need the real PipeWire daemon are skipped unless opted in:
 SB_PIPEWIRE_TEST=1 cargo test -p sb-audio --all-features --test pipewire_live
 ```
 
-Known flake: the `sb-index` `selection::*` lock-contention tests fail intermittently
-under full parallel workspace load (reproduces on any checkout); run them alone to
-confirm.
-
 ### Packaging
 
 ```sh

@@ -105,6 +105,9 @@ fn root_local_is_selected_with_locks_outside_the_root() {
 #[test]
 fn second_process_uses_xdg_then_memory() {
     let f = fixture();
+    // Held across the drop-then-relock below: a crash-helper child forked in between would
+    // inherit the lock fds and keep the flocks alive until its exec (see lock_hold_guard).
+    let _guard = lock_hold_guard();
     let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
     assert_eq!(first.store.persistence(), IndexPersistence::RootLocal);
 
@@ -157,6 +160,9 @@ fn root_local_failure_falls_back_to_xdg_or_memory() {
     // .samplebrowser as a plain file: unknown path, never overwritten.
     fs::write(f.root.join(".samplebrowser"), b"user data").unwrap();
 
+    // Held across the drop-then-relock below: a crash-helper child forked in between would
+    // inherit the lock fds and keep the flocks alive until its exec (see lock_hold_guard).
+    let _guard = lock_hold_guard();
     let selected = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
     assert_eq!(selected.store.persistence(), IndexPersistence::XdgFallback);
     let warning = selected.warning.as_deref().expect("fallback warning");
@@ -181,6 +187,9 @@ fn root_local_failure_falls_back_to_xdg_or_memory() {
 fn xdg_fallback_holds_both_locks_and_contention_is_reported() {
     let f = fixture();
     fs::write(f.root.join(".samplebrowser"), b"user data").unwrap();
+    // Held across the drop-then-relock below: a crash-helper child forked in between would
+    // inherit the lock fds and keep the flocks alive until its exec (see lock_hold_guard).
+    let _guard = lock_hold_guard();
     let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
     assert_eq!(first.store.persistence(), IndexPersistence::XdgFallback);
     first.store.publish(&snapshot(2)).unwrap();
@@ -295,6 +304,9 @@ fn missing_directories_are_created() {
 #[test]
 fn corrupt_root_local_is_quarantined_with_a_notice() {
     let f = fixture();
+    // Held across the drop-then-relock below: a crash-helper child forked in between would
+    // inherit the lock fds and keep the flocks alive until its exec (see lock_hold_guard).
+    let _guard = lock_hold_guard();
     let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
     first.store.publish(&snapshot(3)).unwrap();
     drop(first);
