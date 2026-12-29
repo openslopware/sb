@@ -72,10 +72,10 @@ pub use search::find as find_match;
 pub use session::{Session, ShelfCursor, ShelvesSession, TreeSession};
 pub use settings::{LoopUnit, SeekStep, SeekStepError, Settings};
 pub use shelf::{AddOutcome, Shelf, ShelfError, ShelfItem, ShelfName, ShelfSet};
-pub use state::{ShelvesState, StateKey, StateStore, StateStoreExt};
+pub use state::{ShelvesState, StateKey, StateStore, StateStoreExt, ViewsState};
 pub use timeline::{Frame, InvalidRegion, Region};
 pub use view::{
     AppHandle, EntryKind, FolderTempo, HoldWidth, Level, ListView, LivePeak, LiveTempo,
     LiveTempoPoint, Modal, NowPlaying, PickerItem, PlayState, SearchBox, ShelfRow, Status,
-    TempoReading, TreeRow, ViewModel,
+    TempoPane, TempoReading, TreeRow, ViewModel,
 };
