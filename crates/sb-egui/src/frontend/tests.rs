@@ -7675,7 +7675,7 @@ fn ctrl_return_applies_while_tree_focused_with_the_pane_visible() {
 }
 
 #[test]
-fn enter_with_tempo_focused_activates_the_tree_cursor_file() {
+fn enter_with_the_tempo_pane_focused_activates_the_tree_cursor_file() {
     let (mut h, _, _, _) = real_harness(&["a.wav", "b.wav"]);
     h.settle();
     assert!(h.view().now_playing.is_none(), "nothing playing yet");
@@ -7694,8 +7694,8 @@ fn enter_with_tempo_focused_activates_the_tree_cursor_file() {
     h.frame(vec![text("p")]);
     h.frame(vec![text("t")]);
     assert_eq!(h.view().focus, Pane::Tempo);
-    // Plain Enter keeps its file-browser role (ADR-0047 amendment): the frontend yields
-    // it and the app activates the tree cursor row.
+    // Plain Enter keeps its file-browser role (ADR-0047 amendment): the frontend leaves
+    // it to the keymap and the app activates the tree cursor row.
     h.take_log();
     h.frame(vec![key(egui::Key::Enter)]);
     let log = h.take_log();

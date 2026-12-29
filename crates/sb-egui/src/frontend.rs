@@ -558,11 +558,10 @@ impl Frontend {
             let view = self.app.view();
             let text_mode =
                 matches!(view.modal, Some(Modal::ShelfPicker { .. })) || view.search.focused;
-            let browsing = view.modal.is_none() && view.help.is_none() && !view.search.focused;
             // The tempo pane is not a text entry and not a modal: browsing stays true while
-            // it holds focus, so the wave and hold keys keep working. Its own keys (tap,
-            // mode, apply, cancel) resolve in the app's pane context.
-            let tempo_focused = view.focus == Pane::Tempo && view.tempo.is_some();
+            // it holds focus, so the wave and hold keys keep working; its own keys resolve
+            // in the app's pane context.
+            let browsing = view.modal.is_none() && view.help.is_none() && !view.search.focused;
             let looping = view
                 .now_playing
                 .as_ref()
@@ -575,7 +574,7 @@ impl Frontend {
                 self.waveform.keys.push(nudge);
                 return false;
             }
-            if self.take_enter(event, browsing, looping, tempo_focused) {
+            if self.take_enter(event, browsing, looping) {
                 return false;
             }
             if browsing && let Event::Text(text) = event {
@@ -599,21 +598,12 @@ impl Frontend {
     /// pointer or scroll hold stays inert after the lock-in until it ends, as the loop key's
     /// does.
     ///
-    /// The lock-in takes precedence over the tempo-focus yield below — ADR-0026 is
-    /// unconditional while a hold gesture is active. Modified `Enter` (ctrl or alt held)
-    /// yields to the keymap first, so ctrl+Return reaches the global-while-visible apply
-    /// binding even during a hold. Repeats of an already-taken press stay swallowed in any
-    /// focus state. Only when no hold is active does the tempo-focus yield apply (ADR-0047
-    /// amendment): the pane's contexts are more specific than the hold handling, and there
-    /// `Enter` keeps its file-browser role (the activate binding) — apply is the
-    /// global-while-visible ctrl+Return binding.
-    fn take_enter(
-        &mut self,
-        event: &Event,
-        browsing: bool,
-        looping: bool,
-        tempo_focused: bool,
-    ) -> bool {
+    /// The lock-in is unconditional while a hold gesture is active (ADR-0026). Modified
+    /// `Enter` (ctrl or alt held) yields to the keymap first, so ctrl+Return reaches the
+    /// global-while-visible apply binding even during a hold. Repeats of an already-taken
+    /// press stay swallowed in any focus state. Otherwise the press falls through to the
+    /// keymap.
+    fn take_enter(&mut self, event: &Event, browsing: bool, looping: bool) -> bool {
         match event {
             Event::Key {
                 key: egui::Key::Enter,
@@ -635,8 +625,8 @@ impl Frontend {
                     || self.waveform.scroll_holding
                     || self.waveform.pointer_taken
                     || self.waveform.scroll_taken;
-                // The lock-in takes precedence over the tempo-focus yield (ADR-0026):
-                // while a hold is active, Enter never reaches the core.
+                // The lock-in is unconditional while a hold is active (ADR-0026): Enter
+                // never reaches the core.
                 if browsing && holding {
                     self.waveform.enter_taken = true;
                     if looping {
@@ -648,11 +638,7 @@ impl Frontend {
                     }
                     return true;
                 }
-                // Only with no hold active does the tempo-focus yield apply (ADR-0047):
-                // Enter keeps its file-browser role there.
-                if tempo_focused {
-                    return false;
-                }
+                // No hold active: the press falls through to the keymap.
                 false
             }
             Event::Key {
@@ -748,18 +734,18 @@ impl Frontend {
         // No persisted player height yet: migrate a legacy browser height (the player gets
         // what the browser left) or start at the default. Resolved here every frame until
         // the first save persists it.
-        let mut player_height = self.layout.player_height;
-        if player_height.is_none() {
-            let player = self
-                .legacy_files_height
-                .map(|files| available - files)
-                .unwrap_or(Layout::PLAYER_DEFAULT_HEIGHT);
-            player_height = Some(player.clamp(Layout::PLAYER_MIN_HEIGHT, player_max).round());
-            self.legacy_files_height = None;
-        }
-        let player_effective = player_height
-            .unwrap_or(Layout::PLAYER_DEFAULT_HEIGHT)
-            .clamp(Layout::PLAYER_MIN_HEIGHT, player_max);
+        let player_height = match self.layout.player_height {
+            Some(height) => height,
+            None => {
+                let player = self
+                    .legacy_files_height
+                    .map(|files| available - files)
+                    .unwrap_or(Layout::PLAYER_DEFAULT_HEIGHT);
+                self.legacy_files_height = None;
+                player.clamp(Layout::PLAYER_MIN_HEIGHT, player_max).round()
+            }
+        };
+        let player_effective = player_height.clamp(Layout::PLAYER_MIN_HEIGHT, player_max);
         let browser_height = (available - player_effective).max(0.0);
         // The browser panel's own drag range: down to its minimum (the player growing to
         // fill) and up to what leaves the player its minimum.
@@ -955,7 +941,7 @@ impl Frontend {
 
         let layout = Layout {
             files_height: None,
-            player_height: dragged_player_height.or(player_height),
+            player_height: dragged_player_height.or(Some(player_height)),
             tempo_width: tempo_width.round(),
             minimap_height: self.waveform.minimap_height.round(),
             waveform_pane_height: None,
