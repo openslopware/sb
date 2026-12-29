@@ -310,16 +310,31 @@ pub struct TempoPane {
     pub auto_apply: bool,
     /// Taps recorded in the current series; the opening key press does not count.
     pub taps: usize,
-    /// The estimated external tempo, once two taps span an interval (tap source).
+    /// The estimated tempo, once two taps span an interval (tap source); shown in the
+    /// BPM pill.
     pub tapped_bpm: Option<f32>,
     /// The live input's reading and history; `Some` exactly when the source is `Ext`
     /// (flag on or off), `None` when it is `Tap`.
     pub live: Option<LiveTempo>,
-    /// The loaded track's source tempo at the playhead, when one is usable.
+    /// Recent tap trigger ages for the upper capture graph, in seconds before view
+    /// derivation, oldest first; filled exactly when the source is `Tap` (mirroring
+    /// `live`'s some-iff-`Ext` contract) and empty when it is `Ext`. The app computes the
+    /// ages at derive time (`now - instant`), like [`LiveTempoPoint::age`]. Bounded ring
+    /// semantics are the app's concern; this payload is a snapshot.
+    pub tap_marks: Vec<f32>,
+    /// `(age in seconds before view derivation, tapped BPM estimate)` points for the lower
+    /// plot, oldest first; filled exactly when the source is `Tap` and empty when it is
+    /// `Ext`. Points exist from the second tap of a series onward; the plot draws them
+    /// like the Ext reading history, with the track-BPM reference line.
+    pub tap_estimates: Vec<(f32, f32)>,
+    /// The loaded track's source tempo at the playhead, when one is usable; drawn as the
+    /// lower plot's reference line.
     pub track_bpm: Option<f32>,
     /// The rate the apply key applies when the flag is off, or the currently tracked
     /// rate when it is on: source ÷ track, clamped to the port range. `None` when no
-    /// estimate or no track tempo exists — the apply key then applies nothing.
+    /// estimate or no track tempo exists — the apply key then applies nothing. The rate
+    /// preview renders only this factor: the track BPM is the lower plot's reference
+    /// line and the corrected target BPM equals the detected BPM shown in the pill.
     pub rate: Option<f32>,
     /// A domain notice, such as the live input failing to start (ADR-0044).
     pub notice: Option<String>,
@@ -382,6 +397,8 @@ mod tests {
             taps: 0,
             tapped_bpm: None,
             live: None,
+            tap_marks: Vec::new(),
+            tap_estimates: Vec::new(),
             track_bpm: None,
             rate: None,
             notice: None,
@@ -401,6 +418,58 @@ mod tests {
             for b in &states[i + 1..] {
                 assert_ne!(a, b, "all four source/flag states are distinct");
             }
+        }
+    }
+
+    #[test]
+    fn tempo_pane_graph_payloads_follow_the_source() {
+        let pane = |source: TempoSource, auto_apply: bool| {
+            let tap = source == TempoSource::Tap;
+            TempoPane {
+                source,
+                auto_apply,
+                taps: 2,
+                tapped_bpm: tap.then_some(120.0),
+                live: (!tap).then(|| LiveTempo {
+                    bpm: Some(128.0),
+                    confidence: Some(0.9),
+                    wave: Arc::from([]),
+                    history: Arc::from([]),
+                }),
+                tap_marks: if tap { vec![2.0, 0.5] } else { Vec::new() },
+                tap_estimates: if tap {
+                    vec![(2.0, 118.0), (0.5, 120.0)]
+                } else {
+                    Vec::new()
+                },
+                track_bpm: Some(124.0),
+                rate: Some(0.97),
+                notice: None,
+                tap: "t".into(),
+                mode: "e".into(),
+                flag: "ctrl+a".into(),
+                apply: "Enter".into(),
+                cancel: "Esc".into(),
+            }
+        };
+        for auto_apply in [false, true] {
+            let tap = pane(TempoSource::Tap, auto_apply);
+            assert!(tap.live.is_none(), "Tap carries no live payload");
+            assert_eq!(
+                tap.tap_marks,
+                vec![2.0, 0.5],
+                "Tap fills the capture graph, oldest first"
+            );
+            assert_eq!(
+                tap.tap_estimates,
+                vec![(2.0, 118.0), (0.5, 120.0)],
+                "Tap fills the lower plot, oldest first"
+            );
+
+            let ext = pane(TempoSource::Ext, auto_apply);
+            assert!(ext.live.is_some(), "Ext fills the live payload");
+            assert!(ext.tap_marks.is_empty(), "Ext carries no tap marks");
+            assert!(ext.tap_estimates.is_empty(), "Ext carries no tap estimates");
         }
     }
 }
