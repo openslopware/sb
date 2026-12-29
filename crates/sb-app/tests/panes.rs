@@ -243,10 +243,31 @@ fn hiding_the_tree_clears_the_search_focus_but_keeps_the_term_filtering() {
 fn derive_view_reports_the_visibility_flags_and_the_tempo_pane() {
     let mut h = setup(FILES).build();
     assert!(h.view().tree_visible && h.view().shelves_visible);
-    assert!(h.view().tempo.is_some());
+    let pane = h.view().tempo.as_ref().unwrap();
+    assert_eq!(pane.source, TempoSource::Tap);
+    assert!(!pane.auto_apply);
+    assert!(pane.live.is_none(), "Tap derives no live section");
+    assert_eq!(pane.mode, "e", "the source-toggle key label");
+    assert_eq!(pane.flag, "Ctrl+a", "the auto-apply key label");
     assert!(
         h.view().modal.is_none(),
         "the modal never carries the tempo pane"
+    );
+    // Ext derives the live section, flag on or off; the flag is reported independently.
+    h.act(Action::SelectTempoSource(TempoSource::Ext));
+    let pane = h.view().tempo.as_ref().unwrap();
+    assert_eq!(pane.source, TempoSource::Ext);
+    assert!(pane.live.is_some(), "Ext derives the live section");
+    assert!(!pane.auto_apply);
+    h.ctrl('a');
+    let pane = h.view().tempo.as_ref().unwrap();
+    assert!(
+        pane.auto_apply,
+        "the flag is reported independently of the source"
+    );
+    assert!(
+        pane.live.is_some(),
+        "Ext+auto still derives the live section"
     );
     h.act(Action::TogglePane(Pane::Tempo));
     assert!(
@@ -280,10 +301,10 @@ fn an_unreadable_views_slice_starts_all_visible_with_a_warning() {
     );
 }
 
-// ---- the tempo pane's key resolution (ADR-0047 decision 2) ----
+// ---- the tempo pane's key resolution (ADR-0047 decision 2, ADR-0047 amendment) ----
 
 #[test]
-fn text_entry_shadows_the_tap_key() {
+fn text_entry_shadows_the_tap_and_flag_keys() {
     let mut h = setup(FILES).build();
     h.ch('/');
     assert!(h.view().search.focused);
@@ -292,6 +313,11 @@ fn text_entry_shadows_the_tap_key() {
         h.view().tempo.as_ref().unwrap().taps,
         0,
         "typing t does not tap while the search input holds focus"
+    );
+    h.ctrl('a');
+    assert!(
+        !h.view().tempo.as_ref().unwrap().auto_apply,
+        "text entry shadows the flag key too"
     );
     assert_eq!(h.view().search.term, "");
     h.text("t");
@@ -326,12 +352,61 @@ fn the_tap_key_resolves_while_the_pane_is_visible_but_unfocused() {
 }
 
 #[test]
+fn the_flag_key_resolves_while_the_pane_is_visible_whatever_the_focus() {
+    let mut h = setup(FILES).build();
+    assert_eq!(h.view().focus, Pane::Tree);
+    h.ctrl('a');
+    assert!(
+        h.view().tempo.as_ref().unwrap().auto_apply,
+        "ctrl+a toggles the flag with the tree focused (ADR-0047 amendment)"
+    );
+    assert_eq!(h.view().focus, Pane::Tree, "the flag key moves no focus");
+    h.ctrl('a');
+    assert!(!h.view().tempo.as_ref().unwrap().auto_apply);
+    // With the tempo pane focused too.
+    h.act(Action::OpenTapTempo);
+    h.ctrl('a');
+    assert!(h.view().tempo.as_ref().unwrap().auto_apply);
+    h.ctrl('a');
+    assert!(!h.view().tempo.as_ref().unwrap().auto_apply);
+    // While the pane is hidden the flag key does not resolve at all: press it behind the
+    // hidden pane's back, re-show, and the flag must still be off.
+    h.ch('p');
+    assert!(h.view().tempo.is_none());
+    h.ctrl('a');
+    h.ch('t');
+    assert!(
+        !h.view().tempo.as_ref().unwrap().auto_apply,
+        "the flag key is excluded while the pane is hidden"
+    );
+}
+
+#[test]
+fn the_source_toggle_key_is_pane_focus_only() {
+    let mut h = setup(FILES).build();
+    h.ch('e');
+    assert_eq!(
+        h.view().tempo.as_ref().unwrap().source,
+        TempoSource::Tap,
+        "e does not resolve with the tree focused"
+    );
+    h.act(Action::OpenTapTempo);
+    assert_eq!(h.view().focus, Pane::Tempo);
+    h.ch('e');
+    assert_eq!(
+        h.view().tempo.as_ref().unwrap().source,
+        TempoSource::Ext,
+        "e toggles the source while the pane holds focus"
+    );
+}
+
+#[test]
 fn the_focused_pane_context_shadows_global() {
     let mut h = setup(FILES).build();
     h.act(Action::OpenTapTempo);
     assert_eq!(h.view().focus, Pane::Tempo);
-    h.ch('l');
-    assert_eq!(h.view().tempo.as_ref().unwrap().source, TempoSource::Live);
+    h.ch('e');
+    assert_eq!(h.view().tempo.as_ref().unwrap().source, TempoSource::Ext);
     h.ch('t');
     assert_eq!(
         h.view().tempo.as_ref().unwrap().source,

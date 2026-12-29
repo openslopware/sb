@@ -135,7 +135,7 @@ Press `?` in the app for the full list.
 | `v` | Toggle spectrogram |
 | `b` | Hold loop width: ms, 1/4, 1/2, 1 beat, 1, 2, 4 bars |
 | `Ctrl` + `Up` / `Down` | Wider / narrower hold loop, also while it plays |
-| `t` | Tempo pane: shows and focuses it when hidden, taps the beat while it is visible — match the track's rate to an external beat. With the pane focused: `l` switches the live input (detect and display; `l` again toggles auto-apply, `t` returns to tapping; the modes are also clickable), `Enter` applies the matching rate, `Esc` cancels (in auto-apply: reverts to the rate held when tracking started). Hiding the pane stops the live input and reverts auto-apply but keeps your taps; `Esc` clears them |
+| `t` | Tempo pane: shows and focuses it when hidden; taps the beat in Tap mode, returns to Tap mode from EXT — match the track's rate to a beat. With the pane focused: `e` switches between Tap and EXT (external input), `Enter` applies the matching rate (`Esc` cancels; with auto-apply on, `Enter` keeps the tracked rate and `Esc` reverts to the rate held when tracking started). `ctrl+a` toggles auto-apply anywhere while the pane is visible — the rate then follows your taps (Tap) or the detected beat (EXT) continuously. Hiding the pane stops the input and reverts auto-apply but keeps your taps; `Esc` clears them. Modes and auto-apply are also clickable pills |
 | drag on waveform | Scrub like vinyl; let go to spin back up |
 | `q` | Quit |
 

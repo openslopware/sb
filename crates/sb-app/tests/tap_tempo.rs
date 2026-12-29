@@ -1,5 +1,6 @@
-//! The tempo pane in the tap source (ADR-0043; a pane inside the player region since
-//! ADR-0047, formerly the tap-tempo modal).
+//! The tempo pane in the Tap source (ADR-0043; a pane inside the player region since
+//! ADR-0047, formerly the tap-tempo modal), with and without the auto-apply flag
+//! (ADR-0047 amendment).
 
 mod common;
 
@@ -61,14 +62,32 @@ fn tap_at(h: &mut H, offsets_ms: &[u64]) {
     }
 }
 
+/// The rates of the `SetRate` calls recorded since the last take.
+fn set_rates(h: &mut H) -> Vec<f32> {
+    h.player
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::SetRate(rate) => Some(rate),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn the_pane_is_visible_by_default_in_the_tap_source() {
     let h = playing();
     let pane = tempo_pane(&h);
     assert_eq!(pane.source, TempoSource::Tap);
+    assert!(!pane.auto_apply);
     assert_eq!(pane.taps, 0);
     assert_eq!(pane.tapped_bpm, None);
-    assert!(pane.live.is_none(), "tap mode shows no live section");
+    assert!(pane.live.is_none(), "Tap shows no live section");
+    assert_eq!(pane.tap, "t");
+    assert_eq!(pane.mode, "e");
+    assert_eq!(pane.flag, "Ctrl+a");
+    assert_eq!(pane.apply, "Enter");
+    assert_eq!(pane.cancel, "Esc");
     assert!(h.view().tree_visible && h.view().shelves_visible);
 }
 
@@ -196,6 +215,7 @@ fn esc_resets_the_series_but_keeps_the_pane_visible() {
     assert_eq!(pane.taps, 0, "Esc clears the tap series");
     assert_eq!(pane.tapped_bpm, None);
     assert_eq!(pane.source, TempoSource::Tap);
+    assert!(!pane.auto_apply);
     assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.0);
 }
 
@@ -228,7 +248,57 @@ fn hiding_the_pane_preserves_the_tap_series() {
     assert_eq!(
         pane.source,
         TempoSource::Tap,
-        "a hidden pane returns to tap"
+        "a hidden pane returns to Tap"
+    );
+    assert!(!pane.auto_apply, "a hidden pane returns with the flag off");
+}
+
+#[test]
+fn tap_auto_sets_the_rate_on_each_tap_without_enter() {
+    let mut h = playing();
+    track_tempo(&mut h, 100.0);
+    focus_tempo(&mut h);
+    h.ctrl('a');
+    assert!(tempo_pane(&h).auto_apply);
+    h.player.take_calls();
+    // The first tap spans no interval: nothing to track yet.
+    h.ch('t');
+    assert_eq!(set_rates(&mut h), [], "one tap estimates nothing");
+    // The second tap yields an estimate: the rate follows at once, no Enter.
+    h.advance_ms(500);
+    h.ch('t');
+    let rates = set_rates(&mut h);
+    assert_eq!(rates.len(), 1, "Tap+auto applies the estimate on the tap");
+    assert!((rates[0] - 1.2).abs() < 1e-6, "rate {}", rates[0]);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.2);
+    assert_eq!(
+        tempo_pane(&h).rate,
+        Some(1.2),
+        "with the flag on the pane shows the tracked rate"
+    );
+    // A third tap at the same interval changes no estimate: no redundant SetRate.
+    h.advance_ms(500);
+    h.ch('t');
+    assert_eq!(
+        set_rates(&mut h),
+        [],
+        "an unchanged estimate sets nothing anew"
+    );
+    assert_eq!(tempo_pane(&h).taps, 3);
+    // Enter with the flag on keeps the tracked rate.
+    h.press(Key::Enter);
+    assert_eq!(set_rates(&mut h), [], "Enter keeps the tracked rate");
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.2);
+    // A new interval moves the tracked rate: taps at 0/500/1000/1250 ms average
+    // 416.7 ms → 144 bpm over the 100 bpm track.
+    h.advance_ms(250);
+    h.ch('t');
+    let rates = set_rates(&mut h);
+    assert_eq!(rates.len(), 1);
+    assert!(
+        (rates[0] - 1.44).abs() < 1e-6,
+        "144 tapped over 100 track: {}",
+        rates[0]
     );
 }
 

@@ -5,8 +5,8 @@ use sb_core::{Action, Key, KeyPress, Mods, Pane, TempoSource};
 
 /// Where a key press is resolved. A modal context takes all keyboard input and text entry
 /// shadows every pane binding; otherwise the tap key's context (while the tempo pane is
-/// visible but unfocused), the focused pane's context and `Global` are tried in that order
-/// (ADR-0047).
+/// visible but unfocused), the auto-apply flag's context (while the pane is visible, any
+/// focus), the focused pane's context and `Global` are tried in that order (ADR-0047).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Context {
     Global,
@@ -17,12 +17,15 @@ pub(crate) enum Context {
     Confirm,
     Help,
     TapTempo,
-    /// The tempo pane in a live source (ADR-0044): `t` returns to tapping.
-    TapTempoLive,
+    /// The tempo pane in the Ext source (ADR-0044): `t` returns to tapping.
+    TempoExt,
     /// The tap key while the tempo pane is visible but does not hold focus (ADR-0047):
     /// binds only the tap key, shadowing `Global`'s show-the-pane binding of the same key.
     /// Text entry and the focused pane's context shadow it in turn.
     TempoTap,
+    /// The auto-apply flag key while the tempo pane is visible, whatever the focus
+    /// (ADR-0047 amendment): binds only the flag key. Text entry shadows it while typing.
+    TempoFlag,
 }
 
 struct Binding {
@@ -351,9 +354,9 @@ impl Default for Keymap {
         );
         bind(
             Context::TapTempo,
-            &[ch('l')],
-            Action::ToggleLiveTempo,
-            "live input: detect the beat on the default input device",
+            &[ch('e')],
+            Action::ToggleTempoSource,
+            "external source: detect the beat on the input device",
         );
         bind(
             Context::TapTempo,
@@ -364,24 +367,24 @@ impl Default for Keymap {
         bind(Context::TapTempo, &[plain(Key::Esc)], Cancel, "cancel");
 
         bind(
-            Context::TapTempoLive,
+            Context::TempoExt,
             &[ch('t')],
             Action::SelectTempoSource(TempoSource::Tap),
             "back to tapping",
         );
         bind(
-            Context::TapTempoLive,
-            &[ch('l')],
-            Action::ToggleLiveTempo,
-            "live input: switch detect-and-display / auto-apply",
+            Context::TempoExt,
+            &[ch('e')],
+            Action::ToggleTempoSource,
+            "back to tapping",
         );
         bind(
-            Context::TapTempoLive,
+            Context::TempoExt,
             &[plain(Key::Enter)],
             Action::ApplyTapTempo,
             "apply the matching rate",
         );
-        bind(Context::TapTempoLive, &[plain(Key::Esc)], Cancel, "cancel");
+        bind(Context::TempoExt, &[plain(Key::Esc)], Cancel, "cancel");
 
         // The tap key resolves while the tempo pane is visible but unfocused (ADR-0047),
         // shadowing Global's show-the-pane binding of the same key.
@@ -390,6 +393,15 @@ impl Default for Keymap {
             &[ch('t')],
             Action::TapTempo,
             "tap the beat",
+        );
+
+        // The auto-apply flag key resolves while the tempo pane is visible, whatever the
+        // focus (ADR-0047 amendment); text entry shadows it while typing.
+        bind(
+            Context::TempoFlag,
+            &[ctrl(Key::Char('a'))],
+            Action::ToggleAutoApply,
+            "auto-apply: the rate follows the tapped or detected beat",
         );
 
         Self { bindings }
@@ -538,6 +550,10 @@ mod tests {
             Some(Action::TapTempo)
         );
         assert_eq!(
+            map.resolve(&[Context::TapTempo], ch('e')),
+            Some(Action::ToggleTempoSource)
+        );
+        assert_eq!(
             map.resolve(&[Context::TapTempo], plain(Key::Enter)),
             Some(Action::ApplyTapTempo)
         );
@@ -547,24 +563,32 @@ mod tests {
         );
         assert_eq!(
             map.resolve(&[Context::TapTempo], ch('l')),
-            Some(Action::ToggleLiveTempo)
+            None,
+            "l left the tempo contexts (ADR-0047 amendment)"
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempoLive], ch('t')),
+            map.resolve(&[Context::TempoExt], ch('t')),
             Some(Action::SelectTempoSource(TempoSource::Tap))
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempoLive], ch('l')),
-            Some(Action::ToggleLiveTempo)
+            map.resolve(&[Context::TempoExt], ch('e')),
+            Some(Action::ToggleTempoSource)
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempoLive], plain(Key::Enter)),
+            map.resolve(&[Context::TempoExt], plain(Key::Enter)),
             Some(Action::ApplyTapTempo)
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempoLive], plain(Key::Esc)),
+            map.resolve(&[Context::TempoExt], plain(Key::Esc)),
             Some(Action::Cancel)
         );
+        assert_eq!(
+            map.resolve(&[Context::TempoExt], ch('l')),
+            None,
+            "l left the tempo contexts (ADR-0047 amendment)"
+        );
+        // The source-toggle key is pane-focus-only: Global does not bind it.
+        assert_eq!(map.resolve(&[Context::Global], ch('e')), None);
         assert_eq!(
             map.resolve(&[Context::Tree], ch('t')),
             None,
@@ -586,13 +610,38 @@ mod tests {
             Some(Action::TapTempo),
             "TempoTap shadows Global's show-the-pane binding"
         );
-        for key in [plain(Key::Enter), plain(Key::Esc), ch('l')] {
+        for key in [plain(Key::Enter), plain(Key::Esc), ch('l'), ch('e')] {
             assert_eq!(
                 map.resolve(&[Context::TempoTap], key),
                 None,
                 "TempoTap binds only the tap key"
             );
         }
+        // The auto-apply flag key (ADR-0047 amendment): only in TempoFlag, which the app
+        // includes while the pane is visible; Global leaves ctrl+a unbound (plain a is
+        // the autoplay toggle, and character bindings require the ctrl modifier to match).
+        assert_eq!(
+            map.resolve(&[Context::TempoFlag], ctrl(Key::Char('a'))),
+            Some(Action::ToggleAutoApply)
+        );
+        assert_eq!(map.resolve(&[Context::Global], ctrl(Key::Char('a'))), None);
+        assert_eq!(
+            map.resolve(&[Context::Global], ch('a')),
+            Some(Action::ToggleAutoplay),
+            "plain a is untouched"
+        );
+        for key in [ch('t'), ch('e'), plain(Key::Enter), plain(Key::Esc)] {
+            assert_eq!(
+                map.resolve(&[Context::TempoFlag], key),
+                None,
+                "TempoFlag binds only the flag key"
+            );
+        }
+        let rows = map.help(&[Context::TempoFlag]);
+        assert!(rows.contains(&(
+            "Ctrl+a".into(),
+            "auto-apply: the rate follows the tapped or detected beat".into()
+        )));
     }
 
     #[test]
@@ -612,8 +661,9 @@ mod tests {
                 Context::Search,
                 Context::Picker,
                 Context::TapTempo,
-                Context::TapTempoLive,
+                Context::TempoExt,
                 Context::TempoTap,
+                Context::TempoFlag,
             ] {
                 assert_eq!(
                     map.resolve(&[context], ch(key)),

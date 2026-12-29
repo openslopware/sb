@@ -107,10 +107,14 @@ enum Mode {
 /// The tempo pane's state machine (ADR-0043, extended by ADR-0044; presented as a pane
 /// inside the player region since ADR-0047, formerly the tap-tempo modal). Independent of
 /// [`Mode`]: the state survives hiding and re-showing the pane, which only stops the capture,
-/// reverts a live-applied rate and resets the source (ADR-0047).
+/// reverts a tracked rate and resets flag and source (ADR-0047).
 struct TempoState {
     /// The active tempo source; a hidden pane is always back in `Tap`.
     source: TempoSource,
+    /// The auto-apply flag (ADR-0047 amendment): while on, the rate follows the tapped or
+    /// detected beat continuously. Independent of `source`, it persists across source
+    /// switches; a hidden pane is always back to off.
+    auto_apply: bool,
     /// The tap times of the current series (ADR-0043); preserved across source switches and
     /// hide/show.
     taps: Vec<Instant>,
@@ -123,11 +127,11 @@ struct TempoState {
     reading: Option<(f32, f32)>,
     /// A domain notice, such as the live input failing to start.
     notice: Option<String>,
-    /// The rate a live-apply revert returns to (ADR-0044): the rate held when tracking
-    /// started — the last rate set outside live-apply tracking (the rate control, Enter in
-    /// the tap or live source, a fresh load's 1.0). Tracking the rate (rather than capturing
-    /// it once when the pane is shown) keeps the revert correct while the pane stays visible
-    /// across rate changes.
+    /// The rate a tracked-rate revert returns to (ADR-0044): the rate held when tracking
+    /// started — the last rate set outside tracking (the rate control, Enter with the flag
+    /// off, a fresh load's 1.0), re-captured when the flag turns on. Tracking the rate
+    /// (rather than capturing it once when the pane is shown) keeps the revert correct
+    /// while the pane stays visible across rate changes.
     held_rate: f32,
 }
 
@@ -135,6 +139,7 @@ impl Default for TempoState {
     fn default() -> Self {
         Self {
             source: TempoSource::Tap,
+            auto_apply: false,
             taps: Vec::new(),
             wave: VecDeque::new(),
             history: VecDeque::new(),
@@ -476,10 +481,10 @@ impl App {
 
     /// The contexts a key press resolves through, most specific first (ADR-0047). Modal
     /// contexts take all input. Text entry (the search input) shadows every pane binding —
-    /// the tap key included — so typing still works. Otherwise the tap key resolves while
-    /// the tempo pane is visible but unfocused, then the focused pane's context, then
-    /// `Global`; `Global`'s binding of the tap key therefore only fires while the pane is
-    /// hidden.
+    /// the tap and flag keys included — so typing still works. Otherwise the tap key resolves
+    /// while the tempo pane is visible but unfocused, the auto-apply flag key while the pane
+    /// is visible whatever the focus, then the focused pane's context, then `Global`;
+    /// `Global`'s binding of the tap key therefore only fires while the pane is hidden.
     fn contexts(&self) -> Vec<Context> {
         match &self.mode {
             Mode::Picker(_) => return vec![Context::Picker],
@@ -490,16 +495,19 @@ impl App {
         if self.search.focused {
             return vec![Context::Search];
         }
-        let mut contexts = Vec::with_capacity(3);
+        let mut contexts = Vec::with_capacity(4);
         if self.views.tempo && self.focus != Pane::Tempo {
             contexts.push(Context::TempoTap);
+        }
+        if self.views.tempo {
+            contexts.push(Context::TempoFlag);
         }
         contexts.push(match self.focus {
             Pane::Tree => Context::Tree,
             Pane::Shelves => Context::Shelves,
             Pane::Tempo => match self.tempo.source {
                 TempoSource::Tap => Context::TapTempo,
-                TempoSource::Live | TempoSource::LiveApply => Context::TapTempoLive,
+                TempoSource::Ext => Context::TempoExt,
             },
         });
         contexts.push(Context::Global);
@@ -633,7 +641,8 @@ impl App {
             Action::SearchNext => self.step_search(true),
             Action::SearchPrev => self.step_search(false),
             Action::TapTempo => self.tempo_tap(),
-            Action::ToggleLiveTempo => self.tempo_toggle_live(),
+            Action::ToggleTempoSource => self.toggle_tempo_source(),
+            Action::ToggleAutoApply => self.toggle_auto_apply(),
             Action::SelectTempoSource(source) => self.select_tempo_source(source),
             Action::ApplyTapTempo => self.apply_tempo(),
             Action::PickerConfirm
@@ -872,9 +881,9 @@ impl App {
 
     /// Hides a toggleable view and persists the change (ADR-0047). Hiding the focused pane
     /// moves focus to the next visible pane in the order Tree, Shelves, Tempo. Hiding the
-    /// tempo pane stops its capture, reverts a live-applied rate and resets the source,
-    /// preserving the tap series and the reading history; hiding the tree pane clears the
-    /// search focus but keeps the term filtering.
+    /// tempo pane stops its capture, reverts the rate when the auto-apply flag is on, and
+    /// resets flag and source to off/Tap, preserving the tap series and the reading
+    /// history; hiding the tree pane clears the search focus but keeps the term filtering.
     fn hide_pane(&mut self, pane: Pane) {
         match pane {
             Pane::Tree => {
@@ -884,7 +893,7 @@ impl App {
             Pane::Shelves => self.views.shelves = false,
             Pane::Tempo => {
                 self.views.tempo = false;
-                self.leave_live_sources();
+                self.stop_tempo_tracking();
             }
         }
         self.last_hidden = Some(pane);
@@ -1111,43 +1120,77 @@ impl App {
 
     // ---- tempo pane ----
 
-    /// One tap of the external beat (ADR-0043). The tap key resolves while the pane is
-    /// visible, focused or not (ADR-0047); a tap arriving while the pane is hidden is
-    /// ignored — the keymap cannot produce it, and a stray action must not record taps.
-    /// A switch press never records a tap: only the tap source does (ADR-0044).
+    /// One tap of the beat (ADR-0043). The tap key resolves while the pane is visible,
+    /// focused or not (ADR-0047); a tap arriving while the pane is hidden is ignored — the
+    /// keymap cannot produce it, and a stray action must not record taps. A switch press
+    /// never records a tap: only the Tap source does (ADR-0044). With the auto-apply flag
+    /// on, each tap that changes the estimate applies the new rate at once — the rate
+    /// tracks the tapped beat continuously, no Enter needed (ADR-0047 amendment).
     fn tempo_tap(&mut self) {
         if !self.views.tempo || self.tempo.source != TempoSource::Tap {
             return;
         }
         let now = self.ports.clock.now();
+        let previous = self.tap_rate();
         tap_tempo::push_tap(&mut self.tempo.taps, now);
+        if self.tempo.auto_apply {
+            let rate = self.tap_rate();
+            if rate.is_some()
+                && rate != previous
+                && let Some(rate) = rate
+            {
+                self.set_rate(rate);
+            }
+        }
     }
 
-    /// The mode-toggle key of the tempo pane (ADR-0044): tap → live → live-apply → live.
-    fn tempo_toggle_live(&mut self) {
+    /// The source-toggle key of the tempo pane (ADR-0047 amendment): Tap ↔ Ext, resolved
+    /// while the pane holds focus. The auto-apply flag persists across the switch.
+    fn toggle_tempo_source(&mut self) {
         if !self.views.tempo {
             return;
         }
         let next = match self.tempo.source {
-            TempoSource::Tap => TempoSource::Live,
-            TempoSource::Live => TempoSource::LiveApply,
-            TempoSource::LiveApply => TempoSource::Live,
+            TempoSource::Tap => TempoSource::Ext,
+            TempoSource::Ext => TempoSource::Tap,
         };
         self.select_tempo_source(next);
     }
 
-    /// Enter in the tempo pane (ADR-0043, ADR-0044): applies the matching rate in the tap
-    /// and live sources; live-apply keeps the rate the tracking has reached. The pane stays
-    /// visible and the capture runs on (ADR-0047).
-    fn apply_tempo(&mut self) {
+    /// Toggles the auto-apply flag (ADR-0047 amendment), resolved while the pane is visible
+    /// whatever the focus. Turning it on re-captures the held rate — the revert reference —
+    /// and applies a computable rate at once (the tapped estimate in Tap, the latest
+    /// reading in Ext); turning it off keeps the current rate and stops tracking, while the
+    /// capture runs on in Ext.
+    fn toggle_auto_apply(&mut self) {
         if !self.views.tempo {
+            return;
+        }
+        self.tempo.auto_apply = !self.tempo.auto_apply;
+        if !self.tempo.auto_apply {
+            // Turning off keeps the current rate; tracking simply stops.
+            return;
+        }
+        self.tempo.held_rate = self.current.as_ref().map_or(1.0, |cur| cur.rate);
+        let rate = match self.tempo.source {
+            TempoSource::Tap => self.tap_rate(),
+            TempoSource::Ext => self.live_rate(),
+        };
+        if let Some(rate) = rate {
+            self.set_rate(rate);
+        }
+    }
+
+    /// Enter in the tempo pane (ADR-0043, ADR-0044): with the flag off, applies the matching
+    /// rate in the Tap and Ext sources; with it on, keeps the rate the tracking has reached
+    /// (ADR-0047 amendment). The pane stays visible and the capture runs on (ADR-0047).
+    fn apply_tempo(&mut self) {
+        if !self.views.tempo || self.tempo.auto_apply {
             return;
         }
         let rate = match self.tempo.source {
             TempoSource::Tap => self.tap_rate(),
-            TempoSource::Live => self.live_rate(),
-            // Live-apply keeps the rate the tracking has reached.
-            TempoSource::LiveApply => None,
+            TempoSource::Ext => self.live_rate(),
         };
         if let Some(rate) = rate {
             self.set_rate(rate);
@@ -1155,53 +1198,53 @@ impl App {
     }
 
     /// Esc while the tempo pane holds focus (ADR-0047): a full reset — stop the capture,
-    /// revert a live-applied rate, clear the tap series and the live rings, back to the tap
-    /// source — but the pane stays visible.
+    /// revert the rate when the flag is on, clear the tap series and the live rings, back
+    /// to the Tap source with the flag off — but the pane stays visible.
     fn cancel_tempo(&mut self) {
-        self.leave_live_sources();
+        self.stop_tempo_tracking();
         self.tempo.taps.clear();
         self.tempo.wave.clear();
         self.tempo.history.clear();
         self.tempo.reading = None;
     }
 
-    /// Leaves the live sources: reverts a live-applied rate to the rate held when tracking
-    /// started (ADR-0044), stops the capture and clears the notice, and resets the source to
-    /// tap. Shared by
-    /// hiding the pane (which keeps the tap series and the rings, ADR-0047) and Esc in the
-    /// focused pane (which clears them).
-    fn leave_live_sources(&mut self) {
-        if self.tempo.source == TempoSource::LiveApply {
+    /// Stops tempo tracking: reverts the rate to the rate held when tracking started when
+    /// the auto-apply flag is on (ADR-0044's revert, keyed on the flag since the ADR-0047
+    /// amendment), stops the capture and clears the notice when the Ext source is active,
+    /// and resets source and flag to Tap/off. Shared by hiding the pane (which keeps the
+    /// tap series and the rings, ADR-0047) and Esc in the focused pane (which clears them).
+    fn stop_tempo_tracking(&mut self) {
+        if self.tempo.auto_apply {
             let held_rate = self.tempo.held_rate;
             self.set_rate(held_rate);
         }
-        if self.tempo.source != TempoSource::Tap {
+        if self.tempo.source == TempoSource::Ext {
             self.ports.live_input.stop();
             self.tempo.notice = None;
         }
         self.tempo.source = TempoSource::Tap;
+        self.tempo.auto_apply = false;
     }
 
-    /// Switches the tempo pane to `source` (ADR-0044): the mode selector's action, reached
-    /// from both keys and pointer input. Crossing from tap into a live source starts a fresh
-    /// capture session — empty rings and notice, then `start`; failures arrive as
-    /// `LiveInputError` events, which become the notice. Live ↔ live-apply switches keep the
-    /// capture running with no port calls, so the snapshots cover the running capture's ~30 s.
-    /// Leaving the live sources stops the capture and clears the notice, so tap mode stays
-    /// unaffected. The tap series is preserved across switches. Ignored while the pane is
-    /// hidden.
+    /// Switches the tempo pane to `source` (ADR-0044): the source selector's action, reached
+    /// from both keys and pointer input. Crossing from Tap into Ext starts a fresh capture
+    /// session — empty rings and notice, then `start`; failures arrive as `LiveInputError`
+    /// events, which become the notice. Leaving Ext stops the capture and clears the notice,
+    /// so Tap stays unaffected. The tap series is preserved across switches, the auto-apply
+    /// flag persists, and no revert happens: if tracking stops with the switch, the rate
+    /// simply stays (ADR-0047 amendment). Ignored while the pane is hidden.
     fn select_tempo_source(&mut self, source: TempoSource) {
         if !self.views.tempo || self.tempo.source == source {
             return;
         }
-        let was_live = self.tempo.source != TempoSource::Tap;
+        let was_ext = self.tempo.source == TempoSource::Ext;
         self.tempo.source = source;
         if source == TempoSource::Tap {
-            if was_live {
+            if was_ext {
                 self.ports.live_input.stop();
                 self.tempo.notice = None;
             }
-        } else if !was_live {
+        } else if !was_ext {
             self.tempo.wave.clear();
             self.tempo.history.clear();
             self.tempo.reading = None;
@@ -1210,8 +1253,8 @@ impl App {
         }
     }
 
-    /// The rate Enter applies in the tap source: the tapped tempo over the track's source
-    /// tempo at the playhead, when both exist (ADR-0043).
+    /// The rate the tap source estimates: the tapped tempo over the track's source tempo at
+    /// the playhead, when both exist (ADR-0043).
     fn tap_rate(&self) -> Option<f32> {
         let tapped = tap_tempo::estimate_bpm(&self.tempo.taps)?;
         let cur = self.current.as_ref()?;
@@ -1219,8 +1262,8 @@ impl App {
         Some(tap_tempo::matching_rate(tapped, track))
     }
 
-    /// The rate Enter applies in the live source (ADR-0044): the current detected tempo over
-    /// the track's source tempo at the playhead, once the reading's confidence reaches the
+    /// The rate the Ext source estimates (ADR-0044): the current detected tempo over the
+    /// track's source tempo at the playhead, once the reading's confidence reaches the
     /// floor and the track tempo is usable.
     fn live_rate(&self) -> Option<f32> {
         let (bpm, confidence) = self.tempo.reading?;
@@ -1234,16 +1277,16 @@ impl App {
 
     /// Sets the manual playback rate (ADR-0040): source frames per output frame, pitch
     /// following speed. Clamped to the range the `Player` port accepts; forwarded at once
-    /// so the heard audio and the drawn playhead stay together. A rate set outside
-    /// live-apply tracking becomes the held rate a live-apply revert returns to (ADR-0044,
-    /// ADR-0047).
+    /// so the heard audio and the drawn playhead stay together. A rate set while the
+    /// auto-apply flag is off becomes the held rate a tracked-rate revert returns to
+    /// (ADR-0044, ADR-0047); tracking sets (flag on) leave it alone.
     fn set_rate(&mut self, rate: f32) {
         let rate = rate.clamp(MIN_RATE, MAX_RATE);
         let Some(cur) = self.playable() else {
             return;
         };
         cur.rate = rate;
-        if self.tempo.source != TempoSource::LiveApply {
+        if !self.tempo.auto_apply {
             self.tempo.held_rate = rate;
         }
         self.ports.player.set_rate(rate);
@@ -2270,16 +2313,16 @@ impl App {
                 self.sync_library_search();
             }
             AdapterEvent::QuitRequested => self.apply(Action::Quit),
-            // Live-input events are consumed only while the tempo pane shows a live source
+            // Live-input events are consumed only while the tempo pane shows the Ext source
             // (ADR-0044); the port's stop note lets in-flight events arrive after a switch
             // or a hide.
             AdapterEvent::LiveInputError { message } => {
-                if self.views.tempo && self.tempo.source != TempoSource::Tap {
+                if self.views.tempo && self.tempo.source == TempoSource::Ext {
                     self.tempo.notice = Some(message);
                 }
             }
             AdapterEvent::LiveInputLevel { min, max } => {
-                if self.views.tempo && self.tempo.source != TempoSource::Tap {
+                if self.views.tempo && self.tempo.source == TempoSource::Ext {
                     if self.tempo.wave.len() >= LIVE_WAVE_CAP {
                         self.tempo.wave.pop_front();
                     }
@@ -2289,7 +2332,7 @@ impl App {
             AdapterEvent::LiveInputTempo { bpm, confidence } => {
                 let now = self.ports.clock.now();
                 let mut track = None;
-                if self.views.tempo && self.tempo.source != TempoSource::Tap {
+                if self.views.tempo && self.tempo.source == TempoSource::Ext {
                     self.tempo.reading = Some((bpm, confidence));
                     while self.tempo.history.front().is_some_and(|(at, ..)| {
                         now.saturating_duration_since(*at) > LIVE_HISTORY_WINDOW
@@ -2300,11 +2343,10 @@ impl App {
                         self.tempo.history.pop_front();
                     }
                     self.tempo.history.push_back((now, bpm, confidence));
-                    // Live-apply follows each confident reading; dropouts and low-confidence
-                    // readings hold the last rate (ADR-0044 decision 6).
-                    if self.tempo.source == TempoSource::LiveApply
-                        && confidence >= hold::MIN_CONFIDENCE
-                    {
+                    // With the auto-apply flag on, the rate follows each confident reading;
+                    // dropouts and low-confidence readings hold the last rate (ADR-0044
+                    // decision 6, keyed on the flag since the ADR-0047 amendment).
+                    if self.tempo.auto_apply && confidence >= hold::MIN_CONFIDENCE {
                         track = Some(bpm);
                     }
                 }
@@ -2447,7 +2489,7 @@ impl App {
             let source = self.tempo.source;
             let context = match source {
                 TempoSource::Tap => Context::TapTempo,
-                TempoSource::Live | TempoSource::LiveApply => Context::TapTempoLive,
+                TempoSource::Ext => Context::TempoExt,
             };
             let tapped_bpm = tap_tempo::estimate_bpm(&self.tempo.taps);
             let track_bpm = self
@@ -2455,9 +2497,9 @@ impl App {
                 .as_ref()
                 .and_then(|cur| hold::bpm_at(&cur.tempo, cur.position.0));
             let now = self.ports.clock.now();
-            // The live sources show the input's reading and history even before the
-            // first reading arrives; tap mode shows none of it (ADR-0044).
-            let live = (source != TempoSource::Tap).then(|| LiveTempo {
+            // The Ext source shows the input's reading and history even before the first
+            // reading arrives, flag on or off; Tap shows none of it (ADR-0044).
+            let live = (source == TempoSource::Ext).then(|| LiveTempo {
                 bpm: self.tempo.reading.map(|(bpm, _)| bpm),
                 confidence: self.tempo.reading.map(|(_, confidence)| confidence),
                 wave: self.tempo.wave.iter().copied().collect::<Vec<_>>().into(),
@@ -2473,23 +2515,27 @@ impl App {
                     .collect::<Vec<_>>()
                     .into(),
             });
-            // Tap and live show the rate Enter would apply; live-apply the rate the
-            // tracking currently holds (ADR-0044 decision 6).
-            let rate = match source {
-                TempoSource::Tap => tapped_bpm
-                    .zip(track_bpm)
-                    .map(|(tapped, track)| tap_tempo::matching_rate(tapped, track)),
-                TempoSource::Live => self
-                    .tempo
-                    .reading
-                    .filter(|(_, confidence)| *confidence >= hold::MIN_CONFIDENCE)
-                    .map(|(bpm, _)| bpm)
-                    .zip(track_bpm)
-                    .map(|(bpm, track)| tap_tempo::matching_rate(bpm, track)),
-                TempoSource::LiveApply => self.current.as_ref().map(|cur| cur.rate),
+            // With the flag off, the rate the apply key would apply; with it on, the rate
+            // the tracking currently holds (ADR-0044 decision 6, ADR-0047 amendment).
+            let rate = if self.tempo.auto_apply {
+                self.current.as_ref().map(|cur| cur.rate)
+            } else {
+                match source {
+                    TempoSource::Tap => tapped_bpm
+                        .zip(track_bpm)
+                        .map(|(tapped, track)| tap_tempo::matching_rate(tapped, track)),
+                    TempoSource::Ext => self
+                        .tempo
+                        .reading
+                        .filter(|(_, confidence)| *confidence >= hold::MIN_CONFIDENCE)
+                        .map(|(bpm, _)| bpm)
+                        .zip(track_bpm)
+                        .map(|(bpm, track)| tap_tempo::matching_rate(bpm, track)),
+                }
             };
             TempoPane {
                 source,
+                auto_apply: self.tempo.auto_apply,
                 taps: self.tempo.taps.len(),
                 tapped_bpm,
                 live,
@@ -2503,7 +2549,10 @@ impl App {
                         Action::SelectTempoSource(TempoSource::Tap),
                     ],
                 ),
-                live_key: self.keymap.keys(context, &[Action::ToggleLiveTempo]),
+                mode: self.keymap.keys(context, &[Action::ToggleTempoSource]),
+                flag: self
+                    .keymap
+                    .keys(Context::TempoFlag, &[Action::ToggleAutoApply]),
                 apply: self.keymap.keys(context, &[Action::ApplyTapTempo]),
                 cancel: self.keymap.keys(context, &[Action::Cancel]),
             }
@@ -2514,7 +2563,7 @@ impl App {
                 Pane::Shelves => Context::Shelves,
                 Pane::Tempo => match self.tempo.source {
                     TempoSource::Tap => Context::TapTempo,
-                    TempoSource::Live | TempoSource::LiveApply => Context::TapTempoLive,
+                    TempoSource::Ext => Context::TempoExt,
                 },
             };
             self.keymap.help(&[pane, Context::Global])
