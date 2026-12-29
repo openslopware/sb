@@ -525,8 +525,9 @@ impl Frontend {
     /// file's loop points and loop mode switches on. Returns whether the event was taken from the
     /// core, where `Enter` would restart the file. A pointer or scroll hold stays inert after the
     /// lock-in until it ends, as the loop key's does. While the tempo pane holds focus the
-    /// frontend yields `Enter` entirely (ADR-0047): the pane's context is more specific than
-    /// the hold handling, and there `Enter` is the apply key.
+    /// frontend yields `Enter` entirely (ADR-0047 amendment): the pane's contexts are more
+    /// specific than the hold handling, and there `Enter` keeps its file-browser role (the
+    /// activate binding) — apply is the global-while-visible ctrl+Return binding.
     fn take_enter(
         &mut self,
         event: &Event,
@@ -2619,6 +2620,11 @@ pub(crate) fn tempo_auto_apply_button_id() -> Id {
     Id::unique("tempo-auto-apply")
 }
 
+/// The click target of the apply button, stable across frames and known to tests.
+pub(crate) fn tempo_apply_button_id() -> Id {
+    Id::unique("tempo-apply")
+}
+
 /// The tooltip of a source pill: the source's shortcuts with the pane's dynamic key
 /// labels, so the text cannot drift from the keymap. Known to tests. The keys
 /// themselves show as key pills on the pills, so each tooltip covers what the
@@ -2651,6 +2657,11 @@ pub(crate) fn tempo_auto_apply_tooltip(pane: &TempoPane) -> String {
     )
 }
 
+/// The tooltip of the apply button, with the pane's dynamic apply label. Known to tests.
+pub(crate) fn tempo_apply_tooltip(pane: &TempoPane) -> String {
+    format!("Apply the matching rate ({})", pane.apply)
+}
+
 /// The capture waveform's rect, stable across frames and known to tests.
 pub(crate) fn live_wave_id() -> Id {
     Id::unique("tempo-live-wave")
@@ -2673,19 +2684,21 @@ pub(crate) fn tap_plot_id() -> Id {
 
 /// The warning shown when no track tempo is usable: with the auto-apply flag on the
 /// apply key keeps the tracked rate — nothing to keep without a track — and with it
-/// off it applies the estimate — nothing to apply.
-fn no_track_tempo_label(pane: &TempoPane) -> &'static str {
+/// off it applies the estimate — nothing to apply. The apply key is named from the
+/// pane's dynamic label so the warning cannot drift from the keymap.
+fn no_track_tempo_label(pane: &TempoPane) -> String {
     if pane.auto_apply {
-        "no usable track tempo"
+        "no usable track tempo".to_owned()
     } else {
-        "no usable track tempo · Enter applies nothing"
+        format!("no usable track tempo · {} applies nothing", pane.apply)
     }
 }
 
 /// Render the tempo pane's fixed sections top-aligned: the source selector with the
 /// auto-apply flag pill, the auto-apply line while the flag is on, the BPM pill, the
-/// rate preview, the tap count (Tap source) and the notice. The active source and flag
-/// show in the selector's highlights, so no separate heading is rendered.
+/// rate preview with the apply button beneath it, the tap count (Tap source) and the
+/// notice. The active source and flag show in the selector's highlights, so no separate
+/// heading is rendered.
 ///
 /// The rate preview under the pill is factor-only (ADR-0047 amendment): the rate factor
 /// like the fader's tooltip style, smaller than body text, with a dim placeholder while
@@ -2741,6 +2754,8 @@ fn tempo_fixed_sections(
                 ui.label(RichText::new("—.—x").small().weak());
             }
         }
+        ui.add_space(SECTION_PAD);
+        tempo_apply_pill(ui, theme, pane, out, sense);
         if pane.source == TempoSource::Tap {
             ui.add_space(SECTION_PAD);
             let plural = if pane.taps == 1 { "tap" } else { "taps" };
@@ -3002,38 +3017,39 @@ enum SelectorPill<'a> {
     AutoApply,
 }
 
-/// The laid-out parts of the auto-apply flag pill: its size, label galley, color and
-/// text shift, shared by the selector's row layout and the pill render so the two
-/// cannot drift apart.
-struct AutoApplyPillParts {
+/// The laid-out parts of a text-only pill (the auto-apply flag pill and the apply
+/// button): its size, label galley, color and text shift, shared by the layout and the
+/// pill render so the two cannot drift apart.
+struct TextPillParts {
     size: Vec2,
     galley: Arc<Galley>,
     color: Color32,
     shift: f32,
 }
 
-fn tempo_auto_apply_pill_parts(ui: &Ui, theme: &Theme, on: bool) -> AutoApplyPillParts {
-    // The status-bar toggle pills' language: dim while off, green while on.
-    let color = theme.color(if on {
-        ColorName::Green
-    } else {
-        ColorName::Subtext0
-    });
+fn text_pill_parts(ui: &Ui, label: &str, color: Color32) -> TextPillParts {
     let font = TextStyle::Body.resolve(ui.style());
     let shift = text_shift(ui, &font);
-    let galley = ui
-        .painter()
-        .layout_no_wrap("Autoapply".to_owned(), font, color);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
     let size = vec2(
         galley.mesh_bounds.width() + 2.0 * TEMPO_SEGMENT_PAD_X,
         galley.rect.height() + 2.0 * TEMPO_SEGMENT_PAD_Y,
     );
-    AutoApplyPillParts {
+    TextPillParts {
         size,
         galley,
         color,
         shift,
     }
+}
+
+/// The status-bar toggle pills' color language: dim while off, green while on.
+fn toggle_pill_color(theme: &Theme, on: bool) -> Color32 {
+    theme.color(if on {
+        ColorName::Green
+    } else {
+        ColorName::Subtext0
+    })
 }
 
 /// The tempo pane's source selector (ADR-0044, amended by ADR-0047): two source
@@ -3065,7 +3081,9 @@ fn tempo_source_selector(
             SelectorPill::Source(_, label, key) => {
                 tempo_source_segment_parts(ui, theme, key, label, key_color, text_color).size
             }
-            SelectorPill::AutoApply => tempo_auto_apply_pill_parts(ui, theme, pane.auto_apply).size,
+            SelectorPill::AutoApply => {
+                text_pill_parts(ui, "Autoapply", toggle_pill_color(theme, pane.auto_apply)).size
+            }
         })
         .collect();
     // Greedy wrap into rows, the same rule the wrapped layout uses: a segment starts
@@ -3225,7 +3243,7 @@ fn tempo_auto_apply_pill(
     sense: Sense,
 ) {
     let on = pane.auto_apply;
-    let parts = tempo_auto_apply_pill_parts(ui, theme, on);
+    let parts = text_pill_parts(ui, "Autoapply", toggle_pill_color(theme, on));
     let mut response = ui.interact(rect, tempo_auto_apply_button_id(), sense);
     if sense.senses_click() {
         // Only the real render attaches the tooltip, as in [`tempo_source_segment`].
@@ -3238,6 +3256,55 @@ fn tempo_auto_apply_pill(
         out.push(Input::Action(Action::ToggleAutoApply));
     }
     let fill = match (on, response.hovered()) {
+        (false, false) => BUTTON_FILL_OFF,
+        (false, true) => BUTTON_FILL_OFF + BUTTON_FILL_HOVER,
+        (true, false) => BUTTON_FILL_ON,
+        (true, true) => BUTTON_FILL_ON + BUTTON_FILL_HOVER,
+    };
+    paint_pill_at(
+        ui,
+        rect,
+        parts.galley,
+        parts.color,
+        parts.color.linear_multiply(fill),
+        parts.shift,
+    );
+}
+
+/// The apply button of the tempo pane (ADR-0047 amendment): a text-only pill beneath
+/// the rate preview, in the pane's accent while a rate is computable and dimmed
+/// (Subtext0, the status-pill off language) when none is — the app applies nothing
+/// then, as with the apply key. Clicking dispatches `Action::ApplyTapTempo` through
+/// the out vec, exactly like the auto-apply pill dispatches `ToggleAutoApply`; the
+/// tooltip names the dynamic apply key. Rendered in both the measuring and the real
+/// pass, so the fixed-section measurement carries it.
+fn tempo_apply_pill(
+    ui: &mut Ui,
+    theme: &Theme,
+    pane: &TempoPane,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    let lit = pane.rate.is_some();
+    let color = theme.color(if lit {
+        ColorName::Sky
+    } else {
+        ColorName::Subtext0
+    });
+    let parts = text_pill_parts(ui, "Apply", color);
+    let (rect, _) = ui.allocate_exact_size(parts.size, Sense::hover());
+    let mut response = ui.interact(rect, tempo_apply_button_id(), sense);
+    if sense.senses_click() {
+        // Only the real render attaches the tooltip, as in [`tempo_source_segment`].
+        response = response.on_hover_text(tempo_apply_tooltip(pane));
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        out.push(Input::Action(Action::ApplyTapTempo));
+    }
+    let fill = match (lit, response.hovered()) {
         (false, false) => BUTTON_FILL_OFF,
         (false, true) => BUTTON_FILL_OFF + BUTTON_FILL_HOVER,
         (true, false) => BUTTON_FILL_ON,

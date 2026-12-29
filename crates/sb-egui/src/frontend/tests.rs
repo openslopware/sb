@@ -1258,13 +1258,14 @@ fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
     // Tempo apply end to end: p hides the view, t shows and focuses it, and three taps
     // one second apart estimate 60 BPM against the track's 120 — rate 0.5, outside the
     // fader's ±25% travel (ADR-0043 clamps to the port range, not the fader travel).
+    // Apply is the global-while-visible ctrl+Return binding (ADR-0047 amendment).
     h.frame(vec![text("p")]);
     h.frame(vec![text("t")]);
     for _ in 0..3 {
         h.frame(vec![text("t")]);
         clock.advance(Duration::from_secs(1));
     }
-    h.frame(vec![key(egui::Key::Enter)]);
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
         0.5,
@@ -4406,7 +4407,7 @@ impl AppHandle for TapTempoApp {
                     tap: "t".into(),
                     mode: "e".into(),
                     flag: "Ctrl+a".into(),
-                    apply: "Enter".into(),
+                    apply: "Ctrl+Enter".into(),
                     cancel: "Esc".into(),
                 });
                 self.view.focus = Pane::Tempo;
@@ -4416,11 +4417,17 @@ impl AppHandle for TapTempoApp {
                 pane.taps += 1;
                 if pane.taps >= 2 {
                     pane.tapped_bpm = Some(120.0);
+                }
+            }
+            // Apply and cancel leave the pane visible (ADR-0047 amendment); cancel
+            // clears the series, apply keeps it. Apply is ctrl+Return; plain Enter
+            // keeps its file-browser role and does nothing here.
+            Key::Enter if open && focused && key.mods.ctrl => {
+                let pane = self.pane();
+                if pane.tapped_bpm.is_some() {
                     pane.rate = Some(1.0);
                 }
             }
-            // Apply and cancel leave the pane visible (ADR-0047); cancel clears the
-            // series, apply keeps it.
             Key::Enter if open && focused => {}
             Key::Esc if open && focused => {
                 let pane = self.pane();
@@ -4482,7 +4489,10 @@ fn t_opens_the_tempo_pane_and_further_taps_route_as_keys() {
     h.take_log();
     let shown = rendered_text(&h.frame(vec![]));
     assert!(shown.contains("2 taps"), "{shown}");
-    assert!(shown.contains("1.000x"), "the factor preview: {shown}");
+    assert!(
+        shown.contains("—.—x"),
+        "no rate until applied, the preview shows its placeholder: {shown}"
+    );
     assert!(
         shown.contains("120.0 BPM"),
         "the big pill shows the estimate: {shown}"
@@ -4491,27 +4501,52 @@ fn t_opens_the_tempo_pane_and_further_taps_route_as_keys() {
         !shown.contains("—.— BPM"),
         "the placeholder is gone: {shown}"
     );
+
+    // Apply is ctrl+Return (ADR-0047 amendment): the factor preview lights up.
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))],
+        "ctrl+Return reaches the app as a key"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("1.000x"), "the factor preview: {shown}");
 }
 
 #[test]
-fn enter_and_esc_with_the_tempo_pane_focused_route_as_keys_and_leave_it_visible() {
+fn ctrl_return_and_esc_with_the_tempo_pane_focused_route_as_keys_and_leave_it_visible() {
     let mut h = TapTempoApp::harness();
     h.frame(vec![text("t")]);
+    h.frame(vec![text("t")]);
+    h.frame(vec![text("t")]);
     h.take_log();
-    h.frame(vec![key(egui::Key::Enter)]);
+    // Apply is the global-while-visible ctrl+Return binding (ADR-0047 amendment).
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
     assert_eq!(
         h.take_log(),
-        [Input::Key(KeyPress::plain(Key::Enter))],
-        "Enter reaches the app, which applies"
+        [Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))],
+        "ctrl+Return reaches the app, which applies"
+    );
+    assert_eq!(
+        h.view().tempo.as_ref().unwrap().rate,
+        Some(1.0),
+        "ctrl+Return applied the matching rate"
     );
     let shown = rendered_text(&h.frame(vec![]));
     assert!(
         shown.contains("Autoapply"),
         "apply leaves the pane visible (ADR-0047): {shown}"
     );
+    // Plain Enter keeps its file-browser role: the frontend yields it to the app as a
+    // plain key press (the activate binding), not the hold handling.
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::plain(Key::Enter))],
+        "plain Enter reaches the app with its file-browser role"
+    );
 
-    h.frame(vec![text("t")]);
-    h.frame(vec![text("t")]);
     h.take_log();
     h.frame(vec![key(egui::Key::Escape)]);
     assert_eq!(
@@ -4598,7 +4633,7 @@ impl TempoPaneApp {
             tap: "t".into(),
             mode: "e".into(),
             flag: "Ctrl+a".into(),
-            apply: "Enter".into(),
+            apply: "Ctrl+Enter".into(),
             cancel: "Esc".into(),
         })
     }
@@ -5669,7 +5704,7 @@ fn the_file_browser_split_is_absent_while_its_view_is_hidden() {
 }
 
 #[test]
-fn enter_applies_the_tapped_rate_while_the_tempo_pane_is_focused_even_mid_hold() {
+fn ctrl_return_applies_the_tapped_rate_while_the_tempo_pane_is_focused_even_mid_hold() {
     let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
     analysis.script(
         FacetKind::Tempo,
@@ -5697,28 +5732,29 @@ fn enter_applies_the_tapped_rate_while_the_tempo_pane_is_focused_even_mid_hold()
         clock.advance(Duration::from_millis(400));
     }
     // A hold is running (h down) — exactly when the frontend's Enter handling would
-    // swallow the key for the hold lock-in (ADR-0026). The focused pane's context is more
-    // specific (ADR-0047): Enter must reach the app as the apply key.
+    // swallow the key for the hold lock-in (ADR-0026). The focused pane's contexts are
+    // more specific (ADR-0047 amendment): ctrl+Return must reach the app as the apply
+    // key, and plain Enter keeps its file-browser role.
     h.frame(vec![loop_key(true)]);
     assert!(
         h.view().now_playing.as_ref().unwrap().hold.is_some(),
         "the hold is running"
     );
     h.take_log();
-    h.frame(vec![key(egui::Key::Enter)]);
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
     let log = h.take_log();
     assert!(
-        log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
-        "Enter reached the app as a key: {log:?}"
+        log.contains(&Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))),
+        "ctrl+Return reached the app as a key: {log:?}"
     );
     assert!(
         !actions(&log).contains(&Action::LoopHeld),
-        "Enter was not stolen by the hold lock-in: {log:?}"
+        "ctrl+Return was not stolen by the hold lock-in: {log:?}"
     );
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
         1.25,
-        "Enter applied the matching rate: {log:?}"
+        "ctrl+Return applied the matching rate: {log:?}"
     );
     assert!(
         h.view().tempo.is_some(),
@@ -6235,7 +6271,7 @@ fn the_source_selector_rows_are_centered_in_the_column() {
         tap: "Ctrl+Shift+Alt+t".to_owned(),
         mode: "Ctrl+Shift+Alt+e".to_owned(),
         flag: "Ctrl+a".to_owned(),
-        apply: "Enter".to_owned(),
+        apply: "Ctrl+Enter".to_owned(),
         cancel: "Esc".to_owned(),
     };
     let mut h = TempoPaneApp::harness_with_pane(pane);
@@ -6429,6 +6465,38 @@ fn the_source_selector_pills_explain_their_shortcuts_on_hover() {
         );
     }
 
+    // The Apply button carries the apply tooltip with the dynamic apply label, and its
+    // id is stable across frames.
+    let apply_pane = pane(TempoSource::Tap);
+    let expected = tempo_apply_tooltip(&apply_pane);
+    assert!(
+        expected.contains("F2"),
+        "the apply tooltip carries the dynamic apply label: {expected:?}"
+    );
+    let mut h = TempoPaneApp::harness_with_pane(apply_pane);
+    h.settle();
+    let rect = h.rect(tempo_apply_button_id());
+    h.frame(vec![]);
+    assert_eq!(
+        h.rect(tempo_apply_button_id()),
+        rect,
+        "the apply button keeps its id and rect across frames"
+    );
+    h.move_to(rect.center());
+    let mut shown = None;
+    for _ in 0..40 {
+        let output = h.frame(vec![]);
+        let rects = text_rects(&output, &expected);
+        if !rects.is_empty() {
+            shown = Some(rects);
+            break;
+        }
+    }
+    assert!(
+        shown.is_some(),
+        "no tooltip on hover over the Apply button: {expected:?}"
+    );
+
     // The Autoapply pill carries the flag tooltip with the dynamic flag label.
     let pane = pane(TempoSource::Tap);
     let expected = tempo_auto_apply_tooltip(&pane);
@@ -6459,7 +6527,7 @@ fn the_source_selector_pills_explain_their_shortcuts_on_hover() {
     let pane = h.view().tempo.clone().expect("tempo pane");
     assert_eq!(
         tempo_source_tooltip(&pane, TempoSource::Tap),
-        "Tap the beat with t. Enter applies the matching rate, Esc cancels."
+        "Tap the beat with t. Ctrl+Enter applies the matching rate, Esc cancels."
     );
     assert_eq!(
         tempo_source_tooltip(&pane, TempoSource::Ext),
@@ -6468,6 +6536,10 @@ fn the_source_selector_pills_explain_their_shortcuts_on_hover() {
     assert_eq!(
         tempo_auto_apply_tooltip(&pane),
         "Auto-apply: while on, the rate follows the tapped or detected beat continuously. Toggle with Ctrl+a; Esc reverts while on."
+    );
+    assert_eq!(
+        tempo_apply_tooltip(&pane),
+        "Apply the matching rate (Ctrl+Enter)"
     );
 }
 
@@ -6619,7 +6691,7 @@ fn tap_graph_pane(marks: &[f32], estimates: &[(f32, f32)]) -> TempoPane {
         tap: "t".into(),
         mode: "e".into(),
         flag: "Ctrl+a".into(),
-        apply: "Enter".into(),
+        apply: "Ctrl+Enter".into(),
         cancel: "Esc".into(),
     }
 }
@@ -6754,11 +6826,222 @@ fn the_rate_preview_is_factor_only_and_smaller_than_body() {
     h.settle();
     let shown = rendered_text(&h.frame(vec![]));
     assert!(
-        shown.contains("no usable track tempo · Enter applies nothing"),
+        shown.contains("no usable track tempo · Ctrl+Enter applies nothing"),
         "the no-track warning: {shown}"
     );
     assert!(
         !shown.contains("—.—x"),
         "no placeholder without a track: {shown}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The apply button and the ctrl+Return apply binding (ADR-0047 amendment):
+// the button's lit state, clicking it in the real App, and the key routing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_apply_button_is_lit_exactly_when_a_rate_exists() {
+    let theme = crate::Theme::default();
+    let lit_fill = theme.color(ColorName::Sky).linear_multiply(BUTTON_FILL_ON);
+    let dim_fill = theme
+        .color(ColorName::Subtext0)
+        .linear_multiply(BUTTON_FILL_OFF);
+    let pane = |source: TempoSource, auto_apply: bool, rate: Option<f32>| TempoPane {
+        source,
+        auto_apply,
+        taps: 2,
+        tapped_bpm: Some(120.0),
+        live: (source == TempoSource::Ext)
+            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        tap_marks: Vec::new(),
+        tap_estimates: Vec::new(),
+        track_bpm: Some(120.0),
+        rate,
+        notice: None,
+        tap: "t".into(),
+        mode: "e".into(),
+        flag: "Ctrl+a".into(),
+        apply: "Ctrl+Enter".into(),
+        cancel: "Esc".into(),
+    };
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            for (rate, lit) in [(Some(1.0), true), (None, false)] {
+                let mut h = TempoPaneApp::harness_with_pane(pane(source, auto_apply, rate));
+                h.settle();
+                let output = h.frame(vec![]);
+                let center = h.rect(tempo_apply_button_id()).center();
+                let (expected, other) = if lit {
+                    (lit_fill, dim_fill)
+                } else {
+                    (dim_fill, lit_fill)
+                };
+                let state = format!("{source:?}/auto_apply={auto_apply}/rate={rate:?}");
+                assert!(
+                    rects_with_fill(&output, expected)
+                        .iter()
+                        .any(|r| r.rect.contains(center)),
+                    "the Apply button is {} in {state}",
+                    if lit { "lit" } else { "dimmed" }
+                );
+                assert!(
+                    !rects_with_fill(&output, other)
+                        .iter()
+                        .any(|r| r.rect.contains(center)),
+                    "the Apply button is not {} in {state}",
+                    if lit { "dimmed" } else { "lit" }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn clicking_the_apply_button_applies_in_the_real_app() {
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    // Focus the tempo pane and record three taps one second apart: 60 BPM against the
+    // track's 120 — a computable rate of 0.5.
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_secs(1));
+    }
+    h.settle();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        1.0,
+        "nothing applied yet"
+    );
+    // Clicking Apply applies the computed factor.
+    let at = h.rect(tempo_apply_button_id()).center();
+    h.click(at);
+    h.settle();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "the Apply button applied 0.5"
+    );
+    // With the flag on, apply keeps the tracked rate: the flag applies the computable
+    // rate at once, and clicking Apply then changes nothing.
+    let at = h.rect(tempo_auto_apply_button_id()).center();
+    h.click(at);
+    h.settle();
+    assert!(
+        h.view().tempo.as_ref().unwrap().auto_apply,
+        "the flag is on"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "the flag applied the computable rate at once"
+    );
+    let at = h.rect(tempo_apply_button_id()).center();
+    h.click(at);
+    h.settle();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "apply keeps the tracked rate with the flag on"
+    );
+    assert!(
+        h.view().tempo.is_some(),
+        "apply leaves the pane visible (ADR-0047)"
+    );
+}
+
+#[test]
+fn ctrl_return_applies_while_tree_focused_with_the_pane_visible() {
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    // The pane is visible by default and the tree holds focus: the tap key records
+    // taps without stealing focus (the TempoTap context), and ctrl+Return applies
+    // through the global-while-visible TempoGlobal context.
+    assert_eq!(h.view().focus, Pane::Tree);
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_secs(1));
+    }
+    assert_eq!(h.view().focus, Pane::Tree, "tapping did not steal focus");
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        1.0,
+        "nothing applied yet"
+    );
+    h.take_log();
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert!(
+        log.contains(&Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))),
+        "ctrl+Return routed to the core as a modifier+key event while browsing: {log:?}"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "ctrl+Return applied 0.5 while tree-focused"
+    );
+    assert_eq!(h.view().focus, Pane::Tree, "focus stayed with the tree");
+}
+
+#[test]
+fn enter_with_tempo_focused_activates_the_tree_cursor_file() {
+    let (mut h, _, _, _) = real_harness(&["a.wav", "b.wav"]);
+    h.settle();
+    assert!(h.view().now_playing.is_none(), "nothing playing yet");
+    // Put the tree cursor on the first file row, then focus the tempo pane.
+    let index = h
+        .view()
+        .tree
+        .rows
+        .iter()
+        .position(|r| r.kind == EntryKind::File)
+        .expect("a file row");
+    h.frontend.app.dispatch(Input::Action(Action::SelectRow {
+        pane: Pane::Tree,
+        index,
+    }));
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    assert_eq!(h.view().focus, Pane::Tempo);
+    // Plain Enter keeps its file-browser role (ADR-0047 amendment): the frontend yields
+    // it and the app activates the tree cursor row.
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert!(
+        log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
+        "Enter reached the app as a plain key: {log:?}"
+    );
+    h.settle();
+    let np = h
+        .view()
+        .now_playing
+        .as_ref()
+        .expect("the cursor file plays");
+    assert_eq!(np.name, "a.wav", "Enter played the tree cursor file");
+    assert_eq!(np.state, PlayState::Playing, "the file plays");
 }
