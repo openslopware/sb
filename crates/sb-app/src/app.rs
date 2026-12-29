@@ -1471,6 +1471,8 @@ impl App {
         self.search.term = term;
         self.clear_index_results();
         self.apply_filter();
+        // A term change may bring the parked cursor row back; results never move the cursor.
+        self.tree.restore_parked();
         self.sync_library_search();
     }
 

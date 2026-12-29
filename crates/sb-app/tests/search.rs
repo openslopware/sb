@@ -223,6 +223,42 @@ fn a_jump_auditions_the_file_it_lands_on() {
 }
 
 #[test]
+fn clearing_the_term_returns_the_cursor_to_the_previously_selected_row() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.cursor_to("sub_kick.wav");
+    h.ch('/');
+    h.text("zzz");
+    assert!(h.tree().is_empty(), "the term hides every row");
+    h.press(Key::Esc);
+    assert_eq!(h.tree().len(), 5);
+    assert_eq!(
+        h.cursor_name(),
+        "sub_kick.wav",
+        "clearing restores the selected row instead of stranding the cursor on an index"
+    );
+}
+
+#[test]
+fn a_term_that_hides_the_cursor_row_and_matches_it_again_restores_it_mid_typing() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.cursor_to("big_KICK.wav");
+    h.ch('/');
+    h.text("big");
+    assert_eq!(h.cursor_name(), "big_KICK.wav");
+    h.text("zzz");
+    assert!(h.tree().is_empty(), "bigzzz hides every row");
+    for _ in 0..3 {
+        h.press(Key::Backspace);
+    }
+    assert_eq!(h.view().search.term, "big");
+    assert_eq!(
+        h.cursor_name(),
+        "big_KICK.wav",
+        "the cursor returns as soon as its row matches again"
+    );
+}
+
+#[test]
 fn highlights_slice_names_whose_case_changes_byte_length() {
     let mut h = setup(&["ẞASS_Kick.wav", "İstanbul_kick.wav"])
         .disable_scan()

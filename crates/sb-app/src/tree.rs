@@ -15,6 +15,11 @@ pub(crate) struct Tree {
     /// A restored cursor path that has no visible row yet. Cleared by any cursor move, expand
     /// or collapse.
     pending_cursor: Option<PathBuf>,
+    /// The cursor's path while the search filter hides its row (ADR-0046). The cursor follows
+    /// a path, not an index: `restore_parked` returns it here on term changes, so clearing the
+    /// term comes back to the previously selected row instead of an arbitrary index. Cleared by
+    /// explicit cursor moves in `set_cursor`.
+    parked: Option<PathBuf>,
     /// A library-search hit waiting for its ancestors. Distinct from restore: a vanished hit never
     /// falls back to an ancestor cursor.
     reveal: Option<Reveal>,
@@ -85,6 +90,7 @@ impl Tree {
             rows: Vec::new(),
             cursor: 0,
             pending_cursor: None,
+            parked: None,
             reveal: None,
             filter: None,
         }
@@ -153,6 +159,7 @@ impl Tree {
         let cursor = self
             .pending_cursor
             .clone()
+            .or_else(|| self.parked.clone())
             .or_else(|| self.selected().map(|r| r.entry.path.clone()));
         TreeSession { expanded, cursor }
     }
@@ -176,6 +183,7 @@ impl Tree {
     /// Clamps `index` to the rows; returns whether the cursor moved.
     pub(crate) fn set_cursor(&mut self, index: usize) -> bool {
         self.pending_cursor = None;
+        self.parked = None;
         self.reveal = None;
         let Some(last) = self.rows.len().checked_sub(1) else {
             return false;
@@ -374,8 +382,14 @@ impl Tree {
     }
 
     /// Re-derives the visible rows, keeping the cursor on the same entry when it is still visible.
+    /// Re-derives the visible rows, keeping the cursor on the same entry when it is still
+    /// visible. When the filter hides the cursor's row, its path is parked so a later term
+    /// change can restore it — clearing the term then returns to the previously selected row
+    /// instead of stranding the cursor on whatever row slid into its old index (ADR-0046).
+    /// Rebuilds never move the cursor to the parked path themselves: results and listings must
+    /// not move the cursor, so restoration happens only in `restore_parked` on term changes.
     fn rebuild(&mut self) {
-        let keep = self.selected().map(|r| r.entry.path.clone());
+        let selected = self.selected().map(|r| r.entry.path.clone());
         let visible = self.filter.as_ref().map(|filter| {
             let mut visible = HashSet::new();
             for path in &filter.keep {
@@ -393,10 +407,33 @@ impl Tree {
         let mut rows = Vec::new();
         self.push_children(&self.root, 0, visible.as_ref(), &mut rows);
         self.rows = rows;
-        let index = keep
-            .and_then(|path| self.rows.iter().position(|r| r.entry.path == path))
+        let index = selected
+            .as_deref()
+            .and_then(|path| {
+                self.rows
+                    .iter()
+                    .position(|r| r.entry.path.as_path() == path)
+            })
             .unwrap_or(self.cursor);
         self.cursor = index.min(self.rows.len().saturating_sub(1));
+        if self.parked.is_none()
+            && let Some(path) = selected
+            && !self.rows.iter().any(|r| r.entry.path.as_path() == path)
+        {
+            self.parked = Some(path);
+        }
+    }
+
+    /// Returns the cursor to its parked path when that row is visible again. Called on term
+    /// changes only: results and listings never move the cursor (ADR-0046).
+    pub(crate) fn restore_parked(&mut self) {
+        let Some(path) = self.parked.clone() else {
+            return;
+        };
+        if let Some(index) = self.row_of(&path) {
+            self.cursor = index;
+            self.parked = None;
+        }
     }
 
     fn push_children(

@@ -139,6 +139,17 @@ ParamBuffers attempt stalled because the required `buffers` key was missing and 
 mistyped as an Id (per the header every key is an Int; `blocks` is data blocks per buffer, 1 for
 interleaved). Gate param offers behind a startup watchdog that fails loudly.
 
+### Search filter and cursor
+
+- The tree cursor follows a path, not an index: `rebuild` parks the cursor's path (`parked`)
+  when the filter hides its row, and `restore_parked` returns to it on term changes only.
+  Results and listings must never move the cursor (ADR-0046) — if the view drifts when search
+  answers arrive, check that nothing calls `restore_parked` outside `set_term`.
+- egui 0.38 applies an explicit `vertical_scroll_offset` instantly (it sets `state.offset`
+  directly); animated scrolls come only from `scroll_to_*`/kinetic paths. A "slow" drift after
+  a filter change is usually a sequence of per-keystroke snaps following a cursor whose path
+  was lost, not an animation.
+
 ### Container and smoke-test parity
 
 - A build/verify container must replicate what a real user machine has, not what the image
