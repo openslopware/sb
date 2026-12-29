@@ -60,8 +60,8 @@ pub fn run(
 /// The frontend's starting cells: the layout and waveform slices loaded from the shared state
 /// store and clamped into range (ADR-0036). The third return reports whether the persisted
 /// layout table has no `files_height` key — first run, or a pre-ADR-0047 table — so the
-/// frontend can default the top region's height proportionally to the window on its first
-/// frame instead of to the fixed default.
+/// frontend can default the top region on its first frame so the player starts at its
+/// fixed minimum height and the browser fills the rest, instead of the fixed default.
 pub(crate) fn initial_state(state: &Arc<dyn StateStore>) -> (Layout, Waveform, bool) {
     let (layout, files_height_missing) = load_layout_or(state);
     (

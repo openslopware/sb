@@ -8,7 +8,7 @@ use std::time::Duration;
 use egui::epaint::RectShape;
 use egui::{
     Color32, Context, Event, FontId, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
-    PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
+    PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportId, ViewportInfo, pos2, vec2,
 };
 use sb_core::fakes::{DemoApp, FakeAnalysis, ManualClock, MemStateStore};
 use sb_core::{
@@ -73,6 +73,9 @@ struct Harness {
     time: f64,
     size: egui::Vec2,
     pointer: Pos2,
+    /// Native pixels-per-point sent as viewport info, so fractional densities round
+    /// without triggering egui's zoom-factor rescale of the screen rect.
+    native_ppp: Option<f32>,
 }
 
 /// A store holding the given slices, as a returning user's state file would.
@@ -105,19 +108,6 @@ impl Harness {
         Self::run(Box::new(app), log, size, state)
     }
 
-    fn with_layout(layout: Layout) -> Self {
-        let app = Recorder {
-            inner: DemoApp::new(),
-            log: Rc::default(),
-        };
-        Self::run(
-            Box::new(app),
-            Rc::default(),
-            vec2(1200.0, 800.0),
-            store_with(layout, Waveform::default()),
-        )
-    }
-
     fn layout(&self) -> Layout {
         self.frontend.layout
     }
@@ -133,7 +123,7 @@ impl Harness {
 
     fn showing_with_size(view: ViewModel, size: egui::Vec2) -> Self {
         // The layout is pinned so geometry tests do not depend on the first-run
-        // proportional files height; the proportional default has its own tests.
+        // files height (the player minimum); the first-run default has its own tests.
         Self::run(
             Box::new(Fixed(view)),
             Rc::default(),
@@ -165,6 +155,7 @@ impl Harness {
             time: 0.0,
             size,
             pointer: Pos2::ZERO,
+            native_ppp: None,
         };
         h.ctx.set_fonts(crate::fonts::definitions(&theme));
         h.settle();
@@ -178,6 +169,15 @@ impl Harness {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
+            viewports: [(
+                ViewportId::ROOT,
+                ViewportInfo {
+                    native_pixels_per_point: self.native_ppp,
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
             ..Default::default()
         };
         self.frontend.take_keyboard(&mut raw.events);
@@ -194,6 +194,12 @@ impl Harness {
         for _ in 0..3 {
             self.frame(vec![]);
         }
+    }
+
+    /// Sets the native pixels-per-point sent as viewport info (fractional densities round
+    /// without egui's zoom-factor rescale of the screen rect).
+    fn set_native_ppp(&mut self, ppp: f32) {
+        self.native_ppp = Some(ppp);
     }
 
     fn take_log(&self) -> Vec<Input> {
@@ -286,58 +292,189 @@ impl Harness {
 }
 
 #[test]
-fn a_missing_slice_defaults_the_files_height_proportionally() {
-    let h = Harness::with_state(MemStateStore::new());
+fn first_run_player_minimum_is_fixed_and_the_browser_fills_the_rest() {
+    // Large windows, empty store (first run): the player starts at its fixed 500 minimum
+    // at both sizes while the browser absorbs the whole window delta — not a fraction.
+    let (h2000, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 2000.0));
+    let (h1400, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 1400.0));
+    let player2000 = h2000.frontend.player_rect.expect("player region").height();
+    let player1400 = h1400.frontend.player_rect.expect("player region").height();
+    assert!(
+        (player2000 - Layout::PLAYER_MIN_HEIGHT).abs() < 2.0,
+        "the player starts at its 500 minimum: {player2000}"
+    );
+    assert!(
+        (player1400 - Layout::PLAYER_MIN_HEIGHT).abs() < 2.0,
+        "the player minimum is fixed, not proportional: {player1400}"
+    );
+    let browser2000 = h2000.layout().files_height;
+    let browser1400 = h1400.layout().files_height;
+    assert!(
+        ((browser2000 - browser1400) - 600.0).abs() < 2.0,
+        "the browser absorbs the whole window delta: {browser2000} vs {browser1400}"
+    );
+    assert!(
+        browser2000 > 520.0,
+        "the old absolute 520 cap is gone: {browser2000}"
+    );
+    // The browser is exactly the space below the status bar minus the player minimum;
+    // the status bar height is constant across window sizes.
+    let status2000 = 2000.0 - (browser2000 + player2000);
+    let status1400 = 1400.0 - (browser1400 + player1400);
+    assert!(
+        (15.0..60.0).contains(&status2000),
+        "status bar height sane: {status2000}"
+    );
+    assert!(
+        (status2000 - status1400).abs() < 2.0,
+        "the status bar height is constant: {status2000} vs {status1400}"
+    );
+    assert!(
+        (browser2000 - (2000.0 - status2000 - Layout::PLAYER_MIN_HEIGHT)).abs() < 2.0,
+        "the browser fills the rest: {browser2000}"
+    );
     assert_eq!(
-        h.frontend.zoom,
+        h2000.frontend.zoom,
         Waveform::default(),
         "the waveform slice still defaults"
     );
-    // 45% of the window height minus the ~25pt status bar: 348.75 at 800pt, rounded.
+}
+
+#[test]
+fn first_run_small_window_gives_the_browser_its_minimum() {
+    // 600pt window: available − 500 < 120, so the range collapses to the 120 minimum and
+    // the player gets what remains — below its 500 minimum, as the window doesn't allow it.
+    let (h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 600.0));
+    let browser = h.layout().files_height;
+    let player = h.frontend.player_rect.expect("player region").height();
+    assert_eq!(
+        browser,
+        Layout::FILES_MIN_HEIGHT,
+        "the range collapsed to the browser minimum: {browser}"
+    );
     assert!(
-        (340.0..360.0).contains(&h.layout().files_height),
-        "proportional first-run height: {}",
-        h.layout().files_height
+        player < Layout::PLAYER_MIN_HEIGHT,
+        "the player gets what remains: {player}"
+    );
+    assert!(player > 300.0, "the remainder is substantial: {player}");
+    let status = 600.0 - (browser + player);
+    assert!(
+        (15.0..60.0).contains(&status),
+        "status bar height sane: {status}"
     );
 }
 
 #[test]
-fn the_first_run_files_height_scales_with_the_window_and_clamps() {
-    // The status bar height cancels in the difference of two window heights.
-    let tall = Harness::with_state_and_size(MemStateStore::new(), vec2(1200.0, 800.0));
-    let short = Harness::with_state_and_size(MemStateStore::new(), vec2(1200.0, 600.0));
-    let diff = tall.layout().files_height - short.layout().files_height;
-    assert!(
-        (diff - FIRST_RUN_FILES_FRACTION * 200.0).abs() < 2.0,
-        "45% of the height difference: {diff}"
+fn dragging_the_browser_past_the_old_cap_stops_at_the_player_minimum() {
+    // A returning user with the old default 280 persisted, at a 2000pt window: the drag
+    // can now grow the browser past the old absolute 520 cap, down to player == 500 —
+    // the user's "cannot size it down" symptom.
+    let state = store_with(Layout::default(), Waveform::default());
+    let (mut h, _, _, _) =
+        real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 2000.0), state);
+    assert_eq!(
+        h.layout().files_height,
+        280.0,
+        "the persisted size wins initially"
     );
-    // Clamped to the range at both ends.
-    let tiny = Harness::with_state_and_size(MemStateStore::new(), vec2(1200.0, 200.0));
-    assert_eq!(tiny.layout().files_height, *Layout::FILES_HEIGHTS.start());
-    let huge = Harness::with_state_and_size(MemStateStore::new(), vec2(1200.0, 2000.0));
-    assert_eq!(huge.layout().files_height, *Layout::FILES_HEIGHTS.end());
+    let player_before = h.frontend.player_rect.expect("player region").height();
+    assert!(
+        player_before > 1000.0,
+        "plenty of room to grow: {player_before}"
+    );
+    // Drag the panel's bottom edge — the player region's top edge — far down. The panel
+    // resize handle is a ±3pt strip on that edge (egui's resize_grab_radius_side).
+    let edge = h.frontend.player_rect.expect("player region").top();
+    h.move_to(pos2(600.0, edge));
+    h.press(pos2(600.0, edge));
+    h.move_to(pos2(600.0, 1700.0));
+    h.release();
+    h.settle();
+    let browser = h.layout().files_height;
+    let player = h.frontend.player_rect.expect("player region").height();
+    assert!(
+        browser > 520.0 + 500.0,
+        "the browser grew far past the old 520 cap: {browser}"
+    );
+    assert!(
+        (player - Layout::PLAYER_MIN_HEIGHT).abs() < 2.0,
+        "the player stopped at its 500 minimum: {player}"
+    );
 }
 
 #[test]
-fn a_persisted_files_height_wins_over_the_proportional_default() {
-    let h = Harness::with_state_and_size(
-        store_with(
-            Layout {
-                files_height: 200.0,
-                ..Layout::default()
-            },
-            Waveform::default(),
-        ),
-        vec2(1200.0, 800.0),
+fn a_persisted_files_height_reclamps_when_the_window_shrinks() {
+    // A returning user with 1000 persisted at a 2000pt window (within the dynamic max),
+    // then the window shrinks to 900pt: the browser re-clamps to the new dynamic max and
+    // re-saves, keeping the player at its 500 minimum.
+    let state = store_with(
+        Layout {
+            files_height: 1000.0,
+            ..Layout::default()
+        },
+        Waveform::default(),
     );
+    let (mut h, _, _, _) =
+        real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 2000.0), state);
+    assert_eq!(
+        h.layout().files_height,
+        1000.0,
+        "within the dynamic max at 2000pt"
+    );
+    let player_before = h.frontend.player_rect.expect("player region").height();
+    let status = 2000.0 - (1000.0 + player_before);
+    // Shrink the window: the dynamic max drops below the persisted size.
+    h.size = vec2(1200.0, 900.0);
+    h.settle();
+    let browser = h.layout().files_height;
+    let player = h.frontend.player_rect.expect("player region").height();
+    assert!(
+        browser < 1000.0,
+        "the persisted size re-clamped down: {browser}"
+    );
+    assert!(
+        (player - Layout::PLAYER_MIN_HEIGHT).abs() < 2.0,
+        "the player held at its 500 minimum: {player}"
+    );
+    assert!(
+        (browser - (900.0 - status - Layout::PLAYER_MIN_HEIGHT)).abs() < 2.0,
+        "the browser re-clamped to the new dynamic max: {browser}"
+    );
+    // The re-clamped size was re-saved to the store.
+    let saved = h
+        .state
+        .stored(&StateKey::Layout)
+        .expect("the layout slice is saved");
+    let saved_height = saved
+        .get("files_height")
+        .and_then(|v| v.as_float())
+        .expect("files_height saved");
+    assert!(
+        (saved_height - f64::from(browser)).abs() < 1.0,
+        "the re-clamped size was re-saved: {saved_height} vs {browser}"
+    );
+}
+
+#[test]
+fn a_persisted_files_height_wins_over_the_first_run_default() {
+    // A returning user's 200 at an 800pt window (within the dynamic max): persisted wins.
+    let state = store_with(
+        Layout {
+            files_height: 200.0,
+            ..Layout::default()
+        },
+        Waveform::default(),
+    );
+    let (h, _, _, _) = real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 800.0), state);
     assert_eq!(h.layout().files_height, 200.0, "the persisted size wins");
 }
 
 #[test]
 fn a_load_error_falls_back_to_the_default() {
+    // A window tall enough that the default 280 sits inside the dynamic range.
     let state = MemStateStore::new();
     state.set_corrupt("state.toml.corrupt");
-    let h = Harness::with_state(state);
+    let (h, _, _, _) = real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 1000.0), state);
     assert_eq!(h.layout(), Layout::default());
     assert_eq!(h.frontend.zoom, Waveform::default());
 }
@@ -1858,7 +1995,19 @@ fn exiting_closes_the_app_once() {
 
 #[test]
 fn page_size_is_reported_when_it_changes() {
-    let mut h = Harness::with_size(vec2(1200.0, 800.0));
+    // A returning user's persisted browser height in a window tall enough that the
+    // dynamic max (available − the player minimum) leaves room to shrink before the
+    // browser itself is clamped.
+    let mut h = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                files_height: 400.0,
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 1000.0),
+    );
     let Some(Action::SetPageSize(tall)) = actions(&h.take_log()).pop() else {
         panic!("no page size reported");
     };
@@ -1871,9 +2020,9 @@ fn page_size_is_reported_when_it_changes() {
     );
 
     // The page size follows the file browser's list, not the window: a shorter window
-    // gives the space to the player region (ADR-0047) until the window is short enough
-    // to clamp the file browser itself.
-    h.size = vec2(1200.0, 400.0);
+    // first gives the space to the player region (down to its fixed minimum, ADR-0047);
+    // only a window short enough to clamp the file browser itself changes the page size.
+    h.size = vec2(1200.0, 950.0);
     h.settle();
     assert_eq!(
         actions(&h.take_log()),
@@ -1881,7 +2030,7 @@ fn page_size_is_reported_when_it_changes() {
         "the player region absorbs the shrink: {tall}"
     );
 
-    h.size = vec2(1200.0, 200.0);
+    h.size = vec2(1200.0, 700.0);
     h.settle();
     let after: Vec<Action> = actions(&h.take_log());
     assert!(
@@ -3219,11 +3368,21 @@ fn files_resize_id() -> Id {
 
 #[test]
 fn the_file_browser_opens_at_the_stored_height() {
-    let short = Harness::with_layout(Layout::default());
-    let tall = Harness::with_layout(Layout {
-        files_height: 380.0,
-        ..Layout::default()
-    });
+    // A 1200pt window: the dynamic max (available − 500) leaves room for both sizes.
+    let short = Harness::with_state_and_size(
+        store_with(Layout::default(), Waveform::default()),
+        vec2(1200.0, 1200.0),
+    );
+    let tall = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                files_height: 380.0,
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 1200.0),
+    );
     assert_eq!(tall.layout().files_height, 380.0);
     // The player region starts below the file browser: a taller browser pushes the
     // waveform down by the same amount.
@@ -3236,15 +3395,21 @@ fn the_file_browser_opens_at_the_stored_height() {
 fn dragging_the_files_panel_edge_stores_the_new_height() {
     let mut h = Harness::new();
     let before = h.layout().files_height;
+    // The first-run browser sits at the dynamic max (the player holds its 500 minimum),
+    // so the drag shrinks it; there is no room to grow at this window size.
+    assert!(
+        before > Layout::FILES_MIN_HEIGHT,
+        "room to shrink: {before}"
+    );
     let edge = h.rect(files_resize_id()).center();
     h.move_to(edge);
     h.press(edge);
-    h.move_to(edge + vec2(0.0, 50.0));
-    h.move_to(edge + vec2(0.0, 100.0));
+    h.move_to(edge - vec2(0.0, 50.0));
+    h.move_to(edge - vec2(0.0, 100.0));
     h.release();
     h.settle();
     let after = h.layout().files_height;
-    assert!((after - before - 100.0).abs() < 2.0, "{before} -> {after}");
+    assert!((after - before + 100.0).abs() < 2.0, "{before} -> {after}");
 }
 
 #[test]
@@ -3254,7 +3419,7 @@ fn a_files_panel_drag_saves_the_layout_slice() {
     let edge = h.rect(files_resize_id()).center();
     h.move_to(edge);
     h.press(edge);
-    h.move_to(edge + vec2(0.0, 100.0));
+    h.move_to(edge - vec2(0.0, 100.0));
     h.release();
     h.settle();
     let saved: Layout = h
@@ -3265,7 +3430,7 @@ fn a_files_panel_drag_saves_the_layout_slice() {
         .unwrap();
     assert_eq!(saved, h.layout(), "the stored slice is the cell's value");
     assert!(
-        (saved.files_height - before - 100.0).abs() < 2.0,
+        (saved.files_height - before + 100.0).abs() < 2.0,
         "{before} -> {}",
         saved.files_height
     );
@@ -3685,11 +3850,18 @@ fn the_minimap_keeps_its_place_while_nothing_is_loaded() {
 
 #[test]
 fn a_player_region_too_short_for_both_shows_no_minimap_and_keeps_the_layout() {
-    // A short window leaves the player region (below the file browser and the status
-    // bar) too short for the waveform and the minimap together.
+    // A very short window with the browser already at its minimum leaves the player
+    // region (below the file browser and the status bar) too short for the waveform
+    // and the minimap together; the degenerate range keeps the persisted size.
     let mut h = Harness::with_state_and_size(
-        store_with(Layout::default(), Waveform::default()),
-        vec2(1200.0, 400.0),
+        store_with(
+            Layout {
+                files_height: Layout::FILES_MIN_HEIGHT,
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 240.0),
     );
     let before = h.layout();
     h.frame(vec![]);
@@ -3699,8 +3871,9 @@ fn a_player_region_too_short_for_both_shows_no_minimap_and_keeps_the_layout() {
 
 /// A harness with a zoomed waveform and room for the minimap at its stored height: the
 /// player region fills what the file browser and the status bar leave (ADR-0047), so no
-/// stored pane height is needed — only a window tall enough that the minimap's drag range
-/// stays below its maximum.
+/// stored pane height is needed — only a window whose player region leaves the minimap's
+/// drag room below the persisted 320pt maximum, so a maximal drag still reaches the
+/// waveform's minimum.
 fn zoomed_in_a_tall_pane(minimap_height: f32) -> Harness {
     let mut h = Harness::with_state_and_size(
         store_with(
@@ -3710,7 +3883,7 @@ fn zoomed_in_a_tall_pane(minimap_height: f32) -> Harness {
             },
             Waveform::default(),
         ),
-        vec2(1200.0, 600.0),
+        vec2(1200.0, 400.0),
     );
     h.frame(vec![text("+")]);
     h.frame(vec![]);
@@ -5509,6 +5682,16 @@ fn real_harness_with_size(
     files: &[&str],
     size: Vec2,
 ) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
+    real_harness_with_size_and_state(files, size, MemStateStore::new())
+}
+
+/// Like [`real_harness_with_size`], over a frontend state store holding the given slices
+/// (a returning user's persisted pane sizes).
+fn real_harness_with_size_and_state(
+    files: &[&str],
+    size: Vec2,
+    state: MemStateStore,
+) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
     let RealApp {
         app,
         clock,
@@ -5520,7 +5703,7 @@ fn real_harness_with_size(
         inner: app,
         log: log.clone(),
     };
-    let mut h = Harness::run(Box::new(app), log, size, MemStateStore::new());
+    let mut h = Harness::run(Box::new(app), log, size, state);
     crate::install(&h.ctx, &crate::Theme::default());
     h.settle();
     (h, clock, analysis, app_state)
@@ -5552,6 +5735,7 @@ fn the_player_region_fills_the_window_when_the_docks_are_hidden() {
         "the tempo view defaults to visible (ADR-0047)"
     );
     let before = h.rect(Id::unique(WAVEFORM_ID));
+    let freed = h.layout().files_height;
     // f, c, p are the Global view-toggle bindings; per ADR-0041 the keys live in the
     // app keymap, not here.
     for key in ["f", "c", "p"] {
@@ -5572,8 +5756,8 @@ fn the_player_region_fills_the_window_when_the_docks_are_hidden() {
         "the freed tempo column widens the wave: {before:?} -> {after:?}"
     );
     assert!(
-        after.top() < before.top() - 300.0,
-        "the freed top region raises the wave: {before:?} -> {after:?}"
+        ((before.top() - after.top()) - freed).abs() < 2.0,
+        "the freed top region raises the wave by the browser height {freed}: {before:?} -> {after:?}"
     );
 }
 
@@ -5839,7 +6023,8 @@ fn the_tree_cursor_row_stays_rendered_across_view_toggles() {
 fn an_old_layout_table_loads_with_the_player_height_ignored() {
     // A state file saved before ADR-0047 carried the player height but no files height;
     // the slice must still load (a payload error must not quarantine the file) with the
-    // old value ignored and the files height defaulted proportionally to the window.
+    // old value ignored and the files height defaulted so the player starts at its fixed
+    // minimum and the browser fills the rest.
     let state = MemStateStore::new().with(
         StateKey::Layout,
         toml::from_str::<toml::Value>("waveform_pane_height = 300.0\nminimap_height = 64.0\n")
@@ -5848,9 +6033,10 @@ fn an_old_layout_table_loads_with_the_player_height_ignored() {
     let h = Harness::with_state(state);
     assert_eq!(h.layout().minimap_height, 64.0, "the other keys survive");
     assert!(
-        (340.0..360.0).contains(&h.layout().files_height),
-        "the missing files height defaults proportionally: {}",
-        h.layout().files_height
+        (h.frontend.player_rect.expect("player region").height() - Layout::PLAYER_MIN_HEIGHT).abs()
+            < 2.0,
+        "the missing files height starts the player at its fixed minimum: {:?}",
+        h.frontend.player_rect
     );
     assert_eq!(
         h.layout().tempo_width,
@@ -6053,7 +6239,14 @@ fn both_sources_graphs_grow_with_the_column_height() {
             TempoSource::Tap => (tap_wave_id(), tap_plot_id()),
             TempoSource::Ext => (live_wave_id(), live_plot_id()),
         };
-        let (mut h, _, _, _) = real_harness(&["a.wav"]);
+        // A returning user's persisted browser height: at 800pt it clamps to the
+        // dynamic max (player at its 500 minimum), at 1000pt it fits and the player
+        // grows — so the two windows give different column heights.
+        let (mut h, _, _, _) = real_harness_with_size_and_state(
+            &["a.wav"],
+            vec2(1200.0, 800.0),
+            store_with(Layout::default(), Waveform::default()),
+        );
         play_first_file(&mut h);
         // Focus the tempo pane and pick the source: p hides the view, t shows and
         // focuses it, e toggles the source (Tap is the default).
@@ -6077,7 +6270,11 @@ fn both_sources_graphs_grow_with_the_column_height() {
         );
 
         // A taller window gives a taller column, and the graphs grow with it.
-        let (mut tall, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 1000.0));
+        let (mut tall, _, _, _) = real_harness_with_size_and_state(
+            &["a.wav"],
+            vec2(1200.0, 1000.0),
+            store_with(Layout::default(), Waveform::default()),
+        );
         play_first_file(&mut tall);
         tall.frame(vec![text("p")]);
         tall.frame(vec![text("t")]);
@@ -6342,7 +6539,7 @@ fn no_tempo_pane_text_is_clipped_at_the_column_edges() {
                     let live = (source == TempoSource::Ext)
                         .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
                     let mut h = TempoPaneApp::harness(source, auto_apply, live, None);
-                    h.ctx.set_pixels_per_point(ppp);
+                    h.set_native_ppp(ppp);
                     if narrow {
                         // A tall window keeps the pane in fill mode at the narrow width.
                         h.size = vec2(1200.0, 1000.0);

@@ -152,9 +152,6 @@ const MIN_TRANSPORT_WIDTH: f32 = 160.0 + RATE_FADER_STRIP;
 /// The shelves pane's pinned width inside the top region: the pre-ADR-0047 right panel's
 /// width, now a split of the top region rather than a side panel of the window.
 const SHELVES_WIDTH: f32 = 300.0;
-/// The first-run top-region height as a fraction of the window height minus the status bar,
-/// applied when no files height is persisted yet and clamped to [`Layout::FILES_HEIGHTS`].
-const FIRST_RUN_FILES_FRACTION: f32 = 0.45;
 
 pub(crate) fn row_id(pane: Pane, index: usize) -> Id {
     Id::unique((pane, index))
@@ -237,13 +234,18 @@ pub(crate) struct Frontend {
     waveform: WaveformPane,
     /// First run, or a pre-ADR-0047 table without a files height: default the top region's
     /// height proportionally to the window on the first frame, then persist it so it wins.
-    files_height_proportional: bool,
+    /// No `files_height` key was persisted: default the top region on the first frame so
+    /// the player starts at its fixed minimum and the browser fills the rest.
+    files_height_unset: bool,
     /// The files split's rect within the top region as last rendered; known to tests.
     pub(crate) files_rect: Option<Rect>,
     /// The shelves split's rect within the top region as last rendered; known to tests.
     pub(crate) shelves_rect: Option<Rect>,
     /// The tempo column's rect as last rendered; known to tests.
     pub(crate) tempo_rect: Option<Rect>,
+    /// The player region's outer rect (the central panel, frame included), recorded for
+    /// tests: its height is the window minus the status bar minus the top region.
+    pub(crate) player_rect: Option<Rect>,
 }
 
 /// A drag of the waveform (ADR-0023): the pointer and the playhead's frame at the press, the
@@ -433,7 +435,7 @@ impl Frontend {
     /// Loads the layout and waveform slices from the shared state store (ADR-0036); a missing or
     /// unreadable slice falls back to the default with a warning.
     pub(crate) fn new(app: Box<dyn AppHandle>, theme: Theme, state: Arc<dyn StateStore>) -> Self {
-        let (layout, zoom, files_height_proportional) = crate::initial_state(&state);
+        let (layout, zoom, files_height_unset) = crate::initial_state(&state);
         let minimap_height = layout.minimap_height;
         Self {
             app,
@@ -445,10 +447,11 @@ impl Frontend {
             tree: ListScroll::default(),
             shelves: ListScroll::default(),
             page_size: None,
-            files_height_proportional,
+            files_height_unset,
             files_rect: None,
             shelves_rect: None,
             tempo_rect: None,
+            player_rect: None,
             waveform: WaveformPane {
                 view: WaveView::new(zoom),
                 minimap_height,
@@ -646,15 +649,21 @@ impl Frontend {
         let animating = view.animating;
 
         Panel::bottom("status").show(ui, |ui| status_bar(ui, &self.theme, view, &mut out));
-        // First run, or a pre-ADR-0047 table without a files height: default the top
-        // region to a fraction of the window height minus the status bar (known now that
-        // the status panel has been shown), clamped to the range, and persist it so the
-        // size wins from then on.
-        if self.files_height_proportional {
-            let available = ui.available_rect_before_wrap().height();
-            self.layout.files_height = (FIRST_RUN_FILES_FRACTION * available)
-                .clamp(*Layout::FILES_HEIGHTS.start(), *Layout::FILES_HEIGHTS.end());
-            self.files_height_proportional = false;
+        // The height below the status bar, shared by the top region and the player region
+        // (measured here, after the status panel has been shown).
+        let available = ui.available_rect_before_wrap().height();
+        // The player region never shrinks below its fixed minimum when the window allows;
+        // the file browser fills the rest (ADR-0047 amendment). In degenerate windows the
+        // range collapses to the browser minimum and the player gets what remains.
+        let files_max = (available - Layout::PLAYER_MIN_HEIGHT).max(Layout::FILES_MIN_HEIGHT);
+        let files_range = Layout::FILES_MIN_HEIGHT..=files_max;
+        // First run, or a pre-ADR-0047 table without a files height: the player starts at
+        // its fixed minimum and the browser fills the rest, persisted so the size wins
+        // from then on (window resizes re-clamp and re-save through the panel read-back).
+        if self.files_height_unset {
+            self.layout.files_height = (available - Layout::PLAYER_MIN_HEIGHT)
+                .clamp(*files_range.start(), *files_range.end());
+            self.files_height_unset = false;
             self.save_layout();
         }
         // The top region holds the file browser and the shelves pane side by side: files
@@ -674,7 +683,7 @@ impl Frontend {
                 .frame(egui::Frame::central_panel(ui.style()))
                 .resizable(true)
                 .default_size(self.layout.files_height)
-                .size_range(Layout::FILES_HEIGHTS)
+                .size_range(files_range)
                 .show(ui, |ui| {
                     let area = ui.available_rect_before_wrap();
                     // Shelves is pinned right at its width while the files split shares the
@@ -743,7 +752,7 @@ impl Frontend {
         // a reading overflowed instead of keeping the width the user set.
         let mut tempo_width = self.layout.tempo_width;
         self.tempo_rect = None;
-        CentralPanel::default().show(ui, |ui| {
+        let shown = CentralPanel::default().show(ui, |ui| {
             let area = ui.available_rect_before_wrap();
             let mut rest = area;
             if let Some(tempo) = &view.tempo {
@@ -800,6 +809,9 @@ impl Frontend {
                 &mut out,
             );
         });
+        // The player region's outer rect (frame included), recorded for tests: its height
+        // is the space below the status bar minus the top region's height.
+        self.player_rect = Some(shown.response.rect);
         modals(ui, &self.theme, view);
 
         let layout = Layout {
