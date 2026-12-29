@@ -152,6 +152,12 @@ const MIN_TRANSPORT_WIDTH: f32 = 160.0 + RATE_FADER_STRIP;
 /// The shelves pane's pinned width inside the top region: the pre-ADR-0047 right panel's
 /// width, now a split of the top region rather than a side panel of the window.
 const SHELVES_WIDTH: f32 = 300.0;
+/// The approved all-visible window minimum — today's static values, which `main.rs` still
+/// uses as the pre-first-frame fallback. While all three panes are visible the OS minimum
+/// never drops below this, so the all-visible behavior is unchanged; hiding any pane lets
+/// the honest computed minimum apply (always smaller).
+const ALL_VISIBLE_MIN_WIDTH: f32 = 640.0;
+const ALL_VISIBLE_MIN_HEIGHT: f32 = 400.0;
 
 pub(crate) fn row_id(pane: Pane, index: usize) -> Id {
     Id::unique((pane, index))
@@ -242,6 +248,9 @@ pub(crate) struct Frontend {
     /// window resize (available changed — never overwrite the stored player height).
     prev_available: Option<f32>,
     prev_browser_height: Option<f32>,
+    /// The minimum window size last sent to the OS, so an unchanged requirement is not
+    /// resent every frame.
+    last_min_size: Option<Vec2>,
     /// The files split's rect within the top region as last rendered; known to tests.
     pub(crate) files_rect: Option<Rect>,
     /// The shelves split's rect within the top region as last rendered; known to tests.
@@ -251,6 +260,58 @@ pub(crate) struct Frontend {
     /// The player region's outer rect (the central panel, frame included), recorded for
     /// tests: its height is the window minus the status bar minus the top region.
     pub(crate) player_rect: Option<Rect>,
+}
+
+/// The smallest window size, in logical points, that still shows every visible region at
+/// its minimum (ADR-0047 amendment). The height is the status bar (measured from its panel
+/// response) plus the player region at [`Layout::PLAYER_MIN_HEIGHT`] plus — while the top
+/// region is shown — the file browser at [`Layout::FILES_MIN_HEIGHT`]; these are outer
+/// quantities (panel response rects and size ranges already include the frame margins), so
+/// no margins are added to the height. The width is the larger of the two regions'
+/// minimums, each content minimum plus the panel frame's horizontal margins (`frame_x`):
+/// the player region needs the transport strip and, while the tempo pane is shown, the
+/// tempo column at [`Layout::TEMPO_WIDTHS`]' start plus the split gap; the top region needs
+/// the file browser at [`Layout::FILES_MIN_WIDTH`] and the shelves at their pinned width.
+/// Hiding panes lowers the minimum, so the window can shrink with them; the static fallback
+/// in the binary only applies before the first frame. While ALL THREE panes are visible the
+/// approved static minimum ([`ALL_VISIBLE_MIN_WIDTH`] × [`ALL_VISIBLE_MIN_HEIGHT`]) is kept
+/// as a floor — the user approved that constraint and only asked for adaptation when panes
+/// are hidden — so the all-visible behavior does not change.
+pub(crate) fn min_window_size(view: &ViewModel, status_height: f32, frame_x: f32) -> Vec2 {
+    let top_visible = view.tree_visible || view.shelves_visible;
+    let height = status_height
+        + Layout::PLAYER_MIN_HEIGHT
+        + if top_visible {
+            Layout::FILES_MIN_HEIGHT
+        } else {
+            0.0
+        };
+    let player_width = MIN_TRANSPORT_WIDTH
+        + if view.tempo.is_some() {
+            *Layout::TEMPO_WIDTHS.start() + TEMPO_SPLIT_GAP
+        } else {
+            0.0
+        }
+        + frame_x;
+    let top_width = if top_visible {
+        (if view.tree_visible {
+            Layout::FILES_MIN_WIDTH
+        } else {
+            0.0
+        }) + (if view.shelves_visible {
+            SHELVES_WIDTH
+        } else {
+            0.0
+        }) + frame_x
+    } else {
+        0.0
+    };
+    let computed = vec2(player_width.max(top_width), height);
+    if view.tree_visible && view.shelves_visible && view.tempo.is_some() {
+        computed.max(vec2(ALL_VISIBLE_MIN_WIDTH, ALL_VISIBLE_MIN_HEIGHT))
+    } else {
+        computed
+    }
 }
 
 /// A drag of the waveform (ADR-0023): the pointer and the playhead's frame at the press, the
@@ -455,6 +516,7 @@ impl Frontend {
             legacy_files_height,
             prev_available: None,
             prev_browser_height: None,
+            last_min_size: None,
             files_rect: None,
             shelves_rect: None,
             tempo_rect: None,
@@ -655,7 +717,24 @@ impl Frontend {
         let view = self.app.view();
         let animating = view.animating;
 
-        Panel::bottom("status").show(ui, |ui| status_bar(ui, &self.theme, view, &mut out));
+        let status =
+            Panel::bottom("status").show(ui, |ui| status_bar(ui, &self.theme, view, &mut out));
+        // The adaptive minimum window size (ADR-0047 amendment): while panes are hidden
+        // the window may shrink, so the OS-enforced minimum follows the visible views
+        // instead of staying at the static fallback (which only applies before the first
+        // frame). Sent only when the requirement changes; when it grows beyond the current
+        // window the OS enforces it — no resize command is sent here.
+        let status_height = status.response.rect.height();
+        let frame = egui::Frame::central_panel(ui.style());
+        let frame_x = (frame.inner_margin.left + frame.inner_margin.right) as f32;
+        let min_size = min_window_size(view, status_height, frame_x);
+        if self.last_min_size.is_none_or(|last| {
+            (last.x - min_size.x).abs() > 0.5 || (last.y - min_size.y).abs() > 0.5
+        }) {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
+            self.last_min_size = Some(min_size);
+        }
         // The height below the status bar, shared by the top region and the player region
         // (measured here, after the status panel has been shown).
         let available = ui.available_rect_before_wrap().height();

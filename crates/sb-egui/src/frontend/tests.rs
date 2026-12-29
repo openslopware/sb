@@ -8,7 +8,8 @@ use std::time::Duration;
 use egui::epaint::RectShape;
 use egui::{
     Color32, Context, Event, FontId, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
-    PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportId, ViewportInfo, pos2, vec2,
+    PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportCommand, ViewportId,
+    ViewportInfo, pos2, vec2,
 };
 use sb_core::fakes::{DemoApp, FakeAnalysis, ManualClock, MemStateStore};
 use sb_core::{
@@ -604,6 +605,229 @@ fn a_load_error_falls_back_to_the_first_run_default() {
         "the first-run default applies"
     );
     assert_eq!(h.frontend.zoom, Waveform::default());
+}
+
+/// The `MinInnerSize` commands a frame's output carries for the root viewport (egui
+/// drains them into `FullOutput::viewport_output` each pass).
+fn min_size_commands(output: &FullOutput) -> Vec<Vec2> {
+    output
+        .viewport_output
+        .get(&ViewportId::ROOT)
+        .map(|viewport| {
+            viewport
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    ViewportCommand::MinInnerSize(size) => Some(*size),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_minimum_window_size_matrix() {
+    // The computation per visibility combination, with a fixed status bar height and
+    // frame margin: literal anchors pin the constants the minimum is built from.
+    let (h, _, _, _) = real_harness(&["a.wav"]);
+    let base = h.view().clone();
+    assert!(base.tree_visible && base.shelves_visible && base.tempo.is_some());
+    let with = |tree: bool, shelves: bool, tempo: bool| {
+        let mut view = base.clone();
+        view.tree_visible = tree;
+        view.shelves_visible = shelves;
+        if !tempo {
+            view.tempo = None;
+        }
+        view
+    };
+    let status = 25.0;
+    let frame_x = 16.0;
+    let min = |view: &ViewModel| min_window_size(view, status, frame_x);
+    // Widths: player = 264 transport + 240 tempo column + 6 gap + 16 frame = 526 with the
+    // tempo pane, 280 without; top = 200 files + 300 shelves + 16 frame = 516, 316 shelves
+    // only, 216 files only. Heights: 25 status + 200 player (+ 120 browser while the top
+    // region is shown). While all three panes are visible the approved 640x400 floor
+    // applies; any hidden pane gets the honest computed minimum (always smaller).
+    assert_eq!(
+        min(&with(true, true, true)),
+        vec2(640.0, 400.0),
+        "all visible keeps the approved floor"
+    );
+    assert_eq!(
+        min_window_size(&with(true, true, true), 500.0, frame_x),
+        vec2(640.0, 820.0),
+        "the floor is a floor, not a cap: a taller status bar still raises the minimum"
+    );
+    assert_eq!(
+        min(&with(false, true, true)),
+        vec2(526.0, 345.0),
+        "files hidden"
+    );
+    assert_eq!(
+        min(&with(true, false, true)),
+        vec2(526.0, 345.0),
+        "shelves hidden"
+    );
+    assert_eq!(
+        min(&with(true, true, false)),
+        vec2(516.0, 345.0),
+        "tempo hidden"
+    );
+    assert_eq!(
+        min(&with(false, false, false)),
+        vec2(280.0, 225.0),
+        "only player"
+    );
+    assert_eq!(
+        min(&with(false, false, true)),
+        vec2(526.0, 225.0),
+        "player + tempo only"
+    );
+    assert_eq!(
+        min(&with(true, false, false)),
+        vec2(280.0, 345.0),
+        "files only"
+    );
+    assert_eq!(
+        min(&with(false, true, false)),
+        vec2(316.0, 345.0),
+        "shelves only"
+    );
+}
+
+#[test]
+fn the_minimum_window_size_command_follows_the_visible_panes() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    // The measured status bar height (the player region ends where it begins) and the
+    // central frame's horizontal margins.
+    let status = h.size.y - h.frontend.player_rect.expect("player region").bottom();
+    // The central frame's horizontal margins (8 + 8); the literal width asserts below
+    // pin it together with the region minimums.
+    let frame_x = 16.0;
+    let expected = |h: &Harness| min_window_size(h.view(), status, frame_x);
+    let tall = status + 320.0; // status + player 200 + browser 120
+    let short = status + 200.0; // status + player 200, no top region
+
+    // Construction already sent the all-visible minimum; an unchanged state does not
+    // resend it.
+    let out = h.frame(vec![]);
+    assert!(
+        min_size_commands(&out).is_empty(),
+        "an unchanged state does not resend"
+    );
+
+    // Hiding the tempo pane with its key: the command arrives in the same frame (keys
+    // dispatch before the UI pass) and the width drops to the top region's minimum.
+    let out = h.frame(vec![text("p")]);
+    assert!(h.view().tempo.is_none());
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(516.0, tall)],
+        "tempo hidden: {expected:?}",
+        expected = expected(&h)
+    );
+    let out = h.frame(vec![]);
+    assert!(
+        min_size_commands(&out).is_empty(),
+        "no resend when unchanged"
+    );
+
+    // Hiding the shelves with its status-bar pill: the pill dispatches at the end of the
+    // UI pass, so the command arrives on the NEXT frame (tree only now).
+    let at = h.rect(status_button_id("shelves")).center();
+    h.move_to(at);
+    h.press(at);
+    h.release();
+    assert!(!h.view().shelves_visible);
+    let out = h.frame(vec![]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(280.0, tall)],
+        "files only: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Hiding the file tree too: the top region is gone and the height drops by the
+    // browser minimum — the window may now shrink to the player alone.
+    let out = h.frame(vec![text("f")]);
+    assert!(!h.view().tree_visible);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(280.0, short)],
+        "only player: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Showing the tempo pane again: the width grows back by the column and gap.
+    let out = h.frame(vec![text("p")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(526.0, short)],
+        "player + tempo: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Showing the file tree: the top region returns and the height grows back.
+    let out = h.frame(vec![text("f")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(526.0, tall)],
+        "files + tempo: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Showing the shelves completes the all-visible state: the approved 640x400 floor
+    // applies again, so the command is sent (the computed minimum was smaller).
+    let out = h.frame(vec![text("c")]);
+    assert!(h.view().tree_visible && h.view().shelves_visible && h.view().tempo.is_some());
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(640.0, 400.0)],
+        "all visible keeps the approved floor: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Hiding the file tree alone drops the floor: the honest computed minimum applies
+    // (the player region binds the width, the top region is still shown).
+    let out = h.frame(vec![text("f")]);
+    assert!(!h.view().tree_visible);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(526.0, tall)],
+        "files hidden: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Back to all visible (floor again), then hiding the tempo pane lowers the width to
+    // the top region's minimum; showing it restores the floored all-visible command.
+    let out = h.frame(vec![text("f")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(640.0, 400.0)],
+        "all visible again: {expected:?}",
+        expected = expected(&h)
+    );
+    let out = h.frame(vec![text("p")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(516.0, tall)],
+        "tempo hidden with both browser panes: {expected:?}",
+        expected = expected(&h)
+    );
+    let out = h.frame(vec![text("p")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(640.0, 400.0)],
+        "all visible restored: {expected:?}",
+        expected = expected(&h)
+    );
+    let out = h.frame(vec![]);
+    assert!(
+        min_size_commands(&out).is_empty(),
+        "no resend when unchanged"
+    );
 }
 
 fn key(key: egui::Key) -> Event {

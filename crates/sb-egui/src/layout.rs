@@ -46,6 +46,10 @@ impl Layout {
     /// few rows (ADR-0047). The browser fills whatever the player region leaves, down to
     /// this minimum; a window that shrinks past it starts taking space from the player.
     pub const FILES_MIN_HEIGHT: f32 = 120.0;
+    /// The file browser's minimum width: the search input plus a few elided rows stay
+    /// readable (ADR-0047 amendment, proposed — flagged for user veto). Used for the
+    /// adaptive minimum window size, not for the pane's own layout.
+    pub const FILES_MIN_WIDTH: f32 = 200.0;
     /// The player region's minimum height (ADR-0047 amendment): small enough that the
     /// player can turn minimalistic in a small window — the transport row, a waveform
     /// strip and the tempo graphs' scroll fallback still fit — while the browser yields
