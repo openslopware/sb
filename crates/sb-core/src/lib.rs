@@ -76,6 +76,6 @@ pub use state::{ShelvesState, StateKey, StateStore, StateStoreExt};
 pub use timeline::{Frame, InvalidRegion, Region};
 pub use view::{
     AppHandle, EntryKind, FolderTempo, HoldWidth, Level, ListView, LivePeak, LiveTempo,
-    LiveTempoPoint, Modal, NowPlaying, PickerItem, PlayState, SearchKind, ShelfRow, Status,
+    LiveTempoPoint, Modal, NowPlaying, PickerItem, PlayState, SearchBox, ShelfRow, Status,
     TempoReading, TreeRow, ViewModel,
 };

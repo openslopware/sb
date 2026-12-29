@@ -358,7 +358,7 @@ fn startup_scan_reports_status_and_nested_browsing_with_a_persistent_index() {
 }
 
 #[test]
-fn complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows() {
+fn complete_index_search_filters_and_reveals_on_demand() {
     let tmp = tempfile::tempdir().unwrap();
     let lib = tmp.path().join("library");
     fs::create_dir_all(lib.join("alpha/nested")).unwrap();
@@ -385,20 +385,35 @@ fn complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows
     assert!(!d.view().autoplay, "empty fixtures must not be auditioned");
 
     d.ch('/');
-    assert_eq!(
-        d.view().modal,
-        Some(Modal::Search {
-            text: String::new(),
-            kind: sb_core::SearchKind::Library,
-        })
-    );
+    assert!(d.view().search.focused, "slash focuses the search input");
     d.text("deep-only");
+    assert_eq!(
+        tree(&d),
+        ["z-deep-only.wav"],
+        "the loaded-row filter applies live; unlisted alpha/ hides until the index answers"
+    );
     d.key(Key::Enter);
-    d.wait("nested index hit and its ancestors", |v| {
-        v.tree.rows.len() == 4
-            && v.tree.cursor.is_some_and(|cursor| {
-                v.tree.rows[cursor].depth == 2 && v.tree.rows[cursor].name == "deep-only.wav"
-            })
+    assert!(!d.view().search.focused);
+    d.wait("index answer keeps the hit directory visible", |v| {
+        v.status
+            .as_ref()
+            .is_some_and(|status| status.text == "2 library matches for \"deep-only\"")
+            && v.tree
+                .rows
+                .iter()
+                .any(|row| row.name == "alpha" && row.search_hits == Some(1))
+    });
+    assert_eq!(
+        tree(&d),
+        ["alpha/", "z-deep-only.wav"],
+        "results badge the hit directory but never move the cursor"
+    );
+
+    d.ch('n');
+    d.wait("n reveals the first hit on demand", |v| {
+        v.tree.cursor.is_some_and(|cursor| {
+            v.tree.rows[cursor].depth == 2 && v.tree.rows[cursor].name == "deep-only.wav"
+        })
     });
     assert_eq!(
         tree(&d),
@@ -409,12 +424,8 @@ fn complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows
             "z-deep-only.wav"
         ]
     );
-    assert_eq!(
-        d.view().status.as_ref().unwrap().text,
-        "2 library matches for \"deep-only\""
-    );
 
-    // Collapse the indexed hit's ancestors. A browser search can now reach only the root hit;
+    // Collapse the revealed ancestors. A browser search can now reach only the root hit;
     // incorrectly searching the older Complete snapshot would reveal alpha/nested again.
     d.ch('g');
     d.key(Key::Backspace);
@@ -425,18 +436,16 @@ fn complete_index_search_reveals_ancestors_and_rescan_falls_back_to_visible_rows
     d.sink
         .emit(AdapterEvent::IndexStatusChanged { status: rescan });
     d.app.tick();
-    d.ch('/');
-    d.text("deep-only");
-    d.key(Key::Enter);
-    assert_eq!(tree(&d), ["alpha/", "z-deep-only.wav"]);
+    d.ch('n');
     assert_eq!(
         d.view()
             .tree
             .cursor
             .map(|cursor| d.view().tree.rows[cursor].name.as_str()),
         Some("z-deep-only.wav"),
-        "the current Building generation searches visible rows, not the older snapshot"
+        "the current Building generation jumps between the loaded matches, not the older snapshot"
     );
+    assert_eq!(tree(&d), ["alpha/", "z-deep-only.wav"]);
     assert_eq!(
         media_snapshot(&lib),
         before,

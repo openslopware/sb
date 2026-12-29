@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use sb_core::{Key, Modal, SearchKind};
+use sb_core::{Key, Pane};
 
 const LIBRARY: &[&str] = &[
     "drums/kick_01.wav",
@@ -11,13 +11,6 @@ const LIBRARY: &[&str] = &[
     "one.wav",
     "sub_kick.wav",
 ];
-
-/// Opens the prompt, types `term` and confirms it.
-fn search(h: &mut H, term: &str) {
-    h.ch('f');
-    h.text(term);
-    h.press(Key::Enter);
-}
 
 /// The matched text of every highlighted row, in row order.
 fn highlighted(h: &H) -> Vec<String> {
@@ -30,8 +23,8 @@ fn highlighted(h: &H) -> Vec<String> {
 }
 
 #[test]
-fn typing_highlights_visible_rows_live_and_enter_jumps_to_the_first_match() {
-    let mut h = setup(LIBRARY).build();
+fn slash_focuses_the_input_and_typing_filters_the_loaded_rows_live() {
+    let mut h = setup(LIBRARY).disable_scan().build();
     assert_eq!(
         h.tree(),
         [
@@ -42,47 +35,151 @@ fn typing_highlights_visible_rows_live_and_enter_jumps_to_the_first_match() {
             "sub_kick.wav"
         ]
     );
-    h.ch('f');
+    assert!(!h.view().search.focused);
+    h.ch('/');
+    assert!(h.view().search.focused);
+    assert_eq!(h.view().search.term, "");
     h.text("ki");
+    assert_eq!(h.view().search.term, "ki");
     assert_eq!(
-        h.view().modal,
-        Some(Modal::Search {
-            text: "ki".into(),
-            kind: SearchKind::Visible,
-        })
+        h.tree(),
+        ["big_KICK.wav", "sub_kick.wav"],
+        "drums/ hides: collapsed and unlisted, nothing known within matches"
     );
-    assert_eq!(
-        highlighted(&h),
-        ["KI", "ki"],
-        "collapsed drums/ is not searched"
-    );
+    assert_eq!(highlighted(&h), ["KI", "ki"]);
     h.text("ck");
+    assert_eq!(h.view().search.term, "kick");
+    assert_eq!(h.tree(), ["big_KICK.wav", "sub_kick.wav"]);
+    assert_eq!(highlighted(&h), ["KICK", "kick"]);
+}
+
+#[test]
+fn f_is_unbound_and_text_without_focus_does_not_search() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.ch('f');
+    assert!(!h.view().search.focused);
+    h.text("kick");
+    assert_eq!(h.view().search.term, "");
+    assert_eq!(h.tree().len(), 5, "no filter without a focused input");
+}
+
+#[test]
+fn enter_leaves_the_input_for_the_file_list_and_keeps_the_term() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.ch('/');
+    h.text("kick");
     h.press(Key::Enter);
-    assert_eq!(h.view().modal, None);
-    assert_eq!(h.cursor_name(), "big_KICK.wav");
+    assert!(!h.view().search.focused);
+    assert_eq!(h.view().focus, Pane::Tree);
+    assert_eq!(h.view().search.term, "kick");
     assert_eq!(
-        highlighted(&h),
-        ["KICK", "kick"],
-        "the confirmed term stays highlighted"
+        h.tree(),
+        ["big_KICK.wav", "sub_kick.wav"],
+        "the filter stays active after leaving the input"
     );
 }
 
 #[test]
-fn expanding_a_directory_applies_the_term_to_its_rows() {
-    let mut h = setup(LIBRARY).build();
-    search(&mut h, "kick");
+fn escape_clears_the_term_and_leaves_the_input() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.ch('/');
+    h.text("kick");
+    h.press(Key::Esc);
+    assert!(!h.view().search.focused);
+    assert_eq!(h.view().search.term, "");
+    assert_eq!(h.tree().len(), 5, "clearing the term restores every row");
+    assert!(highlighted(&h).is_empty());
+}
+
+#[test]
+fn backspace_deletes_the_last_character_of_the_term() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.ch('/');
+    h.text("kickx");
+    h.press(Key::Backspace);
+    assert_eq!(h.view().search.term, "kick");
+    assert_eq!(h.tree(), ["big_KICK.wav", "sub_kick.wav"]);
+}
+
+#[test]
+fn slash_focuses_the_input_from_the_shelves_pane_and_enter_returns_to_the_list() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.press(Key::Tab);
+    assert_eq!(h.view().focus, Pane::Shelves);
+    h.ch('/');
+    assert!(h.view().search.focused);
+    h.press(Key::Enter);
+    assert_eq!(h.view().focus, Pane::Tree);
+    assert!(!h.view().search.focused);
+}
+
+#[test]
+fn clicking_a_row_leaves_the_input_but_keeps_the_filter() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.ch('/');
+    h.text("kick");
+    assert!(h.view().search.focused);
+    h.cursor_to("big_KICK.wav");
+    assert!(!h.view().search.focused);
+    assert_eq!(h.view().search.term, "kick");
+    assert_eq!(h.cursor_name(), "big_KICK.wav");
+}
+
+#[test]
+fn expanding_a_directory_applies_the_filter_to_its_listed_rows() {
+    let mut h = setup(LIBRARY).disable_scan().build();
     h.cursor_to("drums");
     h.press(Key::Enter);
     h.tick();
+    assert_eq!(
+        h.tree(),
+        [
+            "drums/",
+            "  kick_01.wav",
+            "  snare.wav",
+            "big_KICK.wav",
+            "loop.wav",
+            "one.wav",
+            "sub_kick.wav"
+        ]
+    );
+    h.ch('/');
+    h.text("kick");
+    h.press(Key::Enter);
+    assert_eq!(
+        h.tree(),
+        ["drums/", "  kick_01.wav", "big_KICK.wav", "sub_kick.wav"],
+        "drums/ stays visible for its listed match; snare.wav and the other files hide"
+    );
     assert_eq!(highlighted(&h), ["kick", "KICK", "kick"]);
-    h.ch('n');
-    assert_eq!(h.cursor_name(), "kick_01.wav");
 }
 
 #[test]
-fn n_and_shift_n_step_through_matches_and_wrap_both_ways() {
-    let mut h = setup(LIBRARY).build();
-    search(&mut h, "kick");
+fn a_collapsed_directory_with_listed_matches_stays_visible() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.cursor_to("drums");
+    h.press(Key::Enter);
+    h.tick();
+    h.cursor_to("drums");
+    h.press(Key::Enter);
+    h.tick();
+    assert_eq!(h.tree()[0], "drums/", "collapsed again");
+    h.ch('/');
+    h.text("kick");
+    h.press(Key::Enter);
+    assert_eq!(
+        h.tree(),
+        ["drums/", "big_KICK.wav", "sub_kick.wav"],
+        "the collapsed directory keeps its row for the match within its listing"
+    );
+}
+
+#[test]
+fn n_and_shift_n_step_through_the_filtered_rows_and_wrap_both_ways() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.ch('/');
+    h.text("kick");
+    h.press(Key::Enter);
     assert_eq!(h.cursor_name(), "big_KICK.wav");
     h.ch('n');
     assert_eq!(h.cursor_name(), "sub_kick.wav");
@@ -90,60 +187,12 @@ fn n_and_shift_n_step_through_matches_and_wrap_both_ways() {
     assert_eq!(h.cursor_name(), "big_KICK.wav", "wraps past the end");
     h.ch('N');
     assert_eq!(h.cursor_name(), "sub_kick.wav", "wraps past the start");
-    h.ch('N');
-    assert_eq!(h.cursor_name(), "big_KICK.wav");
 }
 
 #[test]
-fn enter_starts_at_the_cursor_row_when_it_matches() {
-    let mut h = setup(LIBRARY).build();
-    h.cursor_to("sub_kick.wav");
-    search(&mut h, "kick");
-    assert_eq!(h.cursor_name(), "sub_kick.wav");
-}
-
-#[test]
-fn escape_closes_the_prompt_and_keeps_the_previous_term() {
-    let mut h = setup(LIBRARY).build();
-    search(&mut h, "kick");
-    h.ch('f');
-    h.text("loop");
-    assert_eq!(
-        highlighted(&h),
-        ["loop"],
-        "the draft highlights while typing"
-    );
-    h.press(Key::Esc);
-    assert_eq!(h.view().modal, None);
-    assert_eq!(highlighted(&h), ["KICK", "kick"]);
+fn n_without_a_term_reports_it() {
+    let mut h = setup(LIBRARY).disable_scan().build();
     h.ch('n');
-    assert_eq!(h.cursor_name(), "sub_kick.wav");
-}
-
-#[test]
-fn backspace_deletes_the_last_character_of_the_draft() {
-    let mut h = setup(LIBRARY).build();
-    h.ch('f');
-    h.text("kickx");
-    h.press(Key::Backspace);
-    assert_eq!(
-        h.view().modal,
-        Some(Modal::Search {
-            text: "kick".into(),
-            kind: SearchKind::Visible,
-        })
-    );
-}
-
-#[test]
-fn confirming_an_empty_prompt_clears_the_term() {
-    let mut h = setup(LIBRARY).build();
-    search(&mut h, "kick");
-    search(&mut h, "");
-    assert!(highlighted(&h).is_empty());
-    let before = h.cursor_name();
-    h.ch('n');
-    assert_eq!(h.cursor_name(), before);
     assert!(
         h.status_text().contains("no search term"),
         "{}",
@@ -152,32 +201,40 @@ fn confirming_an_empty_prompt_clears_the_term() {
 }
 
 #[test]
-fn no_match_reports_in_the_status_and_leaves_the_cursor() {
-    let mut h = setup(LIBRARY).build();
-    h.cursor_to("loop.wav");
-    search(&mut h, "hat");
-    assert_eq!(h.cursor_name(), "loop.wav");
+fn no_match_filters_everything_and_n_reports_it() {
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.ch('/');
+    h.text("hat");
+    h.press(Key::Enter);
+    assert!(h.tree().is_empty());
+    h.ch('n');
     assert_eq!(h.status_text(), "no match for \"hat\"");
-    h.ch('N');
-    assert_eq!(h.cursor_name(), "loop.wav");
 }
 
 #[test]
 fn a_jump_auditions_the_file_it_lands_on() {
-    let mut h = setup(LIBRARY).build();
-    search(&mut h, "kick");
-    h.settle();
-    assert_eq!(h.loads(), [path("big_KICK.wav")]);
+    let mut h = setup(LIBRARY).disable_scan().build();
+    h.ch('/');
+    h.text("kick");
+    h.press(Key::Enter);
     h.ch('n');
     h.settle();
-    assert_eq!(h.loads(), [path("big_KICK.wav"), path("sub_kick.wav")]);
+    assert_eq!(h.loads(), [path("sub_kick.wav")]);
 }
 
 #[test]
 fn highlights_slice_names_whose_case_changes_byte_length() {
-    let mut h = setup(&["ẞASS_Kick.wav", "İstanbul_kick.wav"]).build();
-    search(&mut h, "kick");
+    let mut h = setup(&["ẞASS_Kick.wav", "İstanbul_kick.wav"])
+        .disable_scan()
+        .build();
+    h.ch('/');
+    h.text("kick");
+    h.press(Key::Enter);
     assert_eq!(highlighted(&h), ["kick", "Kick"]);
-    search(&mut h, "ßa");
+    h.ch('/');
+    h.press(Key::Esc);
+    h.ch('/');
+    h.text("ßa");
+    h.press(Key::Enter);
     assert_eq!(highlighted(&h), ["ẞA"]);
 }

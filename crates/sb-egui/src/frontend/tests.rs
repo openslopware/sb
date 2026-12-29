@@ -1732,10 +1732,11 @@ fn a_jump_out_of_view_centres_the_cursor_row() {
     let mut h = Harness::with_size(vec2(900.0, 300.0));
     h.settle();
     let target = h.view().tree.rows.len() - 3;
+    let cursor = h.view().tree.cursor.unwrap();
     assert!(
         h.frontend
             .tree
-            .rows_visible(h.rect(row_id(Pane::Tree, 0)).height())
+            .rows_visible(h.rect(row_id(Pane::Tree, cursor)).height())
             < target,
         "the demo tree must not fit the viewport"
     );
@@ -1758,7 +1759,8 @@ fn moving_down_keeps_scrolloff_rows_below_the_cursor() {
     let mut h = Harness::with_size(vec2(900.0, 300.0));
     h.settle();
     let rows = h.view().tree.rows.len();
-    let pitch = h.rect(row_id(Pane::Tree, 0)).height();
+    let cursor = h.view().tree.cursor.unwrap();
+    let pitch = h.rect(row_id(Pane::Tree, cursor)).height();
     let fit = h.frontend.tree.rows_visible(pitch);
     let margin = SCROLLOFF.min(fit.saturating_sub(1) / 2);
     let mut scrolled = false;
@@ -1781,7 +1783,8 @@ fn moving_down_keeps_scrolloff_rows_below_the_cursor() {
 fn clicking_a_row_does_not_scroll() {
     let mut h = Harness::with_size(vec2(900.0, 300.0));
     h.settle();
-    let pitch = h.rect(row_id(Pane::Tree, 0)).height();
+    let cursor = h.view().tree.cursor.unwrap();
+    let pitch = h.rect(row_id(Pane::Tree, cursor)).height();
     let last = h.frontend.tree.rows_visible(pitch) - 1;
     let before = h.frontend.tree.offset;
     h.click(h.rect(row_id(Pane::Tree, last)).center());
@@ -2056,6 +2059,7 @@ fn tree_row(name: &str, tempo: Option<TempoReading>, shelves: &[&str]) -> TreeRo
         kind: EntryKind::File,
         expanded: false,
         loading: false,
+        search_hits: None,
         shelves: shelves.iter().map(|s| (*s).into()).collect(),
         matched: None,
         tempo,
@@ -2832,32 +2836,24 @@ fn index_and_transient_status_coexist_with_the_flags() {
 }
 
 #[test]
-fn both_search_prompts_take_precedence_over_index_and_transient_status() {
-    for (kind, expected) in [
-        (SearchKind::Visible, "fkick_"),
-        (SearchKind::Library, "/kick_ · browser"),
-    ] {
-        let mut h = Harness::showing(ViewModel {
-            modal: Some(Modal::Search {
-                text: "kick".into(),
-                kind,
-            }),
-            index_status: Some(index_status(
-                ScanCoverage::Building,
-                IndexPersistence::Volatile,
-            )),
-            status: Some(sb_core::Status {
-                text: "transient warning".into(),
-                level: sb_core::Level::Warn,
-            }),
-            ..ViewModel::default()
-        });
-        let shown = rendered_text(&h.frame(vec![]));
-        assert!(shown.contains(expected), "{shown}");
-        assert!(shown.contains("loop"), "{shown}");
-        assert!(!shown.contains("indexing ·"), "{shown}");
-        assert!(!shown.contains("transient warning"), "{shown}");
-    }
+fn the_search_box_coexists_with_index_and_transient_status() {
+    let mut view = DemoApp::new().view().clone();
+    view.search.term = "kick".into();
+    view.search.focused = true;
+    view.index_status = Some(index_status(
+        ScanCoverage::Building,
+        IndexPersistence::Volatile,
+    ));
+    view.status = Some(sb_core::Status {
+        text: "transient warning".into(),
+        level: sb_core::Level::Warn,
+    });
+    let mut h = Harness::showing(view);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("kick_"), "{shown}");
+    assert!(shown.contains("indexing ·"), "{shown}");
+    assert!(shown.contains("transient warning"), "{shown}");
+    assert!(shown.contains("loop"), "{shown}");
 }
 
 #[test]
@@ -3078,7 +3074,8 @@ fn shift_holding_still_on_a_zoomed_waveform_holds_once() {
     assert_eq!(releases(&log), 1, "{log:?}");
 }
 
-/// `DemoApp` with kind-tagged search prompts: `f` and `/` open them and text appends.
+/// `DemoApp` with the app's search-input state (ADR-0046): `/` and `FocusSearch` focus the
+/// input, text appends to the term while focused, Enter leaves it, Esc clears it.
 struct WithSearch {
     inner: Recorder,
     view: ViewModel,
@@ -3086,20 +3083,21 @@ struct WithSearch {
 
 impl AppHandle for WithSearch {
     fn dispatch(&mut self, input: Input) {
-        match (&mut self.view.modal, &input) {
-            (Some(Modal::Search { text, .. }), Input::Text(typed)) => text.push_str(typed),
-            (None, Input::Key(k)) if k.key == Key::Char('f') => {
-                self.view.modal = Some(Modal::Search {
-                    text: String::new(),
-                    kind: SearchKind::Visible,
-                });
+        match &input {
+            Input::Key(k) if k.key == Key::Char('/') && !self.view.search.focused => {
+                self.view.search.focused = true;
             }
-            (None, Input::Key(k)) if k.key == Key::Char('/') => {
-                self.view.modal = Some(Modal::Search {
-                    text: String::new(),
-                    kind: SearchKind::Library,
-                });
+            Input::Key(k) if k.key == Key::Enter && self.view.search.focused => {
+                self.view.search.focused = false;
             }
+            Input::Key(k) if k.key == Key::Esc && self.view.search.focused => {
+                self.view.search.term.clear();
+                self.view.search.focused = false;
+            }
+            Input::Text(typed) if self.view.search.focused => {
+                self.view.search.term.push_str(typed);
+            }
+            Input::Action(Action::FocusSearch) => self.view.search.focused = true,
             _ => {}
         }
         self.inner.dispatch(input);
@@ -3118,20 +3116,12 @@ impl AppHandle for WithSearch {
 }
 
 fn search_harness() -> Harness {
-    search_harness_with_index(None)
-}
-
-fn search_harness_with_index(mut index_status: Option<IndexStatus>) -> Harness {
     let log = Rc::new(RefCell::new(Vec::new()));
     let inner = Recorder {
         inner: DemoApp::new(),
         log: log.clone(),
     };
-    let mut view = inner.view().clone();
-    if let Some(status) = &mut index_status {
-        status.root = view.root.clone();
-    }
-    view.index_status = index_status;
+    let view = inner.view().clone();
     Harness::run(
         Box::new(WithSearch { inner, view }),
         log,
@@ -3140,71 +3130,105 @@ fn search_harness_with_index(mut index_status: Option<IndexStatus>) -> Harness {
     )
 }
 
-#[test]
-fn f_opens_the_visible_prompt_and_zoom_keys_type_into_it() {
-    let mut h = search_harness();
-    h.take_log();
-    h.frame(vec![text("f"), text("0n-")]);
-    assert_eq!(
-        h.take_log(),
-        vec![
-            Input::Key(KeyPress::plain(Key::Char('f'))),
-            Input::Text("0n-".into()),
-        ]
-    );
-    let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("f0n-_"), "prompt shown: {shown}");
-}
-
-#[test]
-fn slash_opens_the_library_prompt_with_its_source_and_accepts_zoom_keys() {
-    let mut h = search_harness();
-    h.take_log();
-    h.frame(vec![text("/"), text("0n-")]);
-    assert_eq!(
-        h.take_log(),
-        vec![
-            Input::Key(KeyPress::plain(Key::Char('/'))),
-            Input::Text("0n-".into()),
-        ]
-    );
-    let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("/0n-_ · browser"), "prompt shown: {shown}");
-}
-
-#[test]
-fn library_prompt_shows_index_only_for_the_current_complete_root() {
-    let mut h = search_harness_with_index(Some(index_status(
-        ScanCoverage::Complete,
-        IndexPersistence::Volatile,
-    )));
-    h.frame(vec![text("/"), text("kick")]);
-    let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("/kick_ · index"), "{shown}");
-}
-
-#[test]
-fn long_search_prompts_keep_the_typed_tail_cursor_and_source_visible() {
-    for (kind, prefix, source) in [
-        (SearchKind::Visible, "f", ""),
-        (SearchKind::Library, "/", " · browser"),
-    ] {
-        let text = format!("{}tail-ß", "0123456789".repeat(40));
-        let mut h = Harness::showing_with_size(
-            ViewModel {
-                modal: Some(Modal::Search { text, kind }),
-                index_status: Some(index_status(
-                    ScanCoverage::Building,
-                    IndexPersistence::Volatile,
-                )),
-                ..ViewModel::default()
-            },
-            vec2(600.0, 800.0),
-        );
-        let shown = rendered_text(&h.frame(vec![]));
-        assert!(shown.contains(&format!("{prefix}…")), "{shown}");
-        assert!(shown.contains(&format!("tail-ß_{source}")), "{shown}");
+fn ctrl_key(key: egui::Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::CTRL,
     }
+}
+
+#[test]
+fn slash_focuses_the_search_input_and_text_types_into_it() {
+    let mut h = search_harness();
+    h.take_log();
+    h.frame(vec![text("/")]);
+    assert_eq!(
+        h.take_log(),
+        vec![Input::Key(KeyPress::plain(Key::Char('/')))]
+    );
+    h.frame(vec![text("kick")]);
+    assert_eq!(h.take_log(), vec![Input::Text("kick".into())]);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("kick_"), "search box shown: {shown}");
+}
+
+#[test]
+fn zoom_keys_type_into_the_focused_search_input() {
+    let mut h = search_harness();
+    h.frame(vec![text("/")]);
+    h.take_log();
+    h.frame(vec![text("0n-")]);
+    assert_eq!(h.take_log(), vec![Input::Text("0n-".into())]);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("0n-_"), "search box shown: {shown}");
+}
+
+#[test]
+fn ctrl_k_focuses_the_search_input_from_anywhere() {
+    let mut h = search_harness();
+    h.take_log();
+    h.frame(vec![ctrl_key(egui::Key::K)]);
+    assert_eq!(h.take_log(), vec![Input::Action(Action::FocusSearch)]);
+    h.frame(vec![text("kick")]);
+    assert_eq!(h.take_log(), vec![Input::Text("kick".into())]);
+}
+
+#[test]
+fn enter_leaves_the_input_and_escape_clears_it() {
+    let mut h = search_harness();
+    h.frame(vec![text("/"), text("kick")]);
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert_eq!(h.take_log(), vec![Input::Key(KeyPress::plain(Key::Enter))]);
+    h.frame(vec![text("x")]);
+    assert_eq!(
+        h.take_log(),
+        vec![Input::Key(KeyPress::plain(Key::Char('x')))],
+        "unfocused text goes back to key presses"
+    );
+    h.frame(vec![text("/"), key(egui::Key::Escape)]);
+    assert!(h.view().search.term.is_empty(), "Esc cleared the term");
+    assert!(!h.view().search.focused);
+}
+
+#[test]
+fn the_search_box_renders_its_hint_term_and_cursor() {
+    let mut view = DemoApp::new().view().clone();
+    view.search.term = "zxqw".into();
+    view.search.focused = true;
+    let mut h = Harness::showing(view.clone());
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("zxqw_"), "{shown}");
+
+    view.search.focused = false;
+    let mut h = Harness::showing(view.clone());
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("zxqw"), "{shown}");
+    assert!(!shown.contains("zxqw_"), "{shown}");
+
+    view.search.term.clear();
+    let mut h = Harness::showing(view.clone());
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("/ search files"), "{shown}");
+
+    view.search.focused = true;
+    let mut h = Harness::showing(view);
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("type to filter…"), "{shown}");
+}
+
+#[test]
+fn long_search_terms_keep_the_typed_tail_and_cursor_visible() {
+    let mut view = DemoApp::new().view().clone();
+    view.search.term = format!("{}tail-ß", "0123456789".repeat(40));
+    view.search.focused = true;
+    let mut h = Harness::showing_with_size(view, vec2(600.0, 800.0));
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains('…'), "{shown}");
+    assert!(shown.contains("tail-ß_"), "{shown}");
 }
 
 #[test]

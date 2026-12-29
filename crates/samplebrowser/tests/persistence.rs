@@ -177,6 +177,12 @@ fn restored_snapshot_search_reveals_ancestors_after_process_restart() {
     driver.ch('/');
     driver.text("deep-only");
     driver.key(Key::Enter);
+    driver.wait("index answer from the restored snapshot", |view| {
+        view.status
+            .as_ref()
+            .is_some_and(|status| status.text.contains(&format!("for {:?}", "deep-only")))
+    });
+    driver.ch('n');
     driver.wait("nested hit from the restored tree", |view| {
         view.tree.rows.len() == 4
             && view.tree.cursor.is_some_and(|cursor| {
@@ -623,6 +629,12 @@ fn relative_dot_root_preserves_raw_echo_settings_session_and_search() {
     driver.ch('/');
     driver.text("kick");
     driver.key(Key::Enter);
+    driver.wait("index answer through relative alias", |view| {
+        view.status
+            .as_ref()
+            .is_some_and(|status| status.text.contains(&format!("for {:?}", "kick")))
+    });
+    driver.ch('n');
     driver.wait("search hit through relative alias", |view| {
         view.tree
             .cursor
@@ -683,6 +695,12 @@ fn symlinked_root_preserves_status_echo_and_search_reveal() {
     driver.ch('/');
     driver.text("kick");
     driver.key(Key::Enter);
+    driver.wait("index answer through alias", |view| {
+        view.status
+            .as_ref()
+            .is_some_and(|status| status.text.contains(&format!("for {:?}", "kick")))
+    });
+    driver.ch('n');
     driver.wait("search hit through alias", |view| {
         view.tree
             .cursor

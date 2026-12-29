@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 pub enum Input {
     /// Resolved by the core's context-aware keymap.
     Key(KeyPress),
-    /// Typed text; the core only consumes it while the shelf picker or a search prompt is open.
+    /// Typed text; the core only consumes it while the shelf picker is open or the search input
+    /// holds keyboard focus (ADR-0046).
     Text(String),
     /// Bypasses the keymap: mouse and touchpad input, and frontend reports such as page size.
     Action(Action),
@@ -188,12 +189,11 @@ pub enum Action {
     /// Number of tree rows the frontend can show; used for PageUp/PageDown.
     SetPageSize(usize),
     FocusNext,
-    /// Open the tree search prompt.
-    OpenSearch,
-    /// Open the whole-library search prompt (ADR-0029, ADR-0030).
-    OpenLibrarySearch,
-    /// Make the prompt's text the active search term and jump to the first match.
-    SearchConfirm,
+    /// Focus the search input above the file list (ADR-0046); bound to a key and sent by
+    /// frontends for their own search shortcuts.
+    FocusSearch,
+    /// Leave the search input for the file list, keeping the term (ADR-0046).
+    SearchDone,
     /// Cursor to the next / previous row matching the active search term, wrapping.
     SearchNext,
     SearchPrev,

@@ -213,6 +213,7 @@ impl Default for Keymap {
         bind(Global, &[plain(Key::Tab)], FocusNext, "switch pane");
         bind(Global, &[ch('?')], ToggleHelp, "help");
         bind(Global, &[ch('q'), ctrl(Key::Char('q'))], Quit, "quit");
+        bind(Global, &[ch('/')], FocusSearch, "search files");
         bind(
             Global,
             &[ch('t')],
@@ -246,13 +247,6 @@ impl Default for Keymap {
             &[ch('S')],
             AddToLastShelf,
             "add to the last-used shelf",
-        );
-        bind(Tree, &[ch('f')], OpenSearch, "search visible rows");
-        bind(
-            Tree,
-            &[ch('/')],
-            OpenLibrarySearch,
-            "search the whole library",
         );
         bind(Tree, &[ch('n')], SearchNext, "next match");
         bind(Tree, &[ch('N')], SearchPrev, "previous match");
@@ -297,14 +291,19 @@ impl Default for Keymap {
             );
         }
 
-        bind(Search, &[plain(Key::Enter)], SearchConfirm, "search");
+        bind(
+            Search,
+            &[plain(Key::Enter)],
+            SearchDone,
+            "focus the file list",
+        );
         bind(
             Search,
             &[plain(Key::Backspace)],
             Delete,
             "delete the last character",
         );
-        bind(Search, &[plain(Key::Esc)], Cancel, "cancel");
+        bind(Search, &[plain(Key::Esc)], Cancel, "clear the search");
 
         bind(Confirm, &[ch('y'), plain(Key::Enter)], ConfirmYes, "yes");
         bind(Confirm, &[ch('n')], ConfirmNo, "no");
@@ -423,18 +422,41 @@ mod tests {
                 "{context:?}"
             );
         }
+        assert_eq!(map.resolve(&[Context::Tree], ch('f')), None);
         assert_eq!(
-            map.resolve(&[Context::Tree], ch('f')),
-            Some(Action::OpenSearch)
+            map.resolve(&[Context::Global], ch('/')),
+            Some(Action::FocusSearch)
         );
         assert_eq!(
-            map.resolve(&[Context::Tree], ch('/')),
-            Some(Action::OpenLibrarySearch)
+            map.resolve(&[Context::Tree], ch('n')),
+            Some(Action::SearchNext)
         );
+        let rows = map.help(&[Context::Global]);
+        assert!(rows.contains(&("/".into(), "search files".into())));
         let rows = map.help(&[Context::Tree]);
-        assert!(rows.contains(&("f".into(), "search visible rows".into())));
-        assert!(rows.contains(&("/".into(), "search the whole library".into())));
+        assert!(rows.contains(&("n".into(), "next match".into())));
+        assert!(rows.contains(&("N".into(), "previous match".into())));
         assert!(rows.contains(&("Backspace".into(), "collapse, or go to the parent".into())));
+    }
+
+    #[test]
+    fn the_search_input_context_leaves_text_keys_free() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.resolve(&[Context::Search], plain(Key::Enter)),
+            Some(Action::SearchDone)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Search], plain(Key::Backspace)),
+            Some(Action::Delete)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Search], plain(Key::Esc)),
+            Some(Action::Cancel)
+        );
+        for c in ['/', 'f', 'n', 'q', ' '] {
+            assert_eq!(map.resolve(&[Context::Search], ch(c)), None, "{c}");
+        }
     }
 
     #[test]

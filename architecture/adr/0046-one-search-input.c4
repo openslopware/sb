@@ -1,0 +1,12 @@
+views {
+  view adr_0046 {
+    title 'ADR-0046: one search input above the file list'
+    include user, sb.egui.keys, sb.app.keymap, sb.app.search, sb.library.indexer
+    exclude * -> *
+    include user -> sb.egui.keys,
+      sb.egui.keys -> sb.app.keymap,
+      sb.egui.keys -> sb.app.search,
+      sb.app.search -> sb.library.indexer,
+      sb.library.indexer -> sb.app.search
+  }
+}
