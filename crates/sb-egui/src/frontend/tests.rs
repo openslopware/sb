@@ -7378,3 +7378,209 @@ fn enter_repeats_stay_swallowed_after_a_taken_press() {
         "no Enter press or repeat reached the keymap: {log:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// In-graph captions (ADR-0047 amendment): "capture" and "detected BPM" live inside
+// their graph rects as weak small corner text, not as flow labels above them.
+// ---------------------------------------------------------------------------
+
+/// Visible texts inside `column` but outside every rect in `inside`.
+fn visible_texts_outside(output: &FullOutput, column: Rect, inside: &[Rect]) -> Vec<String> {
+    fn collect(shape: &Shape, clip: Rect, column: Rect, inside: &[Rect], out: &mut Vec<String>) {
+        match shape {
+            Shape::Text(t) => {
+                let rect = t.visual_bounding_rect();
+                if column.intersects(rect)
+                    && clip.contains_rect(rect)
+                    && !inside.iter().any(|r| r.contains_rect(rect))
+                {
+                    out.push(t.galley.text().to_owned());
+                }
+            }
+            Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, clip, column, inside, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, clipped.clip_rect, column, inside, &mut out);
+    }
+    out
+}
+
+#[test]
+fn the_graph_captions_render_inside_their_graphs() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let state = format!("{source:?}/auto_apply={auto_apply}");
+            let mut h = match source {
+                TempoSource::Tap => {
+                    let mut pane =
+                        tap_graph_pane(&[25.0, 12.0, 3.0], &[(20.0, 118.0), (2.0, 120.0)]);
+                    pane.auto_apply = auto_apply;
+                    TempoPaneApp::harness_with_pane(pane)
+                }
+                TempoSource::Ext => TempoPaneApp::harness(
+                    source,
+                    auto_apply,
+                    Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+                    None,
+                ),
+            };
+            h.settle();
+            let output = h.frame(vec![]);
+            let (wave_id, plot_id) = match source {
+                TempoSource::Tap => (tap_wave_id(), tap_plot_id()),
+                TempoSource::Ext => (live_wave_id(), live_plot_id()),
+            };
+            let wave = h.rect(wave_id);
+            let plot = h.rect(plot_id);
+            // Each caption renders inside its graph rect...
+            let capture = text_rects(&output, "capture");
+            let detected = text_rects(&output, "detected BPM");
+            assert_eq!(
+                capture.len(),
+                1,
+                "capture caption once in {state}: {capture:?}"
+            );
+            assert_eq!(
+                detected.len(),
+                1,
+                "detected caption once in {state}: {detected:?}"
+            );
+            assert!(
+                wave.contains_rect(capture[0]),
+                "capture caption inside the upper graph in {state}: {capture:?} vs {wave:?}"
+            );
+            assert!(
+                plot.contains_rect(detected[0]),
+                "detected BPM caption inside the plot in {state}: {detected:?} vs {plot:?}"
+            );
+            // ...and collides with nothing: the Tap count keeps the opposite corner,
+            // the plot's track reference label stays at the left edge.
+            if source == TempoSource::Tap {
+                let count = text_rects(&output, "3 taps");
+                assert_eq!(count.len(), 1, "count drawn once in {state}: {count:?}");
+                assert!(
+                    !capture[0].intersects(count[0]),
+                    "caption and count do not overlap in {state}: {capture:?} vs {count:?}"
+                );
+            }
+            let reference = text_rects(&output, "track 120.0 BPM");
+            assert_eq!(
+                reference.len(),
+                1,
+                "track reference once in {state}: {reference:?}"
+            );
+            assert!(
+                !detected[0].intersects(reference[0]),
+                "plot caption and track reference do not overlap in {state}: {detected:?} vs {reference:?}"
+            );
+        }
+    }
+
+    // Empty states: the corner captions coexist with the centered hints, no overlap.
+    for (pane, wave_id, plot_id, wave_hint, plot_hint) in [
+        (
+            tap_graph_pane(&[], &[]),
+            tap_wave_id(),
+            tap_plot_id(),
+            "no taps yet",
+            "no estimates yet",
+        ),
+        (
+            TempoPane {
+                source: TempoSource::Ext,
+                live: Some(live_tempo(None, None, 0, &[])),
+                ..tap_graph_pane(&[], &[])
+            },
+            live_wave_id(),
+            live_plot_id(),
+            "listening…",
+            "no readings yet",
+        ),
+    ] {
+        let mut h = TempoPaneApp::harness_with_pane(pane);
+        h.settle();
+        let output = h.frame(vec![]);
+        let wave = h.rect(wave_id);
+        let plot = h.rect(plot_id);
+        for (text, graph, graph_name) in [
+            ("capture", wave, "capture graph"),
+            ("detected BPM", plot, "plot"),
+            (wave_hint, wave, "capture graph"),
+            (plot_hint, plot, "plot"),
+        ] {
+            let rects = text_rects(&output, text);
+            assert_eq!(
+                rects.len(),
+                1,
+                "{text:?} drawn once in the {graph_name}: {rects:?}"
+            );
+            assert!(
+                graph.contains_rect(rects[0]),
+                "{text:?} inside the {graph_name}: {rects:?} vs {graph:?}"
+            );
+        }
+        let capture = text_rects(&output, "capture")[0];
+        let detected = text_rects(&output, "detected BPM")[0];
+        let wave_hint_rect = text_rects(&output, wave_hint)[0];
+        let plot_hint_rect = text_rects(&output, plot_hint)[0];
+        assert!(
+            !capture.intersects(wave_hint_rect),
+            "capture caption and empty hint coexist: {capture:?} vs {wave_hint_rect:?}"
+        );
+        assert!(
+            !detected.intersects(plot_hint_rect),
+            "plot caption and empty hint coexist: {detected:?} vs {plot_hint_rect:?}"
+        );
+    }
+}
+
+#[test]
+fn the_graphs_have_no_standalone_header_labels() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let (mut h, wave_id, plot_id) = match source {
+                TempoSource::Tap => {
+                    let mut pane =
+                        tap_graph_pane(&[25.0, 12.0, 3.0], &[(20.0, 118.0), (2.0, 120.0)]);
+                    pane.auto_apply = auto_apply;
+                    (
+                        TempoPaneApp::harness_with_pane(pane),
+                        tap_wave_id(),
+                        tap_plot_id(),
+                    )
+                }
+                TempoSource::Ext => (
+                    TempoPaneApp::harness(
+                        source,
+                        auto_apply,
+                        Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+                        None,
+                    ),
+                    live_wave_id(),
+                    live_plot_id(),
+                ),
+            };
+            h.settle();
+            let output = h.frame(vec![]);
+            let column = h.frontend.tempo_rect.expect("tempo column");
+            let wave = h.rect(wave_id);
+            let plot = h.rect(plot_id);
+            // No visible text outside the two graph rects reads as a subsection header.
+            let outside = visible_texts_outside(&output, column, &[wave, plot]);
+            let state = format!("{source:?}/auto_apply={auto_apply}");
+            for header in ["capture", "detected BPM"] {
+                assert!(
+                    !outside.iter().any(|t| t == header),
+                    "no standalone {header:?} label in {state}: {outside:?}"
+                );
+            }
+        }
+    }
+}

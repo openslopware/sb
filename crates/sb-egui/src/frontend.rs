@@ -2811,15 +2811,30 @@ fn tempo_fixed_sections(
     });
 }
 
+/// A weak small caption in a graph's top-right corner (ADR-0047 amendment): the
+/// subsection names live inside their graphs instead of as flow labels above them. The
+/// Tap capture graph's count keeps the opposite (top-left) corner, and the plot's
+/// track-BPM reference label stays at the left edge, so no corner texts collide.
+fn graph_caption(ui: &Ui, painter: &egui::Painter, rect: Rect, text: &str) {
+    painter.text(
+        pos2(rect.right() - 4.0, rect.top() + 2.0),
+        Align2::RIGHT_TOP,
+        text,
+        TextStyle::Small.resolve(ui.style()),
+        ui.visuals().weak_text_color(),
+    );
+}
+
 /// The tempo pane's flexible middle (ADR-0044, ADR-0047 amendment): both sources render
-/// the same two graphs at the given heights, each captioned — an upper capture graph
-/// (Ext: the live capture wave; Tap: the tap trigger markers) and a lower BPM-over-time
-/// plot with the track-BPM reference line (Ext: the reading history; Tap: the tapped
-/// estimates). The same structure is rendered in the invisible measuring pass (at the
-/// minimum heights) and in the real render, so the measured overhead carries over exactly.
+/// the same two graphs at the given heights — an upper capture graph (Ext: the live
+/// capture wave; Tap: the tap trigger markers) and a lower BPM-over-time plot with the
+/// track-BPM reference line (Ext: the reading history; Tap: the tapped estimates). The
+/// "capture" and "detected BPM" captions render inside the graph rects ([`graph_caption`]),
+/// not as flow labels, so the graphs take the reclaimed height. The same structure is
+/// rendered in the invisible measuring pass (at the minimum heights) and in the real
+/// render, so the measured overhead carries over exactly.
 fn tempo_flexible(ui: &mut Ui, theme: &Theme, pane: &TempoPane, wave_h: f32, plot_h: f32) {
     ui.add_space(SECTION_PAD);
-    ui.weak("capture");
     match pane.source {
         TempoSource::Tap => tap_trigger_graph(ui, theme, pane, wave_h),
         TempoSource::Ext => {
@@ -2829,7 +2844,6 @@ fn tempo_flexible(ui: &mut Ui, theme: &Theme, pane: &TempoPane, wave_h: f32, plo
         }
     }
     ui.add_space(SECTION_PAD);
-    ui.weak("detected BPM");
     match pane.source {
         TempoSource::Tap => tempo_bpm_plot(
             ui,
@@ -3380,6 +3394,7 @@ fn tap_trigger_graph(ui: &mut Ui, theme: &Theme, pane: &TempoPane, height: f32) 
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    graph_caption(ui, &painter, rect, "capture");
     if pane.taps > 0 {
         let plural = if pane.taps == 1 { "tap" } else { "taps" };
         painter.text(
@@ -3422,6 +3437,7 @@ fn live_capture_wave(ui: &mut Ui, theme: &Theme, wave: &[LivePeak], height: f32)
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    graph_caption(ui, &painter, rect, "capture");
     let mid = rect.center().y;
     let half = rect.height() / 2.0;
     painter.line_segment(
@@ -3469,6 +3485,7 @@ fn tempo_bpm_plot(
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    graph_caption(ui, &painter, rect, "detected BPM");
     let font = TextStyle::Small.resolve(ui.style());
     let sky = theme.color(ColorName::Sky);
     let green = theme.color(ColorName::Green);
