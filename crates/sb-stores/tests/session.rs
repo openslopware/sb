@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use sb_core::{
     Pane, Session, ShelfCursor, ShelfName, ShelvesSession, ShelvesState, StateKey, StateStore,
-    StateStoreExt, StoreError, TreeSession,
+    StateStoreExt, StoreError, TreeSession, ViewsState,
 };
 use sb_stores::TomlStateStore;
 use serde::{Deserialize, Serialize};
@@ -131,11 +131,129 @@ fn layout_and_waveform_slices_round_trip_through_their_tables() {
 }
 
 #[test]
+fn views_slice_round_trips_through_its_table() {
+    let tmp = TempDir::new().unwrap();
+    let store = store(&tmp);
+    let views = ViewsState {
+        tree: true,
+        shelves: false,
+        tempo: true,
+    };
+    store.save_slice(&StateKey::Views, &views).unwrap();
+    store.flush().unwrap();
+    let text = fs::read_to_string(store.path()).unwrap();
+    assert!(text.contains("[views]"), "{text}");
+    assert_eq!(
+        store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+        views
+    );
+    assert_eq!(
+        store
+            .load_slice::<ShelvesState>(&StateKey::Shelves)
+            .unwrap(),
+        ShelvesState::default(),
+        "other keys are untouched"
+    );
+}
+
+#[test]
+fn an_old_state_file_without_a_views_table_loads_all_views_visible() {
+    let tmp = TempDir::new().unwrap();
+    let store = store(&tmp);
+    fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+    fs::write(
+        store.path(),
+        "[[roots]]\npath = \"/s\"\nfocus = \"tree\"\n\n[layout]\nshelves_width = 0.25\n",
+    )
+    .unwrap();
+    assert_eq!(
+        store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+        ViewsState::default(),
+        "a missing [views] table means all views visible"
+    );
+    assert!(
+        store.path().exists(),
+        "a forward-compatible file is not quarantined"
+    );
+}
+
+#[test]
+fn a_partial_views_table_defaults_the_missing_views_to_visible() {
+    let tmp = TempDir::new().unwrap();
+    let store = store(&tmp);
+    fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+    fs::write(store.path(), "[views]\ntempo = false\n").unwrap();
+    assert_eq!(
+        store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+        ViewsState {
+            tree: true,
+            shelves: true,
+            tempo: false,
+        },
+        "views missing from the table default to visible"
+    );
+}
+
+#[test]
+fn views_saves_preserve_unrelated_tables_and_vice_versa() {
+    let tmp = TempDir::new().unwrap();
+    let store = store(&tmp);
+    let wide = Layout {
+        shelves_width: Some(0.25),
+    };
+    let zoomed = Waveform {
+        zoom_seconds: Some(1.5),
+    };
+    let hidden = ViewsState {
+        tree: false,
+        shelves: true,
+        tempo: false,
+    };
+    store.save_slice(&StateKey::Layout, &wide).unwrap();
+    store.save_slice(&StateKey::Waveform, &zoomed).unwrap();
+    store.save_slice(&StateKey::Views, &hidden).unwrap();
+    store.save_slice(&root_key("/a"), &session("/a")).unwrap();
+    store.flush().unwrap();
+
+    // A views save keeps the other tables and the roots.
+    store
+        .save_slice(&StateKey::Views, &ViewsState::default())
+        .unwrap();
+    store.flush().unwrap();
+    assert_eq!(
+        store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+        ViewsState::default()
+    );
+    assert_eq!(store.load_slice::<Layout>(&StateKey::Layout).unwrap(), wide);
+    assert_eq!(
+        store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
+        zoomed
+    );
+    assert_eq!(saved_roots(&store), [PathBuf::from("/a")]);
+
+    // Another table's save keeps the views table.
+    store
+        .save_slice(&StateKey::Layout, &Layout::default())
+        .unwrap();
+    store.flush().unwrap();
+    let text = fs::read_to_string(store.path()).unwrap();
+    assert!(text.contains("[views]"), "{text}");
+    assert!(text.contains("[waveform]"), "{text}");
+    assert!(text.contains("[[roots]]"), "{text}");
+    assert_eq!(
+        store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+        ViewsState::default()
+    );
+    assert_eq!(saved_roots(&store), [PathBuf::from("/a")]);
+}
+
+#[test]
 fn a_missing_file_or_slice_loads_defaults_and_creates_nothing() {
     let tmp = TempDir::new().unwrap();
     let store = store(&tmp);
     assert_eq!(store.load_value(&root_key("/s")).unwrap(), None);
     assert_eq!(store.load_value(&StateKey::Shelves).unwrap(), None);
+    assert_eq!(store.load_value(&StateKey::Views).unwrap(), None);
     assert_eq!(store.load_value(&StateKey::Layout).unwrap(), None);
     assert_eq!(store.load_value(&StateKey::Waveform).unwrap(), None);
     assert_eq!(
@@ -147,6 +265,10 @@ fn a_missing_file_or_slice_loads_defaults_and_creates_nothing() {
             .load_slice::<ShelvesState>(&StateKey::Shelves)
             .unwrap(),
         ShelvesState::default()
+    );
+    assert_eq!(
+        store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+        ViewsState::default()
     );
     assert_eq!(
         store.load_slice::<Layout>(&StateKey::Layout).unwrap(),
@@ -350,10 +472,11 @@ fn an_entry_or_table_of_the_wrong_shape_quarantines_the_file() {
     );
     assert!(!store.path().exists());
 
-    // A layout or waveform key that is not a table.
+    // A layout, waveform or views key that is not a table.
     for (text, key) in [
         ("layout = 3\n", StateKey::Layout),
         ("waveform = 3\n", StateKey::Waveform),
+        ("views = 3\n", StateKey::Views),
     ] {
         fs::write(store.path(), text).unwrap();
         let result = store.load_value(&key);
