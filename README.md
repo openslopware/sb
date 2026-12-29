@@ -124,7 +124,8 @@ Press `?` in the app for the full list.
 | `r` | Restart the file |
 | `/`, `n`, `N` | Search visible rows, next / previous match |
 | `s` / `S` | Add to a shelf / add to the last-used shelf |
-| `Tab` | Switch between file tree and shelves |
+| `Tab` | Cycle focus through the visible panes (file browser, shelves, tempo); with every list pane hidden, brings back the most recently hidden one |
+| `f` / `c` / `p` | Show / hide the file browser / shelves / tempo pane — the player always stays and takes the freed space |
 | `E` | Export the shelf under the cursor |
 | `a` / `A` / `L` | Toggle play on select / play next / loop |
 | `+` `-` `0` | Zoom waveform in / out / whole |
@@ -133,7 +134,7 @@ Press `?` in the app for the full list.
 | `v` | Toggle spectrogram |
 | `b` | Hold loop width: ms, 1/4, 1/2, 1 beat, 1, 2, 4 bars |
 | `Ctrl` + `Up` / `Down` | Wider / narrower hold loop, also while it plays |
-| `t` | Tempo dialog: match the track's rate to an external beat — tap it, or press `l` for the live input (detect and display; `l` again toggles auto-apply, `t` returns to tapping; the modes are also clickable). `Enter` applies the matching rate, `Esc` cancels (in auto-apply: `Enter` keeps the tracked rate, `Esc` reverts it) |
+| `t` | Tempo pane: shows and focuses it when hidden, taps the beat while it is visible — match the track's rate to an external beat. With the pane focused: `l` switches the live input (detect and display; `l` again toggles auto-apply, `t` returns to tapping; the modes are also clickable), `Enter` applies the matching rate, `Esc` cancels (in auto-apply: reverts to the rate held when tracking started). Hiding the pane stops the live input and reverts auto-apply but keeps your taps; `Esc` clears them |
 | drag on waveform | Scrub like vinyl; let go to spin back up |
 | `q` | Quit |
 
@@ -142,4 +143,4 @@ Press `?` in the app for the full list.
 `~/.config/samplebrowser/config.toml`. Every key is in [`docs/config.example.toml`](docs/config.example.toml). Design decisions:
 [`architecture/adr/`](architecture/adr/).
 
-Open folders, cursors and focus are restored per root folder, and the pane sizes and waveform zoom globally, from `~/.local/state/samplebrowser/state.toml`, which only the app writes. UI state is saved as it changes, so a crash loses at most a second of it.
+Open folders, cursors and focus are restored per root folder, and the pane sizes, waveform zoom and which views are shown globally, from `~/.local/state/samplebrowser/state.toml`, which only the app writes. UI state is saved as it changes, so a crash loses at most a second of it.

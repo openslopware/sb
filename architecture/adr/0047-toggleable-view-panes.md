@@ -30,7 +30,9 @@ keyboard contract collides with browsing and playback bindings.
    waveform visualization. Its state machine (ADR-0043's tap series, ADR-0044's three tempo
    sources) survives hide/show. The tap key resolves globally while the pane is visible,
    yielding to text entry; the live-toggle/apply/cancel keys resolve only while the pane
-   holds focus. Hiding the pane during live-apply reverts the rate. Hiding the pane stops
+   holds focus. Hiding the pane during live-apply reverts the rate — to the rate held when
+   tracking started, the last rate set outside live-apply tracking, adapting ADR-0044's
+   dialog-open reference to a pane that is visible by default. Hiding the pane stops
    live capture and returns the source to tap, preserving the tap series and reading history
    so a re-shown pane resumes where it left off; cancel additionally clears the series and
    history (a full reset) while leaving the pane visible; apply leaves the pane visible and
