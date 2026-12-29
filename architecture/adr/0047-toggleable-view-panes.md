@@ -3,8 +3,9 @@
 - Status: accepted
 - Date: 2026-12-29
 - View: adr_0047 (`architecture/images/adr/adr_0047.png`)
-- Supersedes in part: ADR-0046 (the search input's always-visible decision), ADR-0043 and
-  ADR-0044 (the tempo dialog's modal presentation only)
+- Supersedes in part: ADR-0046 (the search input's always-visible decision), ADR-0043 (the
+  tempo dialog's modal presentation), ADR-0044 (the modal presentation and the three-source
+  Live/Live-apply model)
 - Builds on: ADR-0036 (UI state slices in the shared state store), ADR-0041 (bindings live in
   code, tests and the README key table, never in ADRs)
 
@@ -32,26 +33,42 @@ keyboard contract collides with browsing and playback bindings.
    current bindings live in `crates/sb-app/src/keymap.rs` (keys) and the sb-egui frontend
    (gestures).
 2. **The tempo dialog becomes a pane inside the player region**, as a column left of the
-   waveform visualization. Its state machine (ADR-0043's tap series, ADR-0044's three tempo
-   sources) survives hide/show. The tap key resolves globally while the pane is visible,
-   yielding to text entry; the live-toggle/apply/cancel keys resolve only while the pane
-   holds focus. Hiding the pane during live-apply reverts the rate — to the rate held when
-   tracking started, the last rate set outside live-apply tracking, adapting ADR-0044's
-   dialog-open reference to a pane that is visible by default. Hiding the pane stops
-   live capture and returns the source to tap, preserving the tap series and reading history
-   so a re-shown pane resumes where it left off; cancel additionally clears the series and
-   history (a full reset) while leaving the pane visible; apply leaves the pane visible and
-   does not stop capture.
-3. **Focus cycles only visible panes** and re-shows the most recently hidden view when none is
+   waveform visualization. Its state machine (ADR-0043's tap series, ADR-0044's live capture
+   and readings) survives hide/show. The tap binding resolves globally while the pane is
+   visible, yielding to text entry; the source-toggle, apply and cancel bindings resolve only
+   while the pane holds focus (decision 3). Hiding the pane stops live capture and resets flag
+   and source to off/Tap (decision 3), preserving the tap series and reading history so a
+   re-shown pane resumes where it left off; cancel does the same and additionally clears the
+   series and history (a full reset) while leaving the pane visible; apply leaves the pane
+   visible and does not stop capture.
+3. **The tempo sources are Tap and Ext, with auto-apply as an independent flag.** ADR-0044's
+   Live source is renamed Ext and its Live-apply source is deleted: auto-apply is no longer a
+   source but a flag under either source, giving four states (Tap, Tap+auto, Ext, Ext+auto).
+   With the flag off the source only estimates; with it on the rate tracks continuously — the
+   tapped estimate in Tap, the detected Ext reading in Ext (ADR-0044's live-apply behavior).
+   Turning the flag off keeps the current rate; turning it on re-captures the held rate — the
+   last rate set outside tracking — which hide and cancel revert to when the flag is on
+   (adapting ADR-0044's dialog-open reference to a pane that is visible by default). Source
+   switches keep the flag and do not revert. **Key scheme** (mechanism and scopes, never key
+   names — bindings live in `crates/sb-app/src/keymap.rs` and the sb-egui frontend per
+   ADR-0041): the tap binding keeps its dual role, recording taps in the Tap source and
+   switching Ext back to Tap; a source-toggle binding moves Tap↔Ext, pane-focus-only, taking
+   over the removed live-toggle binding's role (that binding leaves the tempo contexts); a
+   flag-toggle binding switches the auto-apply flag, resolving globally while the pane is
+   visible, yielding to text entry; the apply binding applies the current estimate with the
+   flag off and keeps the tracked rate with it on; cancel cancels per decision 2. The
+   selector becomes two source pills (Tap, Ext) plus an auto-apply toggle pill, lit while
+   the flag is on.
+4. **Focus cycles only visible panes** and re-shows the most recently hidden view when none is
    visible; a persisted focus on a hidden view is clamped on restore.
-4. **Visibility is app-owned**, persisted as a global `[views]` table in `state.toml` (default
+5. **Visibility is app-owned**, persisted as a global `[views]` table in `state.toml` (default
    all visible). Pane sizes stay in the frontend-owned `[layout]` slice (ADR-0036), whose
    shape changes: the files/player split drag now sets the file browser height, replacing the
    old player-height field whose persisted values become ignored, and the tempo column width
    is added. On first run (no persisted file-browser height) the file browser's height
    defaults to a share of the window height (~45%), clamped to the slice's range; persisted
    drags win afterwards.
-5. **The search input is visible while the file browser view is shown, and its filter term
+6. **The search input is visible while the file browser view is shown, and its filter term
    stays active while the view is hidden** (amending ADR-0046's always-visible decision).
 
 ## Consequences
@@ -59,19 +76,22 @@ keyboard contract collides with browsing and playback bindings.
 - `Modal::TapTempo` leaves the `Modal` enum; the tempo functions become pane state in the
   ViewModel. The remaining modals (shelf picker, confirm) are unaffected.
 - Live capture is tied to pane visibility: hiding the pane stops capture (nothing runs
-  invisibly) and returns the source to tap with the tap series and reading history
-  preserved; cancel clears series and history (a full reset, on top of the standing
-  live-apply rate revert) and leaves the pane visible; apply leaves the pane visible and
-  keeps capture running.
+  invisibly), reverts the rate when the auto-apply flag is on, and resets flag and source to
+  off/Tap with the tap series and reading history preserved; cancel does the same and
+  additionally clears series and history (a full reset), leaving the pane visible; apply
+  leaves the pane visible and keeps capture running.
 - `state.toml` gains the global `[views]` table; the `[layout]` slice's shape change ignores
   previously persisted player-height values (a one-time pane-size reset, the ADR-0036
   no-migration precedent) and gains the tempo column width.
 - The keymap gains the view-toggle bindings in the Global context; the tempo pane's key
-  resolution (tap global-while-visible yielding to text entry, live-toggle/apply/cancel
-  focus-only) keeps those bindings clear of the browsing and stop-playback bindings.
-- ADR-0046 is superseded in part (always-visible search input); ADR-0043 and ADR-0044 are
-  superseded in part (modal presentation only — the tap-matching mechanism, the live sources
-  and the live-apply revert mechanism stand). Tombstones per the ADR lifecycle convention.
+  resolution (tap and flag-toggle global-while-visible, source-toggle/apply/cancel
+  focus-only) keeps those bindings clear of the browsing and stop-playback bindings, and the
+  removed live-toggle binding leaves the tempo contexts.
+- ADR-0046 is superseded in part (always-visible search input); ADR-0043 is superseded in
+  part (modal presentation only — the tap-matching mechanism stands); ADR-0044 is superseded
+  in part (modal presentation and the three-source model — the live capture mechanism and
+  the revert mechanism stand, the revert now keyed on the flag). Tombstones per the ADR
+  lifecycle convention.
 - A tabbed-dock layout remains a possible follow-up; a fully user-arranged dock layout was
   considered and deferred (see Alternatives).
 
@@ -84,8 +104,8 @@ keyboard contract collides with browsing and playback bindings.
 - **Frontend-owned visibility in the `[layout]` slice** — rejected: the keymap must respect
   visibility (a hidden view's bindings must not fire), so visibility is app-owned state, not
   a frontend payload.
-- **All tempo keys global while the pane is visible** — rejected: the live-toggle/apply/cancel
-  keys (Enter among them) collide with browsing and stop-playback bindings; only the tap key
-  resolves globally while visible, yielding to text entry.
+- **All tempo keys global while the pane is visible** — rejected: the source-toggle, apply
+  and cancel bindings collide with browsing and stop-playback bindings; only the tap and
+  flag-toggle bindings resolve globally while visible (the tap yielding to text entry).
 - **Per-root visibility in the root session** — rejected: window layout is global, not per
   root; visibility lives in the global `[views]` table.

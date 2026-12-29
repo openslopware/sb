@@ -1,13 +1,15 @@
-> **SUPERSEDED IN PART by ADR-0047** — the modal presentation aspects only are replaced:
-> the tempo dialog as a modal (Decision 1's "closing the dialog", Decision 5's modal layout
-> and 420 pt max width, Decision 6's dialog-open/dialog-closed conditions) now describes a
-> toggleable pane inside the player region per
-> [ADR-0047](0047-toggleable-view-panes.md). The live sources (Decisions 2–4) and the
-> live-apply revert mechanism stand. Body unchanged for history.
+> **SUPERSEDED IN PART by ADR-0047** — replaced: (a) the modal presentation aspects (Decision
+> 1's "closing the dialog", Decision 5's modal layout and 420 pt max width, Decision 6's
+> dialog-open/dialog-closed conditions) — the tempo dialog is now a toggleable pane inside
+> the player region; and (b) the three-source model (Decision 1's Tap/Live/Live-apply sources
+> and Decision 6's per-source apply semantics) — [ADR-0047](0047-toggleable-view-panes.md)
+> replaces it with two sources (Tap, Ext) plus an independent auto-apply flag. The live
+> capture mechanism (Decisions 2–4) and the revert mechanism stand, the revert now keyed on
+> the flag. Body unchanged for history.
 
 # ADR-0044: Live input beat detection as a tempo source for the rate match
 
-- Status: superseded in part by ADR-0047 (modal presentation only; live sources and the live-apply revert mechanism stand)
+- Status: superseded in part by ADR-0047 (modal presentation and the three-source model; the live capture mechanism and the revert mechanism stand, the revert now keyed on the flag)
 - Date: 2026-12-26
 - View: adr_0044 (`architecture/images/adr/adr_0044.png`)
 - Builds on: ADR-0043 (tap tempo — iteration 1 of the tempo match, this is iteration 2),

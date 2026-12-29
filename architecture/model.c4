@@ -85,7 +85,7 @@ model {
 
       visibility = component 'View visibility and focus' {
         #accepted
-        description 'Owns which views are shown: the file browser (Tree), Shelves and the tempo functions are toggleable, each bound to a key in the keymap Global context; the player region (invariant, full width below the top region, filling the window when it is absent) and the status bar are always visible. The top region holds the file browser and Shelves side by side — files left, shelves pinned right at its width — and renders whenever either is visible (a lone visible pane fills its width; both hidden, no top region). Focus cycles visible panes only and re-shows the most recently hidden view when none is visible; a persisted focus on a hidden view is clamped on restore. Visibility persists as the global [views] table in state.toml (default all visible); pane sizes stay in the frontend-owned [layout] slice. The tempo functions are a pane inside the player region, a column left of the waveform; their state machine survives hide/show (hiding stops live capture and returns the source to tap, preserving series and history; cancel clears both).'
+        description 'Owns which views are shown: the file browser (Tree), Shelves and the tempo functions are toggleable, each bound to a key in the keymap Global context; the player region (invariant, full width below the top region, filling the window when it is absent) and the status bar are always visible. The top region holds the file browser and Shelves side by side — files left, shelves pinned right at its width — and renders whenever either is visible (a lone visible pane fills its width; both hidden, no top region). Focus cycles visible panes only and re-shows the most recently hidden view when none is visible; a persisted focus on a hidden view is clamped on restore. Visibility persists as the global [views] table in state.toml (default all visible); pane sizes stay in the frontend-owned [layout] slice. The tempo functions are a pane inside the player region, a column left of the waveform; their state machine (sources Tap and Ext plus an independent auto-apply flag) survives hide/show (hiding stops live capture and resets flag and source to off/Tap, preserving series and history; cancel clears both).'
         technology 'sb-app'
         link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
         metadata { adr 'ADR-0047' }
@@ -705,7 +705,7 @@ model {
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
     metadata { adr 'ADR-0044' }
   }
-  sb.app -> sb.audio 'starts/stops the live input while a live mode is active' {
+  sb.app -> sb.audio 'starts/stops the live input while the Ext source is active' {
     #accepted
     technology 'LiveInput port'
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'

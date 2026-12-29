@@ -299,29 +299,36 @@ pub enum Modal {
 /// The tempo pane (ADR-0043, extended by ADR-0044): matching the loaded track's rate to an
 /// external beat — tapped, or detected on the live input. Playback continues while it is
 /// visible. Presented as a pane inside the player region since ADR-0047 (formerly the
-/// `Modal::TapTempo` overlay, which took all keyboard input).
+/// `Modal::TapTempo` overlay, which took all keyboard input). Auto-apply is a flag on
+/// either source (ADR-0047 amendment), not a source of its own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TempoPane {
-    /// The active tempo source (ADR-0044).
+    /// The active tempo source (ADR-0044): `Tap` or `Ext`.
     pub source: TempoSource,
+    /// While on, the rate follows the tapped or detected beat continuously; toggled by
+    /// its key or the Autoapply pill (ADR-0047 amendment). Independent of `source`.
+    pub auto_apply: bool,
     /// Taps recorded in the current series; the opening key press does not count.
     pub taps: usize,
     /// The estimated external tempo, once two taps span an interval (tap source).
     pub tapped_bpm: Option<f32>,
-    /// The live input's reading and history (live sources); `None` in tap mode.
+    /// The live input's reading and history; `Some` exactly when the source is `Ext`
+    /// (flag on or off), `None` when it is `Tap`.
     pub live: Option<LiveTempo>,
     /// The loaded track's source tempo at the playhead, when one is usable.
     pub track_bpm: Option<f32>,
-    /// The rate the apply key applies (tap and live sources) or already tracks
-    /// (live-apply): source ÷ track, clamped to the port range. `None` when no
+    /// The rate the apply key applies when the flag is off, or the currently tracked
+    /// rate when it is on: source ÷ track, clamped to the port range. `None` when no
     /// estimate or no track tempo exists — the apply key then applies nothing.
     pub rate: Option<f32>,
     /// A domain notice, such as the live input failing to start (ADR-0044).
     pub notice: Option<String>,
     /// Labels of the tap key, e.g. `t`.
     pub tap: String,
-    /// Labels of the mode-toggle key, e.g. `l` (ADR-0044).
-    pub live_key: String,
+    /// Labels of the source-toggle key, e.g. `e` (ADR-0047 amendment).
+    pub mode: String,
+    /// Labels of the auto-apply key, e.g. `ctrl+a` (ADR-0047 amendment).
+    pub flag: String,
     /// Labels of the apply key, e.g. `Enter`.
     pub apply: String,
     /// Labels of the cancel key, e.g. `Esc`.
@@ -365,5 +372,35 @@ mod tests {
         assert_eq!(view.tempo, None, "the tempo view defaults to hidden");
         assert_eq!(view.modal, None);
         assert_eq!(view.focus, Pane::Tree);
+    }
+
+    #[test]
+    fn tempo_pane_source_and_auto_apply_are_independent() {
+        let pane = |source: TempoSource, auto_apply: bool| TempoPane {
+            source,
+            auto_apply,
+            taps: 0,
+            tapped_bpm: None,
+            live: None,
+            track_bpm: None,
+            rate: None,
+            notice: None,
+            tap: "t".into(),
+            mode: "e".into(),
+            flag: "ctrl+a".into(),
+            apply: "Enter".into(),
+            cancel: "Esc".into(),
+        };
+        let states = [
+            pane(TempoSource::Tap, false),
+            pane(TempoSource::Tap, true),
+            pane(TempoSource::Ext, false),
+            pane(TempoSource::Ext, true),
+        ];
+        for (i, a) in states.iter().enumerate() {
+            for b in &states[i + 1..] {
+                assert_ne!(a, b, "all four source/flag states are distinct");
+            }
+        }
     }
 }
