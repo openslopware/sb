@@ -54,10 +54,11 @@ fn slash_focuses_the_input_and_typing_filters_the_loaded_rows_live() {
 }
 
 #[test]
-fn f_is_unbound_and_text_without_focus_does_not_search() {
+fn unbound_keys_and_text_without_focus_do_not_search() {
     let mut h = setup(LIBRARY).disable_scan().build();
-    h.ch('f');
+    h.ch('w');
     assert!(!h.view().search.focused);
+    assert!(h.view().tree_visible, "w is unbound");
     h.text("kick");
     assert_eq!(h.view().search.term, "");
     assert_eq!(h.tree().len(), 5, "no filter without a focused input");

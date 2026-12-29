@@ -75,11 +75,20 @@ model {
 
       search = component 'Search input and source selector' {
         #accepted
-        description 'One input above the file list, focused by dedicated bindings; typing filters loaded rows live; a Complete index adds whole-library hits, badged on their directories and revealed on demand by the match-navigation bindings; Building/Degraded filters loaded rows only'
+        description 'One input above the file list, shown while the file browser view is visible (its filter term stays active while the view is hidden, ADR-0047); focused by dedicated bindings; typing filters loaded rows live; a Complete index adds whole-library hits, badged on their directories and revealed on demand by the match-navigation bindings; Building/Degraded filters loaded rows only'
         technology 'sb-app search'
         link ./adr/0029-complete-index-search-source.md 'ADR-0029'
         link ./adr/0046-one-search-input.md 'ADR-0046'
-        metadata { adr 'ADR-0029, ADR-0046' }
+        link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
+        metadata { adr 'ADR-0029, ADR-0046, ADR-0047' }
+      }
+
+      visibility = component 'View visibility and focus' {
+        #accepted
+        description 'Owns which views are shown: the file browser (Tree), Shelves and the tempo functions are toggleable, each bound to a key in the keymap Global context; the player region (invariant, full width below the top region, filling the window when it is absent) and the status bar are always visible. The top region holds the file browser and Shelves side by side — files left, shelves pinned right at its width — and renders whenever either is visible (a lone visible pane fills its width; both hidden, no top region). Focus cycles visible panes only and re-shows the most recently hidden view when none is visible; a persisted focus on a hidden view is clamped on restore. Visibility persists as the global [views] table in state.toml (default all visible); pane sizes stay in the frontend-owned [layout] slice. The tempo functions are a pane inside the player region, a column left of the waveform; their state machine (sources Tap and Ext plus an independent auto-apply flag) survives hide/show (hiding stops live capture and resets flag and source to off/Tap, preserving series and history; cancel clears both).'
+        technology 'sb-app'
+        link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
+        metadata { adr 'ADR-0047' }
       }
     }
 
@@ -299,18 +308,20 @@ model {
 
     configFile = database 'Config' {
       #accepted
-      description '--config or $XDG_CONFIG_HOME/samplebrowser/config.toml, edited by the user and the app: settings keys (app edits only these, in place) the [theme] table (font, Catppuccin palette) and the [layout] table (pane sizes, written by the app on exit)'
+      description '--config or $XDG_CONFIG_HOME/samplebrowser/config.toml, edited by the user and the app: settings keys (app edits only these, in place), the [theme] table (font, Catppuccin palette); legacy [layout] tables are ignored and preserved untouched ([layout] moved to state.toml in ADR-0036)'
       technology 'TOML file'
       link ./adr/0010-user-config-file.md 'ADR-0010'
-      metadata { adr 'ADR-0010' }
+      link ./adr/0036-ui-state-shared-store.md 'ADR-0036'
+      metadata { adr 'ADR-0010, ADR-0036' }
     }
 
     stateFile = database 'Session state' {
       #accepted
-      description '$XDG_STATE_HOME/samplebrowser/state.toml, written only by the app: one [[roots]] entry per root (expanded dirs, cursors, focus), 50 most recent; [waveform] zoom_seconds and mode; [layout] pane sizes; [shelves] last_used'
+      description '$XDG_STATE_HOME/samplebrowser/state.toml, written only by the app: one [[roots]] entry per root (expanded dirs, cursors, focus), 50 most recent; [waveform] zoom_seconds and mode; [layout] pane sizes; [views] view visibility (global, default all visible); [shelves] last_used'
       technology 'TOML file'
       link ./adr/0016-session-state-file.md 'ADR-0016'
-      metadata { adr 'ADR-0016' }
+      link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
+      metadata { adr 'ADR-0016, ADR-0047' }
     }
   }
 
@@ -332,11 +343,12 @@ model {
     link ./adr/0032-background-tempo-facets.md 'ADR-0032'
     metadata { adr 'ADR-0032' }
   }
-  user -> sb.egui.keys 'hold binding; search focus bindings' {
+  user -> sb.egui.keys 'hold binding; search focus and view toggle bindings' {
     #accepted
     technology 'keyboard'
     link ./adr/0046-one-search-input.md 'ADR-0046'
-    metadata { adr 'ADR-0046' }
+    link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
+    metadata { adr 'ADR-0046, ADR-0047' }
   }
   sb.egui.keys -> sb.app.keymap 'collapse/parent binding' {
     #accepted
@@ -349,6 +361,12 @@ model {
     technology 'Input::Key, Input::Text, Input::Action'
     link ./adr/0046-one-search-input.md 'ADR-0046'
     metadata { adr 'ADR-0046' }
+  }
+  sb.egui.keys -> sb.app.visibility 'view toggle and focus actions' {
+    #accepted
+    technology 'Input::Key, Input::Action'
+    link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
+    metadata { adr 'ADR-0047' }
   }
   user -> sb.tui 'same, in a terminal'
   sb.bin -> sb.app 'constructs with adapters'
@@ -432,6 +450,12 @@ model {
     technology 'TempoReading.confidence'
     link ./adr/0033-cache-low-confidence-tempo.md 'ADR-0033'
     metadata { adr 'ADR-0033' }
+  }
+  sb.app -> sb.egui 'tempo pane state while visible (pane, not modal)' {
+    #accepted
+    technology 'ViewModel'
+    link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
+    metadata { adr 'ADR-0047' }
   }
   sb.tui -> sb.app 'Input in, ViewModel out' {
     technology 'AppHandle trait'
@@ -551,6 +575,18 @@ model {
     link ./adr/0036-ui-state-shared-store.md 'ADR-0036'
     metadata { adr 'ADR-0036' }
   }
+  sb.app.visibility -> sb.shelves 'persists [views] visibility on change' {
+    #accepted
+    technology 'StateStore port'
+    link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
+    metadata { adr 'ADR-0047' }
+  }
+  sb.shelves -> sb.stateFile '[views] table (global, default all visible)' {
+    #accepted
+    technology 'toml_edit, atomic write'
+    link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
+    metadata { adr 'ADR-0047' }
+  }
   sb -> player 'queue path + facets' {
     #proposed
     technology 'IPC'
@@ -669,7 +705,7 @@ model {
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
     metadata { adr 'ADR-0044' }
   }
-  sb.app -> sb.audio 'starts/stops the live input while a live mode is active' {
+  sb.app -> sb.audio 'starts/stops the live input while the Ext source is active' {
     #accepted
     technology 'LiveInput port'
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'

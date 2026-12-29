@@ -151,7 +151,7 @@ impl TomlSettingsStore {
 }
 
 /// App-owned state as `[[roots]]` entries (most recent first) and the top-level `[shelves]`,
-/// `[layout]` and `[waveform]` tables. Each save marks a slice dirty; a background thread writes
+/// `[views]`, `[layout]` and `[waveform]` tables. Each save marks a slice dirty; a background thread writes
 /// the file once the state has been quiet for the flush interval, and `flush` writes immediately.
 /// Every write re-reads the file and replaces only the items the dirty slices own, so unknown
 /// tables and comments survive every flush.
@@ -251,6 +251,7 @@ impl StateStore for TomlStateStore {
                     }))
             }
             StateKey::Shelves => Ok(parsed.shelves),
+            StateKey::Views => Ok(parsed.views),
             StateKey::Layout => Ok(parsed.layout),
             StateKey::Waveform => Ok(parsed.waveform),
         }
@@ -340,8 +341,9 @@ fn write_pending(path: &Path, state: &mut State) -> Result<(), StoreError> {
 
 /// Applies the dirty slices to the file, replacing only the items they own: the `[[roots]]`
 /// array for `RootSession` keys (replace the same path, most recent first, capped at
-/// `MAX_ROOTS`) and the top-level `[shelves]`, `[layout]` and `[waveform]` tables for
-/// `Shelves`, `Layout` and `Waveform`. Everything else — unknown tables, comments — survives.
+/// `MAX_ROOTS`) and the top-level `[shelves]`, `[views]`, `[layout]` and `[waveform]` tables
+/// for `Shelves`, `Views`, `Layout` and `Waveform`. Everything else — unknown tables,
+/// comments — survives.
 fn write_dirty(path: &Path, dirty: &[(StateKey, toml::Value)]) -> Result<(), StoreError> {
     let (doc, mut roots) = file::load_or_quarantine(path, |bytes| {
         let text = utf8(bytes)?;
@@ -367,6 +369,9 @@ fn write_dirty(path: &Path, dirty: &[(StateKey, toml::Value)]) -> Result<(), Sto
             StateKey::Shelves => {
                 fresh.insert("shelves", value.clone());
             }
+            StateKey::Views => {
+                fresh.insert("views", value.clone());
+            }
             StateKey::Layout => {
                 fresh.insert("layout", value.clone());
             }
@@ -383,19 +388,20 @@ fn write_dirty(path: &Path, dirty: &[(StateKey, toml::Value)]) -> Result<(), Sto
 }
 
 /// The state file's owned items: the `[[roots]]` entries as opaque tables (most recent
-/// first) and the top-level `[shelves]`, `[layout]` and `[waveform]` tables. Everything else
-/// is left to the document merge.
+/// first) and the top-level `[shelves]`, `[views]`, `[layout]` and `[waveform]` tables.
+/// Everything else is left to the document merge.
 #[derive(Default)]
 struct ParsedState {
     roots: Vec<toml::Value>,
     shelves: Option<toml::Value>,
+    views: Option<toml::Value>,
     layout: Option<toml::Value>,
     waveform: Option<toml::Value>,
 }
 
 /// Parses the state file's owned items. A `roots` key that is not an array of tables with
-/// string `path` keys, or a `shelves`, `layout` or `waveform` key that is not a table, is
-/// corrupt.
+/// string `path` keys, or a `shelves`, `views`, `layout` or `waveform` key that is not a
+/// table, is corrupt.
 fn parse_state(text: &str) -> Result<ParsedState, String> {
     let value: toml::Value = toml::from_str(text).map_err(|e| de_error(text, &e))?;
     let Some(table) = value.as_table() else {
@@ -415,6 +421,7 @@ fn parse_state(text: &str) -> Result<ParsedState, String> {
     Ok(ParsedState {
         roots,
         shelves: owned_table(table, "shelves")?,
+        views: owned_table(table, "views")?,
         layout: owned_table(table, "layout")?,
         waveform: owned_table(table, "waveform")?,
     })

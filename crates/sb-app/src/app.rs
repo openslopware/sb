@@ -12,7 +12,7 @@ use sb_core::{
     NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
     SearchBox, Session, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
     ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError, Tempo,
-    TempoReading, TempoSource, TreeRow, ViewModel, find_match as find,
+    TempoPane, TempoReading, TempoSource, TreeRow, ViewModel, ViewsState, find_match as find,
 };
 
 use crate::hold::{self, Anchor};
@@ -36,7 +36,7 @@ pub struct Ports {
     pub state_store: Arc<dyn StateStore>,
     pub clock: Box<dyn Clock>,
     /// The default input device as a live beat source (ADR-0044); started and stopped as the
-    /// tempo dialog enters and leaves its live sources.
+    /// tempo pane enters and leaves its live sources.
     pub live_input: Box<dyn LiveInput>,
     /// Whether a path exists: once per member when a shelf is expanded, for the missing marker,
     /// and once per saved expanded directory at startup. `|p| p.exists()` in production.
@@ -51,15 +51,19 @@ pub struct Startup {
     /// platform default). Not written back to the settings.
     pub export_root: PathBuf,
     /// The results of `SettingsStore::load`, `ShelfStore::load` and the state store's slice
-    /// loads for `root` (`RootSession(root)` and `Shelves`). On `Err` the core starts from
-    /// defaults and shows a warning. After `StoreError::Corrupt` it saves as usual (the store
-    /// kept a backup); after any other error, `StoreError::Invalid` included, it never saves
-    /// that slice, so an unreadable or hand-edited file is not overwritten.
+    /// loads for `root` (`RootSession(root)`) and the global slices (`Shelves`, `Views`).
+    /// On `Err` the core starts from defaults and shows a warning. After `StoreError::Corrupt`
+    /// it saves as usual (the store kept a backup); after any other error, `StoreError::Invalid`
+    /// included, it never saves that slice, so an unreadable or hand-edited file is not
+    /// overwritten.
     pub settings: Result<Settings, StoreError>,
     pub shelves: Result<ShelfSet, StoreError>,
     pub session: Result<Option<Session>, StoreError>,
     /// The global `[shelves]` slice: the last-used shelf. Same writable rules as the session.
     pub shelves_state: Result<ShelvesState, StoreError>,
+    /// The global `[views]` slice: which toggleable views are shown (ADR-0047). Same
+    /// writable rules as the session.
+    pub views: Result<ViewsState, StoreError>,
 }
 
 const DEFAULT_PAGE_SIZE: usize = 10;
@@ -69,40 +73,113 @@ const LIBRARY_SEARCH_LIMIT: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 const MAX_EVENTS_PER_TICK: usize = 512;
 /// Static rows use the same detected-tempo confidence floor as hold loops and the frontend.
 const MIN_CONFIDENCE: f32 = 0.1;
-/// Capture-waveform buckets the tempo dialog keeps: about 30 s at the live input's bounded
+/// Capture-waveform buckets the tempo pane keeps: about 30 s at the live input's bounded
 /// rate of up to ~100 buckets/s, capped by count (ADR-0044).
 const LIVE_WAVE_CAP: usize = 4096;
-/// How long a detected tempo reading stays in the dialog's history plot (ADR-0044).
+/// How long a detected tempo reading stays in the pane's history plot (ADR-0044).
 const LIVE_HISTORY_WINDOW: Duration = Duration::from_secs(30);
 /// Hard bound on the history ring on top of [`LIVE_HISTORY_WINDOW`].
 const LIVE_HISTORY_CAP: usize = 4096;
 
-/// What takes keyboard input. Pane focus is separate and survives modals.
+/// Pushes `value` onto a display ring, pruning entries older than
+/// [`LIVE_HISTORY_WINDOW`] and capping the ring at [`LIVE_HISTORY_CAP`], oldest first —
+/// the live reading ring's bounding (ADR-0044), shared by the tap graphs (ADR-0047
+/// amendment). `stamp` reads an entry's time.
+fn push_display_ring<T>(
+    ring: &mut VecDeque<T>,
+    value: T,
+    stamp: impl Fn(&T) -> Instant,
+    now: Instant,
+) {
+    while ring
+        .front()
+        .is_some_and(|entry| now.saturating_duration_since(stamp(entry)) > LIVE_HISTORY_WINDOW)
+    {
+        ring.pop_front();
+    }
+    if ring.len() >= LIVE_HISTORY_CAP {
+        ring.pop_front();
+    }
+    ring.push_back(value);
+}
+
+/// The focus cycle order of the toggleable panes (ADR-0047).
+const PANE_ORDER: [Pane; 3] = [Pane::Tree, Pane::Shelves, Pane::Tempo];
+
+/// Whether `pane` is shown in `views` (ADR-0047).
+fn pane_visible(views: &ViewsState, pane: Pane) -> bool {
+    match pane {
+        Pane::Tree => views.tree,
+        Pane::Shelves => views.shelves,
+        Pane::Tempo => views.tempo,
+    }
+}
+
+/// What takes keyboard input modally. Pane focus is separate and survives modals; the tempo
+/// pane is not a mode — its state machine lives in [`TempoState`] and survives hide/show
+/// (ADR-0047).
 enum Mode {
     Browse,
     Picker(Picker),
     /// Deleting this shelf awaits confirmation.
     Confirm(ShelfName),
     Help,
-    /// The tempo dialog (ADR-0043, extended by ADR-0044): the active tempo source, the tap
-    /// times of the current series, and the live input's bounded rings and current reading.
-    TapTempo {
-        /// The active tempo source; the dialog always opens in `Tap`.
-        source: TempoSource,
-        /// The tap times of the current series (ADR-0043); preserved across source switches.
-        taps: Vec<Instant>,
-        /// Capture-waveform buckets, oldest first, capped by [`LIVE_WAVE_CAP`].
-        wave: VecDeque<LivePeak>,
-        /// Detected tempo readings as `(at, bpm, confidence)`, oldest first, covering
-        /// [`LIVE_HISTORY_WINDOW`].
-        history: VecDeque<(Instant, f32, f32)>,
-        /// The current live reading as `(bpm, confidence)`; `None` until the first arrives.
-        reading: Option<(f32, f32)>,
-        /// A domain notice, such as the live input failing to start.
-        notice: Option<String>,
-        /// The rate held when the dialog opened; the live-apply Esc revert (ADR-0044).
-        held_rate: f32,
-    },
+}
+
+/// The tempo pane's state machine (ADR-0043, extended by ADR-0044; presented as a pane
+/// inside the player region since ADR-0047, formerly the tap-tempo modal). Independent of
+/// [`Mode`]: the state survives hiding and re-showing the pane, which only stops the capture,
+/// reverts a tracked rate and resets flag and source (ADR-0047).
+struct TempoState {
+    /// The active tempo source; a hidden pane is always back in `Tap`.
+    source: TempoSource,
+    /// The auto-apply flag (ADR-0047 amendment): while on, the rate follows the tapped or
+    /// detected beat continuously. Independent of `source`, it persists across source
+    /// switches; a hidden pane is always back to off.
+    auto_apply: bool,
+    /// The tap times of the current series (ADR-0043); preserved across source switches and
+    /// hide/show.
+    taps: Vec<Instant>,
+    /// Tap trigger times for the upper capture graph (ADR-0047 amendment), Tap source
+    /// only. Display history: the 2 s series gap does not reset it, source switches and
+    /// hide preserve it, cancel clears it; bounded like the live rings.
+    tap_marks: VecDeque<Instant>,
+    /// `(time, estimate)` points for the lower BPM plot, pushed after each recorded tap
+    /// whose series yields a computable estimate — from the second tap of a series onward
+    /// (ADR-0047 amendment). Same display-history semantics and bounding as `tap_marks`.
+    tap_estimates: VecDeque<(Instant, f32)>,
+    /// Capture-waveform buckets, oldest first, capped by [`LIVE_WAVE_CAP`].
+    wave: VecDeque<LivePeak>,
+    /// Detected tempo readings as `(at, bpm, confidence)`, oldest first, covering
+    /// [`LIVE_HISTORY_WINDOW`].
+    history: VecDeque<(Instant, f32, f32)>,
+    /// The current live reading as `(bpm, confidence)`; `None` until the first arrives.
+    reading: Option<(f32, f32)>,
+    /// A domain notice, such as the live input failing to start.
+    notice: Option<String>,
+    /// The rate a tracked-rate revert returns to (ADR-0044): the rate held when tracking
+    /// started — the last rate set outside tracking (the rate control, Enter with the flag
+    /// off, a fresh load's 1.0), re-captured when the flag turns on. Tracking the rate
+    /// (rather than capturing it once when the pane is shown) keeps the revert correct
+    /// while the pane stays visible across rate changes.
+    held_rate: f32,
+}
+
+impl Default for TempoState {
+    fn default() -> Self {
+        Self {
+            source: TempoSource::Tap,
+            auto_apply: false,
+            taps: Vec::new(),
+            tap_marks: VecDeque::new(),
+            tap_estimates: VecDeque::new(),
+            wave: VecDeque::new(),
+            history: VecDeque::new(),
+            reading: None,
+            notice: None,
+            held_rate: 1.0,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -300,9 +377,17 @@ pub struct App {
     /// The global shelves state (the `[shelves]` slice): which shelf was last added to.
     shelves_state: ShelvesState,
     shelves_state_writable: bool,
+    /// Which toggleable views are shown (the global `[views]` slice, ADR-0047).
+    views: ViewsState,
+    views_writable: bool,
     session_writable: bool,
     tree: Tree,
     shelf_pane: ShelfPane,
+    /// The tempo pane's state machine (ADR-0043, ADR-0044); survives hide/show (ADR-0047).
+    tempo: TempoState,
+    /// The most recently hidden pane; `FocusNext` re-shows it when no list pane is visible
+    /// (ADR-0047 decision 3).
+    last_hidden: Option<Pane>,
     missing: HashSet<PathBuf>,
     /// Loop points set this session (ADR-0026); a file without any loops whole.
     loop_points: HashMap<PathBuf, Region>,
@@ -339,16 +424,25 @@ pub struct App {
 }
 
 impl App {
-    /// Starts the index scan, lists the root, restores the root's session, and saves the settings
-    /// if the root differs from `last_root`. The scan is requested before every urgent listing.
+    /// Starts the index scan, lists the root, restores the root's session and the global
+    /// views slice (ADR-0047), and saves the settings if the root differs from `last_root`.
+    /// The scan is requested before every urgent listing.
     pub fn new(ports: Ports, startup: Startup, queue: EventQueue) -> Self {
         let mut warnings = Vec::new();
         let (settings, settings_writable) = loaded(startup.settings, "settings", &mut warnings);
         let (shelves, shelves_writable) = loaded(startup.shelves, "shelves", &mut warnings);
         let (shelves_state, shelves_state_writable) =
             loaded(startup.shelves_state, "shelves state", &mut warnings);
+        let (views, views_writable) = loaded(startup.views, "views state", &mut warnings);
         let (session, session_writable) = loaded(startup.session, "session", &mut warnings);
         let session = session.unwrap_or_default();
+        // A persisted focus on a hidden pane clamps to the first visible pane (ADR-0047).
+        let mut focus = session.focus;
+        if !pane_visible(&views, focus)
+            && let Some(first) = PANE_ORDER.into_iter().find(|p| pane_visible(&views, *p))
+        {
+            focus = first;
+        }
         let mut tree = Tree::new(startup.root.clone());
         let restored_dirs = tree.restore(
             session
@@ -370,15 +464,19 @@ impl App {
             shelves_writable,
             shelves_state,
             shelves_state_writable,
+            views,
+            views_writable,
             session_writable,
             tree,
             shelf_pane,
+            tempo: TempoState::default(),
+            last_hidden: None,
             loop_points: HashMap::new(),
             tempos: HashMap::new(),
             folder_tempos: HashMap::new(),
             events_pending: false,
             missing: HashSet::new(),
-            focus: session.focus,
+            focus,
             mode: Mode::Browse,
             search: Search::default(),
             next_query_id: 1,
@@ -413,19 +511,40 @@ impl App {
         app
     }
 
-    fn contexts(&self) -> &'static [Context] {
-        match (&self.mode, self.focus) {
-            (Mode::Picker(_), _) => &[Context::Picker],
-            (Mode::Confirm(_), _) => &[Context::Confirm],
-            (Mode::Help, _) => &[Context::Help],
-            (Mode::TapTempo { source, .. }, _) => match source {
-                TempoSource::Tap => &[Context::TapTempo],
-                TempoSource::Live | TempoSource::LiveApply => &[Context::TapTempoLive],
-            },
-            (Mode::Browse, _) if self.search.focused => &[Context::Search],
-            (Mode::Browse, Pane::Tree) => &[Context::Tree, Context::Global],
-            (Mode::Browse, Pane::Shelves) => &[Context::Shelves, Context::Global],
+    /// The contexts a key press resolves through, most specific first (ADR-0047). Modal
+    /// contexts take all input. Text entry (the search input) shadows every pane binding —
+    /// the tap, flag and apply keys included — so typing still works. Otherwise the tap key
+    /// resolves while the tempo pane is visible but unfocused, the tempo pane's
+    /// global-while-visible keys (auto-apply flag and apply) while the pane is visible
+    /// whatever the focus, then the focused pane's context, then `Global`;
+    /// `Global`'s binding of the tap key therefore only fires while the pane is hidden.
+    fn contexts(&self) -> Vec<Context> {
+        match &self.mode {
+            Mode::Picker(_) => return vec![Context::Picker],
+            Mode::Confirm(_) => return vec![Context::Confirm],
+            Mode::Help => return vec![Context::Help],
+            Mode::Browse => {}
         }
+        if self.search.focused {
+            return vec![Context::Search];
+        }
+        let mut contexts = Vec::with_capacity(4);
+        if self.views.tempo && self.focus != Pane::Tempo {
+            contexts.push(Context::TempoTapGlobal);
+        }
+        if self.views.tempo {
+            contexts.push(Context::TempoGlobal);
+        }
+        contexts.push(match self.focus {
+            Pane::Tree => Context::Tree,
+            Pane::Shelves => Context::Shelves,
+            Pane::Tempo => match self.tempo.source {
+                TempoSource::Tap => Context::TempoTap,
+                TempoSource::Ext => Context::TempoExt,
+            },
+        });
+        contexts.push(Context::Global);
+        contexts
     }
 
     fn apply(&mut self, action: Action) {
@@ -472,7 +591,6 @@ impl App {
                 Mode::Browse => self.browse(action),
                 Mode::Picker(_) => self.picker(action),
                 Mode::Confirm(_) => self.confirm(action),
-                Mode::TapTempo { .. } => self.tap_tempo(action),
                 Mode::Help => {
                     if matches!(action, Action::ToggleHelp | Action::Cancel) {
                         self.mode = Mode::Browse;
@@ -502,21 +620,10 @@ impl App {
             Action::Restart => self.restart(),
             Action::Stop => self.stop(),
             Action::Cancel if self.search.focused => self.leave_search(true),
+            Action::Cancel if self.focus == Pane::Tempo && self.views.tempo => self.cancel_tempo(),
             Action::Cancel => self.stop(),
-            Action::OpenTapTempo => {
-                // The dialog always opens in tap mode (ADR-0044); the rate held now is what
-                // a live-apply Esc reverts to.
-                let held_rate = self.current.as_ref().map_or(1.0, |cur| cur.rate);
-                self.mode = Mode::TapTempo {
-                    source: TempoSource::Tap,
-                    taps: Vec::new(),
-                    wave: VecDeque::new(),
-                    history: VecDeque::new(),
-                    reading: None,
-                    notice: None,
-                    held_rate,
-                };
-            }
+            Action::OpenTapTempo => self.open_tempo_pane(),
+            Action::TogglePane(pane) => self.toggle_pane(pane),
             Action::ToggleLoop => self.toggle_loop(),
             Action::ToggleAutoplay => {
                 self.settings.autoplay = !self.settings.autoplay;
@@ -543,13 +650,7 @@ impl App {
                     self.hold_width_changed();
                 }
             }
-            Action::FocusNext => {
-                self.focus = match self.focus {
-                    Pane::Tree => Pane::Shelves,
-                    Pane::Shelves => Pane::Tree,
-                };
-                self.save_session();
-            }
+            Action::FocusNext => self.focus_next(),
             Action::OpenShelfPicker => self.open_picker(),
             Action::AddToLastShelf => match self.shelves_state.last_used.clone() {
                 Some(name) if self.shelves.get(&name).is_some() => {
@@ -572,6 +673,11 @@ impl App {
             Action::ClearSearch => self.set_term(String::new()),
             Action::SearchNext => self.step_search(true),
             Action::SearchPrev => self.step_search(false),
+            Action::TapTempo => self.tempo_tap(),
+            Action::ToggleTempoSource => self.toggle_tempo_source(),
+            Action::ToggleAutoApply => self.toggle_auto_apply(),
+            Action::SelectTempoSource(source) => self.select_tempo_source(source),
+            Action::ApplyTapTempo => self.apply_tempo(),
             Action::PickerConfirm
             | Action::PickerQuickPick(_)
             | Action::ConfirmYes
@@ -591,11 +697,7 @@ impl App {
             | Action::RubberTo(_)
             | Action::RubberBy(_)
             | Action::RubberRelease
-            | Action::SetRate(_)
-            | Action::TapTempo
-            | Action::ApplyTapTempo
-            | Action::SelectTempoSource(_)
-            | Action::ToggleLiveTempo => {}
+            | Action::SetRate(_) => {}
         }
     }
 
@@ -605,6 +707,8 @@ impl App {
         let cursor = match self.focus {
             Pane::Tree => self.tree.cursor(),
             Pane::Shelves => self.shelf_pane.cursor(&self.shelves),
+            // The tempo pane has no list cursor.
+            Pane::Tempo => return,
         };
         if let Some(index) = cursor {
             self.move_to(index.saturating_add_signed(delta));
@@ -616,6 +720,7 @@ impl App {
         match self.focus {
             Pane::Tree => self.tree.set_cursor(index),
             Pane::Shelves => self.shelf_pane.set_cursor(&self.shelves, index),
+            Pane::Tempo => false,
         }
     }
 
@@ -631,9 +736,21 @@ impl App {
     }
 
     /// Focuses `pane` and puts its cursor on `index`, saving the session when either changed.
-    /// Pointer selection also leaves the search input for the list (ADR-0046).
+    /// Pointer selection also leaves the search input for the list (ADR-0046). The tempo pane
+    /// has no rows: a click on it only takes focus (ADR-0047). A click on a hidden pane is
+    /// ignored.
     fn focus_row(&mut self, pane: Pane, index: usize) {
+        if !self.visible(pane) {
+            return;
+        }
         self.search.focused = false;
+        if pane == Pane::Tempo {
+            if self.focus != pane {
+                self.focus = pane;
+                self.save_session();
+            }
+            return;
+        }
         let focus_changed = self.focus != pane;
         self.focus = pane;
         let moved = self.move_to(index);
@@ -662,10 +779,12 @@ impl App {
         self.selected_source().map(|(path, _)| path)
     }
 
-    /// The audio file under the cursor of the focused pane, and where it sits.
+    /// The audio file under the cursor of the focused pane, and where it sits. While the
+    /// tempo pane holds focus, Enter is left to the file browser (ADR-0047 amendment), so
+    /// the tempo focus reads the tree cursor exactly like the tree focus does.
     fn selected_source(&self) -> Option<(PathBuf, Origin)> {
         match self.focus {
-            Pane::Tree => self
+            Pane::Tree | Pane::Tempo => self
                 .tree
                 .selected()
                 .filter(|r| r.entry.kind == EntryKind::File)
@@ -677,12 +796,16 @@ impl App {
         }
     }
 
+    /// Activates the focused pane's cursor row. While the tempo pane holds focus, Enter is
+    /// left to the file browser (ADR-0047 amendment): the tree cursor row activates exactly
+    /// as with tree focus — a file plays from the start, a directory toggles — and focus
+    /// itself does not move.
     fn activate(&mut self) {
         if let Some((file, origin)) = self.selected_source() {
             return self.play_from_start(file, origin);
         }
         match self.focus {
-            Pane::Tree => {
+            Pane::Tree | Pane::Tempo => {
                 let on_dir = self
                     .tree
                     .selected()
@@ -732,6 +855,7 @@ impl App {
                 }
                 self.shelf_pane.selected(&self.shelves) != before
             }
+            Pane::Tempo => false,
         };
         if moved {
             self.landed();
@@ -749,6 +873,109 @@ impl App {
                 self.missing.insert(item.path.clone());
             }
         }
+    }
+
+    // ---- panes (ADR-0047) ----
+
+    /// Whether a toggleable view is shown.
+    fn visible(&self, pane: Pane) -> bool {
+        pane_visible(&self.views, pane)
+    }
+
+    /// The first visible pane in the order Tree, Shelves, Tempo, if any.
+    fn first_visible(&self) -> Option<Pane> {
+        PANE_ORDER.into_iter().find(|p| self.visible(*p))
+    }
+
+    /// The next visible pane after `from` in the cyclic order Tree, Shelves, Tempo.
+    fn next_visible(&self, from: Pane) -> Option<Pane> {
+        let start = PANE_ORDER.iter().position(|p| *p == from)?;
+        (1..=PANE_ORDER.len())
+            .map(|i| PANE_ORDER[(start + i) % PANE_ORDER.len()])
+            .find(|p| self.visible(*p))
+    }
+
+    /// Flips a toggleable view's visibility and persists it (ADR-0047).
+    fn toggle_pane(&mut self, pane: Pane) {
+        if self.visible(pane) {
+            self.hide_pane(pane);
+        } else {
+            self.show_pane(pane);
+        }
+    }
+
+    /// Shows a toggleable view and persists the change. Showing moves no focus; callers
+    /// that mean to focus the pane do so themselves.
+    fn show_pane(&mut self, pane: Pane) {
+        match pane {
+            Pane::Tree => self.views.tree = true,
+            Pane::Shelves => self.views.shelves = true,
+            Pane::Tempo => self.views.tempo = true,
+        }
+        self.save_views();
+    }
+
+    /// Hides a toggleable view and persists the change (ADR-0047). Hiding the focused pane
+    /// moves focus to the next visible pane in the order Tree, Shelves, Tempo. Hiding the
+    /// tempo pane stops its capture, reverts the rate when the auto-apply flag is on, and
+    /// resets flag and source to off/Tap, preserving the tap series and the reading
+    /// history; hiding the tree pane clears the search focus but keeps the term filtering.
+    fn hide_pane(&mut self, pane: Pane) {
+        match pane {
+            Pane::Tree => {
+                self.views.tree = false;
+                self.search.focused = false;
+            }
+            Pane::Shelves => self.views.shelves = false,
+            Pane::Tempo => {
+                self.views.tempo = false;
+                self.stop_tempo_tracking();
+            }
+        }
+        self.last_hidden = Some(pane);
+        self.save_views();
+        if self.focus == pane
+            && let Some(next) = self.next_visible(pane)
+        {
+            self.focus = next;
+            self.save_session();
+        }
+    }
+
+    /// Shows the tempo pane and focuses it (ADR-0047): what the tap key's Global binding
+    /// does while the pane is hidden. The pane's state survives; a hidden pane is always
+    /// back in the tap source.
+    fn open_tempo_pane(&mut self) {
+        if !self.views.tempo {
+            self.views.tempo = true;
+            self.save_views();
+        }
+        if self.focus != Pane::Tempo {
+            self.focus = Pane::Tempo;
+            self.save_session();
+        }
+    }
+
+    /// Cycles focus through the visible panes in the order Tree, Shelves, Tempo (ADR-0047).
+    /// When no list pane is visible, re-shows the most recently hidden pane and focuses it;
+    /// if that pane is already shown, brings the tree back.
+    fn focus_next(&mut self) {
+        if self.views.tree || self.views.shelves {
+            if let Some(next) = self.next_visible(self.focus)
+                && next != self.focus
+            {
+                self.focus = next;
+                self.save_session();
+            }
+            return;
+        }
+        let pane = self
+            .last_hidden
+            .filter(|p| !self.visible(*p))
+            .unwrap_or(Pane::Tree);
+        self.show_pane(pane);
+        self.focus = pane;
+        self.save_session();
     }
 
     // ---- transport ----
@@ -787,6 +1014,9 @@ impl App {
             started: play,
             origin,
         });
+        // The player resets its rate per load; the held rate a live-apply revert returns
+        // to follows (ADR-0044, ADR-0047).
+        self.tempo.held_rate = 1.0;
     }
 
     fn play_from_start(&mut self, path: PathBuf, origin: Origin) {
@@ -924,140 +1154,176 @@ impl App {
         cur.transport = Transport::Stopped;
     }
 
-    /// The tempo dialog (ADR-0043, extended by ADR-0044): taps estimate the external beat,
-    /// the live sources detect it on the input device, Enter applies the matching rate, Esc
-    /// closes — reverting the rate in live-apply.
-    fn tap_tempo(&mut self, action: Action) {
-        match action {
-            Action::TapTempo => {
-                // A switch press never records a tap: only the tap source does (ADR-0044).
-                let now = self.ports.clock.now();
-                if let Mode::TapTempo {
-                    source: TempoSource::Tap,
-                    taps,
-                    ..
-                } = &mut self.mode
-                {
-                    tap_tempo::push_tap(taps, now);
-                }
-            }
-            Action::ToggleLiveTempo => {
-                let next = match self.tempo_source() {
-                    TempoSource::Tap => TempoSource::Live,
-                    TempoSource::Live => TempoSource::LiveApply,
-                    TempoSource::LiveApply => TempoSource::Live,
-                };
-                self.select_tempo_source(next);
-            }
-            Action::SelectTempoSource(source) => self.select_tempo_source(source),
-            Action::ApplyTapTempo => {
-                let rate = match self.tempo_source() {
-                    TempoSource::Tap => self.tap_rate(),
-                    TempoSource::Live => self.live_rate(),
-                    // Live-apply keeps the rate the tracking has reached.
-                    TempoSource::LiveApply => None,
-                };
-                if let Some(rate) = rate {
-                    self.set_rate(rate);
-                }
-                self.close_tempo_dialog();
-            }
-            Action::Cancel => {
-                if self.tempo_source() == TempoSource::LiveApply {
-                    let held_rate = self.held_rate();
-                    self.set_rate(held_rate);
-                }
-                self.close_tempo_dialog();
-            }
-            _ => {}
-        }
-    }
+    // ---- tempo pane ----
 
-    /// The tempo dialog's active source (ADR-0044).
-    fn tempo_source(&self) -> TempoSource {
-        match &self.mode {
-            Mode::TapTempo { source, .. } => *source,
-            _ => TempoSource::Tap,
-        }
-    }
-
-    /// The rate the dialog held when it opened; the live-apply Esc revert (ADR-0044).
-    fn held_rate(&self) -> f32 {
-        match &self.mode {
-            Mode::TapTempo { held_rate, .. } => *held_rate,
-            _ => 1.0,
-        }
-    }
-
-    /// Switches the tempo dialog to `source` (ADR-0044): the mode selector's action, reached
-    /// from both keys and pointer input. Crossing from tap into a live source starts a fresh
-    /// capture session — empty rings and notice, then `start`; failures arrive as
-    /// `LiveInputError` events, which become the notice. Live ↔ live-apply switches keep the
-    /// capture running with no port calls, so the snapshots cover the running capture's ~30 s.
-    /// Leaving the live sources stops the capture and clears the notice, so tap mode stays
-    /// unaffected. The tap series is preserved across switches.
-    fn select_tempo_source(&mut self, source: TempoSource) {
-        let Mode::TapTempo {
-            source: current,
-            wave,
-            history,
-            reading,
-            notice,
-            ..
-        } = &mut self.mode
-        else {
+    /// One tap of the beat (ADR-0043). The tap key resolves while the pane is visible,
+    /// focused or not (ADR-0047); a tap arriving while the pane is hidden is ignored — the
+    /// keymap cannot produce it, and a stray action must not record taps. A switch press
+    /// never records a tap: only the Tap source does (ADR-0044). Every recorded tap marks
+    /// the trigger graph and, from the second tap of a series onward, points the BPM plot
+    /// with its estimate (ADR-0047 amendment) — display history that the series gap does
+    /// not reset. With the auto-apply flag on, each tap that changes the estimate applies
+    /// the new rate at once — the rate tracks the tapped beat continuously, no Enter
+    /// needed (ADR-0047 amendment).
+    fn tempo_tap(&mut self) {
+        if !self.views.tempo || self.tempo.source != TempoSource::Tap {
             return;
+        }
+        let now = self.ports.clock.now();
+        let previous = self.tap_rate();
+        // A key repeat is ignored: no mark, no estimate point, no tracking.
+        if !tap_tempo::push_tap(&mut self.tempo.taps, now) {
+            return;
+        }
+        // Display history for the tap graphs (ADR-0047 amendment): every recorded tap
+        // marks the trigger graph, and every computable estimate points the BPM plot —
+        // from the second tap of a series onward. Display history only: the 2 s series
+        // gap does not reset it, source switches and hide preserve it, cancel clears it.
+        push_display_ring(&mut self.tempo.tap_marks, now, |at| *at, now);
+        if let Some(bpm) = tap_tempo::estimate_bpm(&self.tempo.taps) {
+            push_display_ring(
+                &mut self.tempo.tap_estimates,
+                (now, bpm),
+                |point| point.0,
+                now,
+            );
+        }
+        if self.tempo.auto_apply
+            && let Some(rate) = self.tap_rate()
+            && Some(rate) != previous
+        {
+            self.set_rate(rate);
+        }
+    }
+
+    /// The source-toggle key of the tempo pane (ADR-0047 amendment): Tap ↔ Ext, resolved
+    /// while the pane holds focus. The auto-apply flag persists across the switch.
+    fn toggle_tempo_source(&mut self) {
+        if !self.views.tempo {
+            return;
+        }
+        let next = match self.tempo.source {
+            TempoSource::Tap => TempoSource::Ext,
+            TempoSource::Ext => TempoSource::Tap,
         };
-        if *current == source {
+        self.select_tempo_source(next);
+    }
+
+    /// Toggles the auto-apply flag (ADR-0047 amendment), resolved while the pane is visible
+    /// whatever the focus. Turning it on re-captures the held rate — the revert reference —
+    /// and applies a computable rate at once (the tapped estimate in Tap, the latest
+    /// reading in Ext); turning it off keeps the current rate and stops tracking, while the
+    /// capture runs on in Ext.
+    fn toggle_auto_apply(&mut self) {
+        if !self.views.tempo {
             return;
         }
-        let was_live = *current != TempoSource::Tap;
-        *current = source;
+        self.tempo.auto_apply = !self.tempo.auto_apply;
+        if !self.tempo.auto_apply {
+            // Turning off keeps the current rate; tracking simply stops.
+            return;
+        }
+        self.tempo.held_rate = self.current.as_ref().map_or(1.0, |cur| cur.rate);
+        if let Some(rate) = self.estimated_rate() {
+            self.set_rate(rate);
+        }
+    }
+
+    /// Enter in the tempo pane (ADR-0043, ADR-0044): with the flag off, applies the matching
+    /// rate in the Tap and Ext sources; with it on, keeps the rate the tracking has reached
+    /// (ADR-0047 amendment). The pane stays visible and the capture runs on (ADR-0047).
+    fn apply_tempo(&mut self) {
+        if !self.views.tempo || self.tempo.auto_apply {
+            return;
+        }
+        if let Some(rate) = self.estimated_rate() {
+            self.set_rate(rate);
+        }
+    }
+
+    /// Esc while the tempo pane holds focus (ADR-0047): a full reset — stop the capture,
+    /// revert the rate when the flag is on, clear the tap series, the tap graphs and the
+    /// live rings, back to the Tap source with the flag off — but the pane stays visible.
+    fn cancel_tempo(&mut self) {
+        self.stop_tempo_tracking();
+        self.tempo.taps.clear();
+        self.tempo.tap_marks.clear();
+        self.tempo.tap_estimates.clear();
+        self.tempo.wave.clear();
+        self.tempo.history.clear();
+        self.tempo.reading = None;
+    }
+
+    /// Stops tempo tracking: reverts the rate to the rate held when tracking started when
+    /// the auto-apply flag is on (ADR-0044's revert, keyed on the flag since the ADR-0047
+    /// amendment), stops the capture and clears the notice when the Ext source is active,
+    /// and resets source and flag to Tap/off. Shared by hiding the pane (which keeps the
+    /// tap series and the rings, ADR-0047) and Esc in the focused pane (which clears them).
+    fn stop_tempo_tracking(&mut self) {
+        if self.tempo.auto_apply {
+            let held_rate = self.tempo.held_rate;
+            self.set_rate(held_rate);
+        }
+        if self.tempo.source == TempoSource::Ext {
+            self.ports.live_input.stop();
+            self.tempo.notice = None;
+        }
+        self.tempo.source = TempoSource::Tap;
+        self.tempo.auto_apply = false;
+    }
+
+    /// Switches the tempo pane to `source` (ADR-0044): the source selector's action, reached
+    /// from both keys and pointer input. Crossing from Tap into Ext starts a fresh capture
+    /// session — empty rings and notice, then `start`; failures arrive as `LiveInputError`
+    /// events, which become the notice. Leaving Ext stops the capture and clears the notice,
+    /// so Tap stays unaffected. The tap series is preserved across switches, the auto-apply
+    /// flag persists, and no revert happens: if tracking stops with the switch, the rate
+    /// simply stays (ADR-0047 amendment). Ignored while the pane is hidden.
+    fn select_tempo_source(&mut self, source: TempoSource) {
+        if !self.views.tempo || self.tempo.source == source {
+            return;
+        }
+        let was_ext = self.tempo.source == TempoSource::Ext;
+        self.tempo.source = source;
         if source == TempoSource::Tap {
-            if was_live {
+            if was_ext {
                 self.ports.live_input.stop();
-                *notice = None;
+                self.tempo.notice = None;
             }
-        } else if !was_live {
-            wave.clear();
-            history.clear();
-            *reading = None;
-            *notice = None;
+        } else if !was_ext {
+            self.tempo.wave.clear();
+            self.tempo.history.clear();
+            self.tempo.reading = None;
+            self.tempo.notice = None;
             self.ports.live_input.start();
         }
     }
 
-    /// Closes the tempo dialog, stopping the live input when a live source was active
-    /// (ADR-0044).
-    fn close_tempo_dialog(&mut self) {
-        if let Mode::TapTempo { source, .. } = &self.mode
-            && *source != TempoSource::Tap
-        {
-            self.ports.live_input.stop();
+    /// The rate the pane currently estimates (ADR-0043, ADR-0044): the tapped tempo in
+    /// the Tap source, the latest confident reading in Ext, each over the track's source
+    /// tempo at the playhead. `None` when no estimate or no usable track tempo exists —
+    /// the apply key then applies nothing.
+    fn estimated_rate(&self) -> Option<f32> {
+        match self.tempo.source {
+            TempoSource::Tap => self.tap_rate(),
+            TempoSource::Ext => self.live_rate(),
         }
-        self.mode = Mode::Browse;
     }
 
-    /// The rate Enter applies in the tap source: the tapped tempo over the track's source
-    /// tempo at the playhead, when both exist (ADR-0043).
+    /// The rate the tap source estimates: the tapped tempo over the track's source tempo at
+    /// the playhead, when both exist (ADR-0043).
     fn tap_rate(&self) -> Option<f32> {
-        let Mode::TapTempo { taps, .. } = &self.mode else {
-            return None;
-        };
-        let tapped = tap_tempo::estimate_bpm(taps)?;
+        let tapped = tap_tempo::estimate_bpm(&self.tempo.taps)?;
         let cur = self.current.as_ref()?;
         let track = hold::bpm_at(&cur.tempo, cur.position.0)?;
         Some(tap_tempo::matching_rate(tapped, track))
     }
 
-    /// The rate Enter applies in the live source (ADR-0044): the current detected tempo over
-    /// the track's source tempo at the playhead, once the reading's confidence reaches the
+    /// The rate the Ext source estimates (ADR-0044): the current detected tempo over the
+    /// track's source tempo at the playhead, once the reading's confidence reaches the
     /// floor and the track tempo is usable.
     fn live_rate(&self) -> Option<f32> {
-        let Mode::TapTempo { reading, .. } = &self.mode else {
-            return None;
-        };
-        let (bpm, confidence) = (*reading)?;
+        let (bpm, confidence) = self.tempo.reading?;
         if confidence < hold::MIN_CONFIDENCE {
             return None;
         }
@@ -1068,13 +1334,18 @@ impl App {
 
     /// Sets the manual playback rate (ADR-0040): source frames per output frame, pitch
     /// following speed. Clamped to the range the `Player` port accepts; forwarded at once
-    /// so the heard audio and the drawn playhead stay together.
+    /// so the heard audio and the drawn playhead stay together. A rate set while the
+    /// auto-apply flag is off becomes the held rate a tracked-rate revert returns to
+    /// (ADR-0044, ADR-0047); tracking sets (flag on) leave it alone.
     fn set_rate(&mut self, rate: f32) {
         let rate = rate.clamp(MIN_RATE, MAX_RATE);
         let Some(cur) = self.playable() else {
             return;
         };
         cur.rate = rate;
+        if !self.tempo.auto_apply {
+            self.tempo.held_rate = rate;
+        }
         self.ports.player.set_rate(rate);
     }
 
@@ -1478,14 +1749,22 @@ impl App {
     }
 
     /// Leaves the search input for the file list, keeping the term; `clear` empties it first
-    /// (Esc, ADR-0046).
+    /// (Esc, ADR-0046). Focus returns to the tree, or to the first visible pane when the
+    /// tree is hidden (ADR-0047).
     fn leave_search(&mut self, clear: bool) {
         if clear {
             self.set_term(String::new());
         }
         self.search.focused = false;
-        if self.focus != Pane::Tree {
-            self.focus = Pane::Tree;
+        let target = if self.visible(Pane::Tree) {
+            Some(Pane::Tree)
+        } else {
+            self.first_visible()
+        };
+        if let Some(target) = target
+            && self.focus != target
+        {
+            self.focus = target;
             self.save_session();
         }
     }
@@ -1898,6 +2177,21 @@ impl App {
         }
     }
 
+    /// Hands the global views slice (which toggleable views are shown, ADR-0047) to the
+    /// state store; the adapter debounces the disk write.
+    fn save_views(&mut self) {
+        if !self.views_writable {
+            return;
+        }
+        if let Err(e) = self
+            .ports
+            .state_store
+            .save_slice(&StateKey::Views, &self.views)
+        {
+            self.say(Level::Error, format!("could not save the views state: {e}"));
+        }
+    }
+
     fn save_settings(&mut self) {
         if !self.settings_writable {
             return;
@@ -2076,49 +2370,37 @@ impl App {
                 self.sync_library_search();
             }
             AdapterEvent::QuitRequested => self.apply(Action::Quit),
-            // Live-input events are consumed only while a live tempo source is active
-            // (ADR-0044); the port's stop note lets in-flight events arrive after a switch.
+            // Live-input events are consumed only while the tempo pane shows the Ext source
+            // (ADR-0044); the port's stop note lets in-flight events arrive after a switch
+            // or a hide.
             AdapterEvent::LiveInputError { message } => {
-                if let Mode::TapTempo { source, notice, .. } = &mut self.mode
-                    && *source != TempoSource::Tap
-                {
-                    *notice = Some(message);
+                if self.views.tempo && self.tempo.source == TempoSource::Ext {
+                    self.tempo.notice = Some(message);
                 }
             }
             AdapterEvent::LiveInputLevel { min, max } => {
-                if let Mode::TapTempo { source, wave, .. } = &mut self.mode
-                    && *source != TempoSource::Tap
-                {
-                    if wave.len() >= LIVE_WAVE_CAP {
-                        wave.pop_front();
+                if self.views.tempo && self.tempo.source == TempoSource::Ext {
+                    if self.tempo.wave.len() >= LIVE_WAVE_CAP {
+                        self.tempo.wave.pop_front();
                     }
-                    wave.push_back(LivePeak { min, max });
+                    self.tempo.wave.push_back(LivePeak { min, max });
                 }
             }
             AdapterEvent::LiveInputTempo { bpm, confidence } => {
                 let now = self.ports.clock.now();
                 let mut track = None;
-                if let Mode::TapTempo {
-                    source,
-                    history,
-                    reading,
-                    ..
-                } = &mut self.mode
-                    && *source != TempoSource::Tap
-                {
-                    *reading = Some((bpm, confidence));
-                    while history.front().is_some_and(|(at, ..)| {
-                        now.saturating_duration_since(*at) > LIVE_HISTORY_WINDOW
-                    }) {
-                        history.pop_front();
-                    }
-                    if history.len() >= LIVE_HISTORY_CAP {
-                        history.pop_front();
-                    }
-                    history.push_back((now, bpm, confidence));
-                    // Live-apply follows each confident reading; dropouts and low-confidence
-                    // readings hold the last rate (ADR-0044 decision 6).
-                    if *source == TempoSource::LiveApply && confidence >= hold::MIN_CONFIDENCE {
+                if self.views.tempo && self.tempo.source == TempoSource::Ext {
+                    self.tempo.reading = Some((bpm, confidence));
+                    push_display_ring(
+                        &mut self.tempo.history,
+                        (now, bpm, confidence),
+                        |point| point.0,
+                        now,
+                    );
+                    // With the auto-apply flag on, the rate follows each confident reading;
+                    // dropouts and low-confidence readings hold the last rate (ADR-0044
+                    // decision 6, keyed on the flag since the ADR-0047 amendment).
+                    if self.tempo.auto_apply && confidence >= hold::MIN_CONFIDENCE {
                         track = Some(bpm);
                     }
                 }
@@ -2252,84 +2534,123 @@ impl App {
                         .keys(Context::Confirm, &[Action::ConfirmNo, Action::Cancel]),
                 })
             }
-            Mode::TapTempo {
-                source,
-                taps,
-                wave,
-                history,
-                reading,
-                notice,
-                ..
-            } => {
-                let context = match source {
-                    TempoSource::Tap => Context::TapTempo,
-                    TempoSource::Live | TempoSource::LiveApply => Context::TapTempoLive,
-                };
-                let tapped_bpm = tap_tempo::estimate_bpm(taps);
-                let track_bpm = self
-                    .current
-                    .as_ref()
-                    .and_then(|cur| hold::bpm_at(&cur.tempo, cur.position.0));
-                let now = self.ports.clock.now();
-                // The live sources show the input's reading and history even before the
-                // first reading arrives; tap mode shows none of it (ADR-0044).
-                let live = (*source != TempoSource::Tap).then(|| LiveTempo {
-                    bpm: reading.map(|(bpm, _)| bpm),
-                    confidence: reading.map(|(_, confidence)| confidence),
-                    wave: wave.iter().copied().collect::<Vec<_>>().into(),
-                    history: history
-                        .iter()
-                        .filter(|(at, ..)| {
-                            now.saturating_duration_since(*at) <= LIVE_HISTORY_WINDOW
-                        })
-                        .map(|(at, bpm, _)| LiveTempoPoint {
-                            age: now.saturating_duration_since(*at).as_secs_f32(),
-                            bpm: *bpm,
-                        })
-                        .collect::<Vec<_>>()
-                        .into(),
-                });
-                // Tap and live show the rate Enter would apply; live-apply the rate the
-                // tracking currently holds (ADR-0044 decision 6).
-                let rate = match source {
-                    TempoSource::Tap => tapped_bpm
-                        .zip(track_bpm)
-                        .map(|(tapped, track)| tap_tempo::matching_rate(tapped, track)),
-                    TempoSource::Live => reading
-                        .filter(|(_, confidence)| *confidence >= hold::MIN_CONFIDENCE)
-                        .map(|(bpm, _)| bpm)
-                        .zip(track_bpm)
-                        .map(|(bpm, track)| tap_tempo::matching_rate(bpm, track)),
-                    TempoSource::LiveApply => self.current.as_ref().map(|cur| cur.rate),
-                };
-                Some(Modal::TapTempo {
-                    source: *source,
-                    taps: taps.len(),
-                    tapped_bpm,
-                    live,
-                    track_bpm,
-                    rate,
-                    notice: notice.clone(),
-                    tap: self.keymap.keys(
-                        context,
-                        &[
-                            Action::TapTempo,
-                            Action::SelectTempoSource(TempoSource::Tap),
-                        ],
-                    ),
-                    live_key: self.keymap.keys(context, &[Action::ToggleLiveTempo]),
-                    apply: self.keymap.keys(context, &[Action::ApplyTapTempo]),
-                    cancel: self.keymap.keys(context, &[Action::Cancel]),
-                })
-            }
             Mode::Browse | Mode::Help => None,
         };
+        // The tempo pane (ADR-0043, ADR-0044; a pane inside the player region since
+        // ADR-0047, formerly the tap-tempo modal): `Some` exactly while the tempo view is
+        // visible, destructured from the pane's state machine.
+        let tempo = self.views.tempo.then(|| {
+            let source = self.tempo.source;
+            let context = match source {
+                TempoSource::Tap => Context::TempoTap,
+                TempoSource::Ext => Context::TempoExt,
+            };
+            let tapped_bpm = tap_tempo::estimate_bpm(&self.tempo.taps);
+            let track_bpm = self
+                .current
+                .as_ref()
+                .and_then(|cur| hold::bpm_at(&cur.tempo, cur.position.0));
+            let now = self.ports.clock.now();
+            // The Ext source shows the input's reading and history even before the first
+            // reading arrives, flag on or off; Tap shows none of it (ADR-0044).
+            let live = (source == TempoSource::Ext).then(|| LiveTempo {
+                bpm: self.tempo.reading.map(|(bpm, _)| bpm),
+                confidence: self.tempo.reading.map(|(_, confidence)| confidence),
+                wave: self.tempo.wave.iter().copied().collect::<Vec<_>>().into(),
+                history: self
+                    .tempo
+                    .history
+                    .iter()
+                    .filter(|(at, ..)| now.saturating_duration_since(*at) <= LIVE_HISTORY_WINDOW)
+                    .map(|(at, bpm, _)| LiveTempoPoint {
+                        age: now.saturating_duration_since(*at).as_secs_f32(),
+                        bpm: *bpm,
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            });
+            // With the flag off, the rate the apply key would apply; with it on, the rate
+            // the tracking currently holds (ADR-0044 decision 6, ADR-0047 amendment).
+            // The estimate itself is the shared helper's; tapped_bpm and track_bpm above
+            // stay precomputed for the display fields.
+            let rate = if self.tempo.auto_apply {
+                self.current.as_ref().map(|cur| cur.rate)
+            } else {
+                self.estimated_rate()
+            };
+            // The tap graphs (ADR-0047 amendment): trigger ages for the upper capture graph
+            // and (age, BPM) estimate points for the lower plot, on the same age time base
+            // as the Ext plot and oldest first — filled exactly when the source is Tap,
+            // empty in Ext (mirroring live's some-iff-Ext contract).
+            let (tap_marks, tap_estimates) = if source == TempoSource::Tap {
+                (
+                    self.tempo
+                        .tap_marks
+                        .iter()
+                        .filter(|at| now.saturating_duration_since(**at) <= LIVE_HISTORY_WINDOW)
+                        .map(|at| now.saturating_duration_since(*at).as_secs_f32())
+                        .collect(),
+                    self.tempo
+                        .tap_estimates
+                        .iter()
+                        .filter(|(at, _)| now.saturating_duration_since(*at) <= LIVE_HISTORY_WINDOW)
+                        .map(|(at, bpm)| (now.saturating_duration_since(*at).as_secs_f32(), *bpm))
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            TempoPane {
+                source,
+                auto_apply: self.tempo.auto_apply,
+                taps: self.tempo.taps.len(),
+                tapped_bpm,
+                live,
+                tap_marks,
+                tap_estimates,
+                track_bpm,
+                rate,
+                notice: self.tempo.notice.clone(),
+                tap: self.keymap.keys(
+                    context,
+                    &[
+                        Action::TapTempo,
+                        Action::SelectTempoSource(TempoSource::Tap),
+                    ],
+                ),
+                mode: self.keymap.keys(context, &[Action::ToggleTempoSource]),
+                flag: self
+                    .keymap
+                    .keys(Context::TempoGlobal, &[Action::ToggleAutoApply]),
+                // The apply key resolves globally while the pane is visible (ADR-0047
+                // amendment), so its label comes from that context: "Ctrl+Enter".
+                apply: self
+                    .keymap
+                    .keys(Context::TempoGlobal, &[Action::ApplyTapTempo]),
+                cancel: self.keymap.keys(context, &[Action::Cancel]),
+            }
+        });
         let help = matches!(self.mode, Mode::Help).then(|| {
             let pane = match self.focus {
                 Pane::Tree => Context::Tree,
                 Pane::Shelves => Context::Shelves,
+                Pane::Tempo => match self.tempo.source {
+                    TempoSource::Tap => Context::TempoTap,
+                    TempoSource::Ext => Context::TempoExt,
+                },
             };
-            self.keymap.help(&[pane, Context::Global])
+            let mut contexts = vec![pane];
+            if self.views.tempo {
+                // The global-while-visible tempo keys belong in the overlay too
+                // (ADR-0047 amendment). The visible-unfocused tap context only joins
+                // when the pane is not focused, so "tap the beat" never appears twice.
+                contexts.push(Context::TempoGlobal);
+                if self.focus != Pane::Tempo {
+                    contexts.push(Context::TempoTapGlobal);
+                }
+            }
+            contexts.push(Context::Global);
+            self.keymap.help(&contexts)
         });
         // Shortcut rows for the search input's tooltip (ADR-0046), labelled from the keymap so
         // they cannot drift from the bindings.
@@ -2379,7 +2700,9 @@ impl App {
             },
             search_hints,
             tree,
+            tree_visible: self.views.tree,
             shelves,
+            shelves_visible: self.views.shelves,
             now_playing: self.current.as_ref().map(|cur| NowPlaying {
                 loop_region: self
                     .loop_points
@@ -2389,6 +2712,7 @@ impl App {
                 ..now_playing(cur)
             }),
             modal,
+            tempo,
             help,
             status: self.status.clone(),
             index_status: self.index_status.clone(),
@@ -2418,7 +2742,7 @@ impl AppHandle for App {
     fn dispatch(&mut self, input: Input) {
         match input {
             Input::Key(key) => {
-                if let Some(action) = self.keymap.resolve(self.contexts(), key) {
+                if let Some(action) = self.keymap.resolve(&self.contexts(), key) {
                     self.apply(action);
                 }
             }
@@ -2467,9 +2791,9 @@ impl AppHandle for App {
         self.quit
     }
 
-    /// Saves the session and shelves slices, then flushes the store. Failures go to the status
-    /// line, which the frontend still shows while the window closes. The store is shared with
-    /// the frontend (ADR-0036), so the flush writes its pending UI slices too.
+    /// Saves the session, shelves and views slices, then flushes the store. Failures go to
+    /// the status line, which the frontend still shows while the window closes. The store is
+    /// shared with the frontend (ADR-0036), so the flush writes its pending UI slices too.
     fn close(&mut self) {
         if self.session_writable {
             let key = StateKey::RootSession(self.tree.root().to_path_buf());
@@ -2491,6 +2815,14 @@ impl AppHandle for App {
                 Level::Error,
                 format!("could not save the shelves state: {e}"),
             );
+        }
+        if self.views_writable
+            && let Err(e) = self
+                .ports
+                .state_store
+                .save_slice(&StateKey::Views, &self.views)
+        {
+            self.say(Level::Error, format!("could not save the views state: {e}"));
         }
         if let Err(e) = self.ports.state_store.flush() {
             self.say(
@@ -2615,4 +2947,40 @@ fn export_summary(shelf: &ShelfName, report: &ExportReport) -> String {
         text.push_str(&format!(" ({})", reasons.join("; ")));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_rings_prune_by_window_and_cap() {
+        let base = Instant::now();
+        // Window: an entry older than LIVE_HISTORY_WINDOW is pruned on the next push.
+        let mut ring: VecDeque<Instant> = VecDeque::new();
+        push_display_ring(&mut ring, base, |at| *at, base);
+        let later = base + Duration::from_secs(31);
+        push_display_ring(&mut ring, later, |at| *at, later);
+        assert_eq!(ring.len(), 1, "the 31 s old entry was pruned");
+        assert_eq!(ring.front(), Some(&later));
+        // Cap: LIVE_HISTORY_CAP entries max, oldest dropped first. (Through tempo_tap the
+        // cap is unreachable — the 100 ms minimum tap gap keeps at most ~300 marks inside
+        // the 30 s window — so it is guarded here at the ring itself.)
+        let mut ring: VecDeque<Instant> = VecDeque::new();
+        let now = base + Duration::from_secs(1);
+        for i in 0..(LIVE_HISTORY_CAP + 10) {
+            push_display_ring(
+                &mut ring,
+                base + Duration::from_millis(i as u64),
+                |at| *at,
+                now,
+            );
+        }
+        assert_eq!(ring.len(), LIVE_HISTORY_CAP);
+        assert_eq!(
+            ring.front(),
+            Some(&(base + Duration::from_millis(10))),
+            "the oldest entries were dropped"
+        );
+    }
 }

@@ -11,10 +11,11 @@ use sb_core::fakes::{
     MemSettingsStore, MemShelfStore, MemStateStore, PlayerCall,
 };
 use sb_core::{
-    Action, AdapterEvent, AppHandle, EventSink, IndexPersistence, IndexSearchQuery,
-    IndexSearchResults, IndexStatus, Input, Key, KeyPress, Library, Mods, ScanCoverage, Session,
-    Settings, ShelfItem, ShelfName, ShelfSet, ShelvesState, StateKey, StateStore, StoreError,
-    ViewModel, event_channel,
+    Action, AdapterEvent, AppHandle, Basis, EventSink, FacetValue, IndexPersistence,
+    IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Key, KeyPress, Library, Mods,
+    Priority, Provenance, ScanCoverage, Session, Settings, ShelfItem, ShelfName, ShelfSet,
+    ShelvesState, StateKey, StateStore, StoreError, Tempo, TempoPane, ViewModel, ViewsState,
+    event_channel,
 };
 
 pub const ROOT: &str = "/lib";
@@ -78,6 +79,79 @@ pub fn shelves_state_saves(store: &MemStateStore) -> Vec<ShelvesState> {
         .collect()
 }
 
+/// The views slice stored under [`StateKey::Views`].
+pub fn stored_views(store: &MemStateStore) -> Option<ViewsState> {
+    store
+        .stored(&StateKey::Views)
+        .and_then(|v| v.try_into().ok())
+}
+
+/// Every views slice saved so far, oldest first.
+pub fn views_saves(store: &MemStateStore) -> Vec<ViewsState> {
+    store
+        .saves()
+        .into_iter()
+        .filter(|(key, _)| *key == StateKey::Views)
+        .filter_map(|(_, value)| value.try_into().ok())
+        .collect()
+}
+
+/// The tempo pane's data, panicking when the pane is hidden.
+pub fn tempo_pane(h: &H) -> TempoPane {
+    h.view()
+        .tempo
+        .clone()
+        .unwrap_or_else(|| panic!("no tempo pane: {:?}", h.view().tempo))
+}
+
+/// Emits a confident Signal tempo reading for a.wav.
+pub fn track_tempo(h: &mut H, bpm: f32) {
+    h.sink.emit(AdapterEvent::FacetReady {
+        path: path("a.wav"),
+        value: FacetValue::Tempo(Tempo {
+            bpm,
+            basis: Basis::Signal,
+            map: None,
+        }),
+        provenance: Provenance {
+            provider: "test".into(),
+            version: "1".into(),
+            confidence: Some(0.9),
+        },
+        priority: Priority::Interactive,
+    });
+    h.tick();
+}
+
+/// Focuses the tempo pane (ADR-0047: OpenTapTempo shows and focuses it); the source-toggle,
+/// apply and cancel keys resolve only while the pane holds focus.
+pub fn focus_tempo(h: &mut H) {
+    h.act(Action::OpenTapTempo);
+}
+
+/// Taps at `offsets` milliseconds from now; the pane is visible by default and the tap key
+/// resolves while it is visible, focused or not (ADR-0047).
+pub fn tap_at(h: &mut H, offsets_ms: &[u64]) {
+    let mut last = 0;
+    for &ms in offsets_ms {
+        h.advance_ms(ms - last);
+        h.ch('t');
+        last = ms;
+    }
+}
+
+/// The rates of the `SetRate` calls recorded since the last take.
+pub fn set_rates(h: &mut H) -> Vec<f32> {
+    h.player
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::SetRate(rate) => Some(rate),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A shelf set built from `(shelf, [relative paths])`, in order.
 pub fn shelf_set(shelves: &[(&str, &[&str])]) -> ShelfSet {
     let mut set = ShelfSet::new();
@@ -102,6 +176,7 @@ pub struct Setup {
     root_error: Option<String>,
     state_store: MemStateStore,
     session_error: Option<StoreError>,
+    views_error: Option<StoreError>,
     hold_listings: bool,
     hold_search: bool,
     scan_script: Option<Vec<IndexStatus>>,
@@ -182,6 +257,7 @@ pub fn setup(files: &[&'static str]) -> Setup {
         root_error: None,
         state_store: MemStateStore::new(),
         session_error: None,
+        views_error: None,
         hold_listings: false,
         hold_search: false,
         scan_script: None,
@@ -251,6 +327,19 @@ impl Setup {
     /// Startup gets this error in place of loading the session slice.
     pub fn session_error(mut self, error: StoreError) -> Self {
         self.session_error = Some(error);
+        self
+    }
+
+    /// Stores `views` as the global `[views]` slice before startup (ADR-0047).
+    pub fn views(mut self, views: ViewsState) -> Self {
+        let value = toml::Value::try_from(&views).expect("views serialize");
+        self.state_store = self.state_store.with(StateKey::Views, value);
+        self
+    }
+
+    /// Startup gets this error in place of loading the views slice.
+    pub fn views_error(mut self, error: StoreError) -> Self {
+        self.views_error = Some(error);
         self
     }
 
@@ -329,6 +418,16 @@ impl Setup {
                 Err(e) => Err(e),
             },
         };
+        let views = match self.views_error {
+            Some(error) => Err(error),
+            None => match self.state_store.load_value(&StateKey::Views) {
+                Ok(Some(value)) => value
+                    .try_into()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e))),
+                Ok(None) => Ok(ViewsState::default()),
+                Err(e) => Err(e),
+            },
+        };
         let ports = Ports {
             library: library_port,
             player: Box::new(player.clone()),
@@ -348,6 +447,7 @@ impl Setup {
             shelves: self.shelves,
             session,
             shelves_state: self.shelves_state,
+            views,
         };
         let app = App::new(ports, startup, queue);
         let mut h = H {
@@ -462,6 +562,12 @@ impl H {
             .dispatch(Input::Key(KeyPress::new(Key::Char(c), Mods::CTRL)));
     }
 
+    /// ctrl+Return — the tempo pane's global-while-visible apply key (ADR-0047 amendment).
+    pub fn ctrl_enter(&mut self) {
+        self.app
+            .dispatch(Input::Key(KeyPress::new(Key::Enter, Mods::CTRL)));
+    }
+
     pub fn text(&mut self, s: &str) {
         self.app.dispatch(Input::Text(s.into()));
     }
@@ -566,6 +672,16 @@ impl H {
     /// Every shelves state slice saved so far, oldest first.
     pub fn shelves_state_saves(&self) -> Vec<ShelvesState> {
         shelves_state_saves(&self.state_store)
+    }
+
+    /// The views slice stored under [`StateKey::Views`].
+    pub fn stored_views(&self) -> Option<ViewsState> {
+        stored_views(&self.state_store)
+    }
+
+    /// Every views slice saved so far, oldest first.
+    pub fn views_saves(&self) -> Vec<ViewsState> {
+        views_saves(&self.state_store)
     }
 
     /// How often the state store was flushed.

@@ -1,6 +1,12 @@
+> **SUPERSEDED IN PART by ADR-0047** — the search input being always visible (Decision,
+> first bullet: "always visible") is replaced: the input is now visible while the file
+> browser view is shown, and its filter term stays active while the view is hidden. See
+> [ADR-0047](0047-toggleable-view-panes.md). Everything else in this ADR stands. Body
+> unchanged for history.
+
 # ADR-0046: One search input above the file list
 
-- Status: accepted
+- Status: superseded in part by ADR-0047 (the always-visible decision only; everything else stands)
 - Date: 2026-12-29
 - View: adr_0046 (`architecture/images/adr/adr_0046.png`)
 - Supersedes: the search-mode decisions of ADR-0030 (both search keys, the kind-tagged modal prompt, confirmation-only queries, kind-following match navigation)

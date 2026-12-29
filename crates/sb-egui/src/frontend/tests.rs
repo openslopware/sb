@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use egui::epaint::RectShape;
 use egui::{
-    Color32, Context, Event, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
-    PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
+    Color32, Context, Event, FontId, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
+    PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportCommand, ViewportId,
+    ViewportInfo, pos2, vec2,
 };
-use sb_core::fakes::{DemoApp, MemStateStore};
+use sb_core::fakes::{DemoApp, FakeAnalysis, ManualClock, MemStateStore};
 use sb_core::{
-    Action, AppHandle, Basis, BeatPhase, EntryKind, FolderTempo, Frame, IndexPersistence,
-    IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo, LiveTempoPoint, Mods,
-    NowPlaying, Pane, PlayState, ScanCoverage, StateKey, Tempo, TempoMap, TempoReading,
-    TempoSource, TempoSpan, TreeRow, ViewModel,
+    Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FolderTempo,
+    Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo,
+    LiveTempoPoint, Mods, NowPlaying, Pane, PlayState, ScanCoverage, StateKey, Tempo, TempoMap,
+    TempoPane, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel, ViewsState,
 };
 
 use super::*;
@@ -73,6 +74,9 @@ struct Harness {
     time: f64,
     size: egui::Vec2,
     pointer: Pos2,
+    /// Native pixels-per-point sent as viewport info, so fractional densities round
+    /// without triggering egui's zoom-factor rescale of the screen rect.
+    native_ppp: Option<f32>,
 }
 
 /// A store holding the given slices, as a returning user's state file would.
@@ -105,19 +109,6 @@ impl Harness {
         Self::run(Box::new(app), log, size, state)
     }
 
-    fn with_layout(layout: Layout) -> Self {
-        let app = Recorder {
-            inner: DemoApp::new(),
-            log: Rc::default(),
-        };
-        Self::run(
-            Box::new(app),
-            Rc::default(),
-            vec2(1200.0, 800.0),
-            store_with(layout, Waveform::default()),
-        )
-    }
-
     fn layout(&self) -> Layout {
         self.frontend.layout
     }
@@ -132,11 +123,19 @@ impl Harness {
     }
 
     fn showing_with_size(view: ViewModel, size: egui::Vec2) -> Self {
+        // The layout is pinned so geometry tests do not depend on the first-run
+        // default; the first-run default has its own tests.
         Self::run(
             Box::new(Fixed(view)),
             Rc::default(),
             size,
-            MemStateStore::new(),
+            store_with(
+                Layout {
+                    player_height: Some(Layout::PLAYER_DEFAULT_HEIGHT),
+                    ..Layout::default()
+                },
+                Waveform::default(),
+            ),
         )
     }
 
@@ -163,6 +162,7 @@ impl Harness {
             time: 0.0,
             size,
             pointer: Pos2::ZERO,
+            native_ppp: None,
         };
         h.ctx.set_fonts(crate::fonts::definitions(&theme));
         h.settle();
@@ -176,6 +176,15 @@ impl Harness {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
+            viewports: [(
+                ViewportId::ROOT,
+                ViewportInfo {
+                    native_pixels_per_point: self.native_ppp,
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
             ..Default::default()
         };
         self.frontend.take_keyboard(&mut raw.events);
@@ -192,6 +201,12 @@ impl Harness {
         for _ in 0..3 {
             self.frame(vec![]);
         }
+    }
+
+    /// Sets the native pixels-per-point sent as viewport info (fractional densities round
+    /// without egui's zoom-factor rescale of the screen rect).
+    fn set_native_ppp(&mut self, ppp: f32) {
+        self.native_ppp = Some(ppp);
     }
 
     fn take_log(&self) -> Vec<Input> {
@@ -284,19 +299,535 @@ impl Harness {
 }
 
 #[test]
-fn a_missing_slice_loads_the_default() {
-    let h = Harness::with_state(MemStateStore::new());
-    assert_eq!(h.layout(), Layout::default());
-    assert_eq!(h.frontend.zoom, Waveform::default());
+fn first_run_player_default_is_fixed_and_the_browser_fills_the_rest() {
+    // Large windows, empty store (first run): the player starts at its 500 default at
+    // both sizes while the browser absorbs the whole window delta — not a fraction.
+    let (h2000, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 2000.0));
+    let (h1400, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 1400.0));
+    let player2000 = h2000.frontend.player_rect.expect("player region").height();
+    let player1400 = h1400.frontend.player_rect.expect("player region").height();
+    assert!(
+        (player2000 - Layout::PLAYER_DEFAULT_HEIGHT).abs() < 2.0,
+        "the player starts at its 500 default: {player2000}"
+    );
+    assert!(
+        (player1400 - Layout::PLAYER_DEFAULT_HEIGHT).abs() < 2.0,
+        "the player default is fixed, not proportional: {player1400}"
+    );
+    assert_eq!(
+        h2000.layout().player_height,
+        Some(Layout::PLAYER_DEFAULT_HEIGHT),
+        "the first-run default is persisted"
+    );
+    // The browser is the space above the player region (panels are adjacent).
+    let browser2000 = h2000.frontend.player_rect.expect("player region").top();
+    let browser1400 = h1400.frontend.player_rect.expect("player region").top();
+    assert!(
+        ((browser2000 - browser1400) - 600.0).abs() < 2.0,
+        "the browser absorbs the whole window delta: {browser2000} vs {browser1400}"
+    );
+    // The status bar height is constant across window sizes.
+    let status2000 = 2000.0 - (browser2000 + player2000);
+    let status1400 = 1400.0 - (browser1400 + player1400);
+    assert!(
+        (15.0..60.0).contains(&status2000),
+        "status bar height sane: {status2000}"
+    );
+    assert!(
+        (status2000 - status1400).abs() < 2.0,
+        "the status bar height is constant: {status2000} vs {status1400}"
+    );
+    assert_eq!(
+        h2000.frontend.zoom,
+        Waveform::default(),
+        "the waveform slice still defaults"
+    );
 }
 
 #[test]
-fn a_load_error_falls_back_to_the_default() {
+fn first_run_small_window_clamps_the_player_default() {
+    // 600pt window: the 500 default does not fit above the browser minimum, so the
+    // player starts clamped and the browser sits at its 120 minimum.
+    let (h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 600.0));
+    let player = h.frontend.player_rect.expect("player region").height();
+    let browser = h.frontend.player_rect.expect("player region").top();
+    assert_eq!(
+        browser,
+        Layout::FILES_MIN_HEIGHT,
+        "the browser sits at its minimum: {browser}"
+    );
+    assert!(
+        player < Layout::PLAYER_DEFAULT_HEIGHT,
+        "the player default clamped down: {player}"
+    );
+    assert!(player > 300.0, "the remainder is substantial: {player}");
+    let status = 600.0 - (browser + player);
+    assert!(
+        (15.0..60.0).contains(&status),
+        "status bar height sane: {status}"
+    );
+}
+
+#[test]
+fn window_grow_keeps_the_player_size_and_the_browser_absorbs_the_delta() {
+    // A returning user with 500 persisted at an 800pt window: growing the window leaves
+    // the player untouched and the browser takes the whole delta (ADR-0047 amendment —
+    // the player is the main element).
+    let state = store_with(
+        Layout {
+            player_height: Some(500.0),
+            ..Layout::default()
+        },
+        Waveform::default(),
+    );
+    let (mut h, _, _, _) = real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 800.0), state);
+    let player_before = h.frontend.player_rect.expect("player region").height();
+    let browser_before = h.frontend.player_rect.expect("player region").top();
+    assert!((player_before - 500.0).abs() < 2.0, "{player_before}");
+
+    h.size = vec2(1200.0, 1000.0);
+    h.settle();
+    let player = h.frontend.player_rect.expect("player region").height();
+    let browser = h.frontend.player_rect.expect("player region").top();
+    assert!(
+        (player - player_before).abs() < 2.0,
+        "the player keeps its size on grow: {player_before} -> {player}"
+    );
+    assert!(
+        ((browser - browser_before) - 200.0).abs() < 2.0,
+        "the browser absorbs the whole delta: {browser_before} -> {browser}"
+    );
+
+    h.size = vec2(1200.0, 1400.0);
+    h.settle();
+    let player = h.frontend.player_rect.expect("player region").height();
+    let browser = h.frontend.player_rect.expect("player region").top();
+    assert!(
+        (player - player_before).abs() < 2.0,
+        "the player still keeps its size: {player}"
+    );
+    assert!(
+        ((browser - browser_before) - 600.0).abs() < 2.0,
+        "the browser absorbed both deltas: {browser}"
+    );
+    assert_eq!(
+        h.layout().player_height,
+        Some(500.0),
+        "the stored player height is untouched by resizes"
+    );
+}
+
+#[test]
+fn window_shrink_gives_the_delta_to_the_browser_first() {
+    // A returning user with 500 persisted at a 1000pt window: a moderate shrink leaves
+    // the player untouched and the browser gives the space back.
+    let state = store_with(
+        Layout {
+            player_height: Some(500.0),
+            ..Layout::default()
+        },
+        Waveform::default(),
+    );
+    let (mut h, _, _, _) =
+        real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 1000.0), state);
+    let browser_before = h.frontend.player_rect.expect("player region").top();
+
+    h.size = vec2(1200.0, 800.0);
+    h.settle();
+    let player = h.frontend.player_rect.expect("player region").height();
+    let browser = h.frontend.player_rect.expect("player region").top();
+    assert!(
+        (player - 500.0).abs() < 2.0,
+        "the player keeps its size on shrink: {player}"
+    );
+    assert!(
+        ((browser_before - browser) - 200.0).abs() < 2.0,
+        "the browser gives the delta back: {browser_before} -> {browser}"
+    );
+    assert_eq!(h.layout().player_height, Some(500.0));
+}
+
+#[test]
+fn window_shrink_past_the_browser_minimum_is_transient_and_restores() {
+    // A returning user with 800 persisted at a 1200pt window: shrinking past the point
+    // where the browser hits its 120 minimum takes the rest from the player — but only
+    // transiently. The stored height is not overwritten, so growing back restores it.
+    let state = store_with(
+        Layout {
+            player_height: Some(800.0),
+            ..Layout::default()
+        },
+        Waveform::default(),
+    );
+    let (mut h, _, _, _) =
+        real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 1200.0), state);
+    let player_before = h.frontend.player_rect.expect("player region").height();
+    let browser_before = h.frontend.player_rect.expect("player region").top();
+    assert!((player_before - 800.0).abs() < 2.0, "{player_before}");
+
+    h.size = vec2(1200.0, 700.0);
+    h.settle();
+    let player = h.frontend.player_rect.expect("player region").height();
+    let browser = h.frontend.player_rect.expect("player region").top();
+    assert_eq!(
+        browser,
+        Layout::FILES_MIN_HEIGHT,
+        "the browser yielded to its minimum first: {browser}"
+    );
+    assert!(
+        player < player_before,
+        "the player gave way transiently: {player_before} -> {player}"
+    );
+    assert_eq!(
+        h.layout().player_height,
+        Some(800.0),
+        "the transient clamp is not persisted"
+    );
+
+    h.size = vec2(1200.0, 1200.0);
+    h.settle();
+    let player = h.frontend.player_rect.expect("player region").height();
+    let browser = h.frontend.player_rect.expect("player region").top();
+    assert!(
+        (player - player_before).abs() < 2.0,
+        "growing back restores the stored size: {player}"
+    );
+    assert!(
+        (browser - browser_before).abs() < 2.0,
+        "the browser returns to what it was: {browser}"
+    );
+}
+
+#[test]
+fn dragging_the_split_sets_the_player_height_and_stops_at_its_minimum() {
+    // A returning user with 500 persisted at a 2000pt window. Dragging the split down
+    // grows the browser until the player hits its 200 minimum — the user's "cannot size
+    // it down" symptom, now with a small minimum; dragging up shrinks the browser to its
+    // own minimum and the player fills the rest. Both drags persist the player height.
+    // The literal pin guards the user-directed value against a constant drift.
+    assert_eq!(
+        Layout::PLAYER_MIN_HEIGHT,
+        200.0,
+        "the user-directed minimum"
+    );
+    let state = store_with(
+        Layout {
+            player_height: Some(500.0),
+            ..Layout::default()
+        },
+        Waveform::default(),
+    );
+    let (mut h, _, _, _) =
+        real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 2000.0), state);
+    let rect = h.frontend.player_rect.expect("player region");
+    // The player region spans from the browser's bottom edge to the status bar, so its
+    // top + height is the height below the status bar.
+    let available = rect.top() + rect.height();
+    // Drag the panel's bottom edge — the player region's top edge — far down. The panel
+    // resize handle is a ±3pt strip on that edge (egui's resize_grab_radius_side).
+    let edge = h.frontend.player_rect.expect("player region").top();
+    h.move_to(pos2(600.0, edge));
+    h.press(pos2(600.0, edge));
+    h.move_to(pos2(600.0, 1900.0));
+    h.release();
+    h.settle();
+    let player = h.frontend.player_rect.expect("player region").height();
+    let browser = h.frontend.player_rect.expect("player region").top();
+    assert!(
+        (player - Layout::PLAYER_MIN_HEIGHT).abs() < 2.0,
+        "the player stopped at its 200 minimum: {player}"
+    );
+    assert!(
+        (browser - (available - Layout::PLAYER_MIN_HEIGHT)).abs() < 2.0,
+        "the browser took everything above the player minimum: {browser}"
+    );
+    assert_eq!(
+        h.layout().player_height,
+        Some(Layout::PLAYER_MIN_HEIGHT),
+        "the drag persisted the player height"
+    );
+
+    // Drag back up: the browser shrinks to its minimum and the player fills the rest.
+    let edge = h.frontend.player_rect.expect("player region").top();
+    h.move_to(pos2(600.0, edge));
+    h.press(pos2(600.0, edge));
+    h.move_to(pos2(600.0, 60.0));
+    h.release();
+    h.settle();
+    let player = h.frontend.player_rect.expect("player region").height();
+    let browser = h.frontend.player_rect.expect("player region").top();
+    assert_eq!(
+        browser,
+        Layout::FILES_MIN_HEIGHT,
+        "the browser stopped at its minimum: {browser}"
+    );
+    assert!(
+        (player - (available - Layout::FILES_MIN_HEIGHT)).abs() < 2.0,
+        "the player fills the rest: {player}"
+    );
+    assert_eq!(
+        h.layout().player_height,
+        Some((available - Layout::FILES_MIN_HEIGHT).round()),
+        "the second drag persisted too"
+    );
+}
+
+#[test]
+fn a_persisted_player_height_wins_over_the_first_run_default() {
+    // A returning user's 200 at an 800pt window: persisted wins over the 500 default.
+    let state = store_with(
+        Layout {
+            player_height: Some(200.0),
+            ..Layout::default()
+        },
+        Waveform::default(),
+    );
+    let (h, _, _, _) = real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 800.0), state);
+    assert_eq!(
+        h.layout().player_height,
+        Some(200.0),
+        "the persisted size wins"
+    );
+    let player = h.frontend.player_rect.expect("player region").height();
+    assert!((player - 200.0).abs() < 2.0, "{player}");
+}
+
+#[test]
+fn a_load_error_falls_back_to_the_first_run_default() {
+    // An unreadable layout table starts like a first run: the default player height is
+    // applied on the first frame and persisted.
     let state = MemStateStore::new();
     state.set_corrupt("state.toml.corrupt");
-    let h = Harness::with_state(state);
-    assert_eq!(h.layout(), Layout::default());
+    let (h, _, _, _) = real_harness_with_size_and_state(&["a.wav"], vec2(1200.0, 1000.0), state);
+    assert_eq!(
+        h.layout().player_height,
+        Some(Layout::PLAYER_DEFAULT_HEIGHT),
+        "the first-run default applies"
+    );
     assert_eq!(h.frontend.zoom, Waveform::default());
+}
+
+/// The `MinInnerSize` commands a frame's output carries for the root viewport (egui
+/// drains them into `FullOutput::viewport_output` each pass).
+fn min_size_commands(output: &FullOutput) -> Vec<Vec2> {
+    output
+        .viewport_output
+        .get(&ViewportId::ROOT)
+        .map(|viewport| {
+            viewport
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    ViewportCommand::MinInnerSize(size) => Some(*size),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_minimum_window_size_matrix() {
+    // The computation per visibility combination, with a fixed status bar height and
+    // frame margin: literal anchors pin the constants the minimum is built from.
+    let (h, _, _, _) = real_harness(&["a.wav"]);
+    let base = h.view().clone();
+    assert!(base.tree_visible && base.shelves_visible && base.tempo.is_some());
+    let with = |tree: bool, shelves: bool, tempo: bool| {
+        let mut view = base.clone();
+        view.tree_visible = tree;
+        view.shelves_visible = shelves;
+        if !tempo {
+            view.tempo = None;
+        }
+        view
+    };
+    let status = 25.0;
+    let frame_x = 16.0;
+    let min = |view: &ViewModel| min_window_size(view, status, frame_x);
+    // Widths: player = 264 transport + 240 tempo column + 6 gap + 16 frame = 526 with the
+    // tempo pane, 280 without; top = 200 files + 300 shelves + 16 frame = 516, 316 shelves
+    // only, 216 files only. Heights: 25 status + 200 player (+ 120 browser while the top
+    // region is shown). While all three panes are visible the approved 640x400 floor
+    // applies; any hidden pane gets the honest computed minimum (always smaller).
+    assert_eq!(
+        min(&with(true, true, true)),
+        vec2(640.0, 400.0),
+        "all visible keeps the approved floor"
+    );
+    assert_eq!(
+        min_window_size(&with(true, true, true), 500.0, frame_x),
+        vec2(640.0, 820.0),
+        "the floor is a floor, not a cap: a taller status bar still raises the minimum"
+    );
+    assert_eq!(
+        min(&with(false, true, true)),
+        vec2(526.0, 345.0),
+        "files hidden"
+    );
+    assert_eq!(
+        min(&with(true, false, true)),
+        vec2(526.0, 345.0),
+        "shelves hidden"
+    );
+    assert_eq!(
+        min(&with(true, true, false)),
+        vec2(516.0, 345.0),
+        "tempo hidden"
+    );
+    assert_eq!(
+        min(&with(false, false, false)),
+        vec2(280.0, 225.0),
+        "only player"
+    );
+    assert_eq!(
+        min(&with(false, false, true)),
+        vec2(526.0, 225.0),
+        "player + tempo only"
+    );
+    assert_eq!(
+        min(&with(true, false, false)),
+        vec2(280.0, 345.0),
+        "files only"
+    );
+    assert_eq!(
+        min(&with(false, true, false)),
+        vec2(316.0, 345.0),
+        "shelves only"
+    );
+}
+
+#[test]
+fn the_minimum_window_size_command_follows_the_visible_panes() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    // The measured status bar height (the player region ends where it begins) and the
+    // central frame's horizontal margins.
+    let status = h.size.y - h.frontend.player_rect.expect("player region").bottom();
+    // The central frame's horizontal margins (8 + 8); the literal width asserts below
+    // pin it together with the region minimums.
+    let frame_x = 16.0;
+    let expected = |h: &Harness| min_window_size(h.view(), status, frame_x);
+    let tall = status + 320.0; // status + player 200 + browser 120
+    let short = status + 200.0; // status + player 200, no top region
+
+    // Construction already sent the all-visible minimum; an unchanged state does not
+    // resend it.
+    let out = h.frame(vec![]);
+    assert!(
+        min_size_commands(&out).is_empty(),
+        "an unchanged state does not resend"
+    );
+
+    // Hiding the tempo pane with its key: the command arrives in the same frame (keys
+    // dispatch before the UI pass) and the width drops to the top region's minimum.
+    let out = h.frame(vec![text("p")]);
+    assert!(h.view().tempo.is_none());
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(516.0, tall)],
+        "tempo hidden: {expected:?}",
+        expected = expected(&h)
+    );
+    let out = h.frame(vec![]);
+    assert!(
+        min_size_commands(&out).is_empty(),
+        "no resend when unchanged"
+    );
+
+    // Hiding the shelves with its status-bar pill: the pill dispatches at the end of the
+    // UI pass, so the command arrives on the NEXT frame (tree only now).
+    let at = h.rect(status_button_id("shelves")).center();
+    h.move_to(at);
+    h.press(at);
+    h.release();
+    assert!(!h.view().shelves_visible);
+    let out = h.frame(vec![]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(280.0, tall)],
+        "files only: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Hiding the file tree too: the top region is gone and the height drops by the
+    // browser minimum — the window may now shrink to the player alone.
+    let out = h.frame(vec![text("f")]);
+    assert!(!h.view().tree_visible);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(280.0, short)],
+        "only player: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Showing the tempo pane again: the width grows back by the column and gap.
+    let out = h.frame(vec![text("p")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(526.0, short)],
+        "player + tempo: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Showing the file tree: the top region returns and the height grows back.
+    let out = h.frame(vec![text("f")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(526.0, tall)],
+        "files + tempo: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Showing the shelves completes the all-visible state: the approved 640x400 floor
+    // applies again, so the command is sent (the computed minimum was smaller).
+    let out = h.frame(vec![text("c")]);
+    assert!(h.view().tree_visible && h.view().shelves_visible && h.view().tempo.is_some());
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(640.0, 400.0)],
+        "all visible keeps the approved floor: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Hiding the file tree alone drops the floor: the honest computed minimum applies
+    // (the player region binds the width, the top region is still shown).
+    let out = h.frame(vec![text("f")]);
+    assert!(!h.view().tree_visible);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(526.0, tall)],
+        "files hidden: {expected:?}",
+        expected = expected(&h)
+    );
+
+    // Back to all visible (floor again), then hiding the tempo pane lowers the width to
+    // the top region's minimum; showing it restores the floored all-visible command.
+    let out = h.frame(vec![text("f")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(640.0, 400.0)],
+        "all visible again: {expected:?}",
+        expected = expected(&h)
+    );
+    let out = h.frame(vec![text("p")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(516.0, tall)],
+        "tempo hidden with both browser panes: {expected:?}",
+        expected = expected(&h)
+    );
+    let out = h.frame(vec![text("p")]);
+    assert_eq!(
+        min_size_commands(&out),
+        vec![vec2(640.0, 400.0)],
+        "all visible restored: {expected:?}",
+        expected = expected(&h)
+    );
+    let out = h.frame(vec![]);
+    assert!(
+        min_size_commands(&out).is_empty(),
+        "no resend when unchanged"
+    );
 }
 
 fn key(key: egui::Key) -> Event {
@@ -792,10 +1323,13 @@ fn scrolling_past_the_end_keeps_scrolling_the_view_into_blank() {
     h.move_to(wave.center());
     h.take_log();
     let point = MouseWheelUnit::Point;
-    // Half a view width per step: four steps run the hand two files past the start.
+    // Half a view width per step: five steps run the hand two and a half files past the
+    // start. The view lags the hand by one step (the app reports it a frame late), so it
+    // ends a full file past the end — clearly past, not just at the boundary, where a
+    // column's float rounding would decide whether it still touches the file.
     let step = vec2(-wave.width() / 2.0, 0.0);
     h.scroll(point, step, TouchPhase::Start, Modifiers::NONE);
-    for _ in 0..3 {
+    for _ in 0..4 {
         h.scroll(point, step, TouchPhase::Move, Modifiers::NONE);
     }
     let log = actions(&h.take_log());
@@ -1088,13 +1622,7 @@ fn fader_harness(view: ViewModel) -> Harness {
         Box::new(Fixed(view)),
         Rc::default(),
         vec2(1200.0, 800.0),
-        store_with(
-            Layout {
-                waveform_pane_height: 300.0,
-                ..Layout::default()
-            },
-            Waveform::default(),
-        ),
+        store_with(Layout::default(), Waveform::default()),
     )
 }
 
@@ -1191,6 +1719,146 @@ fn the_range_switch_sits_next_to_reset_below_the_fader() {
         text_rects(&output, "±50%").len(),
         1,
         "range switch toggles to ±50%"
+    );
+}
+
+/// The fader track's center x: the strip starts `gap` right of the waveform area and the
+/// rail is centered in it (RATE_FADER_STRIP 104, gap 8, strip_w 96).
+fn fader_center_x(wave: Rect) -> f32 {
+    wave.right() + 8.0 + (RATE_FADER_STRIP - 8.0) / 2.0
+}
+
+#[test]
+fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    // Tempo apply end to end: p hides the view, t shows and focuses it, and three taps
+    // one second apart estimate 60 BPM against the track's 120 — rate 0.5, outside the
+    // fader's ±25% travel (ADR-0043 clamps to the port range, not the fader travel).
+    // Apply is the global-while-visible ctrl+Return binding (ADR-0047 amendment).
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_secs(1));
+    }
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "the tempo pane applied 0.5"
+    );
+    // Untouched, the fader must not override the applied rate (ADR-0040: the fader is a
+    // control, the rate lives in the port range): no SetRate is emitted and the rate
+    // persists across frames, with the handle resting at the travel end.
+    h.take_log();
+    for _ in 0..3 {
+        h.frame(vec![]);
+        assert_eq!(
+            h.view().now_playing.as_ref().unwrap().rate,
+            0.5,
+            "the applied rate persists"
+        );
+    }
+    let log = h.take_log();
+    assert!(
+        !actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::SetRate(_))),
+        "the fader emitted nothing while untouched: {log:?}"
+    );
+}
+
+#[test]
+fn an_in_range_non_dyadic_rate_is_not_snapped_or_requantized_while_untouched() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    // A direct SetRate dispatch, as another means of setting the rate within the port
+    // range: 1.002 sits near the center detent and off the fader's 3-decimal grid.
+    h.frontend
+        .app
+        .dispatch(Input::Action(Action::SetRate(1.002)));
+    h.settle();
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.002);
+    h.take_log();
+    for _ in 0..3 {
+        h.frame(vec![]);
+        assert_eq!(
+            h.view().now_playing.as_ref().unwrap().rate,
+            1.002,
+            "no detent snap and no re-quantization while untouched"
+        );
+    }
+    let log = h.take_log();
+    assert!(
+        !actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::SetRate(_))),
+        "the fader emitted nothing while untouched: {log:?}"
+    );
+}
+
+#[test]
+fn dragging_the_fader_emits_setrate_and_moves_the_rate() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.0);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = pos2(fader_center_x(wave), wave.center().y);
+    h.take_log();
+    h.press(at);
+    h.move_to(at - vec2(0.0, 60.0));
+    h.move_to(at - vec2(0.0, 120.0));
+    h.release();
+    h.settle();
+    let log = h.take_log();
+    assert!(
+        actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::SetRate(_))),
+        "the drag emits SetRate: {log:?}"
+    );
+    let rate = h.view().now_playing.as_ref().unwrap().rate;
+    assert!(rate != 1.0, "the drag moved the rate: {rate}");
+    assert!(
+        (0.75..=1.25).contains(&rate),
+        "grabbing the fader takes manual control in-travel: {rate}"
+    );
+}
+
+#[test]
+fn scrolling_over_the_fader_still_adjusts_the_rate() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = pos2(fader_center_x(wave), wave.center().y);
+    h.take_log();
+    // A small point delta (< 8pt) counts as a smooth trackpad scroll and lands in
+    // smooth_scroll_delta the same frame; up is slower.
+    h.wheel(at, MouseWheelUnit::Point, vec2(0.0, 7.0));
+    h.frame(vec![]);
+    let log = h.take_log();
+    assert!(
+        actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::SetRate(_))),
+        "the scroll emits SetRate: {log:?}"
+    );
+    let rate = h.view().now_playing.as_ref().unwrap().rate;
+    assert!(
+        (0.75..1.0).contains(&rate),
+        "scrolling up slows within the travel: {rate}"
     );
 }
 
@@ -1473,7 +2141,9 @@ fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
     );
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     h.take_log();
-    for _ in 0..6 {
+    // Seven steps of 2x: 128x, where one screen column covers less than one sample frame
+    // even in the narrower player region, so every visible sample is drawn.
+    for _ in 0..7 {
         let output = h.frame(vec![text("+")]);
         assert!(!rendered_text(&output).contains("loading waveform"));
     }
@@ -1481,7 +2151,7 @@ fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
     assert_eq!(actions(&h.take_log()), vec![]);
     assert!(
         longest_line_in(&output, wave) > 100,
-        "at 64x zoom every visible sample is on the line"
+        "at 128x zoom every visible sample is on the line"
     );
 }
 
@@ -1676,11 +2346,23 @@ fn exiting_closes_the_app_once() {
 
 #[test]
 fn page_size_is_reported_when_it_changes() {
-    let mut h = Harness::with_size(vec2(1200.0, 800.0));
+    // A returning user's persisted player height: the browser fills the rest, so the
+    // page size follows the browser's list as the window resizes (ADR-0047 amendment:
+    // the browser absorbs resizes, the player keeps its size).
+    let mut h = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                player_height: Some(700.0),
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 1200.0),
+    );
     let Some(Action::SetPageSize(tall)) = actions(&h.take_log()).pop() else {
         panic!("no page size reported");
     };
-    assert!(tall > 10, "{tall}");
+    assert!(tall >= 10, "{tall}");
     h.settle();
     assert_eq!(
         actions(&h.take_log()),
@@ -1688,11 +2370,35 @@ fn page_size_is_reported_when_it_changes() {
         "unchanged size is not resent"
     );
 
-    h.size = vec2(1200.0, 400.0);
+    // A shorter window shrinks the browser (the player keeps its 700), so the list —
+    // and the page size — shrinks with it.
+    h.size = vec2(1200.0, 1000.0);
     h.settle();
     let after: Vec<Action> = actions(&h.take_log());
     assert!(
         matches!(after.as_slice(), [Action::SetPageSize(n)] if *n < tall),
+        "{after:?}"
+    );
+    let Action::SetPageSize(mid) = after[0] else {
+        unreachable!()
+    };
+
+    // Past the browser's minimum the player gives way transiently; the browser stays at
+    // its minimum and the page size stops shrinking with the window.
+    h.size = vec2(1200.0, 700.0);
+    h.settle();
+    let after: Vec<Action> = actions(&h.take_log());
+    assert!(
+        matches!(after.as_slice(), [Action::SetPageSize(n)] if *n < mid),
+        "{after:?}"
+    );
+
+    // Growing back restores the stored player height and the browser — and the page size.
+    h.size = vec2(1200.0, 1200.0);
+    h.settle();
+    let after: Vec<Action> = actions(&h.take_log());
+    assert!(
+        matches!(after.as_slice(), [Action::SetPageSize(n)] if *n == tall),
         "{after:?}"
     );
 }
@@ -1727,9 +2433,26 @@ fn tree_viewport(h: &Harness) -> (f32, f32) {
     (top, top + h.frontend.tree.viewport)
 }
 
+/// A harness whose file browser is short (ADR-0047 amendment: the player height is the
+/// layout slice's persisted quantity and the browser fills the rest — at this window
+/// size the range collapses to the browser minimum), so the demo tree overflows the
+/// list viewport and the scroll-follow logic has to work.
+fn short_tree() -> Harness {
+    Harness::with_state_and_size(
+        store_with(
+            Layout {
+                player_height: Some(Layout::PLAYER_MIN_HEIGHT),
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(900.0, 300.0),
+    )
+}
+
 #[test]
 fn a_jump_out_of_view_centres_the_cursor_row() {
-    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    let mut h = short_tree();
     h.settle();
     let target = h.view().tree.rows.len() - 3;
     let cursor = h.view().tree.cursor.unwrap();
@@ -1756,7 +2479,7 @@ fn a_jump_out_of_view_centres_the_cursor_row() {
 
 #[test]
 fn moving_down_keeps_scrolloff_rows_below_the_cursor() {
-    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    let mut h = short_tree();
     h.settle();
     let rows = h.view().tree.rows.len();
     let cursor = h.view().tree.cursor.unwrap();
@@ -1781,7 +2504,7 @@ fn moving_down_keeps_scrolloff_rows_below_the_cursor() {
 
 #[test]
 fn clicking_a_row_does_not_scroll() {
-    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    let mut h = short_tree();
     h.settle();
     let cursor = h.view().tree.cursor.unwrap();
     let pitch = h.rect(row_id(Pane::Tree, cursor)).height();
@@ -2170,7 +2893,10 @@ fn badges_keep_their_fill_and_mask_on_the_cursor_row() {
         &[],
     )]);
     view.tree.cursor = Some(0);
-    let mut h = Harness::showing_with_size(view, vec2(600.0, 300.0));
+    // A narrow window with the shelves view hidden, so the lone files split fills the
+    // top region's width: 300pt is already narrow for the long name.
+    view.shelves_visible = false;
+    let mut h = Harness::showing_with_size(view, vec2(300.0, 300.0));
     let output = h.frame(vec![]);
     let accent = h.ctx.global_style().visuals.selection.bg_fill;
 
@@ -2995,41 +3721,75 @@ fn every_glyph_is_in_the_default_fonts() {
     }
 }
 
-#[test]
-fn the_waveform_pane_opens_at_the_stored_height() {
-    let short = Harness::with_layout(Layout::default());
-    let tall = Harness::with_layout(Layout {
-        waveform_pane_height: 300.0,
-        ..Layout::default()
-    });
-    assert_eq!(tall.layout().waveform_pane_height, 300.0);
-    let grown =
-        tall.rect(Id::unique(WAVEFORM_ID)).height() - short.rect(Id::unique(WAVEFORM_ID)).height();
-    assert!((grown - 180.0).abs() < 1.0, "waveform grew by {grown}");
+/// The resize handle of the top region's panel, as egui's `Panel` registers it: the root
+/// ui's scope salting the panel's salt, with `"__resize"` (see `resize_widget_id` in
+/// egui's panel.rs). Known to tests so a drag can grab the panel's inner edge exactly.
+fn files_resize_id() -> Id {
+    egui::ViewportId::ROOT
+        .root_ui_id()
+        .with_salt(egui::IdSalt::new("browser"))
+        .with("__resize")
 }
 
 #[test]
-fn dragging_the_pane_edge_stores_the_new_height() {
+fn the_player_region_opens_at_the_stored_height() {
+    // A 1200pt window leaves room for both stored player heights.
+    let short = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                player_height: Some(500.0),
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 1200.0),
+    );
+    let tall = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                player_height: Some(600.0),
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 1200.0),
+    );
+    assert_eq!(tall.layout().player_height, Some(600.0));
+    // The player region starts below the file browser: a taller player leaves a shorter
+    // browser and raises the waveform by the same amount.
+    let pushed =
+        tall.rect(Id::unique(WAVEFORM_ID)).top() - short.rect(Id::unique(WAVEFORM_ID)).top();
+    assert!((pushed + 100.0).abs() < 1.0, "waveform pushed by {pushed}");
+}
+
+#[test]
+fn dragging_the_split_edge_stores_the_new_player_height() {
     let mut h = Harness::new();
-    let before = h.layout().waveform_pane_height;
-    let strip = minimap(&h).expect("minimap");
-    let edge = pos2(strip.center().x, strip.bottom() + 8.0 - before);
+    let before = h
+        .layout()
+        .player_height
+        .expect("the first-run default is persisted");
+    // The first-run player sits at its 500 default with the browser filling the rest, so
+    // dragging the edge up shrinks the browser and grows the player.
+    let edge = h.rect(files_resize_id()).center();
     h.move_to(edge);
     h.press(edge);
     h.move_to(edge - vec2(0.0, 50.0));
     h.move_to(edge - vec2(0.0, 100.0));
     h.release();
     h.settle();
-    let after = h.layout().waveform_pane_height;
+    let after = h.layout().player_height.expect("the drag persists");
     assert!((after - before - 100.0).abs() < 2.0, "{before} -> {after}");
 }
 
 #[test]
-fn a_pane_drag_saves_the_layout_slice() {
+fn a_split_drag_saves_the_layout_slice() {
     let mut h = Harness::new();
-    let before = h.layout().waveform_pane_height;
-    let strip = minimap(&h).expect("minimap");
-    let edge = pos2(strip.center().x, strip.bottom() + 8.0 - before);
+    let before = h
+        .layout()
+        .player_height
+        .expect("the first-run default is persisted");
+    let edge = h.rect(files_resize_id()).center();
     h.move_to(edge);
     h.press(edge);
     h.move_to(edge - vec2(0.0, 100.0));
@@ -3042,10 +3802,14 @@ fn a_pane_drag_saves_the_layout_slice() {
         .try_into()
         .unwrap();
     assert_eq!(saved, h.layout(), "the stored slice is the cell's value");
+    assert_eq!(
+        saved.files_height, None,
+        "the deprecated key is never written"
+    );
     assert!(
-        (saved.waveform_pane_height - before - 100.0).abs() < 2.0,
+        (saved.player_height.expect("player height saved") - before - 100.0).abs() < 2.0,
         "{before} -> {}",
-        saved.waveform_pane_height
+        saved.player_height.unwrap()
     );
     assert!(
         h.state
@@ -3430,6 +4194,7 @@ fn minimap_windows(h: &mut Harness) -> usize {
 #[test]
 fn the_minimap_stays_under_the_waveform_at_every_zoom() {
     let mut h = paused_at_start();
+    let before = h.layout();
     // Seek to the middle: at whole-file zoom the centred view then covers the whole file.
     h.frontend
         .app
@@ -3448,7 +4213,7 @@ fn the_minimap_stays_under_the_waveform_at_every_zoom() {
         assert_eq!(h.rect(Id::unique(WAVEFORM_ID)), wave, "after {zoom}");
         assert_eq!(minimap_windows(&mut h), windows, "after {zoom}");
     }
-    assert_eq!(h.layout(), Layout::default(), "the pane keeps its height");
+    assert_eq!(h.layout(), before, "the pane keeps its height");
 }
 
 #[test]
@@ -3461,22 +4226,44 @@ fn the_minimap_keeps_its_place_while_nothing_is_loaded() {
 }
 
 #[test]
-fn a_pane_too_short_for_both_shows_no_minimap_and_keeps_its_height() {
-    let mut h = Harness::with_layout(Layout {
-        waveform_pane_height: *Layout::WAVEFORM_PANE_HEIGHTS.start(),
-        ..Layout::default()
-    });
+fn a_player_region_too_short_for_both_shows_no_minimap_and_keeps_the_layout() {
+    // A very short window leaves the player region (below the file browser and the
+    // status bar) too short for the waveform and the minimap together. The stored
+    // player height is far above what the window allows, so the clamp is transient and
+    // must not overwrite it.
+    let mut h = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                player_height: Some(500.0),
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 240.0),
+    );
     let before = h.layout();
     h.frame(vec![]);
     assert_eq!(minimap(&h), None);
-    assert_eq!(h.layout(), before);
+    assert_eq!(h.layout(), before, "the transient clamp is not persisted");
+    assert_eq!(before.player_height, Some(500.0));
 }
 
+/// A harness with a zoomed waveform and room for the minimap at its stored height: the
+/// player region fills what the file browser and the status bar leave (ADR-0047), so no
+/// stored pane height is needed — only a window whose player region leaves the minimap's
+/// drag room below the persisted 320pt maximum, so a maximal drag still reaches the
+/// waveform's minimum.
 fn zoomed_in_a_tall_pane(minimap_height: f32) -> Harness {
-    let mut h = Harness::with_layout(Layout {
-        waveform_pane_height: 300.0,
-        minimap_height,
-    });
+    let mut h = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                minimap_height,
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 400.0),
+    );
     h.frame(vec![text("+")]);
     h.frame(vec![]);
     h
@@ -3491,7 +4278,7 @@ fn the_minimap_opens_at_the_stored_height() {
 #[test]
 fn dragging_the_gap_above_the_minimap_resizes_it_and_stores_the_height() {
     let mut h = zoomed_in_a_tall_pane(MINIMAP_MIN_HEIGHT);
-    let pane = h.layout().waveform_pane_height;
+    let player = h.layout().player_height;
     let strip = minimap(&h).expect("zoomed");
     let gap = pos2(strip.center().x, strip.top() - MINIMAP_GAP / 2.0);
     h.take_log();
@@ -3504,9 +4291,9 @@ fn dragging_the_gap_above_the_minimap_resizes_it_and_stores_the_height() {
     assert_eq!(grown.bottom(), strip.bottom());
     assert_eq!(h.layout().minimap_height, MINIMAP_MIN_HEIGHT + 40.0);
     assert_eq!(
-        h.layout().waveform_pane_height,
-        pane,
-        "the pane keeps its height"
+        h.layout().player_height,
+        player,
+        "the player region keeps its height"
     );
     assert!(seeks(&h.take_log()).is_empty(), "resizing does not seek");
 
@@ -4120,9 +4907,11 @@ fn ctrl_arrows_reach_the_core_while_h_is_down() {
     );
 }
 
-/// A fake app modeling the tap-tempo modal (ADR-0043) for frontend tests: `t`
-/// opens it when closed and taps when open, Enter applies and closes, Esc closes.
-/// The tempo math itself is tested in sb-app; here the estimate is canned.
+/// A fake app modeling the tempo pane (ADR-0043, presented as a pane since ADR-0047) for
+/// frontend tests: the first `t` shows and focuses the pane, further `t` presses tap,
+/// Enter applies and Esc cancels while the pane holds focus — both leave the pane
+/// visible (ADR-0047). The tempo math itself is tested in sb-app; here the estimate is
+/// canned.
 struct TapTempoApp {
     view: ViewModel,
     log: Rc<RefCell<Vec<Input>>>,
@@ -4139,12 +4928,12 @@ impl TapTempoApp {
             }),
             log,
             vec2(1200.0, 800.0),
-            MemStateStore::new(),
+            store_with(Layout::default(), Waveform::default()),
         )
     }
 
-    fn modal(&mut self) -> &mut Modal {
-        self.view.modal.as_mut().expect("modal open")
+    fn pane(&mut self) -> &mut TempoPane {
+        self.view.tempo.as_mut().expect("pane open")
     }
 }
 
@@ -4152,40 +4941,56 @@ impl AppHandle for TapTempoApp {
     fn dispatch(&mut self, input: Input) {
         self.log.borrow_mut().push(input.clone());
         let Input::Key(key) = input else { return };
-        let open = self.view.modal.is_some();
+        let open = self.view.tempo.is_some();
+        let focused = self.view.focus == Pane::Tempo;
         match key.key {
             Key::Char('t') if !open => {
-                self.view.modal = Some(Modal::TapTempo {
+                self.view.tempo = Some(TempoPane {
                     source: TempoSource::Tap,
+                    auto_apply: false,
                     taps: 0,
                     tapped_bpm: None,
                     live: None,
+                    tap_marks: Vec::new(),
+                    tap_estimates: Vec::new(),
                     track_bpm: Some(120.0),
                     rate: None,
                     notice: None,
                     tap: "t".into(),
-                    live_key: "l".into(),
-                    apply: "Enter".into(),
+                    mode: "e".into(),
+                    flag: "Ctrl+a".into(),
+                    apply: "Ctrl+Enter".into(),
                     cancel: "Esc".into(),
                 });
+                self.view.focus = Pane::Tempo;
             }
             Key::Char('t') => {
-                let Modal::TapTempo {
-                    taps,
-                    tapped_bpm,
-                    rate,
-                    ..
-                } = self.modal()
-                else {
-                    unreachable!()
-                };
-                *taps += 1;
-                if *taps >= 2 {
-                    *tapped_bpm = Some(120.0);
-                    *rate = Some(1.0);
+                let pane = self.pane();
+                pane.taps += 1;
+                pane.tap_marks.push(0.0); // age 0: the tap just happened
+                if pane.taps >= 2 {
+                    pane.tapped_bpm = Some(120.0);
+                    pane.tap_estimates.push((0.0, 120.0));
                 }
             }
-            Key::Enter | Key::Esc if open => self.view.modal = None,
+            // Apply and cancel leave the pane visible (ADR-0047 amendment); cancel
+            // clears the series, apply keeps it. Apply is ctrl+Return; plain Enter
+            // keeps its file-browser role and does nothing here.
+            Key::Enter if open && focused && key.mods.ctrl => {
+                let pane = self.pane();
+                if pane.tapped_bpm.is_some() {
+                    pane.rate = Some(1.0);
+                }
+            }
+            Key::Enter if open && focused => {}
+            Key::Esc if open && focused => {
+                let pane = self.pane();
+                pane.taps = 0;
+                pane.tapped_bpm = None;
+                pane.rate = None;
+                pane.tap_marks.clear();
+                pane.tap_estimates.clear();
+            }
             _ => {}
         }
     }
@@ -4206,7 +5011,7 @@ impl AppHandle for TapTempoApp {
 }
 
 #[test]
-fn t_opens_the_tap_tempo_modal_and_further_taps_route_as_keys() {
+fn t_opens_the_tempo_pane_and_further_taps_route_as_keys() {
     let mut h = TapTempoApp::harness();
     h.take_log();
     h.frame(vec![text("t")]);
@@ -4216,8 +5021,14 @@ fn t_opens_the_tap_tempo_modal_and_further_taps_route_as_keys() {
         "the opening t reaches the app as a key"
     );
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("Tap tempo"), "{shown}");
-    assert!(shown.contains("0 taps"), "{shown}");
+    assert!(
+        shown.contains("Autoapply"),
+        "the pane's mode selector is shown: {shown}"
+    );
+    assert!(
+        shown.contains("no taps yet"),
+        "the empty trigger graph hint: {shown}"
+    );
     assert!(shown.contains("track 120.0 BPM"), "{shown}");
     assert!(
         shown.contains("—.— BPM"),
@@ -4228,16 +5039,19 @@ fn t_opens_the_tap_tempo_modal_and_further_taps_route_as_keys() {
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::plain(Key::Char('t')))],
-        "a tap in the modal is a key press too"
+        "a tap in the pane is a key press too"
     );
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("1 tap "), "{shown}");
+    assert!(shown.contains("1 tap"), "{shown}");
 
     h.frame(vec![text("t")]);
     h.take_log();
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("2 taps · track 120.0 BPM"), "{shown}");
-    assert!(shown.contains("rate 1.000"), "{shown}");
+    assert!(shown.contains("2 taps"), "{shown}");
+    assert!(
+        shown.contains("—.—x"),
+        "no rate until applied, the preview shows its placeholder: {shown}"
+    );
     assert!(
         shown.contains("120.0 BPM"),
         "the big pill shows the estimate: {shown}"
@@ -4246,36 +5060,72 @@ fn t_opens_the_tap_tempo_modal_and_further_taps_route_as_keys() {
         !shown.contains("—.— BPM"),
         "the placeholder is gone: {shown}"
     );
+
+    // Apply is ctrl+Return (ADR-0047 amendment): the factor preview lights up.
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))],
+        "ctrl+Return reaches the app as a key"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("1.000x"), "the factor preview: {shown}");
 }
 
 #[test]
-fn enter_and_esc_in_the_tap_tempo_modal_route_as_keys_and_close_it() {
+fn ctrl_return_and_esc_with_the_tempo_pane_focused_route_as_keys_and_leave_it_visible() {
     let mut h = TapTempoApp::harness();
     h.frame(vec![text("t")]);
+    h.frame(vec![text("t")]);
+    h.frame(vec![text("t")]);
+    h.take_log();
+    // Apply is the global-while-visible ctrl+Return binding (ADR-0047 amendment).
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    assert_eq!(
+        h.take_log(),
+        [Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))],
+        "ctrl+Return reaches the app, which applies"
+    );
+    assert_eq!(
+        h.view().tempo.as_ref().unwrap().rate,
+        Some(1.0),
+        "ctrl+Return applied the matching rate"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown.contains("Autoapply"),
+        "apply leaves the pane visible (ADR-0047): {shown}"
+    );
+    // Plain Enter keeps its file-browser role: the frontend yields it to the app as a
+    // plain key press (the activate binding), not the hold handling.
     h.take_log();
     h.frame(vec![key(egui::Key::Enter)]);
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::plain(Key::Enter))],
-        "Enter reaches the app, which applies and closes"
+        "plain Enter reaches the app with its file-browser role"
     );
-    let shown = rendered_text(&h.frame(vec![]));
-    assert!(!shown.contains("Tap tempo"), "closed: {shown}");
 
-    h.frame(vec![text("t")]);
     h.take_log();
     h.frame(vec![key(egui::Key::Escape)]);
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::plain(Key::Esc))],
-        "Esc reaches the app, which closes without applying"
+        "Esc reaches the app, which cancels"
     );
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(!shown.contains("Tap tempo"), "closed: {shown}");
+    assert!(
+        shown.contains("Autoapply"),
+        "cancel leaves the pane visible (ADR-0047): {shown}"
+    );
+    assert!(
+        shown.contains("no taps yet"),
+        "cancel clears the series and the graphs: {shown}"
+    );
 }
 
 #[test]
-fn the_tap_tempo_modal_takes_text_keys_as_keys_not_text() {
+fn the_tempo_pane_takes_text_keys_as_keys_not_text() {
     let mut h = TapTempoApp::harness();
     h.frame(vec![text("t")]);
     h.take_log();
@@ -4283,11 +5133,11 @@ fn the_tap_tempo_modal_takes_text_keys_as_keys_not_text() {
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::plain(Key::Char('t')))],
-        "no Input::Text while the modal is open"
+        "no Input::Text while the pane is open"
     );
 }
 
-/// A canned live reading set for the tempo dialog tests (ADR-0044): `peaks`
+/// A canned live reading set for the tempo pane tests (ADR-0044): `peaks`
 /// capture-wave columns and the `(age, bpm)` history points.
 fn live_tempo(
     bpm: Option<f32>,
@@ -4313,31 +5163,45 @@ fn live_tempo(
     }
 }
 
-/// A fake app showing a canned tempo dialog (ADR-0044) in a chosen source with
+/// A fake app showing a canned tempo pane (ADR-0044) in a chosen source with
 /// canned live data; everything dispatched to it is recorded for assertions.
-/// The dialog itself never changes — the sb-app state machine is tested there.
-struct TempoDialogApp {
+/// The pane itself never changes — the sb-app state machine is tested there.
+struct TempoPaneApp {
     view: ViewModel,
     log: Rc<RefCell<Vec<Input>>>,
 }
 
-impl TempoDialogApp {
-    fn harness(source: TempoSource, live: Option<LiveTempo>, notice: Option<&str>) -> Harness {
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut view = DemoApp::new().view().clone();
-        view.modal = Some(Modal::TapTempo {
+impl TempoPaneApp {
+    fn harness(
+        source: TempoSource,
+        auto_apply: bool,
+        live: Option<LiveTempo>,
+        notice: Option<&str>,
+    ) -> Harness {
+        Self::harness_with_pane(TempoPane {
             source,
+            auto_apply,
             taps: 2,
             tapped_bpm: Some(120.0),
             live,
+            tap_marks: Vec::new(),
+            tap_estimates: Vec::new(),
             track_bpm: Some(120.0),
             rate: Some(1.0),
             notice: notice.map(str::to_owned),
             tap: "t".into(),
-            live_key: "l".into(),
-            apply: "Enter".into(),
+            mode: "e".into(),
+            flag: "Ctrl+a".into(),
+            apply: "Ctrl+Enter".into(),
             cancel: "Esc".into(),
-        });
+        })
+    }
+
+    fn harness_with_pane(pane: TempoPane) -> Harness {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut view = DemoApp::new().view().clone();
+        view.tempo = Some(pane);
+        view.focus = Pane::Tempo;
         Harness::run(
             Box::new(Self {
                 view,
@@ -4345,12 +5209,12 @@ impl TempoDialogApp {
             }),
             log,
             vec2(1200.0, 800.0),
-            MemStateStore::new(),
+            store_with(Layout::default(), Waveform::default()),
         )
     }
 }
 
-impl AppHandle for TempoDialogApp {
+impl AppHandle for TempoPaneApp {
     fn dispatch(&mut self, input: Input) {
         self.log.borrow_mut().push(input);
     }
@@ -4428,44 +5292,59 @@ fn text_fallback_colors(output: &FullOutput, wanted: &str) -> Vec<Color32> {
 }
 
 #[test]
-fn the_mode_selector_offers_all_three_sources_with_their_key_pills() {
-    for source in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
-        let live = (source != TempoSource::Tap)
-            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
-        let mut h = settled(source, live, None);
-        let output = h.frame(vec![]);
-        let shown = rendered_text(&output);
-        for label in ["Tap", "Live", "Live-apply"] {
+fn the_selector_offers_two_sources_and_the_auto_apply_flag() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let live = (source == TempoSource::Ext)
+                .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+            let mut h = settled(source, auto_apply, live, None);
+            let output = h.frame(vec![]);
+            let shown = rendered_text(&output);
+            for label in ["Tap", "EXT", "Autoapply"] {
+                assert!(
+                    !text_rects(&output, label).is_empty(),
+                    "{label} pill missing in {source:?}/auto_apply={auto_apply}:\n{shown}"
+                );
+            }
             assert!(
-                !text_rects(&output, label).is_empty(),
-                "{label} segment missing in {source:?}:\n{shown}"
+                !text_rects(&output, "t").is_empty(),
+                "the tap key pill in {source:?}/auto_apply={auto_apply}:\n{shown}"
             );
+            assert!(
+                !text_rects(&output, "e").is_empty(),
+                "the mode key pill in {source:?}/auto_apply={auto_apply}:\n{shown}"
+            );
+            for stale in ["Live", "Live-apply"] {
+                assert!(
+                    text_rects(&output, stale).is_empty(),
+                    "no {stale:?} text in {source:?}/auto_apply={auto_apply}:\n{shown}"
+                );
+            }
         }
-        assert!(
-            !text_rects(&output, "t").is_empty(),
-            "the tap key pill in {source:?}:\n{shown}"
-        );
-        assert!(
-            !text_rects(&output, "l").is_empty(),
-            "the mode key pill in {source:?}:\n{shown}"
-        );
     }
 }
 
 #[test]
-fn clicking_a_mode_segment_selects_that_source() {
-    let mut h = settled(TempoSource::Tap, None, None);
+fn clicking_the_selector_pills_dispatches_their_actions() {
+    let mut h = settled(TempoSource::Tap, false, None, None);
     h.take_log();
-    for source in [TempoSource::Live, TempoSource::LiveApply, TempoSource::Tap] {
+    for source in [TempoSource::Ext, TempoSource::Tap] {
         let at = h.rect(tempo_source_button_id(source)).center();
         h.click(at);
         assert_eq!(
             actions(&h.take_log()),
             vec![Action::SelectTempoSource(source)],
-            "clicking the {source:?} segment"
+            "clicking the {source:?} pill"
         );
         h.move_to(pos2(5.0, 5.0));
     }
+    let at = h.rect(tempo_auto_apply_button_id()).center();
+    h.click(at);
+    assert_eq!(
+        actions(&h.take_log()),
+        vec![Action::ToggleAutoApply],
+        "clicking the Autoapply pill"
+    );
 }
 
 #[test]
@@ -4475,14 +5354,14 @@ fn the_active_source_is_highlighted_in_the_selector() {
     let off_fill = theme
         .color(ColorName::Subtext0)
         .linear_multiply(BUTTON_FILL_OFF);
-    for source in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
-        let live = (source != TempoSource::Tap)
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        let live = (source == TempoSource::Ext)
             .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
-        let mut h = settled(source, live, None);
+        let mut h = settled(source, false, live, None);
         let output = h.frame(vec![]);
         let on_rects = rects_with_fill(&output, on_fill);
         let off_rects = rects_with_fill(&output, off_fill);
-        for segment in [TempoSource::Tap, TempoSource::Live, TempoSource::LiveApply] {
+        for segment in [TempoSource::Tap, TempoSource::Ext] {
             let center = h.rect(tempo_source_button_id(segment)).center();
             let highlighted = on_rects.iter().any(|r| r.rect.contains(center));
             let dimmed = off_rects.iter().any(|r| r.rect.contains(center));
@@ -4501,113 +5380,97 @@ fn the_active_source_is_highlighted_in_the_selector() {
 }
 
 #[test]
-fn the_hints_row_and_headings_match_the_active_source() {
-    let mut h = settled(TempoSource::Tap, None, None);
-    let output = h.frame(vec![]);
-    let shown = rendered_text(&output);
-    assert!(shown.contains("Tap tempo"), "{shown}");
-    for hint in ["tap", "live", "apply", "cancel"] {
-        assert!(
-            !text_rects(&output, hint).is_empty(),
-            "tap hint {hint:?}:\n{shown}"
-        );
+fn the_fixed_sections_match_the_source_and_the_flag() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let live = (source == TempoSource::Ext)
+                .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+            let mut h = settled(source, auto_apply, live, None);
+            let output = h.frame(vec![]);
+            let shown = rendered_text(&output);
+            // The rate preview is factor-only, in both sources.
+            assert!(
+                shown.contains("1.000x"),
+                "{source:?}/auto_apply={auto_apply} factor preview: {shown}"
+            );
+            assert!(
+                !shown.contains("→ rate") && !shown.contains("→"),
+                "no track/arrow/target in the preview, {source:?}/auto_apply={auto_apply}: {shown}"
+            );
+            // The tap count renders inside the Tap capture graph, not in Ext.
+            assert_eq!(
+                shown.contains("2 taps"),
+                source == TempoSource::Tap,
+                "{source:?}/auto_apply={auto_apply} tap count in the graph: {shown}"
+            );
+            let line = match source {
+                TempoSource::Tap => "auto-apply: the rate follows the tapped beat",
+                TempoSource::Ext => "auto-apply: the rate follows the detected beat",
+            };
+            assert_eq!(
+                shown.contains(line),
+                auto_apply,
+                "{source:?}/auto_apply={auto_apply} auto-apply line: {shown}"
+            );
+        }
     }
-    assert!(text_rects(&output, "tap mode").is_empty(), "{shown}");
-
-    let mut h = settled(
-        TempoSource::Live,
-        Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
-        None,
-    );
-    let output = h.frame(vec![]);
-    let shown = rendered_text(&output);
-    assert!(shown.contains("Live tempo"), "{shown}");
-    for hint in ["tap mode", "auto-apply", "apply", "cancel"] {
-        assert!(
-            !text_rects(&output, hint).is_empty(),
-            "live hint {hint:?}:\n{shown}"
-        );
-    }
-    assert!(text_rects(&output, "detect only").is_empty(), "{shown}");
-    assert!(
-        text_rects(&output, "auto-apply: the rate follows the detected beat").is_empty(),
-        "no auto-apply status line in detect-and-display mode:\n{shown}"
-    );
-
-    let mut h = settled(
-        TempoSource::LiveApply,
-        Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
-        None,
-    );
-    let output = h.frame(vec![]);
-    let shown = rendered_text(&output);
-    assert!(shown.contains("Live-apply tempo"), "{shown}");
-    for hint in ["tap mode", "detect only", "keep", "revert"] {
-        assert!(
-            !text_rects(&output, hint).is_empty(),
-            "live-apply hint {hint:?}:\n{shown}"
-        );
-    }
-    assert!(
-        !text_rects(&output, "auto-apply: the rate follows the detected beat").is_empty(),
-        "the auto-apply status line:\n{shown}"
-    );
 }
 
 #[test]
-fn live_sources_show_the_detected_bpm_and_the_capture_sections() {
-    let mut h = settled(
-        TempoSource::Live,
-        Some(live_tempo(
-            Some(128.4),
-            Some(0.9),
+fn the_ext_source_shows_the_detected_bpm_and_the_capture_sections() {
+    for auto_apply in [false, true] {
+        let mut h = settled(
+            TempoSource::Ext,
+            auto_apply,
+            Some(live_tempo(
+                Some(128.4),
+                Some(0.9),
+                64,
+                &[(1.5, 126.0), (3.0, 127.2), (4.5, 128.4)],
+            )),
+            None,
+        );
+        let output = h.frame(vec![]);
+        let shown = rendered_text(&output);
+        assert!(
+            shown.contains("128.4 BPM"),
+            "the big pill shows the detected BPM:\n{shown}"
+        );
+        assert!(!shown.contains("—.— BPM"), "{shown}");
+        assert!(shown.contains("1.000x"), "the factor preview:\n{shown}");
+        assert!(
+            !text_rects(&output, "track 120.0 BPM").is_empty(),
+            "the plot's track reference label:\n{shown}"
+        );
+        assert!(
+            !text_rects(&output, "capture").is_empty(),
+            "the capture section caption:\n{shown}"
+        );
+        // The capture wave draws one min/max column per peak.
+        let wave = h.rect(live_wave_id());
+        assert_eq!(
+            vertical_lines_in(&output, wave),
             64,
-            &[(1.5, 126.0), (3.0, 127.2), (4.5, 128.4)],
-        )),
-        None,
-    );
-    let output = h.frame(vec![]);
-    let shown = rendered_text(&output);
-    assert!(
-        shown.contains("128.4 BPM"),
-        "the big pill shows the detected BPM:\n{shown}"
-    );
-    assert!(!shown.contains("—.— BPM"), "{shown}");
-    assert!(
-        shown.contains("track 120.0 BPM → rate 1.000 · 120.0 BPM"),
-        "the info line:\n{shown}"
-    );
-    assert!(
-        !text_rects(&output, "track 120.0 BPM").is_empty(),
-        "the plot's track reference label:\n{shown}"
-    );
-    assert!(
-        !text_rects(&output, "capture").is_empty(),
-        "the capture section caption:\n{shown}"
-    );
-    // The capture wave draws one min/max column per peak.
-    let wave = h.rect(live_wave_id());
-    assert_eq!(
-        vertical_lines_in(&output, wave),
-        64,
-        "one column per capture peak"
-    );
-    // The plot draws the dashed track reference and the history line.
-    let plot = h.rect(live_plot_id());
-    assert!(
-        horizontal_lines_in(&output, plot) > 8,
-        "the dashed track reference"
-    );
-    assert!(
-        longest_line_in(&output, plot) >= 3,
-        "the detected-BPM history line"
-    );
+            "one column per capture peak"
+        );
+        // The plot draws the dashed track reference and the history line.
+        let plot = h.rect(live_plot_id());
+        assert!(
+            horizontal_lines_in(&output, plot) > 8,
+            "the dashed track reference"
+        );
+        assert!(
+            longest_line_in(&output, plot) >= 3,
+            "the detected-BPM history line"
+        );
+    }
 }
 
 #[test]
 fn the_bpm_pill_shows_a_placeholder_until_the_first_reading() {
     let mut h = settled(
-        TempoSource::Live,
+        TempoSource::Ext,
+        false,
         Some(live_tempo(None, None, 0, &[])),
         None,
     );
@@ -4617,7 +5480,8 @@ fn the_bpm_pill_shows_a_placeholder_until_the_first_reading() {
     assert!(shown.contains("no readings yet"), "empty history:\n{shown}");
 
     let mut h = settled(
-        TempoSource::Live,
+        TempoSource::Ext,
+        false,
         Some(live_tempo(Some(128.4), Some(0.9), 4, &[(1.0, 128.4)])),
         None,
     );
@@ -4634,7 +5498,8 @@ fn a_reading_below_the_confidence_floor_is_dimmed() {
     let sky = theme.color(ColorName::Sky);
     let pill = |confidence: Option<f32>| {
         let mut h = settled(
-            TempoSource::Live,
+            TempoSource::Ext,
+            false,
             Some(live_tempo(Some(128.4), confidence, 4, &[(1.0, 128.4)])),
             None,
         );
@@ -4650,9 +5515,10 @@ fn a_reading_below_the_confidence_floor_is_dimmed() {
 }
 
 #[test]
-fn the_notice_shows_in_the_dialog() {
+fn the_notice_shows_in_the_pane() {
     let mut h = settled(
-        TempoSource::Live,
+        TempoSource::Ext,
+        false,
         Some(live_tempo(None, None, 0, &[])),
         Some("no input device"),
     );
@@ -4660,26 +5526,16 @@ fn the_notice_shows_in_the_dialog() {
     assert!(shown.contains("no input device"), "{shown}");
 }
 
-#[test]
-fn tap_mode_shows_no_capture_sections() {
-    let mut h = settled(TempoSource::Tap, None, None);
-    let output = h.frame(vec![]);
-    let shown = rendered_text(&output);
-    assert!(text_rects(&output, "capture").is_empty(), "{shown}");
-    assert!(!shown.contains("listening…"), "{shown}");
-    assert!(!shown.contains("no readings yet"), "{shown}");
-    assert!(
-        shown.contains("2 taps · track 120.0 BPM → rate 1.000 · 120.0 BPM"),
-        "tap mode keeps its info line:\n{shown}"
-    );
-}
-
-/// A tempo-dialog harness whose modal has settled: an egui area needs a
-/// frame or two to measure and center itself, `read_response` lags one frame,
-/// and the area's fade-in tints painted colors for its first ~0.2 s. Three
-/// extra frames put all of that behind us, so rects are stable and colors exact.
-fn settled(source: TempoSource, live: Option<LiveTempo>, notice: Option<&str>) -> Harness {
-    let mut h = TempoDialogApp::harness(source, live, notice);
+/// A tempo-pane harness whose column has settled: `read_response` lags one frame
+/// behind the pass that rendered the widget. Three extra frames put that behind
+/// us, so rects are stable and colors exact.
+fn settled(
+    source: TempoSource,
+    auto_apply: bool,
+    live: Option<LiveTempo>,
+    notice: Option<&str>,
+) -> Harness {
+    let mut h = TempoPaneApp::harness(source, auto_apply, live, notice);
     for _ in 0..3 {
         h.frame(vec![]);
     }
@@ -4832,7 +5688,7 @@ fn long_now_playing(name: &str) -> NowPlaying {
 fn tree_titles_head_elide_before_the_badges() {
     let long_file = "a-very-long-file-name-that-reaches-the-trailing-badges.wav";
     let long_folder = "another-very-long-folder-name-that-reaches-the-trailing-pills";
-    let view = tree_with(vec![
+    let mut view = tree_with(vec![
         tree_row(
             long_file,
             Some(reading(120.0, Basis::Signal)),
@@ -4849,16 +5705,17 @@ fn tree_titles_head_elide_before_the_badges() {
             &[],
         ),
     ]);
+    // The shelves view hidden, so the lone files split fills the top region's width.
+    view.shelves_visible = false;
     // (width, file title, folder title): None = skipped (no room for even "…"), Some(true) =
-    // head-elided, Some(false) = full. The harness pane is the window minus the 300pt
-    // shelves panel, so 600pt is already narrow for it; the folder row carries three pills
-    // and stops fitting one step earlier.
+    // head-elided, Some(false) = full. The files split spans the window width minus the
+    // panel margins; the folder row carries three pills and stops fitting one step earlier.
     for (width, file_state, folder_state) in [
-        (600.0, Some(true), None),
-        (700.0, Some(true), Some(true)),
-        (900.0, Some(false), Some(true)),
-        (1000.0, Some(false), Some(false)),
-        (1400.0, Some(false), Some(false)),
+        (300.0, Some(true), None),
+        (400.0, Some(true), Some(true)),
+        (600.0, Some(false), Some(true)),
+        (700.0, Some(false), Some(false)),
+        (1100.0, Some(false), Some(false)),
     ] {
         let mut h = Harness::showing_with_size(view.clone(), vec2(width, 300.0));
         let output = h.frame(vec![]);
@@ -4897,8 +5754,11 @@ fn transport_title_head_elides_before_position_glyph_and_badges() {
         now_playing: Some(long_now_playing(long_track)),
         ..ViewModel::default()
     };
+    // The transport lives in the full-width player region, as before ADR-0047, so its
+    // width is the window minus the panel margins; the window also needs height for the
+    // region to exist.
     for (width, elided) in [(600.0, true), (700.0, true), (900.0, true), (1000.0, false)] {
-        let mut h = Harness::showing_with_size(view.clone(), vec2(width, 300.0));
+        let mut h = Harness::showing_with_size(view.clone(), vec2(width, 800.0));
         let output = h.frame(vec![]);
         let leaves = painted_leaves(&output);
         let laid = text_of(&leaves, long_track).expect("title painted");
@@ -4942,7 +5802,7 @@ fn any_title_coverage_is_masked() {
                 vec![long_track, "0:00.500 / 0:01.000", "▶"],
             ),
         ] {
-            let mut h = Harness::showing_with_size(view, vec2(width, 300.0));
+            let mut h = Harness::showing_with_size(view, vec2(width, 800.0));
             let output = h.frame(vec![]);
             let background = h.ctx.global_style().visuals.panel_fill;
             let leaves = painted_leaves(&output);
@@ -4975,14 +5835,24 @@ fn any_title_coverage_is_masked() {
     }
 }
 
+/// The real App over fake adapters, as the binary composes it, plus the fake handles
+/// tests script: the clock drives tap timing, the analysis scripts facet replies.
+struct RealApp {
+    app: sb_app::App,
+    clock: ManualClock,
+    analysis: FakeAnalysis,
+    /// The app's own state store, to assert what the app persisted.
+    state: MemStateStore,
+}
+
 /// Builds the real App over fake adapters, as the binary composes it.
-fn real_app(files: &[&str]) -> sb_app::App {
+fn real_app(files: &[&str]) -> RealApp {
     use sb_app::{App, Ports, Startup};
     use sb_core::fakes::{
-        FakeAnalysis, FakeExporter, FakeLibrary, FakeLiveInput, FakePlayer, LoadReply, ManualClock,
-        MemSettingsStore, MemShelfStore, MemStateStore,
+        FakeExporter, FakeLibrary, FakeLiveInput, FakePlayer, LoadReply, MemSettingsStore,
+        MemShelfStore, MemStateStore,
     };
-    use sb_core::{Settings, ShelfSet, ShelvesState, event_channel};
+    use sb_core::{Settings, ShelfSet, ShelvesState, ViewsState, event_channel};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -4994,15 +5864,18 @@ fn real_app(files: &[&str]) -> sb_app::App {
         frames: Some(44100),
         sample_rate: 44100,
     });
+    let analysis = FakeAnalysis::new(sink.clone());
+    let clock = ManualClock::new();
+    let state = MemStateStore::new();
     let ports = Ports {
         library: Box::new(library),
         player: Box::new(player),
-        analysis: Box::new(FakeAnalysis::new(sink.clone())),
+        analysis: Box::new(analysis.clone()),
         exporter: Box::new(FakeExporter::new(sink.clone())),
         shelf_store: Box::new(MemShelfStore::new(ShelfSet::new())),
         settings_store: Box::new(MemSettingsStore::new(Settings::default())),
-        state_store: Arc::new(MemStateStore::new()),
-        clock: Box::new(ManualClock::new()),
+        state_store: Arc::new(state.clone()),
+        clock: Box::new(clock.clone()),
         live_input: Box::new(FakeLiveInput::new()),
         file_exists: Box::new(|_| true),
     };
@@ -5013,8 +5886,14 @@ fn real_app(files: &[&str]) -> sb_app::App {
         shelves: Ok(ShelfSet::new()),
         session: Ok(None),
         shelves_state: Ok(ShelvesState::default()),
+        views: Ok(ViewsState::default()),
     };
-    App::new(ports, startup, queue)
+    RealApp {
+        app: App::new(ports, startup, queue),
+        clock,
+        analysis,
+        state,
+    }
 }
 
 /// The cursor row must stay rendered when the tree's content size changes under it: dirs
@@ -5036,7 +5915,7 @@ fn cursor_row_stays_rendered_when_content_size_changes() {
 
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut h = Harness::run(
-        Box::new(real_app(&file_refs)),
+        Box::new(real_app(&file_refs).app),
         log,
         vec2(1200.0, 800.0),
         MemStateStore::new(),
@@ -5139,4 +6018,2183 @@ fn cursor_row_stays_rendered_when_content_size_changes() {
         h.view().tree.rows[h.view().tree.cursor.unwrap()].name,
         "kick.wav"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Toggleable view panes (ADR-0047): the real App inside the real Frontend.
+// ---------------------------------------------------------------------------
+
+/// Wraps the real App to record every input the frontend dispatches, like `Recorder`
+/// does for `DemoApp`.
+struct RecordingApp {
+    inner: sb_app::App,
+    log: Rc<RefCell<Vec<Input>>>,
+}
+
+impl AppHandle for RecordingApp {
+    fn dispatch(&mut self, input: Input) {
+        self.log.borrow_mut().push(input.clone());
+        self.inner.dispatch(input);
+    }
+    fn tick(&mut self) -> bool {
+        self.inner.tick()
+    }
+    fn view(&self) -> &ViewModel {
+        self.inner.view()
+    }
+    fn should_quit(&self) -> bool {
+        self.inner.should_quit()
+    }
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
+/// A real-App harness with the production theme installed, plus the fake handles tests
+/// script (the clock drives tap timing, the analysis scripts facet replies).
+fn real_harness(files: &[&str]) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
+    real_harness_with_size(files, vec2(1200.0, 800.0))
+}
+
+/// Like [`real_harness`], over a window of the given size.
+fn real_harness_with_size(
+    files: &[&str],
+    size: Vec2,
+) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
+    real_harness_with_size_and_state(files, size, MemStateStore::new())
+}
+
+/// Like [`real_harness_with_size`], over a frontend state store holding the given slices
+/// (a returning user's persisted pane sizes).
+fn real_harness_with_size_and_state(
+    files: &[&str],
+    size: Vec2,
+    state: MemStateStore,
+) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
+    let RealApp {
+        app,
+        clock,
+        analysis,
+        state: app_state,
+    } = real_app(files);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let app = RecordingApp {
+        inner: app,
+        log: log.clone(),
+    };
+    let mut h = Harness::run(Box::new(app), log, size, state);
+    crate::install(&h.ctx, &crate::Theme::default());
+    h.settle();
+    (h, clock, analysis, app_state)
+}
+
+/// Plays the first file row through the real App and lets the load settle.
+fn play_first_file(h: &mut Harness) {
+    let index = h
+        .view()
+        .tree
+        .rows
+        .iter()
+        .position(|r| r.kind == EntryKind::File)
+        .expect("a file row");
+    h.frontend.app.dispatch(Input::Action(Action::SelectRow {
+        pane: Pane::Tree,
+        index,
+    }));
+    h.frontend.app.dispatch(Input::Action(Action::Activate));
+    h.settle();
+    assert!(h.view().now_playing.is_some(), "the file loads");
+}
+
+#[test]
+fn the_player_region_fills_the_window_when_the_docks_are_hidden() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    assert!(
+        h.view().tempo.is_some(),
+        "the tempo view defaults to visible (ADR-0047)"
+    );
+    let before = h.rect(Id::unique(WAVEFORM_ID));
+    // The freed height is the browser's: the player region starts right below it.
+    let freed = h.frontend.player_rect.expect("player region").top();
+    // f, c, p are the Global view-toggle bindings; per ADR-0041 the keys live in the
+    // app keymap, not here.
+    for key in ["f", "c", "p"] {
+        h.frame(vec![text(key)]);
+    }
+    h.settle();
+    assert!(
+        !h.view().tree_visible && !h.view().shelves_visible && h.view().tempo.is_none(),
+        "all three docks hidden"
+    );
+    let after = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        after.top() < 50.0 && after.width() > 1000.0,
+        "the player region fills the window: {after:?} (was {before:?})"
+    );
+    assert!(
+        after.width() > before.width() + 300.0,
+        "the freed tempo column widens the wave: {before:?} -> {after:?}"
+    );
+    assert!(
+        ((before.top() - after.top()) - freed).abs() < 2.0,
+        "the freed top region raises the wave by the browser height {freed}: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn the_tempo_column_sits_left_of_the_waveform_only_while_shown() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let split = h.rect(Id::unique(TEMPO_SPLIT_ID));
+    assert!(
+        split.center().x < wave.left(),
+        "the column is left of the wave: {split:?} vs {wave:?}"
+    );
+    assert!(rendered_text(&h.frame(vec![])).contains("Autoapply"));
+
+    h.frame(vec![text("p")]);
+    h.settle();
+    assert!(h.view().tempo.is_none());
+    assert!(
+        h.ctx.read_response(Id::unique(TEMPO_SPLIT_ID)).is_none(),
+        "no split handle while the pane is hidden"
+    );
+    let reclaimed = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        reclaimed.left() < wave.left() - 300.0,
+        "the wave reclaims the column's width: {wave:?} -> {reclaimed:?}"
+    );
+    assert!(!rendered_text(&h.frame(vec![])).contains("Autoapply"));
+}
+
+#[test]
+fn the_file_browser_split_is_absent_while_its_view_is_hidden() {
+    let (mut h, _, _, _) = real_harness(&["a.wav", "b.wav"]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(h.ctx.read_response(row_id(Pane::Tree, 0)).is_some());
+    assert!(rendered_text(&h.frame(vec![])).contains("root: /lib"));
+    // Side by side in the top region: files left, shelves pinned right, same edges.
+    let files = h.frontend.files_rect.expect("files split");
+    let shelves = h.frontend.shelves_rect.expect("shelves split");
+    assert!(
+        files.right() <= shelves.left(),
+        "files left of shelves: {files:?} {shelves:?}"
+    );
+    assert_eq!(files.top(), shelves.top(), "same top edge");
+    assert_eq!(files.bottom(), shelves.bottom(), "same bottom edge");
+    assert!(
+        (shelves.width() - SHELVES_WIDTH).abs() < 1.0,
+        "shelves pinned at 300pt: {shelves:?}"
+    );
+    assert!(
+        wave.right() > 1200.0 - 120.0,
+        "the player region spans the full width below the top region: {wave:?}"
+    );
+
+    // Hiding the file browser alone leaves the top region up for the shelves pane, which
+    // fills its width; the player region does not grow yet.
+    h.frame(vec![text("f")]);
+    h.settle();
+    assert!(!h.view().tree_visible);
+    assert!(
+        h.ctx.read_response(row_id(Pane::Tree, 0)).is_none(),
+        "no tree rows while the view is hidden"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        !shown.contains("root: /lib") && !shown.contains("search files"),
+        "the files split including the search input is hidden: {shown}"
+    );
+    assert!(
+        shown.contains("SHELVES"),
+        "the shelves pane remains: {shown}"
+    );
+    assert!(h.frontend.files_rect.is_none());
+    let lone = h
+        .frontend
+        .shelves_rect
+        .expect("shelves fills the top region");
+    assert!(
+        lone.left() <= files.left() + 1.0 && lone.width() > files.width() + 200.0,
+        "the lone shelves pane fills the region width: {files:?} -> {lone:?}"
+    );
+    let still = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        (still.top() - wave.top()).abs() < 1.0,
+        "the top region remains for the shelves pane: {wave:?} -> {still:?}"
+    );
+    // The page size follows the files split's list and stands still while it is hidden.
+    h.take_log();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(
+        !actions(&h.take_log())
+            .iter()
+            .any(|a| matches!(a, Action::SetPageSize(_))),
+        "no SetPageSize while the files view is hidden"
+    );
+
+    // Hiding the shelves pane too removes the top region; the player fills the window.
+    h.frame(vec![text("c")]);
+    h.settle();
+    assert!(!h.view().shelves_visible);
+    assert!(
+        h.frontend.shelves_rect.is_none(),
+        "no top region while both are hidden"
+    );
+    let freed = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        freed.top() < wave.top() - 200.0,
+        "the player region grows into the freed space: {wave:?} -> {freed:?}"
+    );
+
+    // Re-showing both restores the side-by-side splits.
+    h.frame(vec![text("f")]);
+    h.frame(vec![text("c")]);
+    h.settle();
+    assert!(h.view().tree_visible && h.view().shelves_visible);
+    assert!(
+        h.ctx.read_response(row_id(Pane::Tree, 0)).is_some(),
+        "the files split comes back"
+    );
+    let files = h.frontend.files_rect.expect("files split");
+    let shelves = h.frontend.shelves_rect.expect("shelves split");
+    assert!(
+        files.right() <= shelves.left() && files.top() == shelves.top(),
+        "side by side again: {files:?} {shelves:?}"
+    );
+}
+
+#[test]
+fn ctrl_return_applies_the_tapped_rate_while_the_tempo_pane_is_focused_even_mid_hold() {
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.0);
+
+    // p hides the tempo view, so the next t is Global's show-and-focus binding.
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    assert!(h.view().tempo.is_some() && h.view().focus == Pane::Tempo);
+    // Three taps 400 ms apart estimate 150 BPM against the track's 120: rate 1.25,
+    // exact in binary and inside the rate fader's ±25% range, so the fader does not
+    // override the applied rate on the next frame.
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_millis(400));
+    }
+    // A hold is running (h down) — exactly when the frontend's Enter handling would
+    // swallow the key for the hold lock-in (ADR-0026). The focused pane's contexts are
+    // more specific (ADR-0047 amendment): ctrl+Return must reach the app as the apply
+    // key, and plain Enter keeps its file-browser role.
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "the hold is running"
+    );
+    h.take_log();
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert!(
+        log.contains(&Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))),
+        "ctrl+Return reached the app as a key: {log:?}"
+    );
+    assert!(
+        !actions(&log).contains(&Action::LoopHeld),
+        "ctrl+Return was not stolen by the hold lock-in: {log:?}"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        1.25,
+        "ctrl+Return applied the matching rate: {log:?}"
+    );
+    assert!(
+        h.view().tempo.is_some(),
+        "apply leaves the pane visible (ADR-0047)"
+    );
+    h.frame(vec![loop_key(false)]);
+}
+
+#[test]
+fn wave_and_hold_keys_keep_working_while_the_tempo_pane_is_focused() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    // Focus the tempo pane: p hides it, t shows and focuses it (the Global binding).
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    assert_eq!(h.view().focus, Pane::Tempo);
+
+    // The wave zoom keys are the frontend's own, split from typed text while browsing;
+    // the tempo contexts bind only t/e/Enter/Esc, so there is no conflict (ADR-0047).
+    h.frame(vec![text("+")]);
+    h.settle();
+    assert!(
+        h.zoom().is_some(),
+        "plus zooms the waveform with the pane focused"
+    );
+    h.frame(vec![text("0")]);
+    h.settle();
+    assert_eq!(h.zoom(), None, "zero returns to the whole file");
+
+    // The hold key is the frontend's own too.
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "h holds a loop with the pane focused"
+    );
+    h.frame(vec![loop_key(false)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_none(),
+        "releasing h lets go"
+    );
+
+    // The pane's own keys pass through untouched: e switches the source.
+    h.frame(vec![text("e")]);
+    assert_eq!(
+        h.view().tempo.as_ref().unwrap().source,
+        TempoSource::Ext,
+        "e reaches the app as the mode key"
+    );
+}
+
+#[test]
+fn the_tree_cursor_row_stays_rendered_across_view_toggles() {
+    let files: Vec<String> = (0..40).map(|i| format!("f{i:02}.wav")).collect();
+    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+    let (mut h, _, _, _) = real_harness(&refs);
+    for _ in 0..25 {
+        h.frame(vec![key(egui::Key::ArrowDown)]);
+    }
+    h.settle();
+    let cursor = h.view().tree.cursor.unwrap();
+    assert!(cursor > 10, "{cursor}");
+    assert!(
+        h.ctx.read_response(row_id(Pane::Tree, cursor)).is_some(),
+        "the cursor row is rendered before hiding"
+    );
+
+    // Hide and re-show the file browser: the scroll position and the followed cursor
+    // survive, in the style of cursor_row_stays_rendered_when_content_size_changes.
+    h.frame(vec![text("f")]);
+    h.settle();
+    assert!(!h.view().tree_visible);
+    h.frame(vec![text("f")]);
+    h.settle();
+    assert!(h.view().tree_visible);
+    assert!(
+        h.ctx.read_response(row_id(Pane::Tree, cursor)).is_some(),
+        "the cursor row is rendered again after the toggle (offset={:.0} viewport={:.0})",
+        h.frontend.tree.offset,
+        h.frontend.tree.viewport
+    );
+}
+
+#[test]
+fn an_old_layout_table_loads_with_the_player_height_ignored() {
+    // A state file saved before ADR-0047 carried the player height but neither a files
+    // height nor a player height; the slice must still load (a payload error must not
+    // quarantine the file) with the old value ignored and nothing to migrate, so the
+    // first-run default applies: the player starts at its default and the browser fills
+    // the rest.
+    let state = MemStateStore::new().with(
+        StateKey::Layout,
+        toml::from_str::<toml::Value>("waveform_pane_height = 300.0\nminimap_height = 64.0\n")
+            .unwrap(),
+    );
+    let h = Harness::with_state(state);
+    assert_eq!(h.layout().minimap_height, 64.0, "the other keys survive");
+    assert!(
+        (h.frontend.player_rect.expect("player region").height() - Layout::PLAYER_DEFAULT_HEIGHT)
+            .abs()
+            < 2.0,
+        "with nothing to migrate the first-run default applies: {:?}",
+        h.frontend.player_rect
+    );
+    assert_eq!(
+        h.layout().tempo_width,
+        Layout::default().tempo_width,
+        "the new field starts from its default"
+    );
+    assert_eq!(
+        h.layout().waveform_pane_height,
+        None,
+        "the old value is dropped"
+    );
+}
+
+#[test]
+fn a_legacy_files_height_migrates_to_a_player_height() {
+    // A table saved by the browser-persisted model — even alongside the ignored
+    // pre-ADR-0047 key — migrates on the first frame: the player gets what the browser
+    // left, so the user's browser size survives the model change. The legacy key is then
+    // dropped from the next save.
+    let state = MemStateStore::new().with(
+        StateKey::Layout,
+        toml::from_str::<toml::Value>(
+            "waveform_pane_height = 300.0\nminimap_height = 64.0\nfiles_height = 200.0\n",
+        )
+        .unwrap(),
+    );
+    let h = Harness::with_state(state);
+    let rect = h.frontend.player_rect.expect("player region");
+    assert!(
+        (rect.top() - 200.0).abs() < 2.0,
+        "the browser keeps its legacy size: {:?}",
+        rect
+    );
+    let migrated = h.layout().player_height.expect("migrated");
+    assert!(
+        (migrated - rect.height()).abs() < 2.0,
+        "the player height is what the browser left: {migrated} vs {:?}",
+        rect
+    );
+    assert_eq!(h.layout().files_height, None, "the legacy key is dropped");
+    assert_eq!(h.layout().minimap_height, 64.0, "the other keys survive");
+    let saved = h.state.stored(&StateKey::Layout).expect("saved");
+    assert!(
+        saved.get("player_height").is_some(),
+        "the migration is persisted"
+    );
+    assert!(
+        saved.get("files_height").is_none(),
+        "the next save drops the legacy key"
+    );
+}
+
+#[test]
+fn dragging_the_tempo_split_stores_the_column_width() {
+    let mut h = TempoPaneApp::harness(TempoSource::Tap, false, None, None);
+    let before = h.layout().tempo_width;
+    let wave_before = h.rect(Id::unique(WAVEFORM_ID));
+    let edge = h.rect(Id::unique(TEMPO_SPLIT_ID)).center();
+    h.move_to(edge);
+    h.press(edge);
+    h.move_to(edge + vec2(60.0, 0.0));
+    h.move_to(edge + vec2(120.0, 0.0));
+    h.release();
+    h.settle();
+    let after = h.layout().tempo_width;
+    assert!((after - before - 120.0).abs() < 2.0, "{before} -> {after}");
+    let wave_after = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        wave_after.left() > wave_before.left() + 100.0,
+        "the transport yields the width: {wave_before:?} -> {wave_after:?}"
+    );
+    let saved: Layout = h
+        .state
+        .stored(&StateKey::Layout)
+        .expect("the drag saves the layout slice")
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        saved.tempo_width, after,
+        "the stored slice is the cell's value"
+    );
+}
+
+#[test]
+fn the_status_bar_view_pills_toggle_and_persist_the_views() {
+    let (mut h, _, _, state) = real_harness(&["a.wav"]);
+    let theme = crate::Theme::default();
+    let fill = |name: ColorName, alpha: f32| theme.color(name).linear_multiply(alpha);
+    let lit = fill(ColorName::Green, BUTTON_FILL_ON);
+    let dim = fill(ColorName::Subtext0, BUTTON_FILL_OFF);
+
+    // All views default to visible (ADR-0047): the pills are present, lit, and their ids
+    // stable across frames.
+    for name in ["files", "shelves", "tempo"] {
+        let rect = h.rect(status_button_id(name));
+        h.frame(vec![]);
+        assert_eq!(
+            h.rect(status_button_id(name)),
+            rect,
+            "{name} pill id is stable across frames"
+        );
+        let output = h.frame(vec![]);
+        let text = text_rects(&output, name);
+        assert_eq!(text.len(), 1, "{name} pill drawn once: {text:?}");
+        assert!(
+            rects_with_fill(&output, lit)
+                .iter()
+                .any(|pill| pill.rect.contains_rect(text[0])),
+            "{name} pill is lit while the view is shown"
+        );
+    }
+
+    // Clicking the files pill hides the view, dims the pill, and persists the views slice.
+    h.click(h.rect(status_button_id("files")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(
+        !h.view().tree_visible,
+        "the click toggled the view in the app"
+    );
+    let output = h.frame(vec![]);
+    let text = text_rects(&output, "files");
+    assert_eq!(text.len(), 1, "files pill still drawn once: {text:?}");
+    assert!(
+        rects_with_fill(&output, dim)
+            .iter()
+            .any(|pill| pill.rect.contains_rect(text[0])),
+        "files pill is dimmed while the view is hidden"
+    );
+    let views: ViewsState = state
+        .stored(&StateKey::Views)
+        .expect("the app persisted the views slice")
+        .try_into()
+        .unwrap();
+    assert!(
+        !views.tree && views.shelves && views.tempo,
+        "the files toggle persisted: {views:?}"
+    );
+
+    // The tempo pill toggles its own view the same way.
+    h.click(h.rect(status_button_id("tempo")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(h.view().tempo.is_none(), "the click hid the tempo view");
+    let views: ViewsState = state
+        .stored(&StateKey::Views)
+        .expect("the app persisted the views slice")
+        .try_into()
+        .unwrap();
+    assert!(!views.tempo, "the tempo toggle persisted: {views:?}");
+
+    // Clicking again re-shows the view and lights the pill.
+    h.click(h.rect(status_button_id("tempo")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(
+        h.view().tempo.is_some(),
+        "the click re-showed the tempo view"
+    );
+    let output = h.frame(vec![]);
+    let text = text_rects(&output, "tempo");
+    assert!(
+        rects_with_fill(&output, lit)
+            .iter()
+            .any(|pill| pill.rect.contains_rect(text[0])),
+        "tempo pill is lit again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tempo pane height layout: the pane fills the column, the legend pins to the
+// bottom and wraps between pairs, and short columns scroll (user-directed
+// follow-up to ADR-0047).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tap_mode_fills_the_column_with_the_graphs_down_to_the_bottom() {
+    let (mut h, _, analysis, _) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    h.frame(vec![]);
+    let column = h.frontend.tempo_rect.expect("tempo column");
+
+    // Tap renders the same two graphs as Ext: the flexible middle extends to the
+    // column bottom, so the plot — the last section — ends at the column bottom
+    // (minus the pane frame's padding), with no dead gap below it.
+    let wave = h.rect(tap_wave_id());
+    let plot = h.rect(tap_plot_id());
+    assert!(
+        column.contains_rect(wave.expand(1.0)),
+        "the trigger graph is inside the column: {wave:?} vs {column:?}"
+    );
+    assert!(
+        wave.bottom() < plot.top(),
+        "the capture graph sits above the plot: {wave:?} vs {plot:?}"
+    );
+    assert!(
+        plot.bottom() > column.bottom() - 16.0 && plot.bottom() <= column.bottom() + 1.0,
+        "the plot reaches the column bottom: {plot:?} vs {column:?}"
+    );
+    // Content starts at the column top: the source selector is the first section.
+    let selector = h.rect(tempo_source_button_id(TempoSource::Tap));
+    assert!(
+        selector.top() < column.top() + 16.0,
+        "content starts at the column top: {selector:?} vs {column:?}"
+    );
+}
+
+#[test]
+fn both_sources_graphs_grow_with_the_column_height() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        let (wave_id, plot_id) = match source {
+            TempoSource::Tap => (tap_wave_id(), tap_plot_id()),
+            TempoSource::Ext => (live_wave_id(), live_plot_id()),
+        };
+        // The player keeps its stored size across window resizes (ADR-0047 amendment),
+        // so the two harnesses fixture different stored player heights to get different
+        // column heights.
+        let (mut h, _, _, _) = real_harness_with_size_and_state(
+            &["a.wav"],
+            vec2(1200.0, 800.0),
+            store_with(
+                Layout {
+                    player_height: Some(500.0),
+                    ..Layout::default()
+                },
+                Waveform::default(),
+            ),
+        );
+        play_first_file(&mut h);
+        // Focus the tempo pane and pick the source: p hides the view, t shows and
+        // focuses it, e toggles the source (Tap is the default).
+        h.frame(vec![text("p")]);
+        h.frame(vec![text("t")]);
+        if source == TempoSource::Ext {
+            h.frame(vec![text("e")]);
+        }
+        assert_eq!(h.view().tempo.as_ref().unwrap().source, source);
+        h.settle();
+        h.frame(vec![]);
+        let column = h.frontend.tempo_rect.expect("tempo column");
+        let wave_short = h.rect(wave_id);
+        let plot_short = h.rect(plot_id);
+        // The flexible middle extends to the column bottom: the plot — the last
+        // section — ends at the column bottom minus the pane frame's padding.
+        assert!(
+            plot_short.bottom() > column.bottom() - 16.0
+                && plot_short.bottom() <= column.bottom() + 1.0,
+            "{source:?} plot reaches the column bottom: {plot_short:?} vs {column:?}"
+        );
+
+        // A taller window gives a taller column, and the graphs grow with it.
+        let (mut tall, _, _, _) = real_harness_with_size_and_state(
+            &["a.wav"],
+            vec2(1200.0, 1000.0),
+            store_with(
+                Layout {
+                    player_height: Some(800.0),
+                    ..Layout::default()
+                },
+                Waveform::default(),
+            ),
+        );
+        play_first_file(&mut tall);
+        tall.frame(vec![text("p")]);
+        tall.frame(vec![text("t")]);
+        if source == TempoSource::Ext {
+            tall.frame(vec![text("e")]);
+        }
+        tall.settle();
+        let wave_tall = tall.rect(wave_id);
+        let plot_tall = tall.rect(plot_id);
+        let tall_column = tall.frontend.tempo_rect.expect("tempo column");
+        assert!(
+            plot_tall.bottom() > tall_column.bottom() - 16.0
+                && plot_tall.bottom() <= tall_column.bottom() + 1.0,
+            "{source:?} plot reaches the tall column's bottom: {plot_tall:?} vs {tall_column:?}"
+        );
+        assert!(
+            wave_tall.height() > wave_short.height() + 20.0,
+            "{source:?} capture graph grows with the column: {wave_short:?} -> {wave_tall:?}"
+        );
+        assert!(
+            plot_tall.height() > plot_short.height() + 20.0,
+            "{source:?} BPM plot grows with the column: {plot_short:?} -> {plot_tall:?}"
+        );
+    }
+}
+
+#[test]
+fn a_short_column_scrolls_so_the_last_section_stays_reachable() {
+    // Both sources end with the BPM plot, so a short column puts it below the fold.
+    let (mut h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 240.0));
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    h.frame(vec![]);
+    // The default source is Tap; its estimate plot is the last section.
+    let plot = h.rect(tap_plot_id());
+    assert!(
+        !column.contains_rect(plot),
+        "the plot starts below the fold in a short column: {plot:?} vs {column:?}"
+    );
+    // Scrolling the column down reveals the plot fully inside the column.
+    let at = column.center();
+    for _ in 0..40 {
+        h.wheel(at, MouseWheelUnit::Point, vec2(0.0, -7.0));
+    }
+    let plot = h.rect(tap_plot_id());
+    assert!(
+        column.contains_rect(plot.expand(1.0)),
+        "the plot is reachable by scrolling: {plot:?} vs {column:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tempo pane polish (user-directed follow-up to ADR-0047): the halved BPM pill,
+// the centered mode selector, no mode heading, and no content clipped at the
+// column edges.
+// ---------------------------------------------------------------------------
+
+/// The pill body rect around the tempo pane's BPM text, and the text shape's font
+/// size and galley height — everything the pill's metrics derive from.
+fn bpm_pill_metrics(output: &FullOutput, wanted: &str) -> (Rect, FontId, f32) {
+    fn collect(shape: &Shape, wanted: &str, out: &mut Vec<(Rect, FontId, f32)>) {
+        match shape {
+            Shape::Text(t) if t.galley.text() == wanted => {
+                let font_id = t.galley.job.sections[0].format.font_id.clone();
+                out.push((t.visual_bounding_rect(), font_id, t.galley.rect.height()));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, wanted, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, wanted, &mut out);
+    }
+    assert_eq!(out.len(), 1, "text drawn exactly once: {out:?}");
+    out.pop().unwrap()
+}
+
+/// The pill body height the font metrics imply for a galley of `galley_h` at
+/// `font_size`: the galley height plus the vertical padding scaled from the pill
+/// font size, as [`tap_bpm_pill`] computes it.
+fn pill_body_height(galley_h: f32, font_size: f32) -> f32 {
+    let pad = font_size / crate::theme::DEFAULT_PILL_FONT_SIZE;
+    galley_h + 2.0 * PILL_PAD_Y * pad
+}
+
+#[test]
+fn the_bpm_pill_is_half_its_former_height_and_centered() {
+    let mut h = TempoPaneApp::harness(
+        TempoSource::Ext,
+        false,
+        Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        None,
+    );
+    h.settle();
+    let output = h.frame(vec![]);
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let (text, font_id, galley_h) = bpm_pill_metrics(&output, "128.4 BPM");
+    let pill = rects_with_fill(&output, translucent_pill_fill(0))
+        .into_iter()
+        .find(|shape| shape.rect.contains_rect(text))
+        .expect("the BPM pill body around its text");
+
+    // The measured body matches the font metrics at the rendered size, and the
+    // metrics at double that size (the old 4x scale against today's 2x) are twice
+    // as tall — so the pill is half its former height, from metrics, not magic
+    // numbers.
+    let measured = pill.rect.height();
+    let now = pill_body_height(galley_h, font_id.size);
+    let painter = h.ctx.debug_painter();
+    let doubled = painter.layout_no_wrap(
+        "128.4 BPM".to_owned(),
+        FontId::new(font_id.size * 2.0, font_id.family),
+        Color32::WHITE,
+    );
+    let before = pill_body_height(doubled.rect.height(), font_id.size * 2.0);
+    assert!(
+        (measured - now).abs() < 1.5,
+        "pill height matches its font metrics: {measured} vs {now}"
+    );
+    assert!(
+        (now / before - 0.5).abs() < 0.05,
+        "the metrics halve with the font scale: {now} vs {before}"
+    );
+    assert!(
+        (measured / before - 0.5).abs() < 0.08,
+        "the pill is about half its former height: {measured} vs {before}"
+    );
+    // The 2x scale itself is pinned against the body text, measured from a rendered
+    // body label — so reverting the scale constant fails here, not just in ratio.
+    // The selector's pill labels are body text and outlived the legend.
+    let (_, body_font, _) = bpm_pill_metrics(&output, "Autoapply");
+    let expected = 2.0 * body_font.size.max(crate::theme::DEFAULT_PILL_FONT_SIZE);
+    assert!(
+        (font_id.size - expected).abs() < 0.01,
+        "the pill font is the 2x scale against the body text: {} vs {expected}",
+        font_id.size
+    );
+    // Centered horizontally in the column (the shared centered layout already did
+    // this; the selector rework must not disturb it).
+    assert!(
+        (pill.rect.center().x - column.center().x).abs() < 2.0,
+        "the pill is centered in the column: {:?} vs {column:?}",
+        pill.rect
+    );
+}
+
+#[test]
+fn the_source_selector_rows_are_centered_in_the_column() {
+    let pills = [
+        tempo_source_button_id(TempoSource::Tap),
+        tempo_source_button_id(TempoSource::Ext),
+        tempo_auto_apply_button_id(),
+    ];
+    let mut h = TempoPaneApp::harness(TempoSource::Tap, false, None, None);
+    h.settle();
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let rects: Vec<Rect> = pills.iter().map(|id| h.rect(*id)).collect();
+    // One row at the default width, centered: equal gaps on both sides.
+    assert!(
+        rects
+            .iter()
+            .all(|r| (r.center().y - rects[0].center().y).abs() < 2.0),
+        "one selector row at the default width: {rects:?}"
+    );
+    let left = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+    let right = rects
+        .iter()
+        .map(|r| r.right())
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        ((left + right) / 2.0 - column.center().x).abs() < 2.0,
+        "the selector row is centered: left {left} right {right} vs {column:?}"
+    );
+
+    // Narrow the column until the selector wraps; every wrapped row stays centered.
+    // The default key labels are short enough that the three pills fit even the
+    // narrowest column, so this phase uses long labels to force the wrap.
+    let pane = TempoPane {
+        source: TempoSource::Tap,
+        auto_apply: false,
+        taps: 2,
+        tapped_bpm: Some(120.0),
+        live: None,
+        tap_marks: Vec::new(),
+        tap_estimates: Vec::new(),
+        track_bpm: Some(120.0),
+        rate: Some(1.0),
+        notice: None,
+        tap: "Ctrl+Shift+Alt+t".to_owned(),
+        mode: "Ctrl+Shift+Alt+e".to_owned(),
+        flag: "Ctrl+a".to_owned(),
+        apply: "Ctrl+Enter".to_owned(),
+        cancel: "Esc".to_owned(),
+    };
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let handle = h.rect(Id::unique(TEMPO_SPLIT_ID)).center();
+    h.move_to(handle);
+    h.press(handle);
+    h.move_to(handle - vec2(140.0, 0.0));
+    h.release();
+    h.settle();
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let rects: Vec<Rect> = pills.iter().map(|id| h.rect(*id)).collect();
+    let mut rows: Vec<Vec<Rect>> = Vec::new();
+    for rect in rects {
+        match rows
+            .iter_mut()
+            .find(|row| (row[0].center().y - rect.center().y).abs() < 2.0)
+        {
+            Some(row) => row.push(rect),
+            None => rows.push(vec![rect]),
+        }
+    }
+    assert!(
+        rows.len() >= 2,
+        "the selector wrapped in the narrow column: {rows:?}"
+    );
+    for row in &rows {
+        let left = row.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+        let right = row
+            .iter()
+            .map(|r| r.right())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            ((left + right) / 2.0 - column.center().x).abs() < 2.0,
+            "each wrapped row is centered: {row:?} vs {column:?}"
+        );
+    }
+}
+
+#[test]
+fn the_pane_shows_no_mode_heading() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let live = (source == TempoSource::Ext)
+                .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+            let mut h = TempoPaneApp::harness(source, auto_apply, live, None);
+            h.settle();
+            let output = h.frame(vec![]);
+            let shown = rendered_text(&output);
+            assert!(
+                shown.contains("Autoapply"),
+                "the pane is shown in {source:?}/auto_apply={auto_apply}: {shown}"
+            );
+            for heading in ["Tap tempo", "Live tempo", "Live-apply tempo"] {
+                assert!(
+                    !shown.contains(heading),
+                    "no {heading:?} heading in {source:?}/auto_apply={auto_apply}: {shown}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn no_tempo_pane_text_is_clipped_at_the_column_edges() {
+    for ppp in [1.0, 1.25, 1.5] {
+        for source in [TempoSource::Tap, TempoSource::Ext] {
+            for auto_apply in [false, true] {
+                for narrow in [false, true] {
+                    let live = (source == TempoSource::Ext)
+                        .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+                    let mut h = TempoPaneApp::harness(source, auto_apply, live, None);
+                    h.set_native_ppp(ppp);
+                    if narrow {
+                        // A tall window keeps the pane in fill mode at the narrow width.
+                        h.size = vec2(1200.0, 1000.0);
+                        h.settle();
+                        let handle = h.rect(Id::unique(TEMPO_SPLIT_ID)).center();
+                        h.move_to(handle);
+                        h.press(handle);
+                        h.move_to(handle - vec2(140.0, 0.0));
+                        h.release();
+                    }
+                    h.settle();
+                    let output = h.frame(vec![]);
+                    let column = h.frontend.tempo_rect.expect("tempo column");
+                    // Fill mode: the last section is visible without scrolling, so no
+                    // tempo text may be clipped away (a short column legitimately clips
+                    // below the fold, which is reachable by scrolling).
+                    let fill_mode = match source {
+                        TempoSource::Tap => column.contains_rect(h.rect(tap_plot_id())),
+                        TempoSource::Ext => column.contains_rect(h.rect(live_plot_id())),
+                    };
+                    assert!(
+                        fill_mode,
+                        "fill mode at ppp {ppp} {source:?}/auto_apply={auto_apply} narrow={narrow}: the last section must be visible"
+                    );
+                    fn walk(shape: &Shape, clip: Rect, column: Rect, bad: &mut Vec<String>) {
+                        match shape {
+                            Shape::Text(t) => {
+                                let rect = t.visual_bounding_rect();
+                                if column.intersects(rect) && !clip.contains_rect(rect) {
+                                    bad.push(format!(
+                                        "{:?}: rect {rect:?} clip {clip:?}",
+                                        t.galley.text()
+                                    ));
+                                }
+                            }
+                            Shape::Vec(shapes) => {
+                                for shape in shapes {
+                                    walk(shape, clip, column, bad);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut bad = Vec::new();
+                    for clipped in &output.shapes {
+                        walk(&clipped.shape, clipped.clip_rect, column, &mut bad);
+                    }
+                    assert!(
+                        bad.is_empty(),
+                        "clipped tempo text at ppp {ppp} {source:?}/auto_apply={auto_apply} narrow={narrow}: {bad:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tempo pane without the hotkey legend (user-directed follow-up): the source
+// selector's pills carry the shortcut explanations as tooltips instead.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_source_selector_pills_explain_their_shortcuts_on_hover() {
+    // Custom key labels prove the tooltip text follows the pane's dynamic labels
+    // rather than hardcoded keys.
+    let pane = |source: TempoSource| TempoPane {
+        source,
+        auto_apply: false,
+        taps: 2,
+        tapped_bpm: Some(120.0),
+        live: (source == TempoSource::Ext)
+            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        tap_marks: Vec::new(),
+        tap_estimates: Vec::new(),
+        track_bpm: Some(120.0),
+        rate: Some(1.0),
+        notice: None,
+        tap: "x".to_owned(),
+        mode: "m".to_owned(),
+        flag: "Ctrl+b".to_owned(),
+        apply: "F2".to_owned(),
+        cancel: "Backspace".to_owned(),
+    };
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        let pane = pane(source);
+        let expected = tempo_source_tooltip(&pane, source);
+        assert!(
+            expected.contains('x') && expected.contains('m'),
+            "the tooltip carries the dynamic key labels: {expected:?}"
+        );
+        let mut h = TempoPaneApp::harness_with_pane(pane);
+        h.settle();
+        // No tooltip before hovering.
+        let output = h.frame(vec![]);
+        assert!(
+            text_rects(&output, &expected).is_empty(),
+            "no tooltip before hover in {source:?} mode"
+        );
+        // Hover the pill and let egui's tooltip delay elapse (0.5 s of still
+        // pointer at 0.05 s per frame).
+        let rect = h.rect(tempo_source_button_id(source));
+        h.move_to(rect.center());
+        let mut shown = None;
+        for _ in 0..40 {
+            let output = h.frame(vec![]);
+            let rects = text_rects(&output, &expected);
+            if !rects.is_empty() {
+                shown = Some(rects);
+                break;
+            }
+        }
+        let shown =
+            shown.unwrap_or_else(|| panic!("no tooltip on hover in {source:?} mode: {expected:?}"));
+        assert!(
+            shown.iter().all(|r| r.width() > 0.0 && r.height() > 0.0),
+            "the tooltip is painted in {source:?} mode: {shown:?}"
+        );
+    }
+
+    // The Apply button carries the apply tooltip with the dynamic apply label, and its
+    // id is stable across frames.
+    let apply_pane = pane(TempoSource::Tap);
+    let expected = tempo_apply_tooltip(&apply_pane);
+    assert!(
+        expected.contains("F2"),
+        "the apply tooltip carries the dynamic apply label: {expected:?}"
+    );
+    let mut h = TempoPaneApp::harness_with_pane(apply_pane);
+    h.settle();
+    let rect = h.rect(tempo_apply_button_id());
+    h.frame(vec![]);
+    assert_eq!(
+        h.rect(tempo_apply_button_id()),
+        rect,
+        "the apply button keeps its id and rect across frames"
+    );
+    h.move_to(rect.center());
+    let mut shown = None;
+    for _ in 0..40 {
+        let output = h.frame(vec![]);
+        let rects = text_rects(&output, &expected);
+        if !rects.is_empty() {
+            shown = Some(rects);
+            break;
+        }
+    }
+    assert!(
+        shown.is_some(),
+        "no tooltip on hover over the Apply button: {expected:?}"
+    );
+
+    // The Autoapply pill carries the flag tooltip with the dynamic flag label.
+    let pane = pane(TempoSource::Tap);
+    let expected = tempo_auto_apply_tooltip(&pane);
+    assert!(
+        expected.contains("Ctrl+b") && expected.contains("Backspace"),
+        "the flag tooltip carries the dynamic key labels: {expected:?}"
+    );
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let rect = h.rect(tempo_auto_apply_button_id());
+    h.move_to(rect.center());
+    let mut shown = None;
+    for _ in 0..40 {
+        let output = h.frame(vec![]);
+        let rects = text_rects(&output, &expected);
+        if !rects.is_empty() {
+            shown = Some(rects);
+            break;
+        }
+    }
+    assert!(
+        shown.is_some(),
+        "no tooltip on hover over the Autoapply pill: {expected:?}"
+    );
+
+    // The wording itself, pinned against the default key labels.
+    let h = TempoPaneApp::harness(TempoSource::Tap, false, None, None);
+    let pane = h.view().tempo.clone().expect("tempo pane");
+    assert_eq!(
+        tempo_source_tooltip(&pane, TempoSource::Tap),
+        "Tap the beat with t. Ctrl+Enter applies the matching rate, Esc cancels."
+    );
+    assert_eq!(
+        tempo_source_tooltip(&pane, TempoSource::Ext),
+        "Detect the beat on the external input. e switches from Tap mode; t returns to Tap mode."
+    );
+    assert_eq!(
+        tempo_auto_apply_tooltip(&pane),
+        "Auto-apply: while on, the rate follows the tapped or detected beat continuously. Toggle with Ctrl+a; Esc reverts while on."
+    );
+    assert_eq!(
+        tempo_apply_tooltip(&pane),
+        "Apply the matching rate (Ctrl+Enter)"
+    );
+}
+
+#[test]
+fn the_selector_shows_tap_ext_autoapply_and_no_live_text() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let live = (source == TempoSource::Ext)
+                .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+            let mut h = TempoPaneApp::harness(source, auto_apply, live, None);
+            h.settle();
+            let output = h.frame(vec![]);
+            let column = h.frontend.tempo_rect.expect("tempo column");
+            // Every visible text inside the column...
+            fn walk(shape: &Shape, clip: Rect, column: Rect, out: &mut Vec<String>) {
+                match shape {
+                    Shape::Text(t) => {
+                        let rect = t.visual_bounding_rect();
+                        if column.intersects(rect) && clip.contains_rect(rect) {
+                            out.push(t.galley.text().to_owned());
+                        }
+                    }
+                    Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, column, out)),
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, clipped.clip_rect, column, &mut texts);
+            }
+            let state = format!("{source:?}/auto_apply={auto_apply}");
+            // ...the selector's three labels are all there...
+            for label in ["Tap", "EXT", "Autoapply"] {
+                assert!(
+                    texts.iter().any(|t| t == label),
+                    "{label:?} pill missing in {state}: {texts:?}"
+                );
+            }
+            // ...and no Live-source text remains anywhere in the pane.
+            assert!(
+                !texts.iter().any(|t| t.contains("Live")),
+                "no Live text in {state}: {texts:?}"
+            );
+            // The removed legend's hint texts stay gone too.
+            for hint in [
+                "tap",
+                "live",
+                "apply",
+                "cancel",
+                "tap mode",
+                "auto-apply",
+                "detect only",
+                "keep",
+                "revert",
+            ] {
+                assert!(
+                    !texts.iter().any(|t| t == hint),
+                    "no legend hint {hint:?} in {state}: {texts:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_auto_apply_pill_is_lit_exactly_when_the_flag_is_on() {
+    let theme = crate::Theme::default();
+    let on_fill = theme
+        .color(ColorName::Green)
+        .linear_multiply(BUTTON_FILL_ON);
+    let off_fill = theme
+        .color(ColorName::Subtext0)
+        .linear_multiply(BUTTON_FILL_OFF);
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let live = (source == TempoSource::Ext)
+                .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
+            let mut h = TempoPaneApp::harness(source, auto_apply, live, None);
+            h.settle();
+            let output = h.frame(vec![]);
+            let center = h.rect(tempo_auto_apply_button_id()).center();
+            let expected = if auto_apply { on_fill } else { off_fill };
+            let other = if auto_apply { off_fill } else { on_fill };
+            assert!(
+                rects_with_fill(&output, expected)
+                    .iter()
+                    .any(|r| r.rect.contains(center)),
+                "the Autoapply pill is {} in {source:?}/auto_apply={auto_apply}",
+                if auto_apply { "lit" } else { "dimmed" }
+            );
+            assert!(
+                !rects_with_fill(&output, other)
+                    .iter()
+                    .any(|r| r.rect.contains(center)),
+                "the Autoapply pill is not {} in {source:?}/auto_apply={auto_apply}",
+                if auto_apply { "dimmed" } else { "lit" }
+            );
+        }
+    }
+}
+
+#[test]
+fn clicking_the_auto_apply_pill_toggles_the_flag_in_the_real_app() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    h.settle();
+    assert!(
+        h.view().tempo.is_some(),
+        "the tempo pane is visible by default"
+    );
+    assert!(
+        !h.view().tempo.as_ref().unwrap().auto_apply,
+        "the flag starts off"
+    );
+    let at = h.rect(tempo_auto_apply_button_id()).center();
+    h.click(at);
+    h.settle();
+    assert!(
+        h.view().tempo.as_ref().unwrap().auto_apply,
+        "clicking the Autoapply pill turns the flag on in the real App"
+    );
+    let at = h.rect(tempo_auto_apply_button_id()).center();
+    h.click(at);
+    h.settle();
+    assert!(
+        !h.view().tempo.as_ref().unwrap().auto_apply,
+        "clicking it again turns the flag off"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tap-mode graphs and the factor-only rate preview (ADR-0047 amendment):
+// the trigger markers, the shared BPM plot, and the smaller factor preview.
+// ---------------------------------------------------------------------------
+
+/// A Tap-source pane with the given trigger marks (ages, oldest first) and estimate
+/// points ((age, BPM), oldest first) for the graph tests.
+fn tap_graph_pane(marks: &[f32], estimates: &[(f32, f32)]) -> TempoPane {
+    TempoPane {
+        source: TempoSource::Tap,
+        auto_apply: false,
+        taps: marks.len(),
+        tapped_bpm: estimates.last().map(|(_, bpm)| *bpm),
+        live: None,
+        tap_marks: marks.to_vec(),
+        tap_estimates: estimates.to_vec(),
+        track_bpm: Some(120.0),
+        rate: Some(1.0),
+        notice: None,
+        tap: "t".into(),
+        mode: "e".into(),
+        flag: "Ctrl+a".into(),
+        apply: "Ctrl+Enter".into(),
+        cancel: "Esc".into(),
+    }
+}
+
+#[test]
+fn the_tap_trigger_graph_draws_one_marker_per_mark_on_the_age_axis() {
+    let marks = [25.0, 12.0, 3.0]; // ages in seconds, oldest first
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&marks, &[]));
+    h.settle();
+    let output = h.frame(vec![]);
+    let wave = h.rect(tap_wave_id());
+    // One vertical sky marker per mark, rising from the bottom edge...
+    let sky = crate::Theme::default().color(ColorName::Sky);
+    let mut markers: Vec<(f32, f32, f32)> = Vec::new();
+    fn collect(shape: &Shape, rect: Rect, sky: Color32, out: &mut Vec<(f32, f32, f32)>) {
+        match shape {
+            Shape::LineSegment { points, stroke }
+                if points[0].x == points[1].x
+                    && stroke.color == sky
+                    && rect.contains(points[0]) =>
+            {
+                out.push((points[0].x, points[0].y, points[1].y));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, rect, sky, out)),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        collect(&clipped.shape, wave, sky, &mut markers);
+    }
+    assert_eq!(
+        markers.len(),
+        marks.len(),
+        "one sky marker per mark: {markers:?}"
+    );
+    for &(_, y0, y1) in &markers {
+        assert!(
+            y0 > wave.center().y && y1 < wave.center().y,
+            "markers rise from the bottom edge: {markers:?} vs {wave:?}"
+        );
+    }
+    // ...at the age positions on the shared ~30 s axis: oldest (largest age) leftmost,
+    // newest rightmost, age 0 at the right edge.
+    let mut xs: Vec<f32> = markers.iter().map(|(x, _, _)| *x).collect();
+    xs.sort_by(|a, b| a.total_cmp(b));
+    let mut expected: Vec<f32> = marks
+        .iter()
+        .map(|age| wave.right() - (age / LIVE_WINDOW_SECONDS).clamp(0.0, 1.0) * wave.width())
+        .collect();
+    expected.sort_by(|a, b| a.total_cmp(b));
+    for (actual, expected) in xs.iter().zip(&expected) {
+        assert!(
+            (actual - expected).abs() < 1.0,
+            "markers at the age positions: {xs:?} vs {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn the_tap_plot_draws_the_estimate_line_and_the_track_reference() {
+    let estimates = [(20.0, 118.0), (10.0, 122.0), (2.0, 120.0)]; // (age, BPM), oldest first
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&[25.0, 12.0, 3.0], &estimates));
+    h.settle();
+    let output = h.frame(vec![]);
+    let plot = h.rect(tap_plot_id());
+    // The dashed track-BPM reference line and its label, as in the Ext plot...
+    assert!(
+        horizontal_lines_in(&output, plot) > 8,
+        "the dashed track reference"
+    );
+    assert!(
+        !text_rects(&output, "track 120.0 BPM").is_empty(),
+        "the reference label"
+    );
+    // ...and the tapped-estimate history line through the three points.
+    assert!(
+        longest_line_in(&output, plot) >= 3,
+        "the estimate history line"
+    );
+
+    // Empty marks and estimates render the empty-state hints.
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&[], &[]));
+    h.settle();
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown.contains("no taps yet"),
+        "empty trigger graph: {shown}"
+    );
+    assert!(
+        shown.contains("no estimates yet"),
+        "empty tap plot: {shown}"
+    );
+}
+
+#[test]
+fn the_rate_preview_and_apply_button_share_one_row() {
+    // The factor and the Apply pill share one centered row, both at body size.
+    let mut pane = tap_graph_pane(&[], &[]);
+    pane.rate = Some(1.005);
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    assert!(shown.contains("1.005x"), "the factor preview: {shown}");
+    assert!(!shown.contains("→"), "no arrow in the preview: {shown}");
+    assert!(
+        !shown.contains("track 120.0 BPM →"),
+        "no track BPM in the preview: {shown}"
+    );
+    let factor = text_rects(&output, "1.005x");
+    let button_label = text_rects(&output, "Apply");
+    assert_eq!(factor.len(), 1, "factor drawn once: {factor:?}");
+    assert_eq!(
+        button_label.len(),
+        1,
+        "apply label drawn once: {button_label:?}"
+    );
+    // Same row: their vertical bands overlap.
+    assert!(
+        factor[0].top() < button_label[0].bottom() && button_label[0].top() < factor[0].bottom(),
+        "factor and Apply pill share one row: {factor:?} vs {button_label:?}"
+    );
+    // Same font size: the factor's galley font equals the Apply pill text's.
+    let (_, factor_font, _) = bpm_pill_metrics(&output, "1.005x");
+    let (_, button_font, _) = bpm_pill_metrics(&output, "Apply");
+    assert_eq!(
+        factor_font.size, button_font.size,
+        "the factor and the Apply pill text share the body font size"
+    );
+    // The row is centered in the column: factor left edge to button right edge.
+    let button = h.rect(tempo_apply_button_id());
+    let row_center = (factor[0].left() + button.right()) / 2.0;
+    assert!(
+        (row_center - column.center().x).abs() < 2.0,
+        "the preview row is centered: {row_center} vs {column:?}"
+    );
+
+    // No rate yet (track known): the dim placeholder stays on the same row as the
+    // dimmed Apply pill.
+    let mut pane = tap_graph_pane(&[], &[]);
+    pane.rate = None;
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(shown.contains("—.—x"), "the placeholder preview: {shown}");
+    let placeholder = text_rects(&output, "—.—x");
+    let button_label = text_rects(&output, "Apply");
+    assert_eq!(
+        placeholder.len(),
+        1,
+        "placeholder drawn once: {placeholder:?}"
+    );
+    assert_eq!(
+        button_label.len(),
+        1,
+        "apply label drawn once: {button_label:?}"
+    );
+    assert!(
+        placeholder[0].top() < button_label[0].bottom()
+            && button_label[0].top() < placeholder[0].bottom(),
+        "the placeholder shares the row with the dimmed Apply pill: {placeholder:?} vs {button_label:?}"
+    );
+
+    // No usable track tempo: the warning keeps its own row, the dimmed button beneath.
+    let mut pane = tap_graph_pane(&[], &[]);
+    pane.track_bpm = None;
+    pane.rate = None;
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(
+        shown.contains("no usable track tempo · Ctrl+Enter applies nothing"),
+        "the no-track warning: {shown}"
+    );
+    assert!(
+        !shown.contains("—.—x"),
+        "no placeholder without a track: {shown}"
+    );
+    let warning = text_rects(
+        &output,
+        "no usable track tempo · Ctrl+Enter applies nothing",
+    );
+    let button_label = text_rects(&output, "Apply");
+    assert_eq!(warning.len(), 1, "warning drawn once: {warning:?}");
+    assert_eq!(
+        button_label.len(),
+        1,
+        "apply label drawn once: {button_label:?}"
+    );
+    assert!(
+        warning[0].bottom() < button_label[0].top(),
+        "the warning keeps its own row above the button: {warning:?} vs {button_label:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The apply button and the ctrl+Return apply binding (ADR-0047 amendment):
+// the button's lit state, clicking it in the real App, and the key routing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_apply_button_is_lit_exactly_when_a_rate_exists() {
+    let theme = crate::Theme::default();
+    let lit_fill = theme.color(ColorName::Sky).linear_multiply(BUTTON_FILL_ON);
+    let dim_fill = theme
+        .color(ColorName::Subtext0)
+        .linear_multiply(BUTTON_FILL_OFF);
+    let pane = |source: TempoSource, auto_apply: bool, rate: Option<f32>| TempoPane {
+        source,
+        auto_apply,
+        taps: 2,
+        tapped_bpm: Some(120.0),
+        live: (source == TempoSource::Ext)
+            .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        tap_marks: Vec::new(),
+        tap_estimates: Vec::new(),
+        track_bpm: Some(120.0),
+        rate,
+        notice: None,
+        tap: "t".into(),
+        mode: "e".into(),
+        flag: "Ctrl+a".into(),
+        apply: "Ctrl+Enter".into(),
+        cancel: "Esc".into(),
+    };
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            for (rate, lit) in [(Some(1.0), true), (None, false)] {
+                let mut h = TempoPaneApp::harness_with_pane(pane(source, auto_apply, rate));
+                h.settle();
+                let output = h.frame(vec![]);
+                let center = h.rect(tempo_apply_button_id()).center();
+                let (expected, other) = if lit {
+                    (lit_fill, dim_fill)
+                } else {
+                    (dim_fill, lit_fill)
+                };
+                let state = format!("{source:?}/auto_apply={auto_apply}/rate={rate:?}");
+                assert!(
+                    rects_with_fill(&output, expected)
+                        .iter()
+                        .any(|r| r.rect.contains(center)),
+                    "the Apply button is {} in {state}",
+                    if lit { "lit" } else { "dimmed" }
+                );
+                assert!(
+                    !rects_with_fill(&output, other)
+                        .iter()
+                        .any(|r| r.rect.contains(center)),
+                    "the Apply button is not {} in {state}",
+                    if lit { "dimmed" } else { "lit" }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn clicking_the_apply_button_applies_in_the_real_app() {
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    // Focus the tempo pane and record three taps one second apart: 60 BPM against the
+    // track's 120 — a computable rate of 0.5.
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_secs(1));
+    }
+    h.settle();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        1.0,
+        "nothing applied yet"
+    );
+    // Clicking Apply applies the computed factor.
+    let at = h.rect(tempo_apply_button_id()).center();
+    h.click(at);
+    h.settle();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "the Apply button applied 0.5"
+    );
+    // With the flag on, apply keeps the tracked rate: the flag applies the computable
+    // rate at once, and clicking Apply then changes nothing.
+    let at = h.rect(tempo_auto_apply_button_id()).center();
+    h.click(at);
+    h.settle();
+    assert!(
+        h.view().tempo.as_ref().unwrap().auto_apply,
+        "the flag is on"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "the flag applied the computable rate at once"
+    );
+    let at = h.rect(tempo_apply_button_id()).center();
+    h.click(at);
+    h.settle();
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "apply keeps the tracked rate with the flag on"
+    );
+    assert!(
+        h.view().tempo.is_some(),
+        "apply leaves the pane visible (ADR-0047)"
+    );
+}
+
+#[test]
+fn ctrl_return_applies_while_tree_focused_with_the_pane_visible() {
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    // The pane is visible by default and the tree holds focus: the tap key records
+    // taps without stealing focus (the TempoTap context), and ctrl+Return applies
+    // through the global-while-visible TempoGlobal context.
+    assert_eq!(h.view().focus, Pane::Tree);
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_secs(1));
+    }
+    assert_eq!(h.view().focus, Pane::Tree, "tapping did not steal focus");
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        1.0,
+        "nothing applied yet"
+    );
+    h.take_log();
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert!(
+        log.contains(&Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))),
+        "ctrl+Return routed to the core as a modifier+key event while browsing: {log:?}"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "ctrl+Return applied 0.5 while tree-focused"
+    );
+    assert_eq!(h.view().focus, Pane::Tree, "focus stayed with the tree");
+}
+
+#[test]
+fn enter_with_the_tempo_pane_focused_activates_the_tree_cursor_file() {
+    let (mut h, _, _, _) = real_harness(&["a.wav", "b.wav"]);
+    h.settle();
+    assert!(h.view().now_playing.is_none(), "nothing playing yet");
+    // Put the tree cursor on the first file row, then focus the tempo pane.
+    let index = h
+        .view()
+        .tree
+        .rows
+        .iter()
+        .position(|r| r.kind == EntryKind::File)
+        .expect("a file row");
+    h.frontend.app.dispatch(Input::Action(Action::SelectRow {
+        pane: Pane::Tree,
+        index,
+    }));
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    assert_eq!(h.view().focus, Pane::Tempo);
+    // Plain Enter keeps its file-browser role (ADR-0047 amendment): the frontend leaves
+    // it to the keymap and the app activates the tree cursor row.
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert!(
+        log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
+        "Enter reached the app as a plain key: {log:?}"
+    );
+    assert!(
+        !actions(&log).contains(&Action::LoopHeld),
+        "no hold is active, so no lock-in: {log:?}"
+    );
+    h.settle();
+    let np = h
+        .view()
+        .now_playing
+        .as_ref()
+        .expect("the cursor file plays");
+    assert_eq!(np.name, "a.wav", "Enter played the tree cursor file");
+    assert_eq!(np.state, PlayState::Playing, "the file plays");
+}
+
+#[test]
+fn the_tap_count_renders_inside_the_capture_graph() {
+    // Plural count inside the graph rect...
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&[25.0, 12.0, 3.0], &[]));
+    h.settle();
+    let output = h.frame(vec![]);
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let wave = h.rect(tap_wave_id());
+    let plot = h.rect(tap_plot_id());
+    let count = text_rects(&output, "3 taps");
+    assert_eq!(count.len(), 1, "count drawn once: {count:?}");
+    assert!(
+        wave.contains_rect(count[0]),
+        "the count renders inside the capture graph: {count:?} vs {wave:?}"
+    );
+    // ...and no standalone count label remains in the fixed sections: no visible text
+    // outside the two graph rects carries a count.
+    fn collect_outside(
+        shape: &Shape,
+        clip: Rect,
+        column: Rect,
+        wave: Rect,
+        plot: Rect,
+        out: &mut Vec<String>,
+    ) {
+        match shape {
+            Shape::Text(t) => {
+                let rect = t.visual_bounding_rect();
+                if column.intersects(rect)
+                    && clip.contains_rect(rect)
+                    && !wave.contains_rect(rect)
+                    && !plot.contains_rect(rect)
+                {
+                    out.push(t.galley.text().to_owned());
+                }
+            }
+            Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_outside(shape, clip, column, wave, plot, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut outside = Vec::new();
+    for clipped in &output.shapes {
+        collect_outside(
+            &clipped.shape,
+            clipped.clip_rect,
+            column,
+            wave,
+            plot,
+            &mut outside,
+        );
+    }
+    assert!(
+        !outside
+            .iter()
+            .any(|t| t.ends_with(" taps") || t.ends_with(" tap")),
+        "no standalone tap count outside the graphs: {outside:?}"
+    );
+
+    // Singular handled.
+    let mut pane = tap_graph_pane(&[5.0], &[]);
+    pane.taps = 1;
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let output = h.frame(vec![]);
+    let wave = h.rect(tap_wave_id());
+    let count = text_rects(&output, "1 tap");
+    assert_eq!(count.len(), 1, "singular count drawn once: {count:?}");
+    assert!(
+        wave.contains_rect(count[0]),
+        "the singular count renders inside the graph: {count:?} vs {wave:?}"
+    );
+    assert!(text_rects(&output, "1 taps").is_empty(), "no wrong plural");
+
+    // Zero marks: the centered empty-state hint still shows, with no corner count.
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&[], &[]));
+    h.settle();
+    let output = h.frame(vec![]);
+    let wave = h.rect(tap_wave_id());
+    let shown = rendered_text(&output);
+    assert!(
+        shown.contains("no taps yet"),
+        "the empty-state hint: {shown}"
+    );
+    assert!(
+        !shown.contains("0 taps"),
+        "no corner count at zero: {shown}"
+    );
+    let hint = text_rects(&output, "no taps yet");
+    assert_eq!(hint.len(), 1, "hint drawn once: {hint:?}");
+    assert!(
+        wave.contains_rect(hint[0]),
+        "the hint renders inside the graph: {hint:?} vs {wave:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Enter routing around holds and the tempo pane (ADR-0026 lock-in precedence over
+// the ADR-0047 tempo-focus yield; modified Enter passes through to the keymap).
+// Regression tests for the reported "enter restarts instead of locking in" bug.
+// ---------------------------------------------------------------------------
+
+/// An Enter key repeat event (the key pressed again while already down).
+fn enter_repeat() -> Event {
+    Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: true,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// Scripts a 120 BPM track tempo into the analysis fake.
+fn script_track_tempo(analysis: &FakeAnalysis) {
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+}
+
+#[test]
+fn enter_locks_in_the_hold_while_the_tempo_pane_is_focused() {
+    let (mut h, _, analysis, _) = real_harness(&["a.wav"]);
+    script_track_tempo(&analysis);
+    play_first_file(&mut h);
+    // Focus the tempo pane and start a keyboard hold from the playhead.
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    assert_eq!(h.view().focus, Pane::Tempo);
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "the hold is running"
+    );
+    h.take_log();
+    // ADR-0026: Enter while a hold is active locks it in, unconditionally — even with
+    // the tempo pane focused. The user reported Enter restarting the file instead.
+    h.frame(vec![key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert_eq!(
+        actions(&log),
+        [Action::LoopHeld],
+        "Enter locked the hold in: {log:?}"
+    );
+    assert!(
+        !log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
+        "Enter never reached the keymap, so no restart: {log:?}"
+    );
+    h.settle();
+    let np = h.view().now_playing.as_ref().unwrap();
+    assert!(
+        np.loop_region.is_some(),
+        "the held region became the file's loop points"
+    );
+    assert!(np.hold.is_none(), "the hold ended into the loop");
+}
+
+#[test]
+fn ctrl_return_applies_during_a_hold_while_tree_focused() {
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
+    script_track_tempo(&analysis);
+    play_first_file(&mut h);
+    // Tree focused, pane visible: the tap key records taps without stealing focus.
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_secs(1));
+    }
+    assert_eq!(h.view().focus, Pane::Tree);
+    // Start a keyboard hold, then ctrl+Return: the modified Enter yields to the keymap
+    // immediately, so TempoGlobal's apply binding fires instead of the hold lock-in.
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "the hold is running"
+    );
+    h.take_log();
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert!(
+        log.contains(&Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))),
+        "ctrl+Return reached the app during the hold: {log:?}"
+    );
+    assert!(
+        !actions(&log).contains(&Action::LoopHeld),
+        "ctrl+Return was not swallowed by the hold lock-in: {log:?}"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "ctrl+Return applied the computable rate during the hold"
+    );
+}
+
+#[test]
+fn enter_locks_in_the_hold_while_tree_focused() {
+    // Unchanged-behavior guard: the plain lock-in path outside the tempo pane.
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    assert_eq!(h.view().focus, Pane::Tree);
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "the hold is running"
+    );
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert_eq!(
+        actions(&log),
+        [Action::LoopHeld],
+        "Enter locked the hold in: {log:?}"
+    );
+    assert!(
+        !log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
+        "Enter never reached the keymap: {log:?}"
+    );
+    h.settle();
+    let np = h.view().now_playing.as_ref().unwrap();
+    assert!(
+        np.loop_region.is_some(),
+        "the held region became the loop points"
+    );
+    assert!(np.hold.is_none(), "the hold ended into the loop");
+}
+
+#[test]
+fn enter_repeats_stay_swallowed_after_a_taken_press() {
+    // Tempo focused: the first Enter locks the hold in; its repeats stay swallowed in
+    // any focus state.
+    let (mut h, _, analysis, _) = real_harness(&["a.wav"]);
+    script_track_tempo(&analysis);
+    play_first_file(&mut h);
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    h.frame(vec![loop_key(true)]);
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter), enter_repeat()]);
+    let log = h.take_log();
+    assert_eq!(
+        actions(&log),
+        [Action::LoopHeld],
+        "one lock-in, the repeat swallowed: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|i| matches!(i, Input::Key(_))),
+        "no Enter press or repeat reached the keymap: {log:?}"
+    );
+    // Tree focused: the same swallowing after a taken press (unchanged behavior).
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    h.frame(vec![loop_key(true)]);
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter), enter_repeat()]);
+    let log = h.take_log();
+    assert_eq!(
+        actions(&log),
+        [Action::LoopHeld],
+        "tree-focused lock-in with the repeat swallowed: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|i| matches!(i, Input::Key(_))),
+        "no Enter press or repeat reached the keymap: {log:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// In-graph captions (ADR-0047 amendment): "capture" and "detected BPM" live inside
+// their graph rects as weak small corner text, not as flow labels above them.
+// ---------------------------------------------------------------------------
+
+/// Visible texts inside `column` but outside every rect in `inside`.
+fn visible_texts_outside(output: &FullOutput, column: Rect, inside: &[Rect]) -> Vec<String> {
+    fn collect(shape: &Shape, clip: Rect, column: Rect, inside: &[Rect], out: &mut Vec<String>) {
+        match shape {
+            Shape::Text(t) => {
+                let rect = t.visual_bounding_rect();
+                if column.intersects(rect)
+                    && clip.contains_rect(rect)
+                    && !inside.iter().any(|r| r.contains_rect(rect))
+                {
+                    out.push(t.galley.text().to_owned());
+                }
+            }
+            Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, clip, column, inside, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, clipped.clip_rect, column, inside, &mut out);
+    }
+    out
+}
+
+#[test]
+fn the_graph_captions_render_inside_their_graphs() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let state = format!("{source:?}/auto_apply={auto_apply}");
+            let mut h = match source {
+                TempoSource::Tap => {
+                    let mut pane =
+                        tap_graph_pane(&[25.0, 12.0, 3.0], &[(20.0, 118.0), (2.0, 120.0)]);
+                    pane.auto_apply = auto_apply;
+                    TempoPaneApp::harness_with_pane(pane)
+                }
+                TempoSource::Ext => TempoPaneApp::harness(
+                    source,
+                    auto_apply,
+                    Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+                    None,
+                ),
+            };
+            h.settle();
+            let output = h.frame(vec![]);
+            let (wave_id, plot_id) = match source {
+                TempoSource::Tap => (tap_wave_id(), tap_plot_id()),
+                TempoSource::Ext => (live_wave_id(), live_plot_id()),
+            };
+            let wave = h.rect(wave_id);
+            let plot = h.rect(plot_id);
+            // Each caption renders inside its graph rect...
+            let capture = text_rects(&output, "capture");
+            let detected = text_rects(&output, "detected BPM");
+            assert_eq!(
+                capture.len(),
+                1,
+                "capture caption once in {state}: {capture:?}"
+            );
+            assert_eq!(
+                detected.len(),
+                1,
+                "detected caption once in {state}: {detected:?}"
+            );
+            assert!(
+                wave.contains_rect(capture[0]),
+                "capture caption inside the upper graph in {state}: {capture:?} vs {wave:?}"
+            );
+            assert!(
+                plot.contains_rect(detected[0]),
+                "detected BPM caption inside the plot in {state}: {detected:?} vs {plot:?}"
+            );
+            // ...and collides with nothing: the Tap count keeps the opposite corner,
+            // the plot's track reference label stays at the left edge.
+            if source == TempoSource::Tap {
+                let count = text_rects(&output, "3 taps");
+                assert_eq!(count.len(), 1, "count drawn once in {state}: {count:?}");
+                assert!(
+                    !capture[0].intersects(count[0]),
+                    "caption and count do not overlap in {state}: {capture:?} vs {count:?}"
+                );
+            }
+            let reference = text_rects(&output, "track 120.0 BPM");
+            assert_eq!(
+                reference.len(),
+                1,
+                "track reference once in {state}: {reference:?}"
+            );
+            assert!(
+                !detected[0].intersects(reference[0]),
+                "plot caption and track reference do not overlap in {state}: {detected:?} vs {reference:?}"
+            );
+        }
+    }
+
+    // Empty states: the corner captions coexist with the centered hints, no overlap.
+    for (pane, wave_id, plot_id, wave_hint, plot_hint) in [
+        (
+            tap_graph_pane(&[], &[]),
+            tap_wave_id(),
+            tap_plot_id(),
+            "no taps yet",
+            "no estimates yet",
+        ),
+        (
+            TempoPane {
+                source: TempoSource::Ext,
+                live: Some(live_tempo(None, None, 0, &[])),
+                ..tap_graph_pane(&[], &[])
+            },
+            live_wave_id(),
+            live_plot_id(),
+            "listening…",
+            "no readings yet",
+        ),
+    ] {
+        let mut h = TempoPaneApp::harness_with_pane(pane);
+        h.settle();
+        let output = h.frame(vec![]);
+        let wave = h.rect(wave_id);
+        let plot = h.rect(plot_id);
+        for (text, graph, graph_name) in [
+            ("capture", wave, "capture graph"),
+            ("detected BPM", plot, "plot"),
+            (wave_hint, wave, "capture graph"),
+            (plot_hint, plot, "plot"),
+        ] {
+            let rects = text_rects(&output, text);
+            assert_eq!(
+                rects.len(),
+                1,
+                "{text:?} drawn once in the {graph_name}: {rects:?}"
+            );
+            assert!(
+                graph.contains_rect(rects[0]),
+                "{text:?} inside the {graph_name}: {rects:?} vs {graph:?}"
+            );
+        }
+        let capture = text_rects(&output, "capture")[0];
+        let detected = text_rects(&output, "detected BPM")[0];
+        let wave_hint_rect = text_rects(&output, wave_hint)[0];
+        let plot_hint_rect = text_rects(&output, plot_hint)[0];
+        assert!(
+            !capture.intersects(wave_hint_rect),
+            "capture caption and empty hint coexist: {capture:?} vs {wave_hint_rect:?}"
+        );
+        assert!(
+            !detected.intersects(plot_hint_rect),
+            "plot caption and empty hint coexist: {detected:?} vs {plot_hint_rect:?}"
+        );
+    }
+}
+
+#[test]
+fn the_graphs_have_no_standalone_header_labels() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        for auto_apply in [false, true] {
+            let (mut h, wave_id, plot_id) = match source {
+                TempoSource::Tap => {
+                    let mut pane =
+                        tap_graph_pane(&[25.0, 12.0, 3.0], &[(20.0, 118.0), (2.0, 120.0)]);
+                    pane.auto_apply = auto_apply;
+                    (
+                        TempoPaneApp::harness_with_pane(pane),
+                        tap_wave_id(),
+                        tap_plot_id(),
+                    )
+                }
+                TempoSource::Ext => (
+                    TempoPaneApp::harness(
+                        source,
+                        auto_apply,
+                        Some(live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+                        None,
+                    ),
+                    live_wave_id(),
+                    live_plot_id(),
+                ),
+            };
+            h.settle();
+            let output = h.frame(vec![]);
+            let column = h.frontend.tempo_rect.expect("tempo column");
+            let wave = h.rect(wave_id);
+            let plot = h.rect(plot_id);
+            // No visible text outside the two graph rects reads as a subsection header.
+            let outside = visible_texts_outside(&output, column, &[wave, plot]);
+            let state = format!("{source:?}/auto_apply={auto_apply}");
+            for header in ["capture", "detected BPM"] {
+                assert!(
+                    !outside.iter().any(|t| t == header),
+                    "no standalone {header:?} label in {state}: {outside:?}"
+                );
+            }
+        }
+    }
 }

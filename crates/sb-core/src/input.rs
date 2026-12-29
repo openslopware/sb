@@ -86,15 +86,18 @@ pub enum Pane {
     #[default]
     Tree,
     Shelves,
+    Tempo,
 }
 
-/// The tempo source of the tempo dialog (ADR-0044): a tapped beat, the live input
-/// detecting and displaying, or the live input auto-applying the matching rate.
+/// The tempo source of the tempo pane (ADR-0044): a tapped beat (`Tap`) or the live input
+/// detecting it (`Ext`, the external source — the [`LiveInput`](crate::LiveInput) port keeps
+/// its ADR-0044 domain name). Auto-apply is an independent flag on both sources
+/// ([`TempoPane::auto_apply`](crate::TempoPane::auto_apply)), not a source of its own
+/// (ADR-0047 amendment).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TempoSource {
     Tap,
-    Live,
-    LiveApply,
+    Ext,
 }
 
 /// Semantic commands: the keymap's output, and direct input from pointer devices.
@@ -136,20 +139,29 @@ pub enum Action {
     /// Manual playback rate (ADR-0040): source frames per output frame, pitch
     /// follows speed. Sent by the rate control; the app clamps and forwards it.
     SetRate(f32),
-    /// Opens the tap-tempo modal (ADR-0043): the first `t` only opens it.
+    /// Shows the tempo pane and focuses it (ADR-0043; presented as a pane inside the player
+    /// region since ADR-0047, formerly a modal): the first `t` only shows it.
     OpenTapTempo,
-    /// One tap of the external beat in the tap-tempo modal (ADR-0043). The app
+    /// One tap of the beat in the tempo pane (ADR-0043), in the `Tap` source. The app
     /// timestamps it and estimates the tempo from the inter-tap intervals.
     TapTempo,
-    /// Closes the tap-tempo modal and applies the matching rate to the loaded
-    /// track (ADR-0043); without a computable rate it closes without applying.
+    /// Applies the matching rate to the loaded track (ADR-0043): with the auto-apply flag
+    /// off, the apply key applies the estimated rate; with it on, the apply key keeps the
+    /// rate the pane is already tracking. Without a computable rate it applies nothing.
+    /// Pane visibility is the app's choice (ADR-0047: apply and cancel leave the pane
+    /// visible).
     ApplyTapTempo,
-    /// Switches the tempo dialog to this source (ADR-0044). Sent by the mode
-    /// selector (pointer input) and by keys that mean one specific source.
+    /// Switches the tempo pane to this source (ADR-0044): `Tap` or `Ext`. Sent by the
+    /// source selector (pointer input) and by keys that mean one specific source. The
+    /// auto-apply flag is independent of the source, toggled by [`Action::ToggleAutoApply`].
     SelectTempoSource(TempoSource),
-    /// The mode-toggle key of the tempo dialog (ADR-0044): the app advances the
-    /// source tap → live → live-apply → live.
-    ToggleLiveTempo,
+    /// Switches the tempo pane between the tap and external sources (ADR-0047 amendment):
+    /// the source-toggle key, resolved while the pane holds focus.
+    ToggleTempoSource,
+    /// Toggles the auto-apply flag (ADR-0047 amendment): while on, the rate follows the
+    /// tapped or detected beat continuously. Bound globally while the pane is visible;
+    /// also sent by the Autoapply pill.
+    ToggleAutoApply,
     /// The pointer is held on the waveform at this fraction of the file: loop around it
     /// (ADR-0025). A loop that takes in the playhead leaves it
     /// where it is; else playback starts at the pointer. Sent on press and on every pointer move while held.
@@ -188,6 +200,9 @@ pub enum Action {
     SeekLines(f32),
     /// Number of tree rows the frontend can show; used for PageUp/PageDown.
     SetPageSize(usize),
+    /// Show or hide a toggleable view (ADR-0047): the tree, shelves and tempo panes.
+    /// Hiding the focused view moves focus to the next visible one.
+    TogglePane(Pane),
     FocusNext,
     /// Focus the search input above the file list (ADR-0046); bound to a key and sent by
     /// frontends for their own search shortcuts.
@@ -211,4 +226,27 @@ pub enum Action {
     Cancel,
     ToggleHelp,
     Quit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_serde_round_trip_includes_tempo() {
+        for (pane, name) in [
+            (Pane::Tree, "tree"),
+            (Pane::Shelves, "shelves"),
+            (Pane::Tempo, "tempo"),
+        ] {
+            let value = toml::Value::try_from(pane).unwrap();
+            assert_eq!(
+                value,
+                toml::Value::String(name.into()),
+                "serde name of {pane:?}"
+            );
+            let back: Pane = value.try_into().unwrap();
+            assert_eq!(back, pane);
+        }
+    }
 }

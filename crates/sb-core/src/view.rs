@@ -26,7 +26,7 @@ pub trait AppHandle {
     fn close(&mut self);
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ViewModel {
     pub root: PathBuf,
     pub focus: Pane,
@@ -37,9 +37,19 @@ pub struct ViewModel {
     /// drift from the real bindings.
     pub search_hints: Vec<(String, String)>,
     pub tree: ListView<TreeRow>,
+    /// Whether the file browser (tree pane) is shown (ADR-0047). App-owned view state,
+    /// persisted as the top-level `[views]` table; defaults to visible.
+    pub tree_visible: bool,
     pub shelves: ListView<ShelfRow>,
+    /// Whether the shelves pane is shown (ADR-0047). App-owned view state, persisted as the
+    /// top-level `[views]` table; defaults to visible.
+    pub shelves_visible: bool,
     pub now_playing: Option<NowPlaying>,
     pub modal: Option<Modal>,
+    /// The tempo pane (ADR-0043, extended by ADR-0044; presented as a pane inside the player
+    /// region since ADR-0047, formerly the tap-tempo modal). `None` while the tempo view is
+    /// hidden, `Some` exactly when it is visible.
+    pub tempo: Option<TempoPane>,
     /// `Some` while the help overlay is open: `(keys, description)` rows for the active context.
     pub help: Option<Vec<(String, String)>>,
     pub status: Option<Status>,
@@ -59,6 +69,38 @@ pub struct ViewModel {
     /// The view changes continuously (the playhead while playing), so the frontend should keep
     /// calling `tick` and redrawing at a rate of its choice.
     pub animating: bool,
+}
+
+impl Default for ViewModel {
+    /// A placeholder for a frontend holding a `ViewModel` before the app derives the real
+    /// one: no tempo pane and no modal yet. This is not product behavior — visibility
+    /// defaults (all views visible, tempo included) are `ViewsState::default()` plus the
+    /// app's derive, which replaces this placeholder before first use.
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            focus: Pane::default(),
+            search: SearchBox::default(),
+            search_hints: Vec::new(),
+            tree: ListView::default(),
+            tree_visible: true,
+            shelves: ListView::default(),
+            shelves_visible: true,
+            now_playing: None,
+            modal: None,
+            tempo: None,
+            help: None,
+            status: None,
+            index_status: None,
+            autoplay: false,
+            looping: false,
+            play_next: false,
+            grid_mode: false,
+            offbeat: false,
+            hold: HoldWidth::default(),
+            animating: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,7 +255,7 @@ pub struct TempoReading {
     pub confidence: Option<f32>,
 }
 
-/// The live input's reading and history in the tempo dialog (ADR-0044).
+/// The live input's reading and history in the tempo pane (ADR-0044).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveTempo {
     /// The current detected tempo; `None` until the first reading arrives.
@@ -234,7 +276,7 @@ pub struct LivePeak {
     pub max: f32,
 }
 
-/// One detected tempo reading in the dialog's history (ADR-0044).
+/// One detected tempo reading in the tempo pane's history (ADR-0044).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct LiveTempoPoint {
     /// The reading's age in seconds when the view was derived.
@@ -255,35 +297,60 @@ pub enum Modal {
         yes: String,
         no: String,
     },
-    /// The tempo dialog (ADR-0043, extended by ADR-0044): matching the loaded
-    /// track's rate to an external beat — tapped, or detected on the live input.
-    /// Playback continues while it is open.
-    TapTempo {
-        /// The active tempo source (ADR-0044).
-        source: TempoSource,
-        /// Taps recorded in the current series; the opening key press does not count.
-        taps: usize,
-        /// The estimated external tempo, once two taps span an interval (tap source).
-        tapped_bpm: Option<f32>,
-        /// The live input's reading and history (live sources); `None` in tap mode.
-        live: Option<LiveTempo>,
-        /// The loaded track's source tempo at the playhead, when one is usable.
-        track_bpm: Option<f32>,
-        /// The rate Enter applies (tap and live sources) or already tracks
-        /// (live-apply): source ÷ track, clamped to the port range. `None` when no
-        /// estimate or no track tempo exists — Enter then closes without applying.
-        rate: Option<f32>,
-        /// A domain notice, such as the live input failing to start (ADR-0044).
-        notice: Option<String>,
-        /// Labels of the tap key, e.g. `t`.
-        tap: String,
-        /// Labels of the mode-toggle key, e.g. `l` (ADR-0044).
-        live_key: String,
-        /// Labels of the apply key, e.g. `Enter`.
-        apply: String,
-        /// Labels of the cancel key, e.g. `Esc`.
-        cancel: String,
-    },
+}
+
+/// The tempo pane (ADR-0043, extended by ADR-0044): matching the loaded track's rate to an
+/// external beat — tapped, or detected on the live input. Playback continues while it is
+/// visible. Presented as a pane inside the player region since ADR-0047 (formerly the
+/// `Modal::TapTempo` overlay, which took all keyboard input). Auto-apply is a flag on
+/// either source (ADR-0047 amendment), not a source of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TempoPane {
+    /// The active tempo source (ADR-0044): `Tap` or `Ext`.
+    pub source: TempoSource,
+    /// While on, the rate follows the tapped or detected beat continuously; toggled by
+    /// its key or the Autoapply pill (ADR-0047 amendment). Independent of `source`.
+    pub auto_apply: bool,
+    /// Taps recorded in the current series; the opening key press does not count.
+    pub taps: usize,
+    /// The estimated tempo, once two taps span an interval (tap source); shown in the
+    /// BPM pill.
+    pub tapped_bpm: Option<f32>,
+    /// The live input's reading and history; `Some` exactly when the source is `Ext`
+    /// (flag on or off), `None` when it is `Tap`.
+    pub live: Option<LiveTempo>,
+    /// Recent tap trigger ages for the upper capture graph, in seconds before view
+    /// derivation, oldest first; filled exactly when the source is `Tap` (mirroring
+    /// `live`'s some-iff-`Ext` contract) and empty when it is `Ext`. The app computes the
+    /// ages at derive time (`now - instant`), like [`LiveTempoPoint::age`]. Bounded ring
+    /// semantics are the app's concern; this payload is a snapshot.
+    pub tap_marks: Vec<f32>,
+    /// `(age in seconds before view derivation, tapped BPM estimate)` points for the lower
+    /// plot, oldest first; filled exactly when the source is `Tap` and empty when it is
+    /// `Ext`. Points exist from the second tap of a series onward; the plot draws them
+    /// like the Ext reading history, with the track-BPM reference line.
+    pub tap_estimates: Vec<(f32, f32)>,
+    /// The loaded track's source tempo at the playhead, when one is usable; drawn as the
+    /// lower plot's reference line.
+    pub track_bpm: Option<f32>,
+    /// The rate the apply key applies when the flag is off, or the currently tracked
+    /// rate when it is on: source ÷ track, clamped to the port range. `None` when no
+    /// estimate or no track tempo exists — the apply key then applies nothing. The rate
+    /// preview renders only this factor: the track BPM is the lower plot's reference
+    /// line and the corrected target BPM equals the detected BPM shown in the pill.
+    pub rate: Option<f32>,
+    /// A domain notice, such as the live input failing to start (ADR-0044).
+    pub notice: Option<String>,
+    /// Labels of the tap key, e.g. `t`.
+    pub tap: String,
+    /// Labels of the source-toggle key, e.g. `e` (ADR-0047 amendment).
+    pub mode: String,
+    /// Labels of the auto-apply key, e.g. `ctrl+a` (ADR-0047 amendment).
+    pub flag: String,
+    /// Labels of the apply key, e.g. `Enter`.
+    pub apply: String,
+    /// Labels of the cancel key, e.g. `Esc`.
+    pub cancel: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,4 +376,22 @@ pub enum Level {
     Info,
     Warn,
     Error,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_model_default_is_a_placeholder_until_the_app_derives_the_real_view() {
+        let view = ViewModel::default();
+        assert!(view.tree_visible, "the tree pane defaults to visible");
+        assert!(view.shelves_visible, "the shelves pane defaults to visible");
+        assert_eq!(
+            view.tempo, None,
+            "the placeholder carries no tempo pane; product visibility defaults (all views visible, tempo included) are ViewsState::default() and the app's derive"
+        );
+        assert_eq!(view.modal, None);
+        assert_eq!(view.focus, Pane::Tree);
+    }
 }

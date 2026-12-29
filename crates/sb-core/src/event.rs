@@ -90,8 +90,8 @@ pub enum AdapterEvent {
         confidence: f32,
     },
     /// The live input failed (ADR-0044): `start` could not open the default input, or the
-    /// capture stream failed mid-session. `message` is a domain-terms notice for the dialog
-    /// (no input device, device busy, permission denied, audio server unavailable).
+    /// capture stream failed mid-session. `message` is a domain-terms notice for the tempo
+    /// pane (no input device, device busy, permission denied, audio server unavailable).
     /// Consumers gate the notice on their own mode state.
     LiveInputError {
         message: String,

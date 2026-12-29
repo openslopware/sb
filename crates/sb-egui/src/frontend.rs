@@ -2,15 +2,15 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, CentralPanel, Color32, CursorIcon, Event, FontFamily, FontId, FontSelection, Id, Label,
-    Modifiers, MouseWheelUnit, Panel, PointerButton, Rect, RichText, ScrollArea, Sense, Stroke,
-    StrokeKind, TextStyle, TextWrapMode, TouchPhase, Ui, ViewportCommand, WidgetText, vec2,
+    Align2, CentralPanel, Color32, CursorIcon, Event, FontFamily, FontId, FontSelection, Galley,
+    Id, Label, Modifiers, MouseWheelUnit, Panel, PointerButton, Rect, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextStyle, TextWrapMode, TouchPhase, Ui, Vec2, ViewportCommand, WidgetText,
+    pos2, vec2,
 };
 use sb_core::{
     Action, AppHandle, Basis, EntryKind, IndexPersistence, IndexStatus, Input, Level, ListView,
-    LivePeak, LiveTempo, LiveTempoPoint, Modal, NowPlaying, Pane, Peaks, PickerItem, PlayState,
-    Region, ScanCoverage, ShelfRow, StateKey, StateStore, StateStoreExt, TempoSource, TreeRow,
-    ViewModel,
+    LivePeak, Modal, NowPlaying, Pane, Peaks, PickerItem, PlayState, Region, ScanCoverage,
+    ShelfRow, StateKey, StateStore, StateStoreExt, TempoPane, TempoSource, TreeRow, ViewModel,
 };
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -79,26 +79,40 @@ const PILL_PAD_Y: f32 = 2.0;
 const PILL_COLORS: [ColorName; 3] = [ColorName::Sky, ColorName::Green, ColorName::Peach];
 /// The badge fill alpha. The list-row badges precompute it as an opaque shade over the
 /// panel background ([`PillStyle::badge_fill`]) so they read the same on the cursor row;
-/// the pills that still blend over varying backgrounds (tap-tempo, key hints, the rate
-/// fader) paint it as an alpha. Status buttons paint at their own alphas (see `pill_button`).
+/// the pills that still blend over varying backgrounds (the tempo pane, key hints, the
+/// rate fader) paint it as an alpha. Status buttons paint at their own alphas (see
+/// `pill_button`).
 const PILL_FILL: f32 = 0.24;
 /// How far the mask behind a list-row badge grows past the pill, so the pill's rounded
 /// corners cannot let the row title beneath peek through.
 const PILL_MASK_PAD: f32 = 1.0;
-/// The tap-tempo modal's BPM pill font scale against the body text it replaces
-/// (ADR-0043): live-performance readable, far above the rate fader's 1.5x pill.
-const TAP_BPM_FONT_SCALE: f32 = 4.0;
-/// Vertical padding between a modal's sections.
-const MODAL_SECTION_PAD: f32 = 12.0;
+/// The tempo pane's BPM pill font scale against the body text it replaces
+/// (ADR-0043): live-performance readable at twice the body text, above the rate
+/// fader's 1.5x pill without crowding the column.
+const TAP_BPM_FONT_SCALE: f32 = 2.0;
+/// Vertical padding between a pane's or modal's sections. Tight enough that the tempo
+/// pane's Ext source fits the player region of an 800 pt window with the file browser
+/// shown; a shorter region scrolls.
+const SECTION_PAD: f32 = 8.0;
+/// Inner pad between the tempo pane's frame and its content, on every side. egui
+/// rounds a scroll area's content rect to whole physical pixels but leaves its clip
+/// rect unsnapped, so content laid out flush against the clip edge loses up to half a
+/// physical pixel of its edge glyphs at fractional pixel densities (the weak
+/// captions' first letters were cut at 1.25x). The pad keeps every section clear of
+/// the clip edge.
+const TEMPO_CONTENT_PAD: f32 = 4.0;
 /// Inner margin inside a hint modal's frame, so content never touches the border.
-const MODAL_INNER_PAD: f32 = 20.0;
-/// The tempo dialog's max width in the live sources (ADR-0044): beyond the tap
-/// mode's 420 pt, wide enough for the capture waveform and the BPM plot.
-const TEMPO_MODAL_MAX_WIDTH_LIVE: f32 = 540.0;
-/// The capture waveform's height in the tempo dialog (ADR-0044).
-const LIVE_WAVE_HEIGHT: f32 = 64.0;
-/// The BPM-over-time plot's height in the tempo dialog (ADR-0044).
-const LIVE_PLOT_HEIGHT: f32 = 108.0;
+const INNER_PAD: f32 = 20.0;
+/// The capture waveform's minimum height in the tempo pane (ADR-0044): below this the
+/// columns stop reading as a waveform. In a tall column the wave grows past it.
+const LIVE_WAVE_MIN_HEIGHT: f32 = 40.0;
+/// The BPM-over-time plot's minimum height in the tempo pane (ADR-0044): below this the
+/// history line and the track reference crowd. In a tall column the plot grows past it.
+const LIVE_PLOT_MIN_HEIGHT: f32 = 64.0;
+/// The share of the flexible visualization height given to the capture wave in the tempo
+/// pane's Ext source; the detected-BPM plot takes the rest (it carries the axis labels
+/// and the history line, so it gets the larger share).
+const LIVE_WAVE_SHARE: f32 = 0.4;
 /// The window the capture waveform and the BPM plot cover (ADR-0044): the app's
 /// rings hold the last ~30 s, and the plot's x axis spans the same.
 const LIVE_WINDOW_SECONDS: f32 = 30.0;
@@ -128,6 +142,22 @@ const WAVE_HELP: [(&str, &str); 7] = [
 pub(crate) const WAVEFORM_ID: &str = "waveform";
 pub(crate) const MINIMAP_ID: &str = "minimap";
 pub(crate) const MINIMAP_RESIZE_ID: &str = "minimap-resize";
+/// The drag handle between the tempo column and the transport (ADR-0047).
+pub(crate) const TEMPO_SPLIT_ID: &str = "tempo-split";
+/// The gap between the tempo column and the transport; dragging it sets the column's width.
+const TEMPO_SPLIT_GAP: f32 = 6.0;
+/// The narrowest the transport may get while the tempo column is shown: the waveform's
+/// own minimum plus the rate fader strip. The column yields before the transport does.
+const MIN_TRANSPORT_WIDTH: f32 = 160.0 + RATE_FADER_STRIP;
+/// The shelves pane's pinned width inside the top region: the pre-ADR-0047 right panel's
+/// width, now a split of the top region rather than a side panel of the window.
+const SHELVES_WIDTH: f32 = 300.0;
+/// The approved all-visible window minimum — today's static values, which `main.rs` still
+/// uses as the pre-first-frame fallback. While all three panes are visible the OS minimum
+/// never drops below this, so the all-visible behavior is unchanged; hiding any pane lets
+/// the honest computed minimum apply (always smaller).
+const ALL_VISIBLE_MIN_WIDTH: f32 = 640.0;
+const ALL_VISIBLE_MIN_HEIGHT: f32 = 400.0;
 
 pub(crate) fn row_id(pane: Pane, index: usize) -> Id {
     Id::unique((pane, index))
@@ -208,6 +238,80 @@ pub(crate) struct Frontend {
     shelves: ListScroll,
     page_size: Option<usize>,
     waveform: WaveformPane,
+    /// The legacy `files_height` a browser-persisted table carried, read once at startup:
+    /// on the first frame without a persisted player height it migrates to one
+    /// (player = what the browser left), then is dropped.
+    legacy_files_height: Option<f32>,
+    /// The available height (window minus status bar) as last frame, and the browser
+    /// panel's shown height as last frame: together they distinguish an explicit drag of
+    /// the split (height changed, available unchanged — persist the player height) from a
+    /// window resize (available changed — never overwrite the stored player height).
+    prev_available: Option<f32>,
+    prev_browser_height: Option<f32>,
+    /// The minimum window size last sent to the OS, so an unchanged requirement is not
+    /// resent every frame.
+    last_min_size: Option<Vec2>,
+    /// The files split's rect within the top region as last rendered; known to tests.
+    pub(crate) files_rect: Option<Rect>,
+    /// The shelves split's rect within the top region as last rendered; known to tests.
+    pub(crate) shelves_rect: Option<Rect>,
+    /// The tempo column's rect as last rendered; known to tests.
+    pub(crate) tempo_rect: Option<Rect>,
+    /// The player region's outer rect (the central panel, frame included), recorded for
+    /// tests: its height is the window minus the status bar minus the top region.
+    pub(crate) player_rect: Option<Rect>,
+}
+
+/// The smallest window size, in logical points, that still shows every visible region at
+/// its minimum (ADR-0047 amendment). The height is the status bar (measured from its panel
+/// response) plus the player region at [`Layout::PLAYER_MIN_HEIGHT`] plus — while the top
+/// region is shown — the file browser at [`Layout::FILES_MIN_HEIGHT`]; these are outer
+/// quantities (panel response rects and size ranges already include the frame margins), so
+/// no margins are added to the height. The width is the larger of the two regions'
+/// minimums, each content minimum plus the panel frame's horizontal margins (`frame_x`):
+/// the player region needs the transport strip and, while the tempo pane is shown, the
+/// tempo column at [`Layout::TEMPO_WIDTHS`]' start plus the split gap; the top region needs
+/// the file browser at [`Layout::FILES_MIN_WIDTH`] and the shelves at their pinned width.
+/// Hiding panes lowers the minimum, so the window can shrink with them; the static fallback
+/// in the binary only applies before the first frame. While ALL THREE panes are visible the
+/// approved static minimum ([`ALL_VISIBLE_MIN_WIDTH`] × [`ALL_VISIBLE_MIN_HEIGHT`]) is kept
+/// as a floor — the user approved that constraint and only asked for adaptation when panes
+/// are hidden — so the all-visible behavior does not change.
+pub(crate) fn min_window_size(view: &ViewModel, status_height: f32, frame_x: f32) -> Vec2 {
+    let top_visible = view.tree_visible || view.shelves_visible;
+    let height = status_height
+        + Layout::PLAYER_MIN_HEIGHT
+        + if top_visible {
+            Layout::FILES_MIN_HEIGHT
+        } else {
+            0.0
+        };
+    let player_width = MIN_TRANSPORT_WIDTH
+        + if view.tempo.is_some() {
+            *Layout::TEMPO_WIDTHS.start() + TEMPO_SPLIT_GAP
+        } else {
+            0.0
+        }
+        + frame_x;
+    let top_width = if top_visible {
+        (if view.tree_visible {
+            Layout::FILES_MIN_WIDTH
+        } else {
+            0.0
+        }) + (if view.shelves_visible {
+            SHELVES_WIDTH
+        } else {
+            0.0
+        }) + frame_x
+    } else {
+        0.0
+    };
+    let computed = vec2(player_width.max(top_width), height);
+    if view.tree_visible && view.shelves_visible && view.tempo.is_some() {
+        computed.max(vec2(ALL_VISIBLE_MIN_WIDTH, ALL_VISIBLE_MIN_HEIGHT))
+    } else {
+        computed
+    }
 }
 
 /// A drag of the waveform (ADR-0023): the pointer and the playhead's frame at the press, the
@@ -397,7 +501,7 @@ impl Frontend {
     /// Loads the layout and waveform slices from the shared state store (ADR-0036); a missing or
     /// unreadable slice falls back to the default with a warning.
     pub(crate) fn new(app: Box<dyn AppHandle>, theme: Theme, state: Arc<dyn StateStore>) -> Self {
-        let (layout, zoom) = crate::initial_state(&state);
+        let (layout, zoom, legacy_files_height) = crate::initial_state(&state);
         let minimap_height = layout.minimap_height;
         Self {
             app,
@@ -409,6 +513,14 @@ impl Frontend {
             tree: ListScroll::default(),
             shelves: ListScroll::default(),
             page_size: None,
+            legacy_files_height,
+            prev_available: None,
+            prev_browser_height: None,
+            last_min_size: None,
+            files_rect: None,
+            shelves_rect: None,
+            tempo_rect: None,
+            player_rect: None,
             waveform: WaveformPane {
                 view: WaveView::new(zoom),
                 minimap_height,
@@ -446,6 +558,9 @@ impl Frontend {
             let view = self.app.view();
             let text_mode =
                 matches!(view.modal, Some(Modal::ShelfPicker { .. })) || view.search.focused;
+            // The tempo pane is not a text entry and not a modal: browsing stays true while
+            // it holds focus, so the wave and hold keys keep working; its own keys resolve
+            // in the app's pane context.
             let browsing = view.modal.is_none() && view.help.is_none() && !view.search.focused;
             let looping = view
                 .now_playing
@@ -478,22 +593,41 @@ impl Frontend {
     }
 
     /// `Enter` while a hold is active keeps its loop (ADR-0026): the held region becomes the
-    /// file's loop points and loop mode switches on. Returns whether the event was taken from the
-    /// core, where `Enter` would restart the file. A pointer or scroll hold stays inert after the
-    /// lock-in until it ends, as the loop key's does.
+    /// file's loop points and loop mode switches on, and the press never reaches the core,
+    /// where it would restart the file. Returns whether the event was taken from the core. A
+    /// pointer or scroll hold stays inert after the lock-in until it ends, as the loop key's
+    /// does.
+    ///
+    /// The lock-in is unconditional while a hold gesture is active (ADR-0026). Modified
+    /// `Enter` (ctrl or alt held) yields to the keymap first, so ctrl+Return reaches the
+    /// global-while-visible apply binding even during a hold. Repeats of an already-taken
+    /// press stay swallowed in any focus state. Otherwise the press falls through to the
+    /// keymap.
     fn take_enter(&mut self, event: &Event, browsing: bool, looping: bool) -> bool {
         match event {
             Event::Key {
                 key: egui::Key::Enter,
                 pressed: true,
+                modifiers,
                 ..
             } => {
+                // Modified Enter yields to the keymap immediately: ctrl+Return is the apply
+                // binding and must not be swallowed by the hold lock-in.
+                if modifiers.ctrl || modifiers.alt {
+                    return false;
+                }
+                // Repeats of an already-taken press stay swallowed in any focus state.
+                if self.waveform.enter_taken {
+                    return true;
+                }
                 let holding = self.waveform.hold_key
                     || self.waveform.scrub.is_some()
                     || self.waveform.scroll_holding
                     || self.waveform.pointer_taken
                     || self.waveform.scroll_taken;
-                if !self.waveform.enter_taken && browsing && holding {
+                // The lock-in is unconditional while a hold is active (ADR-0026): Enter
+                // never reaches the core.
+                if browsing && holding {
                     self.waveform.enter_taken = true;
                     if looping {
                         self.app.dispatch(Input::Action(Action::LoopHeld));
@@ -502,8 +636,10 @@ impl Frontend {
                             self.waveform.scroll_taken = self.waveform.scroll_holding;
                         }
                     }
+                    return true;
                 }
-                self.waveform.enter_taken
+                // No hold active: the press falls through to the keymap.
+                false
             }
             Event::Key {
                 key: egui::Key::Enter,
@@ -567,22 +703,248 @@ impl Frontend {
         let view = self.app.view();
         let animating = view.animating;
 
-        Panel::bottom("status").show(ui, |ui| status_bar(ui, &self.theme, view, &mut out));
-        // Side panels default to a 2 px vertical margin; the central panel uses 8 px all round.
-        let transport_height = Panel::bottom("transport")
-            .frame(egui::Frame::central_panel(ui.style()))
-            .resizable(true)
-            .default_size(self.layout.waveform_pane_height)
-            .size_range(Layout::WAVEFORM_PANE_HEIGHTS)
-            .show(ui, |ui| {
-                transport(ui, &self.theme, view, &mut self.waveform, &mut out)
-            })
-            .response
-            .rect
-            .height();
+        let status =
+            Panel::bottom("status").show(ui, |ui| status_bar(ui, &self.theme, view, &mut out));
+        // The adaptive minimum window size (ADR-0047 amendment): while panes are hidden
+        // the window may shrink, so the OS-enforced minimum follows the visible views
+        // instead of staying at the static fallback (which only applies before the first
+        // frame). Sent only when the requirement changes; when it grows beyond the current
+        // window the OS enforces it — no resize command is sent here.
+        let status_height = status.response.rect.height();
+        let frame = egui::Frame::central_panel(ui.style());
+        let frame_x = (frame.inner_margin.left + frame.inner_margin.right) as f32;
+        let min_size = min_window_size(view, status_height, frame_x);
+        if self.last_min_size.is_none_or(|last| {
+            (last.x - min_size.x).abs() > 0.5 || (last.y - min_size.y).abs() > 0.5
+        }) {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
+            self.last_min_size = Some(min_size);
+        }
+        // The height below the status bar, shared by the top region and the player region
+        // (measured here, after the status panel has been shown).
+        let available = ui.available_rect_before_wrap().height();
+        // The player region is the main element (ADR-0047 amendment): its height is the
+        // persisted, dragged quantity and the file browser fills whatever is left. The
+        // player keeps its stored size across window resizes — the browser absorbs them,
+        // yielding first down to its own minimum before the player gives way, and only
+        // transiently: a resize clamp never overwrites the stored height, so growing the
+        // window back restores the user's size.
+        let player_max = (available - Layout::FILES_MIN_HEIGHT).max(Layout::PLAYER_MIN_HEIGHT);
+        // No persisted player height yet: migrate a legacy browser height (the player gets
+        // what the browser left) or start at the default. Resolved here every frame until
+        // the first save persists it.
+        let player_height = match self.layout.player_height {
+            Some(height) => height,
+            None => {
+                let player = self
+                    .legacy_files_height
+                    .map(|files| available - files)
+                    .unwrap_or(Layout::PLAYER_DEFAULT_HEIGHT);
+                self.legacy_files_height = None;
+                player.clamp(Layout::PLAYER_MIN_HEIGHT, player_max).round()
+            }
+        };
+        let player_effective = player_height.clamp(Layout::PLAYER_MIN_HEIGHT, player_max);
+        let browser_height = (available - player_effective).max(0.0);
+        // The browser panel's own drag range: down to its minimum (the player growing to
+        // fill) and up to what leaves the player its minimum.
+        let files_range = Layout::FILES_MIN_HEIGHT
+            ..=(available - Layout::PLAYER_MIN_HEIGHT).max(Layout::FILES_MIN_HEIGHT);
+        // The top region holds the file browser and the shelves pane side by side: files
+        // on the left taking the remaining width, shelves pinned right at its 300pt width,
+        // and a lone visible pane filling the region. It renders whenever either view is
+        // shown; its bottom-edge drag sets the PLAYER height (the browser fills the rest),
+        // and the player region below spans the full width and grows into the freed space
+        // while the region is hidden. The search input lives inside the files split, so
+        // hiding that view hides it too. Side panels default to a 2 px vertical margin;
+        // the central panel uses 8 px all round.
+        let mut files_pitch = None;
+        self.files_rect = None;
+        self.shelves_rect = None;
+        let mut shown_browser_height = None;
+        if view.tree_visible || view.shelves_visible {
+            // egui persists a panel's size in its own memory and would keep the browser at
+            // its previous size across window resizes; overwrite it with the computed
+            // height so the player keeps its stored size and the browser absorbs the
+            // resize. A drag still wins: the panel derives a dragged size from the
+            // pointer position, not from the stored state.
+            let panel_id = ui.scope_id().with_salt(egui::IdSalt::new("browser"));
+            let mut state_rect = ui.available_rect_before_wrap();
+            state_rect.set_height(browser_height);
+            ui.ctx().data_mut(|d| {
+                d.insert_persisted(
+                    panel_id,
+                    egui::PanelState {
+                        outer_rect: state_rect,
+                    },
+                )
+            });
+            let shown = Panel::top("browser")
+                .frame(egui::Frame::central_panel(ui.style()))
+                .resizable(true)
+                .default_size(browser_height)
+                .size_range(files_range)
+                .show(ui, |ui| {
+                    let area = ui.available_rect_before_wrap();
+                    // Shelves is pinned right at its width while the files split shares the
+                    // region; a lone visible pane fills the region's width.
+                    let shelves_w = if view.shelves_visible {
+                        if view.tree_visible {
+                            SHELVES_WIDTH.min(area.width())
+                        } else {
+                            area.width()
+                        }
+                    } else {
+                        0.0
+                    };
+                    if view.tree_visible {
+                        let rect = Rect::from_min_max(
+                            area.min,
+                            pos2(
+                                area.left() + (area.width() - shelves_w).max(0.0),
+                                area.bottom(),
+                            ),
+                        );
+                        let mut files_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min))
+                                .id_salt("files"),
+                        );
+                        files_ui.shrink_clip_rect(rect);
+                        files_pitch = Some(tree_pane(
+                            &mut files_ui,
+                            &self.theme,
+                            view,
+                            &mut self.tree,
+                            &mut out,
+                        ));
+                        self.files_rect = Some(rect);
+                    }
+                    if view.shelves_visible {
+                        let rect = Rect::from_min_max(
+                            pos2(area.right() - shelves_w, area.top()),
+                            area.max,
+                        );
+                        let mut shelves_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min))
+                                .id_salt("shelves"),
+                        );
+                        shelves_ui.shrink_clip_rect(rect);
+                        shelves_pane(&mut shelves_ui, view, &mut self.shelves, &mut out);
+                        self.shelves_rect = Some(rect);
+                    }
+                    // Child uis do not grow their parent: expand the panel's content ui to
+                    // the allotted area so the region keeps its set height and the splits'
+                    // scroll areas fill it, instead of the frame shrinking to the content.
+                    ui.expand_to_include_rect(area);
+                });
+            shown_browser_height = Some(shown.response.rect.height());
+        }
+        // Persist the player height only on an explicit drag of the split: the shown
+        // browser height changed while the available height did not. A changed available
+        // height is a window resize, whose transient clamps must not overwrite the stored
+        // player height — growing the window back restores it.
+        let mut dragged_player_height = None;
+        if let Some(shown) = shown_browser_height {
+            if let (Some(prev_available), Some(prev_shown)) =
+                (self.prev_available, self.prev_browser_height)
+            {
+                let resized = (prev_available - available).abs() > 0.5;
+                let dragged = (prev_shown - shown).abs() > 0.5;
+                if !resized && dragged {
+                    dragged_player_height = Some(
+                        (available - shown)
+                            .round()
+                            .clamp(Layout::PLAYER_MIN_HEIGHT, Layout::PLAYER_HEIGHT_SANITY_MAX),
+                    );
+                }
+            }
+            self.prev_browser_height = Some(shown);
+        } else {
+            self.prev_browser_height = None;
+        }
+        self.prev_available = Some(available);
+        // The player region is the invariant central view (ADR-0047): the transport
+        // content, with the tempo functions as a toggleable column split off its left
+        // edge. The column's width comes from the layout slice; dragging the gap between
+        // it and the transport sets it, persisted like the minimap height. A manual
+        // split rather than a child panel: panel content wider than the panel grows the
+        // panel (egui stores the grown rect), so the column would ratchet wider whenever
+        // a reading overflowed instead of keeping the width the user set.
+        let mut tempo_width = self.layout.tempo_width;
+        self.tempo_rect = None;
+        let shown = CentralPanel::default().show(ui, |ui| {
+            let area = ui.available_rect_before_wrap();
+            let mut rest = area;
+            if let Some(tempo) = &view.tempo {
+                let width = tempo_width
+                    .clamp(*Layout::TEMPO_WIDTHS.start(), *Layout::TEMPO_WIDTHS.end())
+                    .min(
+                        (area.width() - TEMPO_SPLIT_GAP - MIN_TRANSPORT_WIDTH)
+                            .max(*Layout::TEMPO_WIDTHS.start()),
+                    );
+                let column = Rect::from_min_max(area.min, pos2(area.left() + width, area.bottom()));
+                self.tempo_rect = Some(column);
+                let mut column_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(column)
+                        .layout(egui::Layout::top_down(egui::Align::Min))
+                        .id_salt("tempo-column"),
+                );
+                // Content wider or taller than the column clips instead of growing it.
+                column_ui.shrink_clip_rect(column);
+                pane_frame(&column_ui, view.focus == Pane::Tempo).show(&mut column_ui, |ui| {
+                    tempo_pane(ui, &self.theme, tempo, &mut out)
+                });
+                // The handle lives in the gap, so it never fights the column's scroll
+                // bar for the pointer.
+                let gap = Rect::from_min_max(
+                    pos2(column.right(), area.top()),
+                    pos2(column.right() + TEMPO_SPLIT_GAP, area.bottom()),
+                );
+                let handle = ui.interact(gap, Id::unique(TEMPO_SPLIT_ID), Sense::drag());
+                if handle.hovered() || handle.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                if handle.dragged() {
+                    tempo_width = (tempo_width + handle.drag_delta().x)
+                        .clamp(*Layout::TEMPO_WIDTHS.start(), *Layout::TEMPO_WIDTHS.end());
+                }
+                rest = Rect::from_min_max(
+                    pos2(column.right() + TEMPO_SPLIT_GAP, area.top()),
+                    area.max,
+                );
+            }
+            let mut transport_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rest)
+                    .layout(egui::Layout::top_down(egui::Align::Min))
+                    .id_salt("transport"),
+            );
+            transport_ui.shrink_clip_rect(rest);
+            transport(
+                &mut transport_ui,
+                &self.theme,
+                view,
+                &mut self.waveform,
+                &mut out,
+            );
+        });
+        // The player region's outer rect (frame included), recorded for tests: its height
+        // is the space below the status bar minus the top region's height.
+        self.player_rect = Some(shown.response.rect);
+        modals(ui, &self.theme, view);
+
         let layout = Layout {
-            waveform_pane_height: transport_height.round(),
+            files_height: None,
+            player_height: dragged_player_height.or(Some(player_height)),
+            tempo_width: tempo_width.round(),
             minimap_height: self.waveform.minimap_height.round(),
+            waveform_pane_height: None,
         };
         if layout != self.layout {
             self.layout = layout;
@@ -593,21 +955,15 @@ impl Frontend {
             self.zoom = zoom;
             self.save_waveform();
         }
-        Panel::right("shelves")
-            .frame(egui::Frame::central_panel(ui.style()))
-            .default_size(300.0)
-            .show(ui, |ui| shelves_pane(ui, view, &mut self.shelves, &mut out));
-        let pitch = CentralPanel::default()
-            .show(ui, |ui| {
-                tree_pane(ui, &self.theme, view, &mut self.tree, &mut out)
-            })
-            .inner;
-        modals(ui, &self.theme, view, &mut out);
 
-        let page = self.tree.rows_visible(pitch);
-        if self.tree.viewport > 0.0 && self.page_size != Some(page) {
-            self.page_size = Some(page);
-            out.push(Input::Action(Action::SetPageSize(page)));
+        // The page size follows the files split's list: while that view is hidden no pitch
+        // is measured and the last reported size stands.
+        if let Some(pitch) = files_pitch {
+            let page = self.tree.rows_visible(pitch);
+            if self.tree.viewport > 0.0 && self.page_size != Some(page) {
+                self.page_size = Some(page);
+                out.push(Input::Action(Action::SetPageSize(page)));
+            }
         }
 
         let ctx = ui.ctx().clone();
@@ -1129,10 +1485,10 @@ fn paint_pill_at(
     painter.galley(text_pos, galley, color);
 }
 
-/// The tap-tempo modal's centerpiece (ADR-0043): the estimated BPM in a pill at
-/// least 4x the body text it replaces, tempo-sky like every BPM readout, dimmed
+/// The tempo pane's centerpiece (ADR-0043): the estimated BPM in a pill at
+/// twice the body text it replaces, tempo-sky like every BPM readout, dimmed
 /// until two taps span an interval. Padding keeps the compact pills' proportion.
-/// In the live sources (ADR-0044) the pill shows the detected BPM instead, dimmed
+/// In the Ext source (ADR-0044) the pill shows the detected BPM instead, dimmed
 /// while the reading's confidence is below the same floor [`format::MIN_CONFIDENCE`]
 /// that hides low-confidence tempo readouts elsewhere (ADR-0033 semantics).
 fn tap_bpm_pill(ui: &mut Ui, theme: &Theme, bpm: Option<f32>, dim: bool) {
@@ -1169,16 +1525,26 @@ fn tap_bpm_pill(ui: &mut Ui, theme: &Theme, bpm: Option<f32>, dim: bool) {
 
 /// A keyboard shortcut mentioned in the UI: a compact pill in hotkey peach —
 /// the stddev pill's color — so key hints read as keys wherever they appear.
+/// The size a [`key_pill`] allocates: its text's ink width plus horizontal padding, and
+/// its line height plus vertical padding.
+fn key_pill_size(ui: &Ui, theme: &Theme, label: &str) -> Vec2 {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        theme.pill_font_id(),
+        ui.visuals().text_color(),
+    );
+    vec2(
+        galley.mesh_bounds.width() + 2.0 * PILL_PAD_X,
+        galley.rect.height() + 2.0 * PILL_PAD_Y,
+    )
+}
+
 fn key_pill(ui: &mut Ui, theme: &Theme, label: &str) {
     let color = theme.color(ColorName::Peach);
     let font = theme.pill_font_id();
     let shift = text_shift(ui, &font);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
-    let size = vec2(
-        galley.mesh_bounds.width() + 2.0 * PILL_PAD_X,
-        galley.rect.height() + 2.0 * PILL_PAD_Y,
-    );
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(key_pill_size(ui, theme, label), Sense::hover());
     paint_pill_at(
         ui,
         rect,
@@ -1980,6 +2346,15 @@ fn transport(
     let pct = if pane.rate_wide { 0.5 } else { 0.25 };
     // Linear in pitch percent, as on the 1210: t = 0 at the bottom is 1 + pct
     // (faster), t = 1 at the top is 1 - pct (slower), t = 0.5 is exactly 1.00x.
+    // The display derivation is unconditional — while the rate lies outside the
+    // travel the handle rests at the travel end — but the fader is a CONTROL
+    // (ADR-0040), not a regulator: the rate itself lives in the port range and
+    // can be set by other means (tap tempo, ADR-0043, which clamps to the port
+    // range, not the fader travel). So the detent snap, the conversion and the
+    // SetRate push happen only on user interaction; untouched, an applied rate
+    // outside the travel or off the 3-decimal grid persists as set. Grabbing
+    // the fader takes manual control, like a physical fader: the first drag
+    // emits an in-travel rate even from outside the travel.
     let mut t = (0.5 - (f64::from(np.rate) - 1.0) / (2.0 * pct)).clamp(0.0, 1.0);
     // A child ui at the track rect, not `put`: the fader must not advance the
     // cursor or grow the panel. A vertical slider's length is `spacing.slider_width`,
@@ -1994,20 +2369,29 @@ fn transport(
             .show_value(false),
     );
     // Scrolling over the fader moves the handle with the content; up is slower.
+    let mut interacted = response.dragged();
     if response.hovered() {
         let delta = ui.input(|i| i.smooth_scroll_delta.y);
         if delta != 0.0 {
             t = (t + f64::from(delta) * 0.0015).clamp(0.0, 1.0);
+            interacted = true;
         }
     }
-    // The center detent: snap to exactly 1.00x near the middle of the travel.
-    if (t - 0.5).abs() < 0.008 {
-        t = 0.5;
-    }
-    let rate = ((1.0 + (0.5 - t) * 2.0 * pct) * 1000.0).round() / 1000.0;
-    if rate != f64::from(np.rate) {
-        out.push(Input::Action(Action::SetRate(rate as f32)));
-    }
+    // While untouched the readouts show the true rate; while the user works the
+    // fader they show the handle's rate.
+    let rate = if interacted {
+        // The center detent: snap to exactly 1.00x near the middle of the travel.
+        if (t - 0.5).abs() < 0.008 {
+            t = 0.5;
+        }
+        let rate = ((1.0 + (0.5 - t) * 2.0 * pct) * 1000.0).round() / 1000.0;
+        if rate != f64::from(np.rate) {
+            out.push(Input::Action(Action::SetRate(rate as f32)));
+        }
+        rate
+    } else {
+        f64::from(np.rate)
+    };
     // The factor shows as a tooltip only while the handle is being dragged.
     if response.dragged() {
         response.show_tooltip_text(format!("{rate:.2}x"));
@@ -2102,6 +2486,9 @@ fn pill_tooltip(name: &str) -> &'static str {
         }
         "play next" => "Play the next file when this one ends (shift+A)",
         "play on select" => "Play a file as soon as you select it (a)",
+        "files" => "File browser — show or hide the file browser (f)",
+        "shelves" => "Shelves pane — show or hide the shelves pane (c)",
+        "tempo" => "Tempo pane — show or hide the tempo pane (p)",
         _ => "",
     }
 }
@@ -2212,6 +2599,36 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                 "play on select",
                 view.autoplay,
                 Action::ToggleAutoplay,
+                out,
+            );
+            // The view pills: lit while the view is shown, dimmed while hidden; clicking
+            // toggles it (ADR-0047). The bar lays out right-to-left, so calling tempo,
+            // shelves, files reads files, shelves, tempo on screen next to the toggles.
+            pill_button(
+                ui,
+                &pills,
+                "tempo",
+                "tempo",
+                view.tempo.is_some(),
+                Action::TogglePane(Pane::Tempo),
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                "shelves",
+                "shelves",
+                view.shelves_visible,
+                Action::TogglePane(Pane::Shelves),
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                "files",
+                "files",
+                view.tree_visible,
+                Action::TogglePane(Pane::Tree),
                 out,
             );
             index_status_line(ui, view);
@@ -2353,25 +2770,56 @@ fn status_line(ui: &mut Ui, view: &ViewModel) {
     ui.add(egui::Label::new(RichText::new(&status.text).color(color)).truncate());
 }
 
-/// The tempo dialog's contents, destructured from `Modal::TapTempo` (ADR-0043,
-/// extended by ADR-0044).
-struct TempoDialog<'a> {
-    source: TempoSource,
-    taps: usize,
-    tapped_bpm: Option<f32>,
-    live: Option<&'a LiveTempo>,
-    track_bpm: Option<f32>,
-    rate: Option<f32>,
-    notice: Option<&'a str>,
-    tap: &'a str,
-    live_key: &'a str,
-    apply: &'a str,
-    cancel: &'a str,
-}
-
 /// The click target of a tempo-source segment, stable across frames and known to tests.
 pub(crate) fn tempo_source_button_id(source: TempoSource) -> Id {
     Id::unique(("tempo-source", source))
+}
+
+/// The click target of the auto-apply flag pill, stable across frames and known to tests.
+pub(crate) fn tempo_auto_apply_button_id() -> Id {
+    Id::unique("tempo-auto-apply")
+}
+
+/// The click target of the apply button, stable across frames and known to tests.
+pub(crate) fn tempo_apply_button_id() -> Id {
+    Id::unique("tempo-apply")
+}
+
+/// The tooltip of a source pill: the source's shortcuts with the pane's dynamic key
+/// labels, so the text cannot drift from the keymap. Known to tests. The keys
+/// themselves show as key pills on the pills, so each tooltip covers what the
+/// source does with the remaining keys.
+pub(crate) fn tempo_source_tooltip(pane: &TempoPane, source: TempoSource) -> String {
+    let (tap, mode, apply, cancel) = (
+        pane.tap.as_str(),
+        pane.mode.as_str(),
+        pane.apply.as_str(),
+        pane.cancel.as_str(),
+    );
+    match source {
+        TempoSource::Tap => {
+            format!("Tap the beat with {tap}. {apply} applies the matching rate, {cancel} cancels.")
+        }
+        TempoSource::Ext => {
+            format!(
+                "Detect the beat on the external input. {mode} switches from Tap mode; {tap} returns to Tap mode."
+            )
+        }
+    }
+}
+
+/// The tooltip of the auto-apply flag pill, with the pane's dynamic key labels.
+/// Known to tests.
+pub(crate) fn tempo_auto_apply_tooltip(pane: &TempoPane) -> String {
+    format!(
+        "Auto-apply: while on, the rate follows the tapped or detected beat continuously. Toggle with {}; {} reverts while on.",
+        pane.flag, pane.cancel
+    )
+}
+
+/// The tooltip of the apply button, with the pane's dynamic apply label. Known to tests.
+pub(crate) fn tempo_apply_tooltip(pane: &TempoPane) -> String {
+    format!("Apply the matching rate ({})", pane.apply)
 }
 
 /// The capture waveform's rect, stable across frames and known to tests.
@@ -2384,189 +2832,340 @@ pub(crate) fn live_plot_id() -> Id {
     Id::unique("tempo-live-plot")
 }
 
-/// The tempo dialog (ADR-0043, extended by ADR-0044): one dialog, three tempo
-/// sources. Tap keeps ADR-0043's rendering; the live sources show the detected
-/// BPM, the capture waveform and the BPM-over-time plot, and the dialog grows
-/// wider so both fit. Sections stay clearly separated and padded.
-fn tempo_dialog(ui: &mut Ui, theme: &Theme, dialog: &TempoDialog, out: &mut Vec<Input>) {
-    let live_source = dialog.source != TempoSource::Tap;
-    egui::Frame::new()
-        .inner_margin(MODAL_INNER_PAD)
-        .show(ui, |ui| {
-            ui.set_max_width(if live_source {
-                TEMPO_MODAL_MAX_WIDTH_LIVE
-            } else {
-                420.0
-            });
-            ui.vertical_centered(|ui| {
-                ui.add_space(MODAL_SECTION_PAD);
-                ui.heading(match dialog.source {
-                    TempoSource::Tap => "Tap tempo",
-                    TempoSource::Live => "Live tempo",
-                    TempoSource::LiveApply => "Live-apply tempo",
-                });
-                ui.add_space(MODAL_SECTION_PAD);
-                tempo_source_selector(ui, theme, dialog, out);
-                if dialog.source == TempoSource::LiveApply {
-                    ui.add_space(MODAL_SECTION_PAD);
-                    ui.label(
-                        RichText::new("auto-apply: the rate follows the detected beat")
-                            .color(theme.color(ColorName::Green)),
-                    );
-                }
-                ui.add_space(MODAL_SECTION_PAD);
-                match dialog.source {
-                    TempoSource::Tap => tap_bpm_pill(ui, theme, dialog.tapped_bpm, false),
-                    _ => {
-                        let (bpm, dim) = dialog.live.map_or((None, false), |live| {
-                            (
-                                live.bpm,
-                                live.confidence.is_some_and(|c| c < format::MIN_CONFIDENCE),
-                            )
-                        });
-                        tap_bpm_pill(ui, theme, bpm, dim);
-                    }
-                }
-                ui.add_space(MODAL_SECTION_PAD);
-                if dialog.source == TempoSource::Tap {
-                    match (dialog.track_bpm, dialog.rate) {
-                        (Some(track), Some(rate)) => {
-                            let plural = if dialog.taps == 1 { "tap" } else { "taps" };
-                            ui.label(format!(
-                                "{} {plural} · track {} BPM → rate {rate:.3} · {} BPM",
-                                dialog.taps,
-                                format::bpm(track),
-                                format::bpm(track * rate)
-                            ));
-                        }
-                        (Some(track), None) => {
-                            let plural = if dialog.taps == 1 { "tap" } else { "taps" };
-                            ui.label(format!(
-                                "{} {plural} · track {} BPM",
-                                dialog.taps,
-                                format::bpm(track)
-                            ));
-                        }
-                        (None, _) => {
-                            ui.label(
-                                RichText::new(
-                                    "no usable track tempo · Enter closes without applying",
-                                )
-                                .color(ui.visuals().warn_fg_color),
-                            );
-                        }
-                    }
-                } else {
-                    match (dialog.track_bpm, dialog.rate) {
-                        (Some(track), Some(rate)) => {
-                            ui.label(format!(
-                                "track {} BPM → rate {rate:.3} · {} BPM",
-                                format::bpm(track),
-                                format::bpm(track * rate)
-                            ));
-                        }
-                        (Some(track), None) => {
-                            ui.label(format!("track {} BPM", format::bpm(track)));
-                        }
-                        (None, _) => {
-                            // In live-apply there is no rate to keep without a track
-                            // tempo, so the apply hint would not apply here.
-                            let text = if dialog.source == TempoSource::LiveApply {
-                                "no usable track tempo"
-                            } else {
-                                "no usable track tempo · Enter closes without applying"
-                            };
-                            ui.label(RichText::new(text).color(ui.visuals().warn_fg_color));
-                        }
-                    }
-                }
-                if let Some(notice) = dialog.notice {
-                    ui.add_space(MODAL_SECTION_PAD);
-                    ui.label(RichText::new(notice).color(ui.visuals().warn_fg_color));
-                }
-                if live_source && let Some(live) = dialog.live {
-                    ui.add_space(MODAL_SECTION_PAD);
-                    ui.weak("capture");
-                    live_capture_wave(ui, theme, &live.wave);
-                    ui.add_space(MODAL_SECTION_PAD);
-                    ui.weak("detected BPM");
-                    live_tempo_plot(ui, theme, &live.history, dialog.track_bpm);
-                }
-                ui.add_space(MODAL_SECTION_PAD);
-                let hints: [(&str, &str); 4] = match dialog.source {
-                    TempoSource::Tap => [
-                        (dialog.tap, "tap"),
-                        (dialog.live_key, "live"),
-                        (dialog.apply, "apply"),
-                        (dialog.cancel, "cancel"),
-                    ],
-                    TempoSource::Live => [
-                        (dialog.tap, "tap mode"),
-                        (dialog.live_key, "auto-apply"),
-                        (dialog.apply, "apply"),
-                        (dialog.cancel, "cancel"),
-                    ],
-                    TempoSource::LiveApply => [
-                        (dialog.tap, "tap mode"),
-                        (dialog.live_key, "detect only"),
-                        (dialog.apply, "keep"),
-                        (dialog.cancel, "revert"),
-                    ],
-                };
-                ui.horizontal(|ui| {
-                    for (index, (key, label)) in hints.iter().enumerate() {
-                        if index > 0 {
-                            ui.add_space(16.0);
-                        }
-                        key_pill(ui, theme, key);
-                        ui.label(*label);
-                    }
-                });
-                ui.add_space(MODAL_SECTION_PAD);
-            });
-        });
+/// The tap trigger graph's rect, stable across frames and known to tests.
+pub(crate) fn tap_wave_id() -> Id {
+    Id::unique("tempo-tap-wave")
 }
 
-/// The tempo dialog's mode selector (ADR-0044): one clickable segment per tempo
-/// source — Tap, Live, Live-apply — the active one highlighted, each carrying its
-/// key pill so the mouse and keyboard affordances match. Clicking a segment
-/// dispatches `Action::SelectTempoSource`, the same action the mode keys send.
-fn tempo_source_selector(ui: &mut Ui, theme: &Theme, dialog: &TempoDialog, out: &mut Vec<Input>) {
-    ui.horizontal(|ui| {
-        for (index, (source, label, key)) in [
-            (TempoSource::Tap, "Tap", dialog.tap),
-            (TempoSource::Live, "Live", dialog.live_key),
-            (TempoSource::LiveApply, "Live-apply", dialog.live_key),
-        ]
-        .iter()
-        .enumerate()
-        {
-            if index > 0 {
-                ui.add_space(8.0);
+/// The tapped-estimate plot's rect, stable across frames and known to tests.
+pub(crate) fn tap_plot_id() -> Id {
+    Id::unique("tempo-tap-plot")
+}
+
+/// The warning shown when no track tempo is usable: with the auto-apply flag on the
+/// apply key keeps the tracked rate — nothing to keep without a track — and with it
+/// off it applies the estimate — nothing to apply. The apply key is named from the
+/// pane's dynamic label so the warning cannot drift from the keymap.
+fn no_track_tempo_label(pane: &TempoPane) -> String {
+    if pane.auto_apply {
+        "no usable track tempo".to_owned()
+    } else {
+        format!("no usable track tempo · {} applies nothing", pane.apply)
+    }
+}
+
+/// Render the tempo pane's fixed sections top-aligned: the source selector with the
+/// auto-apply flag pill, the auto-apply line while the flag is on, the BPM pill, the
+/// rate preview row and the notice. The active source and flag show in the selector's
+/// highlights, so no separate heading is rendered.
+///
+/// The rate preview row (ADR-0047 amendment) holds the factor and the apply button side
+/// by side, centered, both at body size: the factor like the fader's tooltip style, with
+/// a dim placeholder while no rate exists. The row is measured and allocated at its
+/// natural width so the shared centered layout centers it. The track BPM and the corrected target BPM
+/// are dropped from it — the track BPM is the lower plot's reference line and the target
+/// equals the pill's BPM. Without a usable track tempo the no-track warning keeps its own
+/// row and the dimmed apply button sits beneath it. The tap count lives inside the Tap
+/// capture graph ([`tap_trigger_graph`]), not here.
+///
+/// `sense` is [`Sense::hover`] for the invisible measuring pass — no id-clash check, no
+/// clicks, no cursor changes — and [`Sense::click`] for the real render, so the selector
+/// keeps its stable ids exactly once per frame.
+fn tempo_fixed_sections(
+    ui: &mut Ui,
+    theme: &Theme,
+    pane: &TempoPane,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    ui.vertical_centered(|ui| {
+        tempo_source_selector(ui, theme, pane, out, sense);
+        if pane.auto_apply {
+            ui.add_space(SECTION_PAD);
+            let text = match pane.source {
+                TempoSource::Tap => "auto-apply: the rate follows the tapped beat",
+                TempoSource::Ext => "auto-apply: the rate follows the detected beat",
+            };
+            ui.label(RichText::new(text).color(theme.color(ColorName::Green)));
+        }
+        ui.add_space(SECTION_PAD);
+        match pane.source {
+            TempoSource::Tap => tap_bpm_pill(ui, theme, pane.tapped_bpm, false),
+            TempoSource::Ext => {
+                let (bpm, dim) = pane.live.as_ref().map_or((None, false), |live| {
+                    (
+                        live.bpm,
+                        live.confidence.is_some_and(|c| c < format::MIN_CONFIDENCE),
+                    )
+                });
+                tap_bpm_pill(ui, theme, bpm, dim);
             }
-            tempo_source_segment(ui, theme, *source, dialog.source, label, key, out);
+        }
+        ui.add_space(SECTION_PAD);
+        // The rate preview row: the factor and the apply button side by side, centered,
+        // both at body size. Without a usable track tempo the warning keeps its own row
+        // and the dimmed button sits beneath it.
+        match (pane.track_bpm, pane.rate) {
+            (None, _) => {
+                ui.label(
+                    RichText::new(no_track_tempo_label(pane)).color(ui.visuals().warn_fg_color),
+                );
+                ui.add_space(SECTION_PAD);
+                tempo_apply_pill(ui, theme, pane, out, sense);
+            }
+            (_, rate) => {
+                // Measure the row, then allocate it at its natural width so the shared
+                // centered layout centers it (a horizontal child ui would hug the left
+                // edge inside vertical_centered).
+                let (text, color) = match rate {
+                    Some(rate) => (format!("{rate:.3}x"), ui.visuals().text_color()),
+                    None => ("—.—x".to_owned(), ui.visuals().weak_text_color()),
+                };
+                let font = TextStyle::Body.resolve(ui.style());
+                let factor = ui.painter().layout_no_wrap(text.clone(), font, color);
+                let pill = text_pill_parts(ui, "Apply", apply_pill_color(theme, rate.is_some()));
+                let gap = 8.0_f32;
+                // The label allocates the galley's advance size, not its ink bounds, and
+                // the row layout inserts its item spacing between the widgets.
+                let row = vec2(
+                    factor.size().x + ui.spacing().item_spacing.x + gap + pill.size.x,
+                    factor.size().y.max(pill.size.y),
+                );
+                ui.allocate_ui_with_layout(
+                    row,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(text).color(color));
+                        ui.add_space(gap);
+                        tempo_apply_pill(ui, theme, pane, out, sense);
+                    },
+                );
+            }
+        }
+        if let Some(notice) = pane.notice.as_deref() {
+            ui.add_space(SECTION_PAD);
+            ui.label(RichText::new(notice).color(ui.visuals().warn_fg_color));
         }
     });
 }
 
-/// One mode-selector segment: the key pill and the source's name inside a
-/// clickable pill, highlighted while that source is active.
-fn tempo_source_segment(
-    ui: &mut Ui,
-    theme: &Theme,
-    source: TempoSource,
-    active: TempoSource,
-    label: &str,
-    key: &str,
-    out: &mut Vec<Input>,
-) {
-    let on = source == active;
-    let key_color = theme.color(ColorName::Peach);
-    let text_color = if on {
-        theme.color(ColorName::Sky)
+/// A weak small caption in a graph's top-right corner (ADR-0047 amendment): the
+/// subsection names live inside their graphs instead of as flow labels above them. The
+/// Tap capture graph's count keeps the opposite (top-left) corner, and the plot's
+/// track-BPM reference label stays at the left edge, so no corner texts collide.
+fn graph_caption(ui: &Ui, painter: &egui::Painter, rect: Rect, text: &str) {
+    painter.text(
+        pos2(rect.right() - 4.0, rect.top() + 2.0),
+        Align2::RIGHT_TOP,
+        text,
+        TextStyle::Small.resolve(ui.style()),
+        ui.visuals().weak_text_color(),
+    );
+}
+
+/// The tempo pane's flexible middle (ADR-0044, ADR-0047 amendment): both sources render
+/// the same two graphs at the given heights — an upper capture graph (Ext: the live
+/// capture wave; Tap: the tap trigger markers) and a lower BPM-over-time plot with the
+/// track-BPM reference line (Ext: the reading history; Tap: the tapped estimates). The
+/// "capture" and "detected BPM" captions render inside the graph rects ([`graph_caption`]),
+/// not as flow labels, so the graphs take the reclaimed height. The same structure is
+/// rendered in the invisible measuring pass (at the minimum heights) and in the real
+/// render, so the measured overhead carries over exactly.
+fn tempo_flexible(ui: &mut Ui, theme: &Theme, pane: &TempoPane, wave_h: f32, plot_h: f32) {
+    ui.add_space(SECTION_PAD);
+    match pane.source {
+        TempoSource::Tap => tap_trigger_graph(ui, theme, pane, wave_h),
+        TempoSource::Ext => {
+            if let Some(live) = pane.live.as_ref() {
+                live_capture_wave(ui, theme, &live.wave, wave_h);
+            }
+        }
+    }
+    ui.add_space(SECTION_PAD);
+    match pane.source {
+        TempoSource::Tap => tempo_bpm_plot(
+            ui,
+            theme,
+            &pane.tap_estimates,
+            pane.track_bpm,
+            plot_h,
+            tap_plot_id(),
+            "no estimates yet",
+        ),
+        TempoSource::Ext => {
+            if let Some(live) = pane.live.as_ref() {
+                let points: Vec<(f32, f32)> = live
+                    .history
+                    .iter()
+                    .map(|point| (point.age, point.bpm))
+                    .collect();
+                tempo_bpm_plot(
+                    ui,
+                    theme,
+                    &points,
+                    pane.track_bpm,
+                    plot_h,
+                    live_plot_id(),
+                    "no readings yet",
+                );
+            }
+        }
+    }
+}
+
+/// Render `add` in an invisible child ui spanning `column` and return its result plus the
+/// content's measured height. Invisible uis paint nothing and take no input, so this is
+/// side-effect free; interactive widgets must use a non-interactive sense in the pass.
+fn measure_invisible<R>(ui: &mut Ui, column: Rect, add: impl FnOnce(&mut Ui) -> R) -> (R, f32) {
+    let mut measure = ui.new_child(
+        egui::UiBuilder::new()
+            .invisible()
+            .max_rect(column)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let ret = add(&mut measure);
+    let height = measure.min_rect().height();
+    (ret, height)
+}
+
+/// The tempo column inside the player region (ADR-0043, extended by ADR-0044; presented
+/// as a pane since ADR-0047, formerly the tap-tempo modal): one pane, two sources
+/// (Tap, Ext) with an independent auto-apply flag (ADR-0047 amendment). The pane
+/// consumes the column's full height in every state: the fixed sections (source
+/// selector, BPM pill, rate preview row with the apply button, notice) keep their
+/// natural height and
+/// the flexible middle takes all that remains down to the column bottom — both sources
+/// render the same two graphs there, the capture graph and the BPM plot sharing it
+/// ([`LIVE_WAVE_SHARE`] to the capture graph, each at or above its minimum). When the
+/// column is too short for the fixed sections and the flexible minimums, the pane falls
+/// back to one scrolling column, so every section — the plot last in both sources —
+/// stays reachable and nothing is clipped unreachably. The pane carries no hotkey
+/// legend: the source selector's pills explain their shortcuts in tooltips
+/// ([`tempo_source_tooltip`]).
+///
+/// All content is inset from the pane frame's inner rect by [`TEMPO_CONTENT_PAD`] on
+/// every side, inside each clipping region: egui rounds a scroll area's content rect
+/// to whole physical pixels but leaves its clip rect unsnapped, so content laid out
+/// flush against the clip edge loses up to half a physical pixel of its edge glyphs at
+/// fractional pixel densities.
+fn tempo_pane(ui: &mut Ui, theme: &Theme, pane: &TempoPane, out: &mut Vec<Input>) {
+    let outer = ui.max_rect();
+    let column = outer.shrink2(vec2(TEMPO_CONTENT_PAD, TEMPO_CONTENT_PAD));
+
+    // Measure the natural heights invisibly before rendering anything for real. Both
+    // sources render the two graphs, so the flexible minimums always count.
+    let (_, fixed_h) = measure_invisible(ui, column, |ui| {
+        tempo_fixed_sections(ui, theme, pane, out, Sense::hover())
+    });
+    let (_, flexible_min_h) = measure_invisible(ui, column, |ui| {
+        tempo_flexible(ui, theme, pane, LIVE_WAVE_MIN_HEIGHT, LIVE_PLOT_MIN_HEIGHT)
+    });
+
+    // The content fills the whole column down to its bottom; the clipping viewport
+    // extends TEMPO_CONTENT_PAD past it on every side, so the content inside never
+    // sits flush against a clip edge.
+    let pad = vec2(TEMPO_CONTENT_PAD, TEMPO_CONTENT_PAD);
+    let top_viewport = column.expand2(pad);
+    let min_total_h = fixed_h + flexible_min_h;
+    let leftover = (column.height() - min_total_h).max(0.0);
+    let fill = column.height() >= min_total_h;
+
+    // Render `add` in a child ui inset from `ui`'s rect by TEMPO_CONTENT_PAD on every
+    // side, inheriting the parent's clip rect: the inset, not the clip, keeps content
+    // clear of the clip edge (see the fn doc). A scope rather than a bare child ui, so
+    // the used rect reaches the parent and a scroll area measures the content's full
+    // size and can scroll to all of it.
+    fn inset_content<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let max_rect = ui
+            .max_rect()
+            .shrink2(vec2(TEMPO_CONTENT_PAD, TEMPO_CONTENT_PAD));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(max_rect)
+                .layout(*ui.layout()),
+            add,
+        )
+        .inner
+    }
+
+    if fill {
+        // The top region's content fills it exactly, so the scroll area never shows a
+        // bar; it stays as insurance so a measurement off by a pixel scrolls instead of
+        // clipping.
+        let mut top_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(top_viewport)
+                .layout(egui::Layout::top_down(egui::Align::Min))
+                .id_salt("tempo-top"),
+        );
+        top_ui.shrink_clip_rect(top_viewport);
+        ScrollArea::vertical()
+            .id_salt("tempo-pane-scroll")
+            .show(&mut top_ui, |ui| {
+                inset_content(ui, |content| {
+                    tempo_fixed_sections(content, theme, pane, out, Sense::click());
+                    // The two graphs share the flexible height: the capture graph takes
+                    // LIVE_WAVE_SHARE, the plot the rest, each at or above its minimum.
+                    let viz_total = LIVE_WAVE_MIN_HEIGHT + LIVE_PLOT_MIN_HEIGHT + leftover;
+                    let wave_h = (viz_total * LIVE_WAVE_SHARE).clamp(
+                        LIVE_WAVE_MIN_HEIGHT,
+                        (viz_total - LIVE_PLOT_MIN_HEIGHT).max(LIVE_WAVE_MIN_HEIGHT),
+                    );
+                    let plot_h = viz_total - wave_h;
+                    tempo_flexible(content, theme, pane, wave_h, plot_h);
+                });
+            });
     } else {
-        theme.color(ColorName::Subtext0)
-    };
+        // Too short for the fixed sections and the flexible minimums: one scrolling
+        // column, so every section stays reachable.
+        ScrollArea::vertical()
+            .id_salt("tempo-pane-scroll")
+            .show(ui, |ui| {
+                inset_content(ui, |content| {
+                    tempo_fixed_sections(content, theme, pane, out, Sense::click());
+                    tempo_flexible(
+                        content,
+                        theme,
+                        pane,
+                        LIVE_WAVE_MIN_HEIGHT,
+                        LIVE_PLOT_MIN_HEIGHT,
+                    );
+                });
+            });
+    }
+    // Child uis do not grow their parent: expand the pane frame's content ui to the
+    // column so the focus frame spans the full column height in both modes.
+    ui.expand_to_include_rect(outer);
+}
+
+/// Horizontal padding inside a mode-selector segment, around the key pill and label.
+const TEMPO_SEGMENT_PAD_X: f32 = 8.0;
+/// Vertical padding inside a mode-selector segment.
+const TEMPO_SEGMENT_PAD_Y: f32 = 4.0;
+/// The gap between a mode-selector segment's key pill and its label.
+const TEMPO_SEGMENT_KEY_GAP: f32 = 6.0;
+/// The gap between mode-selector segments in a row.
+const TEMPO_SEGMENT_GAP: f32 = 8.0;
+
+/// The laid-out parts of one mode-selector segment: its size and the galleys the
+/// render paints. Computed once and shared by the selector's row layout and the
+/// segment render, so the wrapped rows and the painting cannot drift apart.
+struct TempoSegmentParts {
+    size: Vec2,
+    key_galley: Arc<Galley>,
+    text_galley: Arc<Galley>,
+    key_size: Vec2,
+    key_shift: f32,
+}
+
+fn tempo_source_segment_parts(
+    ui: &Ui,
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    key_color: Color32,
+    text_color: Color32,
+) -> TempoSegmentParts {
     let key_font = theme.pill_font_id();
     let key_shift = text_shift(ui, &key_font);
     let key_galley = ui
@@ -2581,13 +3180,204 @@ fn tempo_source_segment(
         key_galley.mesh_bounds.width() + 2.0 * PILL_PAD_X,
         pill_height(&key_galley, 0.0, key_shift),
     );
-    let gap = 6.0;
-    let pad_x = 8.0;
-    let pad_y = 4.0;
-    let width = 2.0 * pad_x + key_size.x + gap + text_galley.mesh_bounds.width();
-    let height = key_size.y.max(text_galley.rect.height()) + 2.0 * pad_y;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let response = ui.interact(rect, tempo_source_button_id(source), Sense::click());
+    let width = 2.0 * TEMPO_SEGMENT_PAD_X
+        + key_size.x
+        + TEMPO_SEGMENT_KEY_GAP
+        + text_galley.mesh_bounds.width();
+    let height = key_size.y.max(text_galley.rect.height()) + 2.0 * TEMPO_SEGMENT_PAD_Y;
+    TempoSegmentParts {
+        size: vec2(width, height),
+        key_galley,
+        text_galley,
+        key_size,
+        key_shift,
+    }
+}
+
+/// One row of the source selector: its pills' indices, packed width and height.
+struct SelectorRow {
+    segments: Vec<usize>,
+    width: f32,
+    height: f32,
+}
+
+/// One pill of the tempo source selector: a source pill (key pill + label, lit while
+/// that source is active) or the auto-apply flag pill (status-bar toggle language,
+/// lit while the flag is on).
+enum SelectorPill<'a> {
+    Source(TempoSource, &'a str, &'a str),
+    AutoApply,
+}
+
+/// The laid-out parts of a text-only pill (the auto-apply flag pill and the apply
+/// button): its size, label galley, color and text shift, shared by the layout and the
+/// pill render so the two cannot drift apart.
+struct TextPillParts {
+    size: Vec2,
+    galley: Arc<Galley>,
+    color: Color32,
+    shift: f32,
+}
+
+fn text_pill_parts(ui: &Ui, label: &str, color: Color32) -> TextPillParts {
+    let font = TextStyle::Body.resolve(ui.style());
+    let shift = text_shift(ui, &font);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let size = vec2(
+        galley.mesh_bounds.width() + 2.0 * TEMPO_SEGMENT_PAD_X,
+        galley.rect.height() + 2.0 * TEMPO_SEGMENT_PAD_Y,
+    );
+    TextPillParts {
+        size,
+        galley,
+        color,
+        shift,
+    }
+}
+
+/// The status-bar toggle pills' color language: dim while off, green while on.
+fn toggle_pill_color(theme: &Theme, on: bool) -> Color32 {
+    theme.color(if on {
+        ColorName::Green
+    } else {
+        ColorName::Subtext0
+    })
+}
+
+/// The tempo pane's source selector (ADR-0044, amended by ADR-0047): two source
+/// pills — Tap and EXT — the active one highlighted, each carrying its key pill so
+/// the mouse and keyboard affordances match, plus the auto-apply flag pill in the
+/// status-bar toggle language. Clicking a source pill dispatches
+/// `Action::SelectTempoSource`, the same action the source keys send; clicking the
+/// flag pill dispatches `Action::ToggleAutoApply`. The pills wrap in a narrow
+/// column, and every row is centered horizontally: the wrapped layout left-aligns
+/// its rows, which left the selector hugging the column's left edge while the rest
+/// of the pane centers.
+fn tempo_source_selector(
+    ui: &mut Ui,
+    theme: &Theme,
+    pane: &TempoPane,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    let pills = [
+        SelectorPill::Source(TempoSource::Tap, "Tap", pane.tap.as_str()),
+        SelectorPill::Source(TempoSource::Ext, "EXT", pane.mode.as_str()),
+        SelectorPill::AutoApply,
+    ];
+    let key_color = theme.color(ColorName::Peach);
+    let text_color = ui.visuals().text_color();
+    let sizes: Vec<Vec2> = pills
+        .iter()
+        .map(|pill| match pill {
+            SelectorPill::Source(_, label, key) => {
+                tempo_source_segment_parts(ui, theme, key, label, key_color, text_color).size
+            }
+            SelectorPill::AutoApply => {
+                text_pill_parts(ui, "Autoapply", toggle_pill_color(theme, pane.auto_apply)).size
+            }
+        })
+        .collect();
+    // Greedy wrap into rows, the same rule the wrapped layout uses: a segment starts
+    // a new row when it does not fit the remaining width.
+    let width = ui.available_width();
+    let mut rows: Vec<SelectorRow> = Vec::new();
+    let mut row = SelectorRow {
+        segments: Vec::new(),
+        width: 0.0,
+        height: 0.0,
+    };
+    for (index, size) in sizes.iter().enumerate() {
+        let packed = if row.segments.is_empty() {
+            size.x
+        } else {
+            row.width + TEMPO_SEGMENT_GAP + size.x
+        };
+        if !row.segments.is_empty() && packed > width {
+            rows.push(std::mem::replace(
+                &mut row,
+                SelectorRow {
+                    segments: Vec::new(),
+                    width: 0.0,
+                    height: 0.0,
+                },
+            ));
+        }
+        row.width = if row.segments.is_empty() {
+            size.x
+        } else {
+            row.width + TEMPO_SEGMENT_GAP + size.x
+        };
+        row.height = row.height.max(size.y);
+        row.segments.push(index);
+    }
+    if !row.segments.is_empty() {
+        rows.push(row);
+    }
+    let row_gap = ui.spacing().item_spacing.y;
+    let total_h = rows.iter().map(|row| row.height).sum::<f32>()
+        + row_gap * rows.len().saturating_sub(1) as f32;
+    // Allocate the full width so the parent's centering layout cannot shift the rows,
+    // then center each row inside it.
+    let (bounds, _) = ui.allocate_exact_size(vec2(width.max(0.0), total_h), Sense::hover());
+    let mut y = bounds.top();
+    for row in &rows {
+        let mut x = bounds.center().x - row.width / 2.0;
+        for &index in &row.segments {
+            let size = sizes[index];
+            let rect = Rect::from_min_size(pos2(x, y + (row.height - size.y) / 2.0), size);
+            match &pills[index] {
+                SelectorPill::Source(source, label, key) => {
+                    tempo_source_segment(
+                        ui,
+                        theme,
+                        pane,
+                        (*source, *label, *key),
+                        rect,
+                        out,
+                        sense,
+                    );
+                }
+                SelectorPill::AutoApply => {
+                    tempo_auto_apply_pill(ui, theme, pane, rect, out, sense);
+                }
+            }
+            x += size.x + TEMPO_SEGMENT_GAP;
+        }
+        y += row.height + row_gap;
+    }
+}
+
+/// One source pill of the selector: the key pill and the source's name inside a
+/// clickable pill, highlighted while that source is active, painted into `rect`
+/// as laid out by [`tempo_source_selector`], with a tooltip explaining the
+/// source's shortcuts ([`tempo_source_tooltip`]).
+/// `segment` is (source, label, key) as built by [`tempo_source_selector`].
+fn tempo_source_segment(
+    ui: &mut Ui,
+    theme: &Theme,
+    pane: &TempoPane,
+    segment: (TempoSource, &str, &str),
+    rect: Rect,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    let (source, label, key) = segment;
+    let on = source == pane.source;
+    let key_color = theme.color(ColorName::Peach);
+    let text_color = if on {
+        theme.color(ColorName::Sky)
+    } else {
+        theme.color(ColorName::Subtext0)
+    };
+    let parts = tempo_source_segment_parts(ui, theme, key, label, key_color, text_color);
+    let mut response = ui.interact(rect, tempo_source_button_id(source), sense);
+    if sense.senses_click() {
+        // Only the real render attaches the tooltip: the invisible measuring pass
+        // is disabled, so its response could never hover, and it must not register
+        // the widget's accessibility description twice either.
+        response = response.on_hover_text(tempo_source_tooltip(pane, source));
+    }
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -2611,35 +3401,181 @@ fn tempo_source_segment(
         );
     }
     let key_rect = Rect::from_min_size(
-        egui::pos2(rect.left() + pad_x, rect.center().y - key_size.y / 2.0),
-        key_size,
+        egui::pos2(
+            rect.left() + TEMPO_SEGMENT_PAD_X,
+            rect.center().y - parts.key_size.y / 2.0,
+        ),
+        parts.key_size,
     );
     paint_pill_at(
         ui,
         key_rect,
-        key_galley,
+        parts.key_galley,
         key_color,
         key_color.linear_multiply(PILL_FILL),
-        key_shift,
+        parts.key_shift,
     );
     let text_pos = egui::pos2(
-        key_rect.right() + gap,
-        rect.center().y - text_galley.rect.center().y,
+        key_rect.right() + TEMPO_SEGMENT_KEY_GAP,
+        rect.center().y - parts.text_galley.rect.center().y,
     );
-    painter.galley(text_pos, text_galley, text_color);
+    painter.galley(text_pos, parts.text_galley, text_color);
 }
 
-/// The capture waveform of the tempo dialog's live sources (ADR-0044): the last
+/// The auto-apply flag pill of the selector, painted into `rect` as laid out by
+/// [`tempo_source_selector`]: the status-bar toggle pills' language — dim while the
+/// flag is off, green while on, brightening under the pointer. Clicking dispatches
+/// `Action::ToggleAutoApply`; the tooltip explains the flag ([`tempo_auto_apply_tooltip`]).
+fn tempo_auto_apply_pill(
+    ui: &mut Ui,
+    theme: &Theme,
+    pane: &TempoPane,
+    rect: Rect,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    let on = pane.auto_apply;
+    let parts = text_pill_parts(ui, "Autoapply", toggle_pill_color(theme, on));
+    let mut response = ui.interact(rect, tempo_auto_apply_button_id(), sense);
+    if sense.senses_click() {
+        // Only the real render attaches the tooltip, as in [`tempo_source_segment`].
+        response = response.on_hover_text(tempo_auto_apply_tooltip(pane));
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        out.push(Input::Action(Action::ToggleAutoApply));
+    }
+    let fill = match (on, response.hovered()) {
+        (false, false) => BUTTON_FILL_OFF,
+        (false, true) => BUTTON_FILL_OFF + BUTTON_FILL_HOVER,
+        (true, false) => BUTTON_FILL_ON,
+        (true, true) => BUTTON_FILL_ON + BUTTON_FILL_HOVER,
+    };
+    paint_pill_at(
+        ui,
+        rect,
+        parts.galley,
+        parts.color,
+        parts.color.linear_multiply(fill),
+        parts.shift,
+    );
+}
+
+/// The apply button's color: the pane's accent while a rate is computable, dimmed
+/// (Subtext0, the status-pill off language) when none is.
+fn apply_pill_color(theme: &Theme, lit: bool) -> Color32 {
+    theme.color(if lit {
+        ColorName::Sky
+    } else {
+        ColorName::Subtext0
+    })
+}
+
+/// The apply button of the tempo pane (ADR-0047 amendment): a text-only pill beneath
+/// the rate preview, in the pane's accent while a rate is computable and dimmed
+/// (Subtext0, the status-pill off language) when none is — the app applies nothing
+/// then, as with the apply key. Clicking dispatches `Action::ApplyTapTempo` through
+/// the out vec, exactly like the auto-apply pill dispatches `ToggleAutoApply`; the
+/// tooltip names the dynamic apply key. Rendered in both the measuring and the real
+/// pass, so the fixed-section measurement carries it.
+fn tempo_apply_pill(
+    ui: &mut Ui,
+    theme: &Theme,
+    pane: &TempoPane,
+    out: &mut Vec<Input>,
+    sense: Sense,
+) {
+    let lit = pane.rate.is_some();
+    let parts = text_pill_parts(ui, "Apply", apply_pill_color(theme, lit));
+    let (rect, _) = ui.allocate_exact_size(parts.size, Sense::hover());
+    let mut response = ui.interact(rect, tempo_apply_button_id(), sense);
+    if sense.senses_click() {
+        // Only the real render attaches the tooltip, as in [`tempo_source_segment`].
+        response = response.on_hover_text(tempo_apply_tooltip(pane));
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        out.push(Input::Action(Action::ApplyTapTempo));
+    }
+    let fill = match (lit, response.hovered()) {
+        (false, false) => BUTTON_FILL_OFF,
+        (false, true) => BUTTON_FILL_OFF + BUTTON_FILL_HOVER,
+        (true, false) => BUTTON_FILL_ON,
+        (true, true) => BUTTON_FILL_ON + BUTTON_FILL_HOVER,
+    };
+    paint_pill_at(
+        ui,
+        rect,
+        parts.galley,
+        parts.color,
+        parts.color.linear_multiply(fill),
+        parts.shift,
+    );
+}
+
+/// The tap trigger graph of the tempo pane's Tap source (ADR-0047 amendment): the
+/// recorded tap triggers as a sequence of keyboard-trigger markers — thin vertical
+/// spikes rising from the bottom edge at each mark's age position, in the theme's sky —
+/// on the same framed background as the Ext capture wave and on the same ~30 s time
+/// axis as the BPM plot (age 0 at the right edge, oldest at the left, the app-pruned
+/// ring window). The tap count renders inside the graph as weak small text in the
+/// top-left corner (ADR-0047 amendment); empty marks render a centered hint, like the
+/// Ext wave before its first reading.
+fn tap_trigger_graph(ui: &mut Ui, theme: &Theme, pane: &TempoPane, height: f32) {
+    let marks = &pane.tap_marks;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.interact(rect, tap_wave_id(), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    graph_caption(ui, &painter, rect, "capture");
+    if pane.taps > 0 {
+        let plural = if pane.taps == 1 { "tap" } else { "taps" };
+        painter.text(
+            egui::pos2(rect.left() + 4.0, rect.top() + 2.0),
+            Align2::LEFT_TOP,
+            format!("{} {plural}", pane.taps),
+            TextStyle::Small.resolve(ui.style()),
+            visuals.weak_text_color(),
+        );
+    }
+    if marks.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "no taps yet",
+            TextStyle::Body.resolve(ui.style()),
+            visuals.weak_text_color(),
+        );
+        return;
+    }
+    // Markers rise from the bottom edge (inset like the plot's inner padding) to a
+    // third of the height from the top, so the sequence reads as a trigger lane.
+    let bottom = rect.bottom() - 2.0;
+    let top = rect.top() + rect.height() / 3.0;
+    let x = |age: f32| rect.right() - (age / LIVE_WINDOW_SECONDS).clamp(0.0, 1.0) * rect.width();
+    let stroke = Stroke::new(2.0, theme.color(ColorName::Sky));
+    for &age in marks {
+        let x = x(age);
+        painter.line_segment([egui::pos2(x, bottom), egui::pos2(x, top)], stroke);
+    }
+}
+
+/// The capture waveform of the tempo pane's Ext source (ADR-0044): the last
 /// ~30 s of input level peaks as scrolling min/max columns, oldest at the left —
 /// the file waveform's column pattern painted straight from the ViewModel's
 /// snapshot, raw `Painter` primitives; `Picture`/`MidCache` stay file-typed.
-fn live_capture_wave(ui: &mut Ui, theme: &Theme, wave: &[LivePeak]) {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), LIVE_WAVE_HEIGHT), Sense::hover());
+fn live_capture_wave(ui: &mut Ui, theme: &Theme, wave: &[LivePeak], height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.interact(rect, live_wave_id(), Sense::hover());
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    graph_caption(ui, &painter, rect, "capture");
     let mid = rect.center().y;
     let half = rect.height() / 2.0;
     painter.line_segment(
@@ -2666,18 +3602,28 @@ fn live_capture_wave(ui: &mut Ui, theme: &Theme, wave: &[LivePeak]) {
     }
 }
 
-/// The detected-BPM-over-time plot of the tempo dialog's live sources (ADR-0044):
-/// the reading history as a line over the same ~30 s window as the capture wave
-/// (age 0 at the right edge), plus a dashed horizontal reference at the track's
-/// tempo when one is usable — visually distinct from the data, in the status green
-/// with its BPM labeled. Raw `Painter` primitives, no plot dependency.
-fn live_tempo_plot(ui: &mut Ui, theme: &Theme, history: &[LiveTempoPoint], track_bpm: Option<f32>) {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), LIVE_PLOT_HEIGHT), Sense::hover());
-    ui.interact(rect, live_plot_id(), Sense::hover());
+/// The BPM-over-time plot shared by both tempo sources (ADR-0044, ADR-0047 amendment):
+/// the `(age, BPM)` points — Ext's reading history, Tap's tapped estimates — as a line
+/// over the same ~30 s window as the capture graph (age 0 at the right edge, oldest at
+/// the left), plus a dashed horizontal reference at the track's tempo when one is
+/// usable — visually distinct from the data, in the status green with its BPM labeled.
+/// `id` is the source's stable plot id and `empty_text` its empty-state hint. Raw
+/// `Painter` primitives, no plot dependency.
+fn tempo_bpm_plot(
+    ui: &mut Ui,
+    theme: &Theme,
+    points: &[(f32, f32)],
+    track_bpm: Option<f32>,
+    height: f32,
+    id: Id,
+    empty_text: &str,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.interact(rect, id, Sense::hover());
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    graph_caption(ui, &painter, rect, "detected BPM");
     let font = TextStyle::Small.resolve(ui.style());
     let sky = theme.color(ColorName::Sky);
     let green = theme.color(ColorName::Green);
@@ -2686,9 +3632,9 @@ fn live_tempo_plot(ui: &mut Ui, theme: &Theme, history: &[LiveTempoPoint], track
     // line never touches the frame; a flat history still gets a visible span.
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
-    for point in history {
-        lo = lo.min(point.bpm);
-        hi = hi.max(point.bpm);
+    for &(_, bpm) in points {
+        lo = lo.min(bpm);
+        hi = hi.max(bpm);
     }
     if let Some(track) = track_bpm {
         lo = lo.min(track);
@@ -2722,18 +3668,18 @@ fn live_tempo_plot(ui: &mut Ui, theme: &Theme, history: &[LiveTempoPoint], track
             green,
         );
     }
-    if history.is_empty() {
+    if points.is_empty() {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "no readings yet",
+            empty_text,
             font,
             visuals.weak_text_color(),
         );
     } else {
-        let points: Vec<egui::Pos2> = history
+        let points: Vec<egui::Pos2> = points
             .iter()
-            .map(|point| egui::pos2(x(point.age), y(point.bpm)))
+            .map(|&(age, bpm)| egui::pos2(x(age), y(bpm)))
             .collect();
         for &point in &points {
             painter.circle_filled(point, 2.0, sky);
@@ -2746,7 +3692,7 @@ fn live_tempo_plot(ui: &mut Ui, theme: &Theme, history: &[LiveTempoPoint], track
     }
 }
 
-fn modals(ui: &Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
+fn modals(ui: &Ui, theme: &Theme, view: &ViewModel) {
     let ctx = ui.ctx();
     match &view.modal {
         Some(Modal::ShelfPicker {
@@ -2760,50 +3706,18 @@ fn modals(ui: &Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
         }
         Some(Modal::Confirm { text, yes, no }) => {
             egui::Modal::new(Id::unique("confirm")).show(ctx, |ui| {
-                egui::Frame::new()
-                    .inner_margin(MODAL_INNER_PAD)
-                    .show(ui, |ui| {
-                        ui.set_max_width(420.0);
-                        ui.label(RichText::new(text).strong());
-                        ui.add_space(MODAL_SECTION_PAD);
-                        ui.horizontal(|ui| {
-                            key_pill(ui, theme, yes);
-                            ui.label("yes");
-                            ui.add_space(16.0);
-                            key_pill(ui, theme, no);
-                            ui.label("no");
-                        });
+                egui::Frame::new().inner_margin(INNER_PAD).show(ui, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(RichText::new(text).strong());
+                    ui.add_space(SECTION_PAD);
+                    ui.horizontal(|ui| {
+                        key_pill(ui, theme, yes);
+                        ui.label("yes");
+                        ui.add_space(16.0);
+                        key_pill(ui, theme, no);
+                        ui.label("no");
                     });
-            });
-        }
-        Some(Modal::TapTempo {
-            source,
-            taps,
-            tapped_bpm,
-            live,
-            track_bpm,
-            rate,
-            notice,
-            tap,
-            live_key,
-            apply,
-            cancel,
-        }) => {
-            let dialog = TempoDialog {
-                source: *source,
-                taps: *taps,
-                tapped_bpm: *tapped_bpm,
-                live: live.as_ref(),
-                track_bpm: *track_bpm,
-                rate: *rate,
-                notice: notice.as_deref(),
-                tap: tap.as_str(),
-                live_key: live_key.as_str(),
-                apply: apply.as_str(),
-                cancel: cancel.as_str(),
-            };
-            egui::Modal::new(Id::unique("tap-tempo")).show(ctx, |ui| {
-                tempo_dialog(ui, theme, &dialog, out);
+                });
             });
         }
         None => {}

@@ -1,5 +1,5 @@
 //! Tap tempo (ADR-0043): estimating an external beat from tap times, and the rate
-//! that matches the loaded track to it. Pure functions; the mode state lives in
+//! that matches the loaded track to it. Pure functions; the pane state lives in
 //! `app`.
 
 use std::time::{Duration, Instant};
@@ -14,17 +14,20 @@ const MIN_TAP_GAP: Duration = Duration::from_millis(100);
 const RESET_GAP: Duration = Duration::from_secs(2);
 
 /// Records a tap at `now`: a long gap starts a new series, a too-close tap is
-/// ignored as a repeat.
-pub(crate) fn push_tap(taps: &mut Vec<Instant>, now: Instant) {
+/// ignored as a repeat. Returns whether the tap was recorded — true exactly when
+/// the series changed (a push, or a clear+push on a gap reset), false for an
+/// ignored repeat.
+pub(crate) fn push_tap(taps: &mut Vec<Instant>, now: Instant) -> bool {
     if let Some(&last) = taps.last() {
         let gap = now.saturating_duration_since(last);
         if gap > RESET_GAP {
             taps.clear();
         } else if gap < MIN_TAP_GAP {
-            return;
+            return false;
         }
     }
     taps.push(now);
+    true
 }
 
 /// The tempo the taps estimate: 60 / the mean inter-tap interval — the span over
@@ -80,9 +83,15 @@ mod tests {
         let base = Instant::now();
         let mut series = taps(&[0, 500]);
         let restart = base + Duration::from_millis(3_000);
-        push_tap(&mut series, restart);
+        assert!(
+            push_tap(&mut series, restart),
+            "the gap reset records the tap"
+        );
         assert_eq!(series, vec![restart]);
-        push_tap(&mut series, base + Duration::from_millis(3_500));
+        assert!(
+            push_tap(&mut series, base + Duration::from_millis(3_500)),
+            "a tap within the gap records"
+        );
         assert_eq!(estimate_bpm(&series), Some(120.0));
     }
 
@@ -91,9 +100,15 @@ mod tests {
         let base = Instant::now();
         let first = base;
         let mut series = vec![first];
-        push_tap(&mut series, base + Duration::from_millis(50));
+        assert!(
+            !push_tap(&mut series, base + Duration::from_millis(50)),
+            "a repeat is not recorded"
+        );
         assert_eq!(series, vec![first]);
-        push_tap(&mut series, base + Duration::from_millis(500));
+        assert!(
+            push_tap(&mut series, base + Duration::from_millis(500)),
+            "a tap past the repeat gap records"
+        );
         assert_eq!(series.len(), 2);
     }
 

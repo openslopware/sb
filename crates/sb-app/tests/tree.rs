@@ -252,10 +252,12 @@ fn tree_rows_show_the_shelves_a_file_sits_on() {
 }
 
 #[test]
-fn tab_switches_focus_between_panes() {
+fn tab_cycles_focus_through_the_visible_panes() {
     let mut h = setup(LIBRARY).build();
     h.press(Key::Tab);
     assert_eq!(h.view().focus, Pane::Shelves);
+    h.press(Key::Tab);
+    assert_eq!(h.view().focus, Pane::Tempo);
     h.press(Key::Tab);
     assert_eq!(h.view().focus, Pane::Tree);
 }

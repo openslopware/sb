@@ -21,6 +21,9 @@ pub enum StateKey {
     RootSession(PathBuf),
     /// Global shelves-pane state, stored as the top-level `[shelves]` table.
     Shelves,
+    /// App-owned view visibility (ADR-0047), stored as the top-level `[views]` table in
+    /// state.toml.
+    Views,
     /// The frontend's pane sizes, stored as the top-level [layout] table.
     Layout,
     /// The frontend's zoom and mode, stored as the top-level [waveform] table.
@@ -67,6 +70,27 @@ impl<S: StateStore + ?Sized> StateStoreExt for S {}
 #[serde(default)]
 pub struct ShelvesState {
     pub last_used: Option<ShelfName>,
+}
+
+/// Payload of the global `[views]` table (ADR-0047): which toggleable views are visible.
+/// Field names match `Pane`'s serde names. A missing or old table means all views visible,
+/// so the default is all-true rather than derived.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewsState {
+    pub tree: bool,
+    pub shelves: bool,
+    pub tempo: bool,
+}
+
+impl Default for ViewsState {
+    fn default() -> Self {
+        Self {
+            tree: true,
+            shelves: true,
+            tempo: true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -157,5 +181,71 @@ mod tests {
         assert_eq!(state.last_used.unwrap().as_str(), "Kicks");
         let unset: ShelvesState = toml::from_str("future_key = 1\n").unwrap();
         assert_eq!(unset, ShelvesState::default(), "unknown keys are ignored");
+    }
+
+    #[test]
+    fn views_state_loads_all_visible_when_the_table_is_missing() {
+        let store = StubStore::default();
+        assert_eq!(
+            store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+            ViewsState::default(),
+            "a missing [views] table means all views visible"
+        );
+
+        let hidden = ViewsState {
+            tree: true,
+            shelves: true,
+            tempo: false,
+        };
+        store.save_slice(&StateKey::Views, &hidden).unwrap();
+        assert_eq!(
+            store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+            hidden
+        );
+        assert_eq!(
+            store.load_slice::<ViewsState>(&StateKey::Shelves).unwrap(),
+            ViewsState::default(),
+            "other keys are untouched"
+        );
+    }
+
+    #[test]
+    fn views_state_defaults_to_all_views_visible() {
+        assert_eq!(
+            ViewsState::default(),
+            ViewsState {
+                tree: true,
+                shelves: true,
+                tempo: true,
+            }
+        );
+        let state: ViewsState = toml::from_str("").unwrap();
+        assert_eq!(
+            state,
+            ViewsState::default(),
+            "a missing [views] table means all views visible"
+        );
+    }
+
+    #[test]
+    fn views_state_round_trips_and_partial_tables_default_to_visible() {
+        let state = ViewsState {
+            tree: false,
+            shelves: true,
+            tempo: false,
+        };
+        let text = toml::to_string(&state).unwrap();
+        assert_eq!(toml::from_str::<ViewsState>(&text).unwrap(), state);
+
+        let partial: ViewsState = toml::from_str("tempo = false\n").unwrap();
+        assert_eq!(
+            partial,
+            ViewsState {
+                tree: true,
+                shelves: true,
+                tempo: false,
+            },
+            "views missing from the table default to visible"
+        );
     }
 }

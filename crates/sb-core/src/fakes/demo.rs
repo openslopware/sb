@@ -119,6 +119,8 @@ impl DemoApp {
         let (len, cursor) = match self.view.focus {
             Pane::Tree => (self.view.tree.rows.len(), &mut self.view.tree.cursor),
             Pane::Shelves => (self.view.shelves.rows.len(), &mut self.view.shelves.cursor),
+            // The tempo pane has no list cursor.
+            Pane::Tempo => return,
         };
         if len > 0 {
             let at = cursor.unwrap_or(0) as isize + delta;
@@ -198,6 +200,7 @@ impl DemoApp {
                 let list = match pane {
                     Pane::Tree => &mut self.view.tree.cursor,
                     Pane::Shelves => &mut self.view.shelves.cursor,
+                    Pane::Tempo => return,
                 };
                 *list = Some(index);
             }
@@ -205,6 +208,7 @@ impl DemoApp {
                 self.view.focus = match self.view.focus {
                     Pane::Tree => Pane::Shelves,
                     Pane::Shelves => Pane::Tree,
+                    Pane::Tempo => Pane::Tree,
                 }
             }
             Action::TogglePlay => {
@@ -462,11 +466,14 @@ fn canned_view() -> ViewModel {
             rows: tree,
             cursor: Some(3),
         },
+        tree_visible: true,
         shelves: ListView {
             rows: shelves,
             cursor: Some(0),
         },
+        shelves_visible: true,
         modal: None,
+        tempo: None,
         help: None,
         status: Some(Status {
             text: "demo mode: canned data".into(),
