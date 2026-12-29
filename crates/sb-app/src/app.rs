@@ -81,6 +81,28 @@ const LIVE_HISTORY_WINDOW: Duration = Duration::from_secs(30);
 /// Hard bound on the history ring on top of [`LIVE_HISTORY_WINDOW`].
 const LIVE_HISTORY_CAP: usize = 4096;
 
+/// Pushes `value` onto a display ring, pruning entries older than
+/// [`LIVE_HISTORY_WINDOW`] and capping the ring at [`LIVE_HISTORY_CAP`], oldest first —
+/// the live reading ring's bounding (ADR-0044), shared by the tap graphs (ADR-0047
+/// amendment). `stamp` reads an entry's time.
+fn push_display_ring<T>(
+    ring: &mut VecDeque<T>,
+    value: T,
+    stamp: impl Fn(&T) -> Instant,
+    now: Instant,
+) {
+    while ring
+        .front()
+        .is_some_and(|entry| now.saturating_duration_since(stamp(entry)) > LIVE_HISTORY_WINDOW)
+    {
+        ring.pop_front();
+    }
+    if ring.len() >= LIVE_HISTORY_CAP {
+        ring.pop_front();
+    }
+    ring.push_back(value);
+}
+
 /// The focus cycle order of the toggleable panes (ADR-0047).
 const PANE_ORDER: [Pane; 3] = [Pane::Tree, Pane::Shelves, Pane::Tempo];
 
@@ -118,6 +140,14 @@ struct TempoState {
     /// The tap times of the current series (ADR-0043); preserved across source switches and
     /// hide/show.
     taps: Vec<Instant>,
+    /// Tap trigger times for the upper capture graph (ADR-0047 amendment), Tap source
+    /// only. Display history: the 2 s series gap does not reset it, source switches and
+    /// hide preserve it, cancel clears it; bounded like the live rings.
+    tap_marks: VecDeque<Instant>,
+    /// `(time, estimate)` points for the lower BPM plot, pushed after each recorded tap
+    /// whose series yields a computable estimate — from the second tap of a series onward
+    /// (ADR-0047 amendment). Same display-history semantics and bounding as `tap_marks`.
+    tap_estimates: VecDeque<(Instant, f32)>,
     /// Capture-waveform buckets, oldest first, capped by [`LIVE_WAVE_CAP`].
     wave: VecDeque<LivePeak>,
     /// Detected tempo readings as `(at, bpm, confidence)`, oldest first, covering
@@ -141,6 +171,8 @@ impl Default for TempoState {
             source: TempoSource::Tap,
             auto_apply: false,
             taps: Vec::new(),
+            tap_marks: VecDeque::new(),
+            tap_estimates: VecDeque::new(),
             wave: VecDeque::new(),
             history: VecDeque::new(),
             reading: None,
@@ -1123,16 +1155,36 @@ impl App {
     /// One tap of the beat (ADR-0043). The tap key resolves while the pane is visible,
     /// focused or not (ADR-0047); a tap arriving while the pane is hidden is ignored — the
     /// keymap cannot produce it, and a stray action must not record taps. A switch press
-    /// never records a tap: only the Tap source does (ADR-0044). With the auto-apply flag
-    /// on, each tap that changes the estimate applies the new rate at once — the rate
-    /// tracks the tapped beat continuously, no Enter needed (ADR-0047 amendment).
+    /// never records a tap: only the Tap source does (ADR-0044). Every recorded tap marks
+    /// the trigger graph and, from the second tap of a series onward, points the BPM plot
+    /// with its estimate (ADR-0047 amendment) — display history that the series gap does
+    /// not reset. With the auto-apply flag on, each tap that changes the estimate applies
+    /// the new rate at once — the rate tracks the tapped beat continuously, no Enter
+    /// needed (ADR-0047 amendment).
     fn tempo_tap(&mut self) {
         if !self.views.tempo || self.tempo.source != TempoSource::Tap {
             return;
         }
         let now = self.ports.clock.now();
         let previous = self.tap_rate();
+        let len_before = self.tempo.taps.len();
+        let last_before = self.tempo.taps.last().copied();
         tap_tempo::push_tap(&mut self.tempo.taps, now);
+        // A tap is recorded when push_tap accepted it into the series; key repeats are
+        // ignored and leave no mark.
+        let recorded =
+            self.tempo.taps.len() != len_before || self.tempo.taps.last().copied() != last_before;
+        if recorded {
+            push_display_ring(&mut self.tempo.tap_marks, now, |at| *at, now);
+            if let Some(bpm) = tap_tempo::estimate_bpm(&self.tempo.taps) {
+                push_display_ring(
+                    &mut self.tempo.tap_estimates,
+                    (now, bpm),
+                    |point| point.0,
+                    now,
+                );
+            }
+        }
         if self.tempo.auto_apply {
             let rate = self.tap_rate();
             if rate.is_some()
@@ -1198,11 +1250,13 @@ impl App {
     }
 
     /// Esc while the tempo pane holds focus (ADR-0047): a full reset — stop the capture,
-    /// revert the rate when the flag is on, clear the tap series and the live rings, back
-    /// to the Tap source with the flag off — but the pane stays visible.
+    /// revert the rate when the flag is on, clear the tap series, the tap graphs and the
+    /// live rings, back to the Tap source with the flag off — but the pane stays visible.
     fn cancel_tempo(&mut self) {
         self.stop_tempo_tracking();
         self.tempo.taps.clear();
+        self.tempo.tap_marks.clear();
+        self.tempo.tap_estimates.clear();
         self.tempo.wave.clear();
         self.tempo.history.clear();
         self.tempo.reading = None;
@@ -2334,15 +2388,12 @@ impl App {
                 let mut track = None;
                 if self.views.tempo && self.tempo.source == TempoSource::Ext {
                     self.tempo.reading = Some((bpm, confidence));
-                    while self.tempo.history.front().is_some_and(|(at, ..)| {
-                        now.saturating_duration_since(*at) > LIVE_HISTORY_WINDOW
-                    }) {
-                        self.tempo.history.pop_front();
-                    }
-                    if self.tempo.history.len() >= LIVE_HISTORY_CAP {
-                        self.tempo.history.pop_front();
-                    }
-                    self.tempo.history.push_back((now, bpm, confidence));
+                    push_display_ring(
+                        &mut self.tempo.history,
+                        (now, bpm, confidence),
+                        |point| point.0,
+                        now,
+                    );
                     // With the auto-apply flag on, the rate follows each confident reading;
                     // dropouts and low-confidence readings hold the last rate (ADR-0044
                     // decision 6, keyed on the flag since the ADR-0047 amendment).
@@ -2533,12 +2584,36 @@ impl App {
                         .map(|(bpm, track)| tap_tempo::matching_rate(bpm, track)),
                 }
             };
+            // The tap graphs (ADR-0047 amendment): trigger ages for the upper capture graph
+            // and (age, BPM) estimate points for the lower plot, on the same age time base
+            // as the Ext plot and oldest first — filled exactly when the source is Tap,
+            // empty in Ext (mirroring live's some-iff-Ext contract).
+            let (tap_marks, tap_estimates) = if source == TempoSource::Tap {
+                (
+                    self.tempo
+                        .tap_marks
+                        .iter()
+                        .filter(|at| now.saturating_duration_since(**at) <= LIVE_HISTORY_WINDOW)
+                        .map(|at| now.saturating_duration_since(*at).as_secs_f32())
+                        .collect(),
+                    self.tempo
+                        .tap_estimates
+                        .iter()
+                        .filter(|(at, _)| now.saturating_duration_since(*at) <= LIVE_HISTORY_WINDOW)
+                        .map(|(at, bpm)| (now.saturating_duration_since(*at).as_secs_f32(), *bpm))
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             TempoPane {
                 source,
                 auto_apply: self.tempo.auto_apply,
                 taps: self.tempo.taps.len(),
                 tapped_bpm,
                 live,
+                tap_marks,
+                tap_estimates,
                 track_bpm,
                 rate,
                 notice: self.tempo.notice.clone(),
@@ -2863,4 +2938,40 @@ fn export_summary(shelf: &ShelfName, report: &ExportReport) -> String {
         text.push_str(&format!(" ({})", reasons.join("; ")));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_rings_prune_by_window_and_cap() {
+        let base = Instant::now();
+        // Window: an entry older than LIVE_HISTORY_WINDOW is pruned on the next push.
+        let mut ring: VecDeque<Instant> = VecDeque::new();
+        push_display_ring(&mut ring, base, |at| *at, base);
+        let later = base + Duration::from_secs(31);
+        push_display_ring(&mut ring, later, |at| *at, later);
+        assert_eq!(ring.len(), 1, "the 31 s old entry was pruned");
+        assert_eq!(ring.front(), Some(&later));
+        // Cap: LIVE_HISTORY_CAP entries max, oldest dropped first. (Through tempo_tap the
+        // cap is unreachable — the 100 ms minimum tap gap keeps at most ~300 marks inside
+        // the 30 s window — so it is guarded here at the ring itself.)
+        let mut ring: VecDeque<Instant> = VecDeque::new();
+        let now = base + Duration::from_secs(1);
+        for i in 0..(LIVE_HISTORY_CAP + 10) {
+            push_display_ring(
+                &mut ring,
+                base + Duration::from_millis(i as u64),
+                |at| *at,
+                now,
+            );
+        }
+        assert_eq!(ring.len(), LIVE_HISTORY_CAP);
+        assert_eq!(
+            ring.front(),
+            Some(&(base + Duration::from_millis(10))),
+            "the oldest entries were dropped"
+        );
+    }
 }

@@ -88,6 +88,7 @@ fn the_pane_is_visible_by_default_in_the_tap_source() {
     assert_eq!(pane.flag, "Ctrl+a");
     assert_eq!(pane.apply, "Enter");
     assert_eq!(pane.cancel, "Esc");
+    assert!(pane.tap_marks.is_empty() && pane.tap_estimates.is_empty());
     assert!(h.view().tree_visible && h.view().shelves_visible);
 }
 
@@ -321,4 +322,133 @@ fn transport_keys_work_while_the_pane_is_visible() {
     );
     h.ch('L');
     assert!(h.view().looping, "the loop key works with the pane focused");
+}
+
+#[test]
+fn marks_record_every_recorded_tap() {
+    let mut h = playing();
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 50]);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 1);
+    assert_eq!(
+        pane.tap_marks.len(),
+        1,
+        "an ignored key repeat leaves no mark"
+    );
+    h.advance_ms(500);
+    h.ch('t');
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 2);
+    assert_eq!(
+        pane.tap_marks.len(),
+        2,
+        "every recorded tap marks the trigger graph"
+    );
+}
+
+#[test]
+fn estimates_record_from_the_second_tap_of_a_series() {
+    let mut h = playing();
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 500]);
+    let pane = tempo_pane(&h);
+    assert_eq!(
+        pane.tap_estimates,
+        vec![(0.0, 120.0)],
+        "one point from the second tap of the series"
+    );
+    h.advance_ms(500);
+    h.ch('t');
+    let pane = tempo_pane(&h);
+    assert_eq!(
+        pane.tap_estimates,
+        vec![(0.5, 120.0), (0.0, 120.0)],
+        "oldest first, one point per recorded tap with a computable estimate"
+    );
+    // The 2 s gap resets the series but not the display history.
+    h.advance_ms(3_000);
+    h.ch('t');
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 1, "the gap started a new series");
+    assert_eq!(pane.tap_marks.len(), 4, "marks are display history");
+    assert_eq!(pane.tap_estimates.len(), 2, "estimates are display history");
+}
+
+#[test]
+fn tap_graphs_derive_ages_oldest_first_exactly_when_tap() {
+    let mut h = playing();
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 500]);
+    h.advance_ms(250);
+    h.tick();
+    let pane = tempo_pane(&h);
+    assert_eq!(
+        pane.tap_marks,
+        vec![0.75, 0.25],
+        "trigger ages in seconds, oldest first"
+    );
+    assert_eq!(pane.tap_estimates, vec![(0.25, 120.0)]);
+    // Ext carries no tap graphs, mirroring live's some-iff-Ext contract.
+    h.ch('e');
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.source, TempoSource::Ext);
+    assert!(pane.tap_marks.is_empty() && pane.tap_estimates.is_empty());
+    assert!(pane.live.is_some());
+    // Back in Tap the graphs return, preserved across the switch.
+    h.ch('t');
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.tap_marks.len(), 2);
+    assert_eq!(pane.tap_estimates.len(), 1);
+}
+
+#[test]
+fn tap_rings_prune_by_window_with_the_test_clock() {
+    let mut h = playing();
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 500]);
+    h.advance_ms(31_000);
+    h.ch('t');
+    // The gap reset the series; the push pruned both 31 s old marks, and the stale
+    // estimate aged out of the plot.
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 1);
+    assert_eq!(
+        pane.tap_marks,
+        vec![0.0],
+        "entries older than 30 s leave the graph"
+    );
+    assert!(pane.tap_estimates.is_empty());
+    // A second tap of the new series points the plot again; the stale point was pruned
+    // from the ring on that push.
+    h.advance_ms(500);
+    h.ch('t');
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.tap_marks, vec![0.5, 0.0]);
+    assert_eq!(pane.tap_estimates, vec![(0.0, 120.0)]);
+}
+
+#[test]
+fn tap_rings_clear_on_cancel_and_survive_hide_and_source_switches() {
+    let mut h = playing();
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 500]);
+    // Hide preserves the display history.
+    h.ch('p');
+    h.ch('t');
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.tap_marks.len(), 2);
+    assert_eq!(pane.tap_estimates.len(), 1);
+    // Source switches preserve it too (derived only while Tap).
+    h.ch('e');
+    h.ch('t');
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.tap_marks.len(), 2);
+    assert_eq!(pane.tap_estimates.len(), 1);
+    // Cancel clears series and graphs.
+    h.press(Key::Esc);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 0);
+    assert!(pane.tap_marks.is_empty() && pane.tap_estimates.is_empty());
+    assert!(h.view().tempo.is_some(), "Esc keeps the pane visible");
 }
