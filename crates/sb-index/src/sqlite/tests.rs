@@ -610,6 +610,11 @@ fn rollback_crash_helper() {
 
 #[cfg(unix)]
 fn crash_with_uncommitted_generation(db: &Path) {
+    // Serialize against tests holding advisory locks: the forked child inherits their lock
+    // fds and keeps the flocks alive until its exec (see selection::lock_hold_guard). The
+    // ready line is printed post-exec, so the inherited descriptors are closed by the time
+    // the guard drops.
+    let _guard = crate::selection::lock_hold_guard();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .arg("sqlite::tests::rollback_crash_helper")
         .arg("--exact")
@@ -667,6 +672,10 @@ fn crash_left_hot_rollback_journal_uses_fallback_without_touching_root() {
     let names_before = sidecar_names(&root.join(ROOT_LOCAL_DIR));
     let xdg = TempDir::new().unwrap();
     let locks = TempDir::new().unwrap();
+    // Taken only after the spawn above (the spawn helper holds the mutex itself): held across
+    // the drop-then-relock below so no crash-helper child can inherit these lock fds
+    // (see selection::lock_hold_guard).
+    let _guard = crate::selection::lock_hold_guard();
     let selected = crate::open_stores(&root, Some(xdg.path()), Some(locks.path()));
     assert_eq!(
         selected.store.persistence(),
@@ -1461,6 +1470,10 @@ fn crash_left_wal_is_bypassed_without_creating_shm() {
     let before_names = sidecar_names(&copied_root.join(ROOT_LOCAL_DIR));
     let xdg = TempDir::new().unwrap();
     let locks = TempDir::new().unwrap();
+    // Held across the drop-then-relock below: a crash-helper child forked in between would
+    // inherit the lock fds and keep the flocks alive until its exec
+    // (see selection::lock_hold_guard).
+    let _guard = crate::selection::lock_hold_guard();
     let selected = crate::open_stores(&copied_root, Some(xdg.path()), Some(locks.path()));
     assert_eq!(selected.store.persistence(), IndexPersistence::XdgFallback);
     assert_eq!(fs::read(&copied_db).unwrap(), before_db);

@@ -174,6 +174,27 @@ fn try_lock(path: &Path) -> std::io::Result<Lock> {
     }
 }
 
+/// Test-only mutex serializing tests that hold advisory locks against tests that spawn child
+/// processes.
+///
+/// `try_lock` keeps each flock alive via a live `File`, and a flock belongs to the open file
+/// description: a child forked while a lock file is open inherits the descriptor and keeps the
+/// lock until its exec (CLOEXEC), even after the parent thread closed its own copy. A test
+/// that drops a [`SelectedStore`] and immediately re-acquires the same lock path then sees
+/// spurious contention. Reproduced under strace: the crash-helper spawn's
+/// clone3(CLONE_VM|CLONE_VFORK) inherited the victim's lock fd, the victim's re-flock failed
+/// with EAGAIN, and the child's exec released the lock 42us later. No parent-side call can
+/// prevent descriptor inheritance at fork time, and the lock primitive cannot change (these
+/// tests rely on intra-process contention between separate open descriptions), so spawning
+/// tests must never overlap lock-holding tests. Tests that drop a SelectedStore and re-open
+/// the same root hold this mutex across both `open_stores` calls; the crash-helper spawn in
+/// sqlite/tests.rs holds it from before `spawn` until the child's post-exec ready line.
+#[cfg(test)]
+pub(crate) fn lock_hold_guard() -> MutexGuard<'static, ()> {
+    static M: Mutex<()> = Mutex::new(());
+    M.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The selected store: delegates to the inner store, holds the lock files so the locks stay
 /// alive, and reports lock contention with priority over the inner health.
 struct SelectedStoreImpl {
