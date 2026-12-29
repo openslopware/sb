@@ -4933,3 +4933,163 @@ fn any_title_coverage_is_masked() {
         }
     }
 }
+
+/// Builds the real App over fake adapters, as the binary composes it.
+fn real_app(files: &[&str]) -> sb_app::App {
+    use sb_app::{App, Ports, Startup};
+    use sb_core::fakes::{
+        FakeAnalysis, FakeExporter, FakeLibrary, FakeLiveInput, FakePlayer, LoadReply, ManualClock,
+        MemSettingsStore, MemShelfStore, MemStateStore,
+    };
+    use sb_core::{Settings, ShelfSet, ShelvesState, event_channel};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let root = Path::new("/lib");
+    let (sink, queue, _wake) = event_channel();
+    let library = FakeLibrary::with_files(sink.clone(), root, files);
+    let player = FakePlayer::new(sink.clone());
+    player.set_load_reply(LoadReply::Loaded {
+        frames: Some(44100),
+        sample_rate: 44100,
+    });
+    let ports = Ports {
+        library: Box::new(library),
+        player: Box::new(player),
+        analysis: Box::new(FakeAnalysis::new(sink.clone())),
+        exporter: Box::new(FakeExporter::new(sink.clone())),
+        shelf_store: Box::new(MemShelfStore::new(ShelfSet::new())),
+        settings_store: Box::new(MemSettingsStore::new(Settings::default())),
+        state_store: Arc::new(MemStateStore::new()),
+        clock: Box::new(ManualClock::new()),
+        live_input: Box::new(FakeLiveInput::new()),
+        file_exists: Box::new(|_| true),
+    };
+    let startup = Startup {
+        root: root.to_path_buf(),
+        export_root: root.join("exports"),
+        settings: Ok(Settings::default()),
+        shelves: Ok(ShelfSet::new()),
+        session: Ok(None),
+        shelves_state: Ok(ShelvesState::default()),
+    };
+    App::new(ports, startup, queue)
+}
+
+/// The cursor row must stay rendered when the tree's content size changes under it: dirs
+/// expanding in a burst, the filter applied, results arriving, the term cleared. egui applies
+/// an explicit scroll offset against the previous frame's content bounds, and its rubber-band
+/// spring then drags the view for many frames — off the cursor row, which the follow logic
+/// cannot correct because the cursor index did not change. theme.apply disables rubber-banding;
+/// without it this test fails within a few frames of the first content change.
+#[test]
+fn cursor_row_stays_rendered_when_content_size_changes() {
+    let mut files: Vec<String> = Vec::new();
+    for d in 0..30 {
+        for f in 0..10 {
+            files.push(format!("d{d:02}/f{f:02}.wav"));
+        }
+    }
+    files.push("d29/kick.wav".into());
+    let file_refs: Vec<&str> = files.iter().map(String::as_str).collect();
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut h = Harness::run(
+        Box::new(real_app(&file_refs)),
+        log,
+        vec2(1200.0, 800.0),
+        MemStateStore::new(),
+    );
+    crate::install(&h.ctx, &crate::Theme::default());
+
+    let assert_cursor_rendered = |h: &Harness, what: &str| {
+        let v = h.view();
+        let Some(cursor) = v.tree.cursor else {
+            return; // empty tree: nothing to keep visible
+        };
+        assert!(
+            h.ctx.read_response(row_id(Pane::Tree, cursor)).is_some(),
+            "{what}: cursor row {cursor} ({:?}) not rendered; offset={:.0} viewport={:.0} followed={:?}",
+            v.tree.rows[cursor].name,
+            h.frontend.tree.offset,
+            h.frontend.tree.viewport,
+            h.frontend.tree.followed
+        );
+    };
+
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert_cursor_rendered(&h, "settled");
+
+    // Expand 29 dirs in one burst, like one tick draining many listing events.
+    for d in 0..29 {
+        let name = format!("d{d:02}");
+        let index = h
+            .view()
+            .tree
+            .rows
+            .iter()
+            .position(|r| r.name == name)
+            .unwrap();
+        h.frontend.app.dispatch(Input::Action(Action::SelectRow {
+            pane: Pane::Tree,
+            index,
+        }));
+        h.frontend.app.dispatch(Input::Action(Action::Activate));
+        h.frontend.app.tick();
+    }
+    for i in 0..8 {
+        h.frame(vec![]);
+        assert_cursor_rendered(&h, &format!("post-expand frame {i}"));
+    }
+
+    // Filter to the single hit in the last dir, then reveal it with n.
+    h.frame(vec![text("/")]);
+    h.frame(vec![text("kick")]);
+    for i in 0..4 {
+        h.frame(vec![]);
+        assert_cursor_rendered(&h, &format!("typed frame {i}"));
+    }
+    h.frame(vec![key(egui::Key::Enter)]);
+    for i in 0..4 {
+        h.frame(vec![]);
+        assert_cursor_rendered(&h, &format!("results frame {i}"));
+    }
+    h.frame(vec![text("n")]);
+    for i in 0..8 {
+        h.frame(vec![]);
+        assert_cursor_rendered(&h, &format!("reveal frame {i}"));
+    }
+
+    // Clear the term: the user's report. The cursor returns to the hit and the view must
+    // follow it, on every frame after the content size changes back.
+    h.frame(vec![text("/")]);
+    h.frame(vec![key(egui::Key::Escape)]);
+    for i in 0..10 {
+        h.frame(vec![]);
+        assert_cursor_rendered(&h, &format!("clear frame {i}"));
+    }
+    assert_eq!(
+        h.view().tree.rows[h.view().tree.cursor.unwrap()].name,
+        "kick.wav",
+        "clearing returns the cursor to the revealed hit"
+    );
+
+    // A term that hides everything parks the cursor; clearing restores it into view.
+    h.frame(vec![text("/")]);
+    h.frame(vec![text("zzz")]);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(h.view().tree.rows.is_empty());
+    h.frame(vec![key(egui::Key::Escape)]);
+    for i in 0..10 {
+        h.frame(vec![]);
+        assert_cursor_rendered(&h, &format!("regrow frame {i}"));
+    }
+    assert_eq!(
+        h.view().tree.rows[h.view().tree.cursor.unwrap()].name,
+        "kick.wav"
+    );
+}

@@ -325,6 +325,13 @@ impl Theme {
                 font.size *= scale;
             }
         }
+        // No overscroll spring: egui applies an explicit scroll offset against the previous
+        // frame's content bounds, so when the tree's row count changes (filter applied or
+        // cleared, listings arriving) the rubber-band spring drags the view for many frames —
+        // away from the cursor row, which the follow logic cannot correct because the cursor
+        // index did not change. With rubber-banding off, the offset is clamped to this frame's
+        // bounds at the end of the frame instead. Mouse-wheel scrolling is unaffected.
+        style.spacing.scroll.kinetic.rubber_band = false;
     }
 
     pub(crate) fn visuals(&self) -> Visuals {
