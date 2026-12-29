@@ -44,9 +44,10 @@ second key, the modal prompt and the confirm step.
 - **Ctrl+L clears the term from anywhere, keeping keyboard focus** (bound in Global and in the
   search input's context). Ctrl+K moved into the app keymap next to `/` — the frontend no longer
   dispatches it — and help rows join multiple keys with `, ` so `/, Ctrl+k` reads cleanly.
-- **While the input holds keyboard focus, a tooltip below the bar lists the search shortcuts**,
-  with rows produced from the keymap (`ViewModel.search_hints`) so they cannot drift from the
-  bindings. It dismisses with the focus (Enter, Esc, click-away).
+- **While the input holds keyboard focus with an empty term, a tooltip below the bar lists the
+  search shortcuts** — the first typed character hides it. Rows are produced from the keymap
+  (`ViewModel.search_hints`) so they cannot drift from the bindings. It dismisses with the focus
+  (Enter, Esc, click-away).
 - **ADR-0030's remaining decisions stand**, restated here so the tombstoned ADR's living parts
   have a current home: the hold key stays exclusively the frontend's, and Backspace owns
   collapse/parent in Tree and Shelves.

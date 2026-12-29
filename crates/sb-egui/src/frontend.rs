@@ -857,10 +857,11 @@ fn search_box(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             }
         });
     });
-    // Shortcut tooltip while the input holds keyboard focus (ADR-0046). Driven by the view
-    // state, so Enter, Esc and click-away dismiss it together with the focus; non-interactable
-    // so clicks pass through to the rows beneath.
-    if focused && !view.search_hints.is_empty() {
+    // Shortcut tooltip while the input holds keyboard focus with an empty term (ADR-0046):
+    // the first typed character hides it. Driven by the view state, so Enter, Esc and
+    // click-away dismiss it together with the focus; non-interactable so clicks pass through
+    // to the rows beneath.
+    if focused && view.search.term.is_empty() && !view.search_hints.is_empty() {
         let bar = inner.response.rect;
         egui::Area::new(egui::Id::unique("search_hints"))
             .order(egui::Order::Tooltip)

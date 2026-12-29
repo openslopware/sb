@@ -3294,13 +3294,14 @@ fn the_search_box_spans_the_pane_and_clicks_anywhere_focus_it() {
 }
 
 #[test]
-fn the_search_tooltip_lists_shortcuts_only_while_focused() {
+fn the_search_tooltip_lists_shortcuts_only_while_focused_and_empty() {
     let mut view = DemoApp::new().view().clone();
-    view.search.term = "kick".into();
     view.search_hints = vec![
         ("/, Ctrl+k".into(), "zzfocus zzinput".into()),
         ("Ctrl+l".into(), "zzclear zzterm".into()),
     ];
+
+    // Focused with an empty term: the tooltip shows.
     view.search.focused = true;
     let mut h = Harness::showing(view.clone());
     let shown = rendered_text(&h.frame(vec![]));
@@ -3308,6 +3309,15 @@ fn the_search_tooltip_lists_shortcuts_only_while_focused() {
     assert!(shown.contains("zzclear zzterm"), "{shown}");
     assert!(shown.contains("Ctrl+l"), "{shown}");
 
+    // The first typed character hides it, even while still focused.
+    view.search.term = "k".into();
+    let mut h = Harness::showing(view.clone());
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(!shown.contains("zzfocus zzinput"), "{shown}");
+    assert!(!shown.contains("zzclear zzterm"), "{shown}");
+
+    // Unfocused with an empty term: no tooltip either.
+    view.search.term.clear();
     view.search.focused = false;
     let mut h = Harness::showing(view);
     let shown = rendered_text(&h.frame(vec![]));
