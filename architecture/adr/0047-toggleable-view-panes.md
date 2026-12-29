@@ -72,11 +72,17 @@ keyboard contract collides with browsing and playback bindings.
    visible; a persisted focus on a hidden view is clamped on restore.
 5. **Visibility is app-owned**, persisted as a global `[views]` table in `state.toml` (default
    all visible). Pane sizes stay in the frontend-owned `[layout]` slice (ADR-0036), whose
-   shape changes: the files/player split drag now sets the file browser height, replacing the
-   old player-height field whose persisted values become ignored, and the tempo column width
-   is added. On first run (no persisted file-browser height) the file browser's height
-   defaults to a share of the window height (~45%), clamped to the slice's range; persisted
-   drags win afterwards.
+   shape changes: **the split drag sets the player height, and the player height is the
+   persisted quantity** — with a fixed first-run default (500) and a fixed small minimum
+   (200), in logical pixels and not proportional to the window — and the tempo column width
+   is added. The file browser fills whatever is left and absorbs window resizes: it grows
+   when the window grows, shrinks to its own minimum first when the window shrinks, and only
+   then does the player yield transiently, without overwriting the stored choice. First-launch
+   migration is unambiguous: an ADR-0047-era persisted browser height (the intermediate
+   `files_height` field) migrates to the player height (`player_height`), while a pre-ADR-0047
+   persisted player height (the original `waveform_pane_height` field) stays ignored — the
+   ADR-0036 one-time-reset precedent applies to it, so the fixed default stands until the
+   first drag.
 6. **The search input is visible while the file browser view is shown, and its filter term
    stays active while the view is hidden** (amending ADR-0046's always-visible decision).
 
@@ -89,9 +95,12 @@ keyboard contract collides with browsing and playback bindings.
   off/Tap with the tap series and reading history preserved; cancel does the same and
   additionally clears series and history (a full reset), leaving the pane visible; apply
   leaves the pane visible and keeps capture running.
-- `state.toml` gains the global `[views]` table; the `[layout]` slice's shape change ignores
-  previously persisted player-height values (a one-time pane-size reset, the ADR-0036
-  no-migration precedent) and gains the tempo column width.
+- `state.toml` gains the global `[views]` table; the `[layout]` slice now persists the player
+  height (fixed first-run default and minimum) alongside the tempo column width. First-launch
+  migration is one-directional: ADR-0047-era browser heights (`files_height`) migrate to the
+  player height — a one-time migration departing from ADR-0036's no-migration precedent —
+  while pre-ADR-0047 player heights (`waveform_pane_height`) stay ignored under that
+  precedent.
 - The keymap gains the view-toggle bindings in the Global context; the tempo pane's key
   resolution (tap, flag-toggle and apply global-while-visible, yielding to text entry;
   source-toggle and cancel focus-only) keeps those bindings clear of the browsing and
