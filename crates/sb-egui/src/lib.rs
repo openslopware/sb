@@ -58,42 +58,45 @@ pub fn run(
 }
 
 /// The frontend's starting cells: the layout and waveform slices loaded from the shared state
-/// store and clamped into range (ADR-0036). The third return reports whether the persisted
-/// layout table has no `files_height` key — first run, or a pre-ADR-0047 table — so the
-/// frontend can default the top region on its first frame so the player starts at its
-/// fixed minimum height and the browser fills the rest, instead of the fixed default.
-pub(crate) fn initial_state(state: &Arc<dyn StateStore>) -> (Layout, Waveform, bool) {
-    let (layout, files_height_missing) = load_layout_or(state);
+/// store and clamped into range (ADR-0036). The third return is the legacy `files_height`
+/// value a browser-persisted table carried, read once from the raw table so the frontend can
+/// migrate it to a player height on its first frame; `None` when there is nothing to migrate
+/// (first run, a player-persisted table, or an unreadable one).
+pub(crate) fn initial_state(state: &Arc<dyn StateStore>) -> (Layout, Waveform, Option<f32>) {
+    let (layout, legacy_files_height) = load_layout_or(state);
     (
         layout.clamped(),
         load_slice_or::<Waveform>(state, &StateKey::Waveform, "waveform zoom").clamped(),
-        files_height_missing,
+        legacy_files_height,
     )
 }
 
-/// Loads the layout slice like [`load_slice_or`], also reporting whether the persisted table
-/// lacks a `files_height` key. A missing table is a first run; a table that fails to parse
-/// falls back to the default without the proportional default — a hand-edited file is not a
-/// first run.
-fn load_layout_or(state: &Arc<dyn StateStore>) -> (Layout, bool) {
+/// Loads the layout slice like [`load_slice_or`], also reporting the legacy `files_height`
+/// value the raw table carries (finite only) — the migration input for the player-persisted
+/// model. A missing or unreadable table falls back to the default with nothing to migrate.
+fn load_layout_or(state: &Arc<dyn StateStore>) -> (Layout, Option<f32>) {
     match state.load_value(&StateKey::Layout) {
         Ok(Some(value)) => {
-            let files_height_missing = value.get("files_height").is_none();
+            let legacy = value
+                .get("files_height")
+                .and_then(|v| v.as_float())
+                .map(|h| h as f32)
+                .filter(|h| h.is_finite());
             match value.try_into() {
-                Ok(layout) => (layout, files_height_missing),
+                Ok(layout) => (layout, legacy),
                 Err(e) => {
                     log::warn!("cannot load the saved pane layout: {e}; starting from defaults");
-                    (Layout::default(), false)
+                    (Layout::default(), None)
                 }
             }
         }
         Ok(None) => {
             log::warn!("no saved pane layout yet; starting from defaults");
-            (Layout::default(), true)
+            (Layout::default(), None)
         }
         Err(e) => {
             log::warn!("cannot load the saved pane layout: {e}; starting from defaults");
-            (Layout::default(), false)
+            (Layout::default(), None)
         }
     }
 }

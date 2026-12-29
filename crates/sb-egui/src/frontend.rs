@@ -232,11 +232,16 @@ pub(crate) struct Frontend {
     shelves: ListScroll,
     page_size: Option<usize>,
     waveform: WaveformPane,
-    /// First run, or a pre-ADR-0047 table without a files height: default the top region's
-    /// height proportionally to the window on the first frame, then persist it so it wins.
-    /// No `files_height` key was persisted: default the top region on the first frame so
-    /// the player starts at its fixed minimum and the browser fills the rest.
-    files_height_unset: bool,
+    /// The legacy `files_height` a browser-persisted table carried, read once at startup:
+    /// on the first frame without a persisted player height it migrates to one
+    /// (player = what the browser left), then is dropped.
+    legacy_files_height: Option<f32>,
+    /// The available height (window minus status bar) as last frame, and the browser
+    /// panel's shown height as last frame: together they distinguish an explicit drag of
+    /// the split (height changed, available unchanged — persist the player height) from a
+    /// window resize (available changed — never overwrite the stored player height).
+    prev_available: Option<f32>,
+    prev_browser_height: Option<f32>,
     /// The files split's rect within the top region as last rendered; known to tests.
     pub(crate) files_rect: Option<Rect>,
     /// The shelves split's rect within the top region as last rendered; known to tests.
@@ -435,7 +440,7 @@ impl Frontend {
     /// Loads the layout and waveform slices from the shared state store (ADR-0036); a missing or
     /// unreadable slice falls back to the default with a warning.
     pub(crate) fn new(app: Box<dyn AppHandle>, theme: Theme, state: Arc<dyn StateStore>) -> Self {
-        let (layout, zoom, files_height_unset) = crate::initial_state(&state);
+        let (layout, zoom, legacy_files_height) = crate::initial_state(&state);
         let minimap_height = layout.minimap_height;
         Self {
             app,
@@ -447,7 +452,9 @@ impl Frontend {
             tree: ListScroll::default(),
             shelves: ListScroll::default(),
             page_size: None,
-            files_height_unset,
+            legacy_files_height,
+            prev_available: None,
+            prev_browser_height: None,
             files_rect: None,
             shelves_rect: None,
             tempo_rect: None,
@@ -652,37 +659,66 @@ impl Frontend {
         // The height below the status bar, shared by the top region and the player region
         // (measured here, after the status panel has been shown).
         let available = ui.available_rect_before_wrap().height();
-        // The player region never shrinks below its fixed minimum when the window allows;
-        // the file browser fills the rest (ADR-0047 amendment). In degenerate windows the
-        // range collapses to the browser minimum and the player gets what remains.
-        let files_max = (available - Layout::PLAYER_MIN_HEIGHT).max(Layout::FILES_MIN_HEIGHT);
-        let files_range = Layout::FILES_MIN_HEIGHT..=files_max;
-        // First run, or a pre-ADR-0047 table without a files height: the player starts at
-        // its fixed minimum and the browser fills the rest, persisted so the size wins
-        // from then on (window resizes re-clamp and re-save through the panel read-back).
-        if self.files_height_unset {
-            self.layout.files_height = (available - Layout::PLAYER_MIN_HEIGHT)
-                .clamp(*files_range.start(), *files_range.end());
-            self.files_height_unset = false;
-            self.save_layout();
+        // The player region is the main element (ADR-0047 amendment): its height is the
+        // persisted, dragged quantity and the file browser fills whatever is left. The
+        // player keeps its stored size across window resizes — the browser absorbs them,
+        // yielding first down to its own minimum before the player gives way, and only
+        // transiently: a resize clamp never overwrites the stored height, so growing the
+        // window back restores the user's size.
+        let player_max = (available - Layout::FILES_MIN_HEIGHT).max(Layout::PLAYER_MIN_HEIGHT);
+        // No persisted player height yet: migrate a legacy browser height (the player gets
+        // what the browser left) or start at the default. Resolved here every frame until
+        // the first save persists it.
+        let mut player_height = self.layout.player_height;
+        if player_height.is_none() {
+            let player = self
+                .legacy_files_height
+                .map(|files| available - files)
+                .unwrap_or(Layout::PLAYER_DEFAULT_HEIGHT);
+            player_height = Some(player.clamp(Layout::PLAYER_MIN_HEIGHT, player_max).round());
+            self.legacy_files_height = None;
         }
+        let player_effective = player_height
+            .unwrap_or(Layout::PLAYER_DEFAULT_HEIGHT)
+            .clamp(Layout::PLAYER_MIN_HEIGHT, player_max);
+        let browser_height = (available - player_effective).max(0.0);
+        // The browser panel's own drag range: down to its minimum (the player growing to
+        // fill) and up to what leaves the player its minimum.
+        let files_range = Layout::FILES_MIN_HEIGHT
+            ..=(available - Layout::PLAYER_MIN_HEIGHT).max(Layout::FILES_MIN_HEIGHT);
         // The top region holds the file browser and the shelves pane side by side: files
         // on the left taking the remaining width, shelves pinned right at its 300pt width,
         // and a lone visible pane filling the region. It renders whenever either view is
-        // shown; its bottom-edge drag sets the files height, and the player region below
-        // spans the full width and grows into the freed space while the region is hidden.
-        // The search input lives inside the files split, so hiding that view hides it too.
-        // Side panels default to a 2 px vertical margin; the central panel uses 8 px all
-        // round.
+        // shown; its bottom-edge drag sets the PLAYER height (the browser fills the rest),
+        // and the player region below spans the full width and grows into the freed space
+        // while the region is hidden. The search input lives inside the files split, so
+        // hiding that view hides it too. Side panels default to a 2 px vertical margin;
+        // the central panel uses 8 px all round.
         let mut files_pitch = None;
         self.files_rect = None;
         self.shelves_rect = None;
-        let mut browser_height = None;
+        let mut shown_browser_height = None;
         if view.tree_visible || view.shelves_visible {
+            // egui persists a panel's size in its own memory and would keep the browser at
+            // its previous size across window resizes; overwrite it with the computed
+            // height so the player keeps its stored size and the browser absorbs the
+            // resize. A drag still wins: the panel derives a dragged size from the
+            // pointer position, not from the stored state.
+            let panel_id = ui.scope_id().with_salt(egui::IdSalt::new("browser"));
+            let mut state_rect = ui.available_rect_before_wrap();
+            state_rect.set_height(browser_height);
+            ui.ctx().data_mut(|d| {
+                d.insert_persisted(
+                    panel_id,
+                    egui::PanelState {
+                        outer_rect: state_rect,
+                    },
+                )
+            });
             let shown = Panel::top("browser")
                 .frame(egui::Frame::central_panel(ui.style()))
                 .resizable(true)
-                .default_size(self.layout.files_height)
+                .default_size(browser_height)
                 .size_range(files_range)
                 .show(ui, |ui| {
                     let area = ui.available_rect_before_wrap();
@@ -741,8 +777,32 @@ impl Frontend {
                     // scroll areas fill it, instead of the frame shrinking to the content.
                     ui.expand_to_include_rect(area);
                 });
-            browser_height = Some(shown.response.rect.height());
+            shown_browser_height = Some(shown.response.rect.height());
         }
+        // Persist the player height only on an explicit drag of the split: the shown
+        // browser height changed while the available height did not. A changed available
+        // height is a window resize, whose transient clamps must not overwrite the stored
+        // player height — growing the window back restores it.
+        let mut dragged_player_height = None;
+        if let Some(shown) = shown_browser_height {
+            if let (Some(prev_available), Some(prev_shown)) =
+                (self.prev_available, self.prev_browser_height)
+            {
+                let resized = (prev_available - available).abs() > 0.5;
+                let dragged = (prev_shown - shown).abs() > 0.5;
+                if !resized && dragged {
+                    dragged_player_height = Some(
+                        (available - shown)
+                            .round()
+                            .clamp(Layout::PLAYER_MIN_HEIGHT, Layout::PLAYER_HEIGHT_SANITY_MAX),
+                    );
+                }
+            }
+            self.prev_browser_height = Some(shown);
+        } else {
+            self.prev_browser_height = None;
+        }
+        self.prev_available = Some(available);
         // The player region is the invariant central view (ADR-0047): the transport
         // content, with the tempo functions as a toggleable column split off its left
         // edge. The column's width comes from the layout slice; dragging the gap between
@@ -815,7 +875,8 @@ impl Frontend {
         modals(ui, &self.theme, view);
 
         let layout = Layout {
-            files_height: browser_height.map_or(self.layout.files_height, |height| height.round()),
+            files_height: None,
+            player_height: dragged_player_height.or(player_height),
             tempo_width: tempo_width.round(),
             minimap_height: self.waveform.minimap_height.round(),
             waveform_pane_height: None,
