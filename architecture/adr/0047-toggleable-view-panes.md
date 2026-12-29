@@ -33,7 +33,14 @@ keyboard contract collides with browsing and playback bindings.
    current bindings live in `crates/sb-app/src/keymap.rs` (keys) and the sb-egui frontend
    (gestures).
 2. **The tempo dialog becomes a pane inside the player region**, as a column left of the
-   waveform visualization. Its state machine (ADR-0043's tap series, ADR-0044's live capture
+   waveform visualization. Both sources render the same two graphs in the pane's flexible
+   middle — an upper capture graph and a lower BPM-over-time plot with the track-BPM
+   reference line: in Ext they show the live capture wave and reading history (ADR-0044's
+   capture waveform and BPM plot), in Tap the capture graph shows the tap triggers as a
+   sequence of keyboard-trigger markers and the lower plot the tapped-estimate history,
+   working exactly like the Ext plot. The rate preview label above the graphs is factor-only
+   — track BPM and corrected target BPM are dropped from it, both remaining visible in the
+   graphs and the tempo pill. Its state machine (ADR-0043's tap series, ADR-0044's live capture
    and readings) survives hide/show. The tap binding resolves globally while the pane is
    visible, yielding to text entry; the source-toggle, apply and cancel bindings resolve only
    while the pane holds focus (decision 3). Hiding the pane stops live capture and resets flag
