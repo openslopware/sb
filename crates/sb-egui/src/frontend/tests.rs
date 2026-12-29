@@ -4398,6 +4398,8 @@ impl AppHandle for TapTempoApp {
                     taps: 0,
                     tapped_bpm: None,
                     live: None,
+                    tap_marks: Vec::new(),
+                    tap_estimates: Vec::new(),
                     track_bpm: Some(120.0),
                     rate: None,
                     notice: None,
@@ -4474,13 +4476,13 @@ fn t_opens_the_tempo_pane_and_further_taps_route_as_keys() {
         "a tap in the pane is a key press too"
     );
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("1 tap "), "{shown}");
+    assert!(shown.contains("1 tap"), "{shown}");
 
     h.frame(vec![text("t")]);
     h.take_log();
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(shown.contains("2 taps · track 120.0 BPM"), "{shown}");
-    assert!(shown.contains("rate 1.000"), "{shown}");
+    assert!(shown.contains("2 taps"), "{shown}");
+    assert!(shown.contains("1.000x"), "the factor preview: {shown}");
     assert!(
         shown.contains("120.0 BPM"),
         "the big pill shows the estimate: {shown}"
@@ -4588,6 +4590,8 @@ impl TempoPaneApp {
             taps: 2,
             tapped_bpm: Some(120.0),
             live,
+            tap_marks: Vec::new(),
+            tap_estimates: Vec::new(),
             track_bpm: Some(120.0),
             rate: Some(1.0),
             notice: notice.map(str::to_owned),
@@ -4788,14 +4792,31 @@ fn the_fixed_sections_match_the_source_and_the_flag() {
             let live = (source == TempoSource::Ext)
                 .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)]));
             let mut h = settled(source, auto_apply, live, None);
-            let shown = rendered_text(&h.frame(vec![]));
-            let label = match source {
-                TempoSource::Tap => "2 taps · track 120.0 BPM → rate 1.000 · 120.0 BPM",
-                TempoSource::Ext => "track 120.0 BPM → rate 1.000 · 120.0 BPM",
-            };
+            let output = h.frame(vec![]);
+            let shown = rendered_text(&output);
+            // The rate preview is factor-only, in both sources.
             assert!(
-                shown.contains(label),
-                "{source:?}/auto_apply={auto_apply} track/rate label: {shown}"
+                shown.contains("1.000x"),
+                "{source:?}/auto_apply={auto_apply} factor preview: {shown}"
+            );
+            assert!(
+                !shown.contains("→ rate") && !shown.contains("→"),
+                "no track/arrow/target in the preview, {source:?}/auto_apply={auto_apply}: {shown}"
+            );
+            // The preview is set smaller than body text.
+            let (_, preview_font, _) = bpm_pill_metrics(&output, "1.000x");
+            let (_, body_font, _) = bpm_pill_metrics(&output, "Autoapply");
+            assert!(
+                preview_font.size < body_font.size,
+                "the preview font ({}) is smaller than body ({})",
+                preview_font.size,
+                body_font.size
+            );
+            // The tap count is its own small label in the Tap source only.
+            assert_eq!(
+                shown.contains("2 taps"),
+                source == TempoSource::Tap,
+                "{source:?}/auto_apply={auto_apply} tap count label: {shown}"
             );
             let line = match source {
                 TempoSource::Tap => "auto-apply: the rate follows the tapped beat",
@@ -4831,10 +4852,7 @@ fn the_ext_source_shows_the_detected_bpm_and_the_capture_sections() {
             "the big pill shows the detected BPM:\n{shown}"
         );
         assert!(!shown.contains("—.— BPM"), "{shown}");
-        assert!(
-            shown.contains("track 120.0 BPM → rate 1.000 · 120.0 BPM"),
-            "the info line:\n{shown}"
-        );
+        assert!(shown.contains("1.000x"), "the factor preview:\n{shown}");
         assert!(
             !text_rects(&output, "track 120.0 BPM").is_empty(),
             "the plot's track reference label:\n{shown}"
@@ -4921,31 +4939,6 @@ fn the_notice_shows_in_the_pane() {
     );
     let shown = rendered_text(&h.frame(vec![]));
     assert!(shown.contains("no input device"), "{shown}");
-}
-
-#[test]
-fn tap_mode_shows_no_capture_sections() {
-    for auto_apply in [false, true] {
-        let mut h = settled(TempoSource::Tap, auto_apply, None, None);
-        let output = h.frame(vec![]);
-        let shown = rendered_text(&output);
-        assert!(
-            text_rects(&output, "capture").is_empty(),
-            "auto_apply={auto_apply}: {shown}"
-        );
-        assert!(
-            !shown.contains("listening…"),
-            "auto_apply={auto_apply}: {shown}"
-        );
-        assert!(
-            !shown.contains("no readings yet"),
-            "auto_apply={auto_apply}: {shown}"
-        );
-        assert!(
-            shown.contains("2 taps · track 120.0 BPM → rate 1.000 · 120.0 BPM"),
-            "tap mode keeps its info line, auto_apply={auto_apply}:\n{shown}"
-        );
-    }
 }
 
 /// A tempo-pane harness whose column has settled: `read_response` lags one frame
@@ -5976,30 +5969,8 @@ fn the_status_bar_view_pills_toggle_and_persist_the_views() {
 // follow-up to ADR-0047).
 // ---------------------------------------------------------------------------
 
-/// Text rects whose shape lies fully inside its clip rect — actually visible, not
-/// clipped away by a scroll area or panel edge.
-fn visible_text_rects(output: &FullOutput, wanted: &str) -> Vec<Rect> {
-    fn collect(shape: &Shape, clip: Rect, wanted: &str, out: &mut Vec<Rect>) {
-        match shape {
-            Shape::Text(t) if t.galley.text() == wanted => {
-                let rect = t.visual_bounding_rect();
-                if clip.contains_rect(rect) {
-                    out.push(rect);
-                }
-            }
-            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, wanted, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for clipped in &output.shapes {
-        collect(&clipped.shape, clipped.clip_rect, wanted, &mut out);
-    }
-    out
-}
-
 #[test]
-fn tap_mode_fills_the_column_down_to_the_bottom() {
+fn tap_mode_fills_the_column_with_the_graphs_down_to_the_bottom() {
     let (mut h, _, analysis, _) = real_harness(&["a.wav"]);
     analysis.script(
         FacetKind::Tempo,
@@ -6013,24 +5984,27 @@ fn tap_mode_fills_the_column_down_to_the_bottom() {
         }),
     );
     play_first_file(&mut h);
-    let output = h.frame(vec![]);
+    h.frame(vec![]);
     let column = h.frontend.tempo_rect.expect("tempo column");
 
-    // With no legend, the leftover height is distributed as extra spacing between the
-    // sections, so the last section — the track label — reaches the column bottom
+    // Tap renders the same two graphs as Ext: the flexible middle extends to the
+    // column bottom, so the plot — the last section — ends at the column bottom
     // (minus the pane frame's padding), with no dead gap below it.
-    let track = text_rects(&output, "0 taps · track 120.0 BPM");
-    assert_eq!(track.len(), 1, "track label drawn once: {track:?}");
+    let wave = h.rect(tap_wave_id());
+    let plot = h.rect(tap_plot_id());
     assert!(
-        track[0].bottom() > column.bottom() - 16.0 && track[0].bottom() <= column.bottom() + 1.0,
-        "the last section reaches the column bottom: {track:?} vs {column:?}"
+        column.contains_rect(wave.expand(1.0)),
+        "the trigger graph is inside the column: {wave:?} vs {column:?}"
     );
     assert!(
-        track[0].center().y > column.center().y,
-        "tap content fills the column: {track:?} vs {column:?}"
+        wave.bottom() < plot.top(),
+        "the capture graph sits above the plot: {wave:?} vs {plot:?}"
     );
-    // Content starts at the column top: with the mode heading gone, the source
-    // selector is the first section.
+    assert!(
+        plot.bottom() > column.bottom() - 16.0 && plot.bottom() <= column.bottom() + 1.0,
+        "the plot reaches the column bottom: {plot:?} vs {column:?}"
+    );
+    // Content starts at the column top: the source selector is the first section.
     let selector = h.rect(tempo_source_button_id(TempoSource::Tap));
     assert!(
         selector.top() < column.top() + 16.0,
@@ -6039,83 +6013,84 @@ fn tap_mode_fills_the_column_down_to_the_bottom() {
 }
 
 #[test]
-fn ext_mode_grows_the_capture_wave_and_plot_with_the_column_height() {
-    let (mut h, _, _, _) = real_harness(&["a.wav"]);
-    play_first_file(&mut h);
-    // Focus the tempo pane and switch to the Ext source: p hides the view, t shows and
-    // focuses it, e toggles the source.
-    h.frame(vec![text("p")]);
-    h.frame(vec![text("t")]);
-    h.frame(vec![text("e")]);
-    assert_eq!(h.view().tempo.as_ref().unwrap().source, TempoSource::Ext);
-    h.settle();
-    h.frame(vec![]);
-    let column = h.frontend.tempo_rect.expect("tempo column");
-    let wave_short = h.rect(live_wave_id());
-    let plot_short = h.rect(live_plot_id());
-    // With no legend, the flexible middle extends to the column bottom: the plot —
-    // the last section — ends at the column bottom minus the pane frame's padding.
-    assert!(
-        plot_short.bottom() > column.bottom() - 16.0
-            && plot_short.bottom() <= column.bottom() + 1.0,
-        "the plot reaches the column bottom: {plot_short:?} vs {column:?}"
-    );
+fn both_sources_graphs_grow_with_the_column_height() {
+    for source in [TempoSource::Tap, TempoSource::Ext] {
+        let (wave_id, plot_id) = match source {
+            TempoSource::Tap => (tap_wave_id(), tap_plot_id()),
+            TempoSource::Ext => (live_wave_id(), live_plot_id()),
+        };
+        let (mut h, _, _, _) = real_harness(&["a.wav"]);
+        play_first_file(&mut h);
+        // Focus the tempo pane and pick the source: p hides the view, t shows and
+        // focuses it, e toggles the source (Tap is the default).
+        h.frame(vec![text("p")]);
+        h.frame(vec![text("t")]);
+        if source == TempoSource::Ext {
+            h.frame(vec![text("e")]);
+        }
+        assert_eq!(h.view().tempo.as_ref().unwrap().source, source);
+        h.settle();
+        h.frame(vec![]);
+        let column = h.frontend.tempo_rect.expect("tempo column");
+        let wave_short = h.rect(wave_id);
+        let plot_short = h.rect(plot_id);
+        // The flexible middle extends to the column bottom: the plot — the last
+        // section — ends at the column bottom minus the pane frame's padding.
+        assert!(
+            plot_short.bottom() > column.bottom() - 16.0
+                && plot_short.bottom() <= column.bottom() + 1.0,
+            "{source:?} plot reaches the column bottom: {plot_short:?} vs {column:?}"
+        );
 
-    // A taller window gives a taller column, and the visualizations grow with it.
-    let (mut tall, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 1000.0));
-    play_first_file(&mut tall);
-    tall.frame(vec![text("p")]);
-    tall.frame(vec![text("t")]);
-    tall.frame(vec![text("e")]);
-    tall.settle();
-    let wave_tall = tall.rect(live_wave_id());
-    let plot_tall = tall.rect(live_plot_id());
-    let tall_column = tall.frontend.tempo_rect.expect("tempo column");
-    assert!(
-        plot_tall.bottom() > tall_column.bottom() - 16.0
-            && plot_tall.bottom() <= tall_column.bottom() + 1.0,
-        "the plot reaches the tall column's bottom: {plot_tall:?} vs {tall_column:?}"
-    );
-    assert!(
-        wave_tall.height() > wave_short.height() + 20.0,
-        "capture wave grows with the column: {wave_short:?} -> {wave_tall:?}"
-    );
-    assert!(
-        plot_tall.height() > plot_short.height() + 20.0,
-        "BPM plot grows with the column: {plot_short:?} -> {plot_tall:?}"
-    );
+        // A taller window gives a taller column, and the graphs grow with it.
+        let (mut tall, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 1000.0));
+        play_first_file(&mut tall);
+        tall.frame(vec![text("p")]);
+        tall.frame(vec![text("t")]);
+        if source == TempoSource::Ext {
+            tall.frame(vec![text("e")]);
+        }
+        tall.settle();
+        let wave_tall = tall.rect(wave_id);
+        let plot_tall = tall.rect(plot_id);
+        let tall_column = tall.frontend.tempo_rect.expect("tempo column");
+        assert!(
+            plot_tall.bottom() > tall_column.bottom() - 16.0
+                && plot_tall.bottom() <= tall_column.bottom() + 1.0,
+            "{source:?} plot reaches the tall column's bottom: {plot_tall:?} vs {tall_column:?}"
+        );
+        assert!(
+            wave_tall.height() > wave_short.height() + 20.0,
+            "{source:?} capture graph grows with the column: {wave_short:?} -> {wave_tall:?}"
+        );
+        assert!(
+            plot_tall.height() > plot_short.height() + 20.0,
+            "{source:?} BPM plot grows with the column: {plot_short:?} -> {plot_tall:?}"
+        );
+    }
 }
 
 #[test]
 fn a_short_column_scrolls_so_the_last_section_stays_reachable() {
-    // Without the legend the fixed sections are shorter still, so the window must be
-    // short enough that they overflow the column.
+    // Both sources end with the BPM plot, so a short column puts it below the fold.
     let (mut h, _, _, _) = real_harness_with_size(&["a.wav"], vec2(1200.0, 240.0));
     let column = h.frontend.tempo_rect.expect("tempo column");
-    // Nothing is playing, so the last section is the no-track-tempo label; the column
-    // is too short for the fixed sections, so the pane falls back to one scrolling
-    // column with that label last: below the fold at first.
-    let label = "no usable track tempo · Enter applies nothing";
-    let output = h.frame(vec![]);
+    h.frame(vec![]);
+    // The default source is Tap; its estimate plot is the last section.
+    let plot = h.rect(tap_plot_id());
     assert!(
-        visible_text_rects(&output, label).is_empty(),
-        "the last section starts below the fold in a short column: {column:?}"
+        !column.contains_rect(plot),
+        "the plot starts below the fold in a short column: {plot:?} vs {column:?}"
     );
-    // Scrolling the column down reveals the last section fully inside the column.
+    // Scrolling the column down reveals the plot fully inside the column.
     let at = column.center();
-    for _ in 0..12 {
+    for _ in 0..40 {
         h.wheel(at, MouseWheelUnit::Point, vec2(0.0, -7.0));
     }
-    let output = h.frame(vec![]);
-    let shown = visible_text_rects(&output, label);
-    assert_eq!(
-        shown.len(),
-        1,
-        "the last section is reachable by scrolling: {shown:?}"
-    );
+    let plot = h.rect(tap_plot_id());
     assert!(
-        column.contains_rect(shown[0].expand(1.0)),
-        "revealed inside the column: {shown:?} vs {column:?}"
+        column.contains_rect(plot.expand(1.0)),
+        "the plot is reachable by scrolling: {plot:?} vs {column:?}"
     );
 }
 
@@ -6252,6 +6227,8 @@ fn the_source_selector_rows_are_centered_in_the_column() {
         taps: 2,
         tapped_bpm: Some(120.0),
         live: None,
+        tap_marks: Vec::new(),
+        tap_estimates: Vec::new(),
         track_bpm: Some(120.0),
         rate: Some(1.0),
         notice: None,
@@ -6349,11 +6326,7 @@ fn no_tempo_pane_text_is_clipped_at_the_column_edges() {
                     // tempo text may be clipped away (a short column legitimately clips
                     // below the fold, which is reachable by scrolling).
                     let fill_mode = match source {
-                        TempoSource::Tap => !visible_text_rects(
-                            &output,
-                            "2 taps · track 120.0 BPM → rate 1.000 · 120.0 BPM",
-                        )
-                        .is_empty(),
+                        TempoSource::Tap => column.contains_rect(h.rect(tap_plot_id())),
                         TempoSource::Ext => column.contains_rect(h.rect(live_plot_id())),
                     };
                     assert!(
@@ -6409,6 +6382,8 @@ fn the_source_selector_pills_explain_their_shortcuts_on_hover() {
         tapped_bpm: Some(120.0),
         live: (source == TempoSource::Ext)
             .then(|| live_tempo(Some(128.4), Some(0.9), 8, &[(1.0, 128.4)])),
+        tap_marks: Vec::new(),
+        tap_estimates: Vec::new(),
         track_bpm: Some(120.0),
         rate: Some(1.0),
         notice: None,
@@ -6619,5 +6594,171 @@ fn clicking_the_auto_apply_pill_toggles_the_flag_in_the_real_app() {
     assert!(
         !h.view().tempo.as_ref().unwrap().auto_apply,
         "clicking it again turns the flag off"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tap-mode graphs and the factor-only rate preview (ADR-0047 amendment):
+// the trigger markers, the shared BPM plot, and the smaller factor preview.
+// ---------------------------------------------------------------------------
+
+/// A Tap-source pane with the given trigger marks (ages, oldest first) and estimate
+/// points ((age, BPM), oldest first) for the graph tests.
+fn tap_graph_pane(marks: &[f32], estimates: &[(f32, f32)]) -> TempoPane {
+    TempoPane {
+        source: TempoSource::Tap,
+        auto_apply: false,
+        taps: marks.len(),
+        tapped_bpm: estimates.last().map(|(_, bpm)| *bpm),
+        live: None,
+        tap_marks: marks.to_vec(),
+        tap_estimates: estimates.to_vec(),
+        track_bpm: Some(120.0),
+        rate: Some(1.0),
+        notice: None,
+        tap: "t".into(),
+        mode: "e".into(),
+        flag: "Ctrl+a".into(),
+        apply: "Enter".into(),
+        cancel: "Esc".into(),
+    }
+}
+
+#[test]
+fn the_tap_trigger_graph_draws_one_marker_per_mark_on_the_age_axis() {
+    let marks = [25.0, 12.0, 3.0]; // ages in seconds, oldest first
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&marks, &[]));
+    h.settle();
+    let output = h.frame(vec![]);
+    let wave = h.rect(tap_wave_id());
+    // One vertical sky marker per mark, rising from the bottom edge...
+    let sky = crate::Theme::default().color(ColorName::Sky);
+    let mut markers: Vec<(f32, f32, f32)> = Vec::new();
+    fn collect(shape: &Shape, rect: Rect, sky: Color32, out: &mut Vec<(f32, f32, f32)>) {
+        match shape {
+            Shape::LineSegment { points, stroke }
+                if points[0].x == points[1].x
+                    && stroke.color == sky
+                    && rect.contains(points[0]) =>
+            {
+                out.push((points[0].x, points[0].y, points[1].y));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, rect, sky, out)),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        collect(&clipped.shape, wave, sky, &mut markers);
+    }
+    assert_eq!(
+        markers.len(),
+        marks.len(),
+        "one sky marker per mark: {markers:?}"
+    );
+    for &(_, y0, y1) in &markers {
+        assert!(
+            y0 > wave.center().y && y1 < wave.center().y,
+            "markers rise from the bottom edge: {markers:?} vs {wave:?}"
+        );
+    }
+    // ...at the age positions on the shared ~30 s axis: oldest (largest age) leftmost,
+    // newest rightmost, age 0 at the right edge.
+    let mut xs: Vec<f32> = markers.iter().map(|(x, _, _)| *x).collect();
+    xs.sort_by(|a, b| a.total_cmp(b));
+    let mut expected: Vec<f32> = marks
+        .iter()
+        .map(|age| wave.right() - (age / LIVE_WINDOW_SECONDS).clamp(0.0, 1.0) * wave.width())
+        .collect();
+    expected.sort_by(|a, b| a.total_cmp(b));
+    for (actual, expected) in xs.iter().zip(&expected) {
+        assert!(
+            (actual - expected).abs() < 1.0,
+            "markers at the age positions: {xs:?} vs {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn the_tap_plot_draws_the_estimate_line_and_the_track_reference() {
+    let estimates = [(20.0, 118.0), (10.0, 122.0), (2.0, 120.0)]; // (age, BPM), oldest first
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&[25.0, 12.0, 3.0], &estimates));
+    h.settle();
+    let output = h.frame(vec![]);
+    let plot = h.rect(tap_plot_id());
+    // The dashed track-BPM reference line and its label, as in the Ext plot...
+    assert!(
+        horizontal_lines_in(&output, plot) > 8,
+        "the dashed track reference"
+    );
+    assert!(
+        !text_rects(&output, "track 120.0 BPM").is_empty(),
+        "the reference label"
+    );
+    // ...and the tapped-estimate history line through the three points.
+    assert!(
+        longest_line_in(&output, plot) >= 3,
+        "the estimate history line"
+    );
+
+    // Empty marks and estimates render the empty-state hints.
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&[], &[]));
+    h.settle();
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown.contains("no taps yet"),
+        "empty trigger graph: {shown}"
+    );
+    assert!(
+        shown.contains("no estimates yet"),
+        "empty tap plot: {shown}"
+    );
+}
+
+#[test]
+fn the_rate_preview_is_factor_only_and_smaller_than_body() {
+    // The factor alone, in the fader's tooltip style, smaller than body text.
+    let mut pane = tap_graph_pane(&[], &[]);
+    pane.rate = Some(1.005);
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
+    assert!(shown.contains("1.005x"), "the factor preview: {shown}");
+    assert!(!shown.contains("→"), "no arrow in the preview: {shown}");
+    assert!(
+        !shown.contains("track 120.0 BPM →"),
+        "no track BPM in the preview: {shown}"
+    );
+    let (_, preview_font, _) = bpm_pill_metrics(&output, "1.005x");
+    let (_, body_font, _) = bpm_pill_metrics(&output, "Autoapply");
+    assert!(
+        preview_font.size < body_font.size,
+        "the preview font ({}) is smaller than body ({})",
+        preview_font.size,
+        body_font.size
+    );
+
+    // No rate yet (track known): the dim placeholder, mirroring the pill.
+    let mut pane = tap_graph_pane(&[], &[]);
+    pane.rate = None;
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(shown.contains("—.—x"), "the placeholder preview: {shown}");
+
+    // No usable track tempo: the warning takes the preview's place.
+    let mut pane = tap_graph_pane(&[], &[]);
+    pane.track_bpm = None;
+    pane.rate = None;
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        shown.contains("no usable track tempo · Enter applies nothing"),
+        "the no-track warning: {shown}"
+    );
+    assert!(
+        !shown.contains("—.—x"),
+        "no placeholder without a track: {shown}"
     );
 }
