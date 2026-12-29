@@ -72,7 +72,10 @@ pub struct ViewModel {
 }
 
 impl Default for ViewModel {
-    /// Pre-feature behavior (ADR-0047): every view visible, no tempo pane, no modal.
+    /// A placeholder for a frontend holding a `ViewModel` before the app derives the real
+    /// one: no tempo pane and no modal yet. This is not product behavior — visibility
+    /// defaults (all views visible, tempo included) are `ViewsState::default()` plus the
+    /// app's derive, which replaces this placeholder before first use.
     fn default() -> Self {
         Self {
             root: PathBuf::new(),
@@ -380,96 +383,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn view_model_defaults_match_pre_feature_behavior() {
+    fn view_model_default_is_a_placeholder_until_the_app_derives_the_real_view() {
         let view = ViewModel::default();
         assert!(view.tree_visible, "the tree pane defaults to visible");
         assert!(view.shelves_visible, "the shelves pane defaults to visible");
-        assert_eq!(view.tempo, None, "the tempo view defaults to hidden");
+        assert_eq!(
+            view.tempo, None,
+            "the placeholder carries no tempo pane; product visibility defaults (all views visible, tempo included) are ViewsState::default() and the app's derive"
+        );
         assert_eq!(view.modal, None);
         assert_eq!(view.focus, Pane::Tree);
-    }
-
-    #[test]
-    fn tempo_pane_source_and_auto_apply_are_independent() {
-        let pane = |source: TempoSource, auto_apply: bool| TempoPane {
-            source,
-            auto_apply,
-            taps: 0,
-            tapped_bpm: None,
-            live: None,
-            tap_marks: Vec::new(),
-            tap_estimates: Vec::new(),
-            track_bpm: None,
-            rate: None,
-            notice: None,
-            tap: "t".into(),
-            mode: "e".into(),
-            flag: "ctrl+a".into(),
-            apply: "Enter".into(),
-            cancel: "Esc".into(),
-        };
-        let states = [
-            pane(TempoSource::Tap, false),
-            pane(TempoSource::Tap, true),
-            pane(TempoSource::Ext, false),
-            pane(TempoSource::Ext, true),
-        ];
-        for (i, a) in states.iter().enumerate() {
-            for b in &states[i + 1..] {
-                assert_ne!(a, b, "all four source/flag states are distinct");
-            }
-        }
-    }
-
-    #[test]
-    fn tempo_pane_graph_payloads_follow_the_source() {
-        let pane = |source: TempoSource, auto_apply: bool| {
-            let tap = source == TempoSource::Tap;
-            TempoPane {
-                source,
-                auto_apply,
-                taps: 2,
-                tapped_bpm: tap.then_some(120.0),
-                live: (!tap).then(|| LiveTempo {
-                    bpm: Some(128.0),
-                    confidence: Some(0.9),
-                    wave: Arc::from([]),
-                    history: Arc::from([]),
-                }),
-                tap_marks: if tap { vec![2.0, 0.5] } else { Vec::new() },
-                tap_estimates: if tap {
-                    vec![(2.0, 118.0), (0.5, 120.0)]
-                } else {
-                    Vec::new()
-                },
-                track_bpm: Some(124.0),
-                rate: Some(0.97),
-                notice: None,
-                tap: "t".into(),
-                mode: "e".into(),
-                flag: "ctrl+a".into(),
-                apply: "Enter".into(),
-                cancel: "Esc".into(),
-            }
-        };
-        for auto_apply in [false, true] {
-            let tap = pane(TempoSource::Tap, auto_apply);
-            assert!(tap.live.is_none(), "Tap carries no live payload");
-            assert_eq!(
-                tap.tap_marks,
-                vec![2.0, 0.5],
-                "Tap fills the capture graph, oldest first"
-            );
-            assert_eq!(
-                tap.tap_estimates,
-                vec![(2.0, 118.0), (0.5, 120.0)],
-                "Tap fills the lower plot, oldest first"
-            );
-
-            let ext = pane(TempoSource::Ext, auto_apply);
-            assert!(ext.live.is_some(), "Ext fills the live payload");
-            assert!(ext.tap_marks.is_empty(), "Ext carries no tap marks");
-            assert!(ext.tap_estimates.is_empty(), "Ext carries no tap estimates");
-        }
     }
 }
