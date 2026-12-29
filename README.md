@@ -126,6 +126,7 @@ Press `?` in the app for the full list.
 | `s` / `S` | Add to a shelf / add to the last-used shelf |
 | `Tab` | Cycle focus through the visible panes (file browser, shelves, tempo); with every list pane hidden, brings back the most recently hidden one |
 | `f` / `c` / `p` | Show / hide the file browser / shelves / tempo pane — the player always stays and takes the freed space |
+| status bar pills | The same three toggles as clickable pills (files, shelves, tempo), lit while the view is shown |
 | `E` | Export the shelf under the cursor |
 | `a` / `A` / `L` | Toggle play on select / play next / loop |
 | `+` `-` `0` | Zoom waveform in / out / whole |

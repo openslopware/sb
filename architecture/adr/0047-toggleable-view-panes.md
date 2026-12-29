@@ -13,19 +13,24 @@
 The window layout is fixed: the file browser, the player region and the Shelves pane are all
 always shown, and the tempo functions live in a modal dialog (ADR-0043, extended by ADR-0044)
 that takes all keyboard input while open. Daily use wants the opposite emphasis: the player
-region is the invariant central view and should grow into any freed space, while the file
+region is the invariant view and should grow into any freed space, while the file
 browser, the Shelves pane and the tempo functions are needed only some of the time. The search
 input (ADR-0046) is tied to the file browser's visibility, and the tempo dialog's modal
 keyboard contract collides with browsing and playback bindings.
 
 ## Decision
 
-1. **The window layout becomes: player region = invariant central view, status bar always
-   visible.** The player region grows into freed space. The file browser (Tree pane), the
-   Shelves pane and the Tempo functions become **toggleable views**, each bound to a key in
-   the app keymap's Global context. Per ADR-0041 this ADR states features as bound to keys,
-   never which keys: current bindings live in `crates/sb-app/src/keymap.rs` (keys) and the
-   sb-egui frontend (gestures).
+1. **The window layout keeps the player region invariant and the status bar always visible,
+   beneath one toggleable top region.** The player region spans the full window width below
+   the top region (the pre-ADR-0047 arrangement) and fills the window when the top region is
+   absent. The top region holds the file browser (Tree pane) and the Shelves pane side by
+   side — files left, shelves pinned right at its width — and renders whenever either browser
+   pane is visible: a lone visible pane fills the region's width, and with both hidden there
+   is no top region and the player fills the window. The file browser, the Shelves pane and
+   the Tempo functions are **toggleable views**, each bound to a key in the app keymap's
+   Global context. Per ADR-0041 this ADR states features as bound to keys, never which keys:
+   current bindings live in `crates/sb-app/src/keymap.rs` (keys) and the sb-egui frontend
+   (gestures).
 2. **The tempo dialog becomes a pane inside the player region**, as a column left of the
    waveform visualization. Its state machine (ADR-0043's tap series, ADR-0044's three tempo
    sources) survives hide/show. The tap key resolves globally while the pane is visible,
@@ -43,7 +48,9 @@ keyboard contract collides with browsing and playback bindings.
    all visible). Pane sizes stay in the frontend-owned `[layout]` slice (ADR-0036), whose
    shape changes: the files/player split drag now sets the file browser height, replacing the
    old player-height field whose persisted values become ignored, and the tempo column width
-   is added.
+   is added. On first run (no persisted file-browser height) the file browser's height
+   defaults to a share of the window height (~45%), clamped to the slice's range; persisted
+   drags win afterwards.
 5. **The search input is visible while the file browser view is shown, and its filter term
    stays active while the view is hidden** (amending ADR-0046's always-visible decision).
 
