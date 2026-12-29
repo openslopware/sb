@@ -82,7 +82,12 @@ keyboard contract collides with browsing and playback bindings.
    `files_height` field) migrates to the player height (`player_height`), while a pre-ADR-0047
    persisted player height (the original `waveform_pane_height` field) stays ignored — the
    ADR-0036 one-time-reset precedent applies to it, so the fixed default stands until the
-   first drag.
+   first drag. The OS window's minimum size adapts to which panes are visible — computed from
+   the layout minimums (player minimum height and width, the tempo column's minimum width
+   when shown, the file browser's minimum height and width when the top region is shown, plus
+   status bar and frame margins) and applied at runtime through the frontend's viewport
+   command, while the static startup minimum in `main.rs` remains only as the pre-first-frame
+   fallback.
 6. **The search input is visible while the file browser view is shown, and its filter term
    stays active while the view is hidden** (amending ADR-0046's always-visible decision).
 
