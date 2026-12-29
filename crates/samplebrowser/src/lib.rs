@@ -14,7 +14,7 @@ use sb_app::{App, Ports, Startup};
 use sb_core::{
     AdapterEvent, EventQueue, EventSink, FacetKind, FacetStore, Player, SelectionPolicy, Session,
     Settings, SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt,
-    StoreError, SystemClock,
+    StoreError, SystemClock, ViewsState,
 };
 use sb_decode::{Engine as DecodeEngine, SymphoniaProbe};
 use sb_egui::Theme;
@@ -210,6 +210,8 @@ pub fn compose(
     log_load("session", &locations.state, &session);
     let shelves_state: Result<ShelvesState, StoreError> = state.load_slice(&StateKey::Shelves);
     log_load("shelves state", &locations.state, &shelves_state);
+    let views: Result<ViewsState, StoreError> = state.load_slice(&StateKey::Views);
+    log_load("views", &locations.state, &views);
 
     App::new(
         Ports {
@@ -238,6 +240,7 @@ pub fn compose(
             shelves,
             session,
             shelves_state,
+            views,
         },
         queue,
     )

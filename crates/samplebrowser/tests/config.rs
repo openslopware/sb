@@ -8,7 +8,7 @@ use std::fs;
 use clap::Parser;
 use common::*;
 use samplebrowser::{Cli, load_theme};
-use sb_core::{Action, Level, StateKey, StateStore, StateStoreExt};
+use sb_core::{Action, Level, StateKey, StateStore, StateStoreExt, ViewsState};
 use sb_egui::{ColorName, Layout, Theme, WaveMode, Waveform};
 use sb_stores::TomlStateStore;
 
@@ -172,8 +172,8 @@ fn a_bad_theme_falls_back_without_losing_the_settings() {
 
 #[test]
 fn ui_state_lives_in_the_state_file_through_the_shared_store() {
-    // ADR-0036: [layout] and [waveform] are StateStore slices in state.toml, written through
-    // the shared store; the config file is not involved.
+    // ADR-0036/ADR-0047: [layout], [waveform] and [views] are StateStore slices in
+    // state.toml, written through the shared store; the config file is not involved.
     let tmp = tempfile::tempdir().unwrap();
     let locations = locations(tmp.path());
     fs::create_dir_all(locations.config.parent().unwrap()).unwrap();
@@ -181,20 +181,29 @@ fn ui_state_lives_in_the_state_file_through_the_shared_store() {
 
     let store = TomlStateStore::new(&locations.state);
     let layout = Layout {
-        waveform_pane_height: 333.0,
+        files_height: 333.0,
+        tempo_width: 360.0,
         minimap_height: 96.0,
+        waveform_pane_height: None,
     };
     let waveform = Waveform {
         zoom_seconds: Some(2.5),
         mode: WaveMode::Spectrogram,
     };
+    let views = ViewsState {
+        tree: true,
+        shelves: false,
+        tempo: true,
+    };
     store.save_slice(&StateKey::Layout, &layout).unwrap();
     store.save_slice(&StateKey::Waveform, &waveform).unwrap();
+    store.save_slice(&StateKey::Views, &views).unwrap();
     store.flush().unwrap();
 
     let state = fs::read_to_string(&locations.state).unwrap();
     assert!(state.contains("[layout]"), "{state}");
     assert!(state.contains("[waveform]"), "{state}");
+    assert!(state.contains("[views]"), "{state}");
     assert_eq!(
         store.load_slice::<Layout>(&StateKey::Layout).unwrap(),
         layout
@@ -202,6 +211,10 @@ fn ui_state_lives_in_the_state_file_through_the_shared_store() {
     assert_eq!(
         store.load_slice::<Waveform>(&StateKey::Waveform).unwrap(),
         waveform
+    );
+    assert_eq!(
+        store.load_slice::<ViewsState>(&StateKey::Views).unwrap(),
+        views
     );
     assert_eq!(
         fs::read_to_string(&locations.config).unwrap(),
