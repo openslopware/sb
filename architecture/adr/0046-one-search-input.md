@@ -24,7 +24,9 @@ second key, the modal prompt and the confirm step.
   (frontend-dispatched `FocusSearch`, like the frontend-owned hold key) focus it.
 - **Typing filters the loaded rows live**: case-insensitive substring matching with the shared
   matcher. A file row stays when its name matches; a directory row stays when its name matches,
-  its listed subtree contains a match, or it ancestors an index hit. Match highlighting in row
+  its listed subtree contains a match, or it ancestors an index hit. A directory whose own name
+  matches shows its whole listed subtree unfiltered — its children are the context of the match,
+  not candidates to filter, even when no filename within matches. Match highlighting in row
   names stays. The visible set is re-derived on every tree rebuild, so a listing that arrives
   under an active term takes effect immediately.
 - **The term drives the index query** (ADR-0029 source selection unchanged): every term change

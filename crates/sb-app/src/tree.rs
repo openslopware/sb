@@ -479,7 +479,9 @@ fn mark_with_ancestors(path: &Path, root: &Path, visible: &mut HashSet<PathBuf>)
 }
 
 /// Marks every listed entry whose name matches `term`, walking listed subtrees whether expanded
-/// or not, plus the ancestors that keep those matches reachable.
+/// or not, plus the ancestors that keep those matches reachable. A directory whose own name
+/// matches shows its whole listed subtree unfiltered (ADR-0046): its children are the context
+/// of the match, not candidates to filter — even when no filename within matches.
 fn mark_listed_matches(
     dirs: &HashMap<PathBuf, Dir>,
     root: &Path,
@@ -497,9 +499,31 @@ fn mark_listed_matches(
     for entry in entries {
         if find(&entry.name, term).is_some() {
             mark_with_ancestors(&entry.path, root, visible);
+            if entry.kind == EntryKind::Dir {
+                mark_subtree(dirs, &entry.path, visible);
+            }
         }
         if entry.kind == EntryKind::Dir {
             mark_listed_matches(dirs, root, &entry.path, term, visible);
+        }
+    }
+}
+
+/// Marks a directory's whole listed subtree visible. Unlisted directories mark themselves only;
+/// a later listing re-derives the visible set and marks their children then.
+fn mark_subtree(dirs: &HashMap<PathBuf, Dir>, dir: &Path, visible: &mut HashSet<PathBuf>) {
+    visible.insert(dir.to_path_buf());
+    let Some(Dir {
+        listing: Listing::Listed(entries),
+        ..
+    }) = dirs.get(dir)
+    else {
+        return;
+    };
+    for entry in entries {
+        visible.insert(entry.path.clone());
+        if entry.kind == EntryKind::Dir {
+            mark_subtree(dirs, &entry.path, visible);
         }
     }
 }
@@ -676,5 +700,48 @@ mod tests {
         assert_eq!(names(&tree), ["a", "kick.wav", "snare.wav", "other.wav"]);
         tree.set_filter(Some(""), HashSet::new());
         assert_eq!(names(&tree), ["a", "kick.wav", "snare.wav", "other.wav"]);
+    }
+
+    #[test]
+    fn a_name_matching_directory_shows_its_whole_subtree_unfiltered() {
+        let root = PathBuf::from("/lib");
+        let kicks = root.join("kicks");
+        let other = root.join("other");
+        let mut tree = Tree::new(root.clone());
+        tree.listed(
+            &root,
+            Ok(vec![
+                entry(&kicks, EntryKind::Dir),
+                entry(&other, EntryKind::Dir),
+            ]),
+        )
+        .unwrap();
+        expand(&mut tree, &kicks);
+        tree.listed(
+            &kicks,
+            Ok(vec![
+                entry(&kicks.join("kick.wav"), EntryKind::File),
+                entry(&kicks.join("snare.wav"), EntryKind::File),
+            ]),
+        )
+        .unwrap();
+        expand(&mut tree, &other);
+        tree.listed(
+            &other,
+            Ok(vec![entry(&other.join("hat.wav"), EntryKind::File)]),
+        )
+        .unwrap();
+        tree.set_filter(Some("kicks"), HashSet::new());
+        assert_eq!(
+            names(&tree),
+            ["kicks", "kick.wav", "snare.wav"],
+            "the name-matching directory shows all children even though no filename matches; other/ hides"
+        );
+        tree.set_filter(Some("hat"), HashSet::new());
+        assert_eq!(
+            names(&tree),
+            ["other", "hat.wav"],
+            "a filename match inside other/ keeps that directory visible"
+        );
     }
 }

@@ -223,6 +223,41 @@ fn a_jump_auditions_the_file_it_lands_on() {
 }
 
 #[test]
+fn a_name_matching_folder_shows_its_children_unfiltered() {
+    let files = &[
+        "drums/kick_01.wav",
+        "drums/snare.wav",
+        "other/hat.wav",
+        "zeta.wav",
+    ];
+    let mut h = setup(files).disable_scan().build();
+    h.cursor_to("drums");
+    h.press(Key::Enter);
+    h.tick();
+    h.cursor_to("other");
+    h.press(Key::Enter);
+    h.tick();
+    h.ch('/');
+    h.text("drums");
+    h.press(Key::Enter);
+    assert_eq!(
+        h.tree(),
+        ["drums/", "  kick_01.wav", "  snare.wav"],
+        "the name-matching folder shows all children even though no filename matches; other/ hides too"
+    );
+    h.ch('/');
+    h.press(Key::Esc);
+    h.ch('/');
+    h.text("hat");
+    h.press(Key::Enter);
+    assert_eq!(
+        h.tree(),
+        ["other/", "  hat.wav"],
+        "a filename match inside other/ keeps that folder and the file visible"
+    );
+}
+
+#[test]
 fn clearing_the_term_returns_the_cursor_to_the_previously_selected_row() {
     let mut h = setup(LIBRARY).disable_scan().build();
     h.cursor_to("sub_kick.wav");
