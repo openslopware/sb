@@ -46,8 +46,8 @@ views {
 
   dynamic view audition {
     title 'Audition: cursor moves to a file'
-    user -> sb.egui 'presses Down'
-    sb.egui -> sb.app 'Input::Key(Down)'
+    user -> sb.egui 'presses the move-down binding'
+    sb.egui -> sb.app 'Input::Key (move-down binding)'
     sb.app -> sb.app 'move cursor, arm 80 ms debounce'
     sb.app -> sb.audio 'load(path) + play'
     sb.app -> sb.analysis.engine 'request(path, [Properties, Peaks], Interactive)'
@@ -64,12 +64,12 @@ views {
 
   dynamic view shelveAndExport {
     title 'Shelve a file, then export the shelf'
-    user -> sb.egui 'presses s, Enter'
-    sb.egui -> sb.app 'Input::Key(s) → picker; Input::Key(Enter)'
+    user -> sb.egui 'presses the shelve and confirm bindings'
+    sb.egui -> sb.app 'Input::Key (shelve binding) → picker; Input::Key (confirm binding)'
     sb.app -> sb.shelves 'add(shelf = last used, path)'
     sb.shelves -> sb.shelfDb 'atomic save'
-    user -> sb.egui 'presses E on a shelf'
-    sb.egui -> sb.app 'Input::Key(E)'
+    user -> sb.egui 'presses the export binding on a shelf'
+    sb.egui -> sb.app 'Input::Key (export binding)'
     sb.app -> sb.export 'export(shelf, export_root)'
     sb.export -> exportDir 'flat copy, -2 suffix on clash'
     sb.export -> sb.app 'ExportDone(copied, skipped, failed)'

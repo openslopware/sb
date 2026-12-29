@@ -30,6 +30,12 @@ pub trait AppHandle {
 pub struct ViewModel {
     pub root: PathBuf,
     pub focus: Pane,
+    /// The search input above the file list (ADR-0046).
+    pub search: SearchBox,
+    /// Shortcut hints for the search input, shown as a tooltip while it holds keyboard focus
+    /// (ADR-0046). `(keys, description)` rows produced from the app keymap, so they cannot
+    /// drift from the real bindings.
+    pub search_hints: Vec<(String, String)>,
     pub tree: ListView<TreeRow>,
     pub shelves: ListView<ShelfRow>,
     pub now_playing: Option<NowPlaying>,
@@ -77,6 +83,14 @@ pub enum EntryKind {
     File,
 }
 
+/// The search input above the file list (ADR-0046): the live filter term and whether the input
+/// holds keyboard focus. Always present; an empty term means no filter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchBox {
+    pub term: String,
+    pub focused: bool,
+}
+
 /// One visible row of the flattened tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeRow {
@@ -88,6 +102,10 @@ pub struct TreeRow {
     pub expanded: bool,
     /// Directories only: a listing was requested and has not arrived yet.
     pub loading: bool,
+    /// Directories only: index hits within this directory while a search term is active
+    /// (ADR-0046), counted recursively over the bounded result set. `None` when no term is
+    /// active or nothing within matches.
+    pub search_hits: Option<usize>,
     /// Names of the shelves this file sits on, in shelf display order.
     pub shelves: Vec<String>,
     /// Byte range in `name` matching the search term.
@@ -226,8 +244,6 @@ pub struct LiveTempoPoint {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Modal {
-    /// The search prompt with the text typed so far and the search it drives (ADR-0030).
-    Search { text: String, kind: SearchKind },
     ShelfPicker {
         filter: String,
         items: Vec<PickerItem>,
@@ -235,7 +251,7 @@ pub enum Modal {
     },
     Confirm {
         text: String,
-        /// Labels of the keys that answer yes and no, such as `y/Enter` and `n/Esc`.
+        /// Labels of the keys that answer yes and no, such as `y, Enter` and `n, Esc`.
         yes: String,
         no: String,
     },
@@ -268,16 +284,6 @@ pub enum Modal {
         /// Labels of the cancel key, e.g. `Esc`.
         cancel: String,
     },
-}
-
-/// Which search a [`Modal::Search`] prompt drives (ADR-0030).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SearchKind {
-    /// Visible-row search: synchronous substring matching against the rows on screen.
-    Visible,
-    /// Whole-library search: an asynchronous, latest-wins index query when the current index
-    /// generation is `Complete`, else the visible browser state (ADR-0029).
-    Library,
 }
 
 #[derive(Clone, Debug, PartialEq)]

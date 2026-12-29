@@ -3481,6 +3481,7 @@ dependencies = [
  "fontdb",
  "log",
  "rustfft",
+ "sb-app",
  "sb-core",
  "serde",
  "serde_json",

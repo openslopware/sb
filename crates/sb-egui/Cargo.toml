@@ -17,5 +17,6 @@ fontdb.workspace = true
 rustfft.workspace = true
 
 [dev-dependencies]
+sb-app.workspace = true
 sb-core = { workspace = true, features = ["fakes"] }
 toml.workspace = true

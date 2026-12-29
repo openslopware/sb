@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use common::*;
 use sb_core::{
-    AdapterEvent, EntryKind, IndexSearchHit, IndexSearchQuery, IndexSearchResults, Key, Modal,
-    ScanCoverage, SearchKind, find_match,
+    AdapterEvent, EntryKind, IndexSearchHit, IndexSearchQuery, IndexSearchResults, Key,
+    ScanCoverage, find_match,
 };
 
 const FILES: &[&str] = &[
@@ -23,11 +23,13 @@ fn coverage(h: &mut H, generation: u64, coverage: ScanCoverage) {
     h.tick();
 }
 
-fn confirm(h: &mut H, key: char, term: &str) {
-    h.ch(key);
+/// Focuses the input with an empty term, types `term` and leaves the input for the list.
+fn search(h: &mut H, term: &str) {
+    h.ch('/');
+    h.press(Key::Esc);
+    h.ch('/');
     h.text(term);
     h.press(Key::Enter);
-    h.tick();
 }
 
 fn queries(h: &H) -> Vec<IndexSearchQuery> {
@@ -62,101 +64,135 @@ fn results(hits: Vec<IndexSearchHit>, truncated: bool) -> IndexSearchResults {
     }
 }
 
+/// Directories only carry the hit badge; files never do.
+fn badges(h: &H) -> Vec<(String, Option<usize>)> {
+    h.view()
+        .tree
+        .rows
+        .iter()
+        .map(|r| (r.name.clone(), r.search_hits))
+        .collect()
+}
+
 #[test]
-fn f_and_slash_open_distinct_search_prompts() {
-    let mut h = setup(FILES).build();
-    h.ch('f');
-    assert_eq!(
-        h.view().modal,
-        Some(Modal::Search {
-            text: String::new(),
-            kind: SearchKind::Visible,
-        })
-    );
-    h.press(Key::Esc);
+fn typing_filters_the_loaded_rows_while_the_query_is_in_flight() {
+    let mut h = setup(FILES).hold_search().build();
     h.ch('/');
+    h.text("kick");
+    assert!(h.view().search.focused);
     assert_eq!(
-        h.view().modal,
-        Some(Modal::Search {
-            text: String::new(),
-            kind: SearchKind::Library,
-        })
+        h.tree(),
+        ["big_KICK.wav", "sub_kick.wav"],
+        "the loaded-row filter applies immediately, before any index answer"
     );
+    assert_eq!(h.held_search().len(), 1);
+    assert_eq!(h.held_search()[0].term, "kick");
 }
 
 #[test]
-fn building_and_degraded_use_visible_rows_without_index_queries() {
-    let mut h = setup(FILES).build();
-    h.cursor_to("drums");
-    h.press(Key::Enter);
-    h.tick();
-    coverage(&mut h, 2, ScanCoverage::Building);
-    confirm(&mut h, '/', "kick");
-    assert_eq!(h.cursor_name(), "kicks");
-    assert!(queries(&h).is_empty());
-
-    coverage(&mut h, 3, ScanCoverage::Degraded);
-    confirm(&mut h, '/', "loop");
-    assert_eq!(h.cursor_name(), "loop.wav");
-    assert!(queries(&h).is_empty());
+fn every_term_change_issues_a_fresh_query() {
+    let mut h = setup(FILES).hold_search().build();
+    h.ch('/');
+    h.text("k");
+    h.text("i");
+    h.text("ck");
+    let qs = queries(&h);
+    assert_eq!(qs.len(), 3);
+    assert_eq!(qs[0].term, "k");
+    assert_eq!(qs[1].term, "ki");
+    assert_eq!(qs[2].term, "kick");
+    assert!(qs[0].query_id < qs[1].query_id && qs[1].query_id < qs[2].query_id);
 }
 
 #[test]
-fn complete_hit_reveals_ancestors_urgently_then_auditions() {
+fn results_keep_hit_directories_visible_with_badges_and_n_reveals_on_demand() {
     let mut h = setup(FILES).hold_search().hold_listings().build();
     h.release("");
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "kick");
-    assert_eq!(h.cursor_name(), "drums");
-    assert_eq!(queries(&h).len(), 1);
-    assert_eq!(h.held_search().len(), 1);
+    h.ch('/');
+    h.text("kick");
+    assert_eq!(h.tree(), ["big_KICK.wav", "sub_kick.wav"]);
+    h.release_search(
+        0,
+        results(
+            vec![
+                hit("drums/kicks/kick.wav", "kick"),
+                hit("big_KICK.wav", "kick"),
+            ],
+            false,
+        ),
+    );
+    // No auto-reveal: the cursor stays, and the hit's unlisted directories stay visible.
+    assert_eq!(h.cursor_name(), "big_KICK.wav");
+    assert_eq!(h.tree(), ["drums/", "big_KICK.wav", "sub_kick.wav"]);
+    assert_eq!(
+        badges(&h),
+        [
+            ("drums".into(), Some(1)),
+            ("big_KICK.wav".into(), None),
+            ("sub_kick.wav".into(), None),
+        ]
+    );
+    assert_eq!(h.status_text(), "2 library matches for \"kick\"");
+    assert!(h.held().is_empty(), "nothing is listed until n reveals");
 
-    h.release_search(0, results(vec![hit("drums/kicks/kick.wav", "kick")], false));
-    assert_eq!(h.held(), [path("drums"), path("drums/kicks")]);
+    h.press(Key::Enter);
+    h.ch('n');
+    assert_eq!(
+        h.held(),
+        [path("drums"), path("drums/kicks")],
+        "n reveals the next hit through urgent ancestor listings"
+    );
+    assert_eq!(h.cursor_name(), "big_KICK.wav");
     h.release("drums");
-    assert_eq!(h.cursor_name(), "drums");
+    assert_eq!(h.cursor_name(), "big_KICK.wav");
     h.release("drums/kicks");
     assert_eq!(h.cursor_name(), "kick.wav");
-    assert!(h.tree().iter().any(|row| row == "  kicks/"));
+    assert_eq!(
+        h.tree(),
+        [
+            "drums/",
+            "  kicks/",
+            "    kick.wav",
+            "big_KICK.wav",
+            "sub_kick.wav"
+        ]
+    );
     h.settle();
     assert_eq!(h.loads(), [path("drums/kicks/kick.wav")]);
 }
 
 #[test]
-fn out_of_order_query_storm_accepts_only_the_latest_id() {
-    let files = &["first.wav", "second.wav", "third.wav"];
-    let mut h = setup(files).hold_search().build();
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "first");
-    confirm(&mut h, '/', "second");
-    confirm(&mut h, '/', "third");
-    let queries = queries(&h);
-    assert_eq!(queries.len(), 3);
-    assert!(queries[0].query_id < queries[1].query_id);
-    assert!(queries[1].query_id < queries[2].query_id);
-
-    h.release_search(1, results(vec![hit("second.wav", "second")], false));
-    h.release_search(0, results(vec![hit("first.wav", "first")], false));
+fn building_and_degraded_issue_no_queries_and_filter_the_loaded_rows() {
+    let mut h = setup(FILES).build();
+    coverage(&mut h, 2, ScanCoverage::Building);
+    search(&mut h, "kick");
+    assert!(queries(&h).is_empty());
+    assert_eq!(h.tree(), ["big_KICK.wav", "sub_kick.wav"]);
+    h.ch('n');
     assert_eq!(
         h.cursor_name(),
-        "first.wav",
-        "stale results do not move the cursor"
+        "sub_kick.wav",
+        "n falls back to jumping between the loaded matches"
     );
-    h.release_search(0, results(vec![hit("third.wav", "third")], false));
-    assert_eq!(h.cursor_name(), "third.wav");
+
+    coverage(&mut h, 3, ScanCoverage::Degraded);
+    search(&mut h, "loop");
+    assert!(queries(&h).is_empty());
+    assert_eq!(h.tree(), ["loop.wav"]);
 }
 
 #[test]
-fn rescan_drops_late_results_and_reissues_for_the_new_complete_generation() {
+fn rescan_drops_late_results_and_reissues_the_term_for_the_new_generation() {
     let mut h = setup(FILES).hold_search().build();
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "kick");
+    search(&mut h, "kick");
     assert_eq!(h.held_search().len(), 1);
-    let before = h.cursor_name();
 
     coverage(&mut h, 2, ScanCoverage::Building);
     h.release_search(0, results(vec![hit("big_KICK.wav", "kick")], false));
-    assert_eq!(h.cursor_name(), before, "the old generation is dropped");
+    assert!(
+        h.view().tree.rows.iter().all(|r| r.search_hits.is_none()),
+        "the old generation's results are dropped"
+    );
 
     coverage(&mut h, 2, ScanCoverage::Complete);
     assert_eq!(
@@ -166,7 +202,32 @@ fn rescan_drops_late_results_and_reissues_for_the_new_complete_generation() {
     );
     assert_eq!(queries(&h).last().unwrap().generation, 2);
     h.release_search(0, results(vec![hit("big_KICK.wav", "kick")], false));
-    assert_eq!(h.cursor_name(), "big_KICK.wav");
+    assert_eq!(h.status_text(), "1 library match for \"kick\"");
+}
+
+#[test]
+fn out_of_order_query_storm_accepts_only_the_latest_id() {
+    let files = &["first.wav", "second.wav", "third.wav"];
+    let mut h = setup(files).hold_search().build();
+    search(&mut h, "first");
+    search(&mut h, "second");
+    search(&mut h, "third");
+    let qs = queries(&h);
+    assert_eq!(qs.len(), 3);
+    assert!(qs[0].query_id < qs[1].query_id && qs[1].query_id < qs[2].query_id);
+
+    h.release_search(1, results(vec![hit("second.wav", "second")], false));
+    assert!(
+        h.view().tree.rows.iter().all(|r| r.search_hits.is_none()),
+        "the middle answer is stale"
+    );
+    h.release_search(0, results(vec![hit("first.wav", "first")], false));
+    assert!(
+        h.view().tree.rows.iter().all(|r| r.search_hits.is_none()),
+        "the oldest answer is stale too"
+    );
+    h.release_search(0, results(vec![hit("third.wav", "third")], false));
+    assert_eq!(h.status_text(), "1 library match for \"third\"");
 }
 
 #[test]
@@ -175,14 +236,17 @@ fn results_are_capped_and_navigation_wraps_within_the_bounded_hits() {
         .map(|n| &*Box::leak(format!("kick{n:02}.wav").into_boxed_str()))
         .collect();
     let mut h = setup(&files).hold_search().build();
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "kick");
+    search(&mut h, "kick");
     let hits = (0..70)
         .map(|n| hit(&format!("kick{n:02}.wav"), "kick"))
         .collect();
     h.release_search(0, results(hits, false));
-    assert_eq!(h.cursor_name(), "kick00.wav");
     assert!(h.status_text().contains("64+"), "{}", h.status_text());
+    assert_eq!(
+        h.cursor_name(),
+        "kick00.wav",
+        "results never move the cursor"
+    );
     h.ch('n');
     assert_eq!(h.cursor_name(), "kick01.wav");
     h.ch('N');
@@ -194,11 +258,13 @@ fn results_are_capped_and_navigation_wraps_within_the_bounded_hits() {
 #[test]
 fn a_hit_that_is_not_in_the_listing_never_moves_the_cursor() {
     let mut h = setup(FILES).hold_search().build();
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    h.cursor_to("loop.wav");
-    confirm(&mut h, '/', "missing");
+    search(&mut h, "missing");
     h.release_search(0, results(vec![hit("missing.wav", "missing")], false));
-    assert_eq!(h.cursor_name(), "loop.wav");
+    assert!(
+        h.tree().is_empty(),
+        "the stale hit has no row and nothing loaded matches"
+    );
+    h.ch('n');
     assert!(h.status_text().contains("vanished"), "{}", h.status_text());
 }
 
@@ -209,8 +275,7 @@ fn a_vanished_hit_does_not_skip_the_next_navigation_hit() {
         .hold_listings()
         .build();
     h.release("");
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "kick");
+    search(&mut h, "kick");
     h.release_search(
         0,
         results(
@@ -243,28 +308,41 @@ fn a_vanished_hit_does_not_skip_the_next_navigation_hit() {
 fn user_cursor_movement_cancels_a_reveal_in_flight() {
     let mut h = setup(FILES).hold_search().hold_listings().build();
     h.release("");
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "kick");
+    search(&mut h, "kick");
     h.release_search(0, results(vec![hit("drums/kicks/kick.wav", "kick")], false));
-    h.cursor_to("loop.wav");
+    h.ch('n');
+    assert_eq!(h.held(), [path("drums"), path("drums/kicks")]);
+    h.cursor_to("big_KICK.wav");
     h.release("drums");
     h.release("drums/kicks");
-    assert_eq!(h.cursor_name(), "loop.wav");
+    assert_eq!(h.cursor_name(), "big_KICK.wav");
 }
 
 #[test]
-fn moving_before_results_arrive_prevents_auto_reveal_but_not_explicit_navigation() {
+fn results_filter_and_badge_but_never_move_the_cursor() {
     let mut h = setup(FILES).hold_search().build();
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "kick");
-    h.cursor_to("loop.wav");
-    h.release_search(0, results(vec![hit("big_KICK.wav", "kick")], false));
-    assert_eq!(h.cursor_name(), "loop.wav");
-    h.ch('n');
+    h.cursor_to("big_KICK.wav");
+    search(&mut h, "kick");
+    assert_eq!(h.cursor_name(), "big_KICK.wav");
+    h.release_search(
+        0,
+        results(
+            vec![
+                hit("drums/kicks/kick.wav", "kick"),
+                hit("sub_kick.wav", "kick"),
+            ],
+            false,
+        ),
+    );
+    assert_eq!(h.cursor_name(), "big_KICK.wav");
+    assert_eq!(h.tree(), ["drums/", "big_KICK.wav", "sub_kick.wav"]);
     assert_eq!(
-        h.cursor_name(),
-        "big_KICK.wav",
-        "n explicitly reveals the first hit"
+        badges(&h),
+        [
+            ("drums".into(), Some(1)),
+            ("big_KICK.wav".into(), None),
+            ("sub_kick.wav".into(), None),
+        ]
     );
 }
 
@@ -273,8 +351,7 @@ fn manual_movement_rebases_navigation_on_the_actual_cursor_hit() {
     let mut h = setup(&["a_kick.wav", "b_kick.wav", "c_kick.wav"])
         .hold_search()
         .build();
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "kick");
+    search(&mut h, "kick");
     h.release_search(
         0,
         results(
@@ -293,47 +370,16 @@ fn manual_movement_rebases_navigation_on_the_actual_cursor_hit() {
     assert_eq!(
         h.cursor_name(),
         "a_kick.wav",
-        "n wraps after the manually selected c, not after the stale cached a"
+        "n wraps after the manually selected c, not after a stale cached hit"
     );
-}
-
-#[test]
-fn changing_focus_before_results_arrive_prevents_auto_reveal() {
-    let mut h = setup(FILES).hold_search().build();
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "kick");
-    let before = h.cursor_name();
-    h.press(Key::Tab);
-    h.release_search(0, results(vec![hit("big_KICK.wav", "kick")], false));
-    assert_eq!(h.view().focus, sb_core::Pane::Shelves);
-    assert_eq!(h.cursor_name(), before);
-}
-
-#[test]
-fn n_follows_the_most_recent_confirmed_kind() {
-    let mut h = setup(FILES).hold_search().build();
-    confirm(&mut h, 'f', "kick");
-    assert_eq!(h.cursor_name(), "big_KICK.wav");
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "loop");
-    h.release_search(0, results(vec![hit("loop.wav", "loop")], false));
-    assert_eq!(h.cursor_name(), "loop.wav");
-    confirm(&mut h, 'f', "kick");
-    assert_eq!(
-        h.cursor_name(),
-        "sub_kick.wav",
-        "visible confirmation again"
-    );
-    h.ch('n');
-    assert_eq!(h.cursor_name(), "big_KICK.wav", "visible n wraps again");
 }
 
 #[test]
 fn library_terms_highlight_with_the_shared_unicode_matcher() {
     let mut h = setup(&["ẞASS_Kick.wav"]).hold_search().build();
-    coverage(&mut h, 1, ScanCoverage::Complete);
-    confirm(&mut h, '/', "ßa");
+    search(&mut h, "ßa");
     h.release_search(0, results(vec![hit("ẞASS_Kick.wav", "ßa")], false));
-    let matched = h.view().tree.rows[0].matched.clone().unwrap();
-    assert_eq!(&h.view().tree.rows[0].name[matched], "ẞA");
+    let row = &h.view().tree.rows[0];
+    let matched = row.matched.clone().unwrap();
+    assert_eq!(&row.name[matched], "ẞA");
 }

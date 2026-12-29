@@ -9,7 +9,7 @@ use crate::ports::{Clock, SystemClock};
 use crate::timeline::Frame;
 use crate::view::{
     AppHandle, EntryKind, FolderTempo, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem,
-    PlayState, ShelfRow, Status, TreeRow, ViewModel,
+    PlayState, SearchBox, ShelfRow, Status, TreeRow, ViewModel,
 };
 
 const RATE: u32 = 44_100;
@@ -357,6 +357,7 @@ fn tree_row(depth: u16, name: &str, kind: EntryKind, expanded: bool, shelves: &[
         kind,
         expanded,
         loading: false,
+        search_hits: None,
         shelves: shelves.iter().map(|s| (*s).into()).collect(),
         matched: None,
         tempo: None,
@@ -455,6 +456,8 @@ fn canned_view() -> ViewModel {
         }),
         root: root.clone(),
         focus: Pane::Tree,
+        search: SearchBox::default(),
+        search_hints: Vec::new(),
         tree: ListView {
             rows: tree,
             cursor: Some(3),

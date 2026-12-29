@@ -1,9 +1,9 @@
 //! The browse tree: per-directory listing state plus the flattened visible rows derived from it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use sb_core::{DirEntry, EntryKind, TreeSession};
+use sb_core::{DirEntry, EntryKind, TreeSession, find_match as find};
 
 pub(crate) struct Tree {
     root: PathBuf,
@@ -15,9 +15,24 @@ pub(crate) struct Tree {
     /// A restored cursor path that has no visible row yet. Cleared by any cursor move, expand
     /// or collapse.
     pending_cursor: Option<PathBuf>,
+    /// The cursor's path while the search filter hides its row (ADR-0046). The cursor follows
+    /// a path, not an index: `restore_parked` returns it here on term changes, so clearing the
+    /// term comes back to the previously selected row instead of an arbitrary index. Cleared by
+    /// explicit cursor moves in `set_cursor`.
+    parked: Option<PathBuf>,
     /// A library-search hit waiting for its ancestors. Distinct from restore: a vanished hit never
     /// falls back to an ancestor cursor.
     reveal: Option<Reveal>,
+    /// The active search filter (ADR-0046). `None` while no term is active.
+    filter: Option<Filter>,
+}
+
+/// The active search filter (ADR-0046): rows are limited to name matches for `term`, the `keep`
+/// paths (index hits), and the ancestors of both. The visible set is re-derived from the current
+/// listings on every rebuild, so a listing that arrives while the filter is active takes effect.
+struct Filter {
+    term: String,
+    keep: HashSet<PathBuf>,
 }
 
 struct Reveal {
@@ -75,7 +90,9 @@ impl Tree {
             rows: Vec::new(),
             cursor: 0,
             pending_cursor: None,
+            parked: None,
             reveal: None,
+            filter: None,
         }
     }
 
@@ -142,6 +159,7 @@ impl Tree {
         let cursor = self
             .pending_cursor
             .clone()
+            .or_else(|| self.parked.clone())
             .or_else(|| self.selected().map(|r| r.entry.path.clone()));
         TreeSession { expanded, cursor }
     }
@@ -165,6 +183,7 @@ impl Tree {
     /// Clamps `index` to the rows; returns whether the cursor moved.
     pub(crate) fn set_cursor(&mut self, index: usize) -> bool {
         self.pending_cursor = None;
+        self.parked = None;
         self.reveal = None;
         let Some(last) = self.rows.len().checked_sub(1) else {
             return false;
@@ -244,6 +263,18 @@ impl Tree {
 
     pub(crate) fn cancel_reveal(&mut self) {
         self.reveal = None;
+    }
+
+    /// Limits the visible rows to name matches for `term`, the `keep` paths (index hits) and
+    /// the ancestors of both (ADR-0046). `None` or an empty term clears the filter. Matching
+    /// walks every listed subtree, whether expanded or not, so a collapsed directory with
+    /// matches within stays visible; paths outside the root are ignored.
+    pub(crate) fn set_filter(&mut self, term: Option<&str>, keep: HashSet<PathBuf>) {
+        self.filter = term.filter(|term| !term.is_empty()).map(|term| Filter {
+            term: term.to_owned(),
+            keep,
+        });
+        self.rebuild();
     }
 
     /// The file after `file` in its directory's listing, skipping directories. Independent of what
@@ -351,18 +382,67 @@ impl Tree {
     }
 
     /// Re-derives the visible rows, keeping the cursor on the same entry when it is still visible.
+    /// Re-derives the visible rows, keeping the cursor on the same entry when it is still
+    /// visible. When the filter hides the cursor's row, its path is parked so a later term
+    /// change can restore it — clearing the term then returns to the previously selected row
+    /// instead of stranding the cursor on whatever row slid into its old index (ADR-0046).
+    /// Rebuilds never move the cursor to the parked path themselves: results and listings must
+    /// not move the cursor, so restoration happens only in `restore_parked` on term changes.
     fn rebuild(&mut self) {
-        let keep = self.selected().map(|r| r.entry.path.clone());
+        let selected = self.selected().map(|r| r.entry.path.clone());
+        let visible = self.filter.as_ref().map(|filter| {
+            let mut visible = HashSet::new();
+            for path in &filter.keep {
+                mark_with_ancestors(path, &self.root, &mut visible);
+            }
+            mark_listed_matches(
+                &self.dirs,
+                &self.root,
+                &self.root,
+                &filter.term,
+                &mut visible,
+            );
+            visible
+        });
         let mut rows = Vec::new();
-        self.push_children(&self.root, 0, &mut rows);
+        self.push_children(&self.root, 0, visible.as_ref(), &mut rows);
         self.rows = rows;
-        let index = keep
-            .and_then(|path| self.rows.iter().position(|r| r.entry.path == path))
+        let index = selected
+            .as_deref()
+            .and_then(|path| {
+                self.rows
+                    .iter()
+                    .position(|r| r.entry.path.as_path() == path)
+            })
             .unwrap_or(self.cursor);
         self.cursor = index.min(self.rows.len().saturating_sub(1));
+        if self.parked.is_none()
+            && let Some(path) = selected
+            && !self.rows.iter().any(|r| r.entry.path.as_path() == path)
+        {
+            self.parked = Some(path);
+        }
     }
 
-    fn push_children(&self, dir: &Path, depth: u16, rows: &mut Vec<Row>) {
+    /// Returns the cursor to its parked path when that row is visible again. Called on term
+    /// changes only: results and listings never move the cursor (ADR-0046).
+    pub(crate) fn restore_parked(&mut self) {
+        let Some(path) = self.parked.clone() else {
+            return;
+        };
+        if let Some(index) = self.row_of(&path) {
+            self.cursor = index;
+            self.parked = None;
+        }
+    }
+
+    fn push_children(
+        &self,
+        dir: &Path,
+        depth: u16,
+        visible: Option<&HashSet<PathBuf>>,
+        rows: &mut Vec<Row>,
+    ) {
         let Some(Dir {
             expanded: true,
             listing: Listing::Listed(entries),
@@ -371,13 +451,79 @@ impl Tree {
             return;
         };
         for entry in entries {
+            if let Some(visible) = visible
+                && !visible.contains(&entry.path)
+            {
+                // The visible set is ancestor-closed, so no visible row hides below this one.
+                continue;
+            }
             rows.push(Row {
                 entry: entry.clone(),
                 depth,
             });
             if entry.kind == EntryKind::Dir {
-                self.push_children(&entry.path, depth + 1, rows);
+                self.push_children(&entry.path, depth + 1, visible, rows);
             }
+        }
+    }
+}
+
+/// Adds `path` and its ancestors up to `root` to `visible`; paths outside the root are ignored.
+fn mark_with_ancestors(path: &Path, root: &Path, visible: &mut HashSet<PathBuf>) {
+    for ancestor in path.ancestors() {
+        if !ancestor.starts_with(root) {
+            break;
+        }
+        visible.insert(ancestor.to_path_buf());
+    }
+}
+
+/// Marks every listed entry whose name matches `term`, walking listed subtrees whether expanded
+/// or not, plus the ancestors that keep those matches reachable. A directory whose own name
+/// matches shows its whole listed subtree unfiltered (ADR-0046): its children are the context
+/// of the match, not candidates to filter — even when no filename within matches.
+fn mark_listed_matches(
+    dirs: &HashMap<PathBuf, Dir>,
+    root: &Path,
+    dir: &Path,
+    term: &str,
+    visible: &mut HashSet<PathBuf>,
+) {
+    let Some(Dir {
+        listing: Listing::Listed(entries),
+        ..
+    }) = dirs.get(dir)
+    else {
+        return;
+    };
+    for entry in entries {
+        if find(&entry.name, term).is_some() {
+            mark_with_ancestors(&entry.path, root, visible);
+            if entry.kind == EntryKind::Dir {
+                mark_subtree(dirs, &entry.path, visible);
+            }
+        }
+        if entry.kind == EntryKind::Dir {
+            mark_listed_matches(dirs, root, &entry.path, term, visible);
+        }
+    }
+}
+
+/// Marks a directory's whole listed subtree visible. Unlisted directories mark themselves only;
+/// a later listing re-derives the visible set and marks their children then.
+fn mark_subtree(dirs: &HashMap<PathBuf, Dir>, dir: &Path, visible: &mut HashSet<PathBuf>) {
+    visible.insert(dir.to_path_buf());
+    let Some(Dir {
+        listing: Listing::Listed(entries),
+        ..
+    }) = dirs.get(dir)
+    else {
+        return;
+    };
+    for entry in entries {
+        visible.insert(entry.path.clone());
+        if entry.kind == EntryKind::Dir {
+            mark_subtree(dirs, &entry.path, visible);
         }
     }
 }
@@ -447,5 +593,155 @@ mod tests {
         assert_eq!(tree.reveal(&root), RevealStart::Rejected(root.clone()));
         let outside = PathBuf::from("/elsewhere/kick.wav");
         assert_eq!(tree.reveal(&outside), RevealStart::Rejected(outside));
+    }
+
+    fn expand(tree: &mut Tree, dir: &Path) {
+        let index = tree.row_of(dir).expect("the directory has a row");
+        tree.set_cursor(index);
+        tree.toggle();
+    }
+
+    fn names(tree: &Tree) -> Vec<&str> {
+        tree.rows().iter().map(|r| r.entry.name.as_str()).collect()
+    }
+
+    /// Root lists `a/` and `other.wav`; `a/` lists `kick.wav` and `snare.wav`, expanded.
+    fn listed_tree() -> (Tree, PathBuf, PathBuf, PathBuf) {
+        let root = PathBuf::from("/lib");
+        let dir = root.join("a");
+        let file = dir.join("kick.wav");
+        let other = root.join("other.wav");
+        let snare = dir.join("snare.wav");
+        let mut tree = Tree::new(root.clone());
+        tree.listed(
+            &root,
+            Ok(vec![
+                entry(&dir, EntryKind::Dir),
+                entry(&other, EntryKind::File),
+            ]),
+        )
+        .unwrap();
+        expand(&mut tree, &dir);
+        tree.listed(
+            &dir,
+            Ok(vec![
+                entry(&file, EntryKind::File),
+                entry(&snare, EntryKind::File),
+            ]),
+        )
+        .unwrap();
+        (tree, root, dir, file)
+    }
+
+    #[test]
+    fn filter_keeps_name_matches_and_their_ancestors() {
+        let (mut tree, _root, _dir, _file) = listed_tree();
+        tree.set_filter(Some("kick"), HashSet::new());
+        assert_eq!(names(&tree), ["a", "kick.wav"]);
+        tree.set_filter(Some("KICK"), HashSet::new());
+        assert_eq!(names(&tree), ["a", "kick.wav"], "matching ignores case");
+        tree.set_filter(Some("wav"), HashSet::new());
+        assert_eq!(names(&tree), ["a", "kick.wav", "snare.wav", "other.wav"]);
+    }
+
+    #[test]
+    fn filter_matches_within_collapsed_listed_directories() {
+        let (mut tree, _root, dir, _file) = listed_tree();
+        expand(&mut tree, &dir);
+        assert_eq!(names(&tree), ["a", "other.wav"], "collapsed again");
+        tree.set_filter(Some("kick"), HashSet::new());
+        assert_eq!(
+            names(&tree),
+            ["a"],
+            "the collapsed directory stays visible for its listed match"
+        );
+        tree.set_filter(None, HashSet::new());
+        assert_eq!(names(&tree), ["a", "other.wav"]);
+    }
+
+    #[test]
+    fn filter_keep_paths_stay_visible_while_unlisted() {
+        let (mut tree, _root, dir, _file) = tree();
+        let sub = dir.join("b");
+        let hit = sub.join("kick.wav");
+        expand(&mut tree, &dir);
+        tree.listed(&dir, Ok(vec![entry(&sub, EntryKind::Dir)]))
+            .unwrap();
+        let keep = HashSet::from([hit.clone()]);
+        tree.set_filter(Some("zzz"), keep);
+        assert_eq!(
+            names(&tree),
+            ["a", "b"],
+            "the hit's unlisted ancestors stay visible although the term matches nothing loaded"
+        );
+        assert_eq!(tree.row_of(&hit), None, "the hit itself has no row yet");
+    }
+
+    #[test]
+    fn a_listing_arriving_under_the_filter_takes_effect() {
+        let (mut tree, _root, dir, file) = tree();
+        expand(&mut tree, &dir);
+        tree.set_filter(Some("kick"), HashSet::new());
+        assert!(
+            names(&tree).is_empty(),
+            "a loading directory without known matches hides"
+        );
+        tree.listed(&dir, Ok(vec![entry(&file, EntryKind::File)]))
+            .unwrap();
+        assert_eq!(names(&tree), ["a", "kick.wav"]);
+    }
+
+    #[test]
+    fn clearing_the_filter_restores_every_row() {
+        let (mut tree, _root, _dir, _file) = listed_tree();
+        tree.set_filter(Some("kick"), HashSet::new());
+        assert_eq!(names(&tree), ["a", "kick.wav"]);
+        tree.set_filter(None, HashSet::new());
+        assert_eq!(names(&tree), ["a", "kick.wav", "snare.wav", "other.wav"]);
+        tree.set_filter(Some(""), HashSet::new());
+        assert_eq!(names(&tree), ["a", "kick.wav", "snare.wav", "other.wav"]);
+    }
+
+    #[test]
+    fn a_name_matching_directory_shows_its_whole_subtree_unfiltered() {
+        let root = PathBuf::from("/lib");
+        let kicks = root.join("kicks");
+        let other = root.join("other");
+        let mut tree = Tree::new(root.clone());
+        tree.listed(
+            &root,
+            Ok(vec![
+                entry(&kicks, EntryKind::Dir),
+                entry(&other, EntryKind::Dir),
+            ]),
+        )
+        .unwrap();
+        expand(&mut tree, &kicks);
+        tree.listed(
+            &kicks,
+            Ok(vec![
+                entry(&kicks.join("kick.wav"), EntryKind::File),
+                entry(&kicks.join("snare.wav"), EntryKind::File),
+            ]),
+        )
+        .unwrap();
+        expand(&mut tree, &other);
+        tree.listed(
+            &other,
+            Ok(vec![entry(&other.join("hat.wav"), EntryKind::File)]),
+        )
+        .unwrap();
+        tree.set_filter(Some("kicks"), HashSet::new());
+        assert_eq!(
+            names(&tree),
+            ["kicks", "kick.wav", "snare.wav"],
+            "the name-matching directory shows all children even though no filename matches; other/ hides"
+        );
+        tree.set_filter(Some("hat"), HashSet::new());
+        assert_eq!(
+            names(&tree),
+            ["other", "hat.wav"],
+            "a filename match inside other/ keeps that directory visible"
+        );
     }
 }

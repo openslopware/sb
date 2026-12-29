@@ -301,12 +301,28 @@ fn index_scan_large_library() {
     d.ch('a');
     assert!(!d.view().autoplay, "empty fixtures must not be auditioned");
     let mut search_slowest = Duration::ZERO;
+    // The input filters the loaded rows live; the index answer keeps hit directories visible,
+    // and `n` reveals the hit on demand (ADR-0046).
+    let answered = |d: &Driver, term: &str| {
+        d.view()
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.contains(&format!("for \"{term}\"")))
+    };
     let visible_started = Instant::now();
     d.ch('/');
     d.text("kick");
     let dispatch = Instant::now();
     d.key(Key::Enter);
     search_slowest = search_slowest.max(dispatch.elapsed());
+    while !answered(&d, "kick") {
+        assert!(visible_started.elapsed() < TIMEOUT, "index answer missing");
+        thread::sleep(Duration::from_micros(200));
+        let tick = Instant::now();
+        d.app.tick();
+        search_slowest = search_slowest.max(tick.elapsed());
+    }
+    d.ch('n');
     while d
         .view()
         .tree
@@ -326,10 +342,20 @@ fn index_scan_large_library() {
 
     let wide_started = Instant::now();
     d.ch('/');
+    d.key(Key::Esc);
+    d.ch('/');
     d.text("s49999");
     let dispatch = Instant::now();
     d.key(Key::Enter);
     search_slowest = search_slowest.max(dispatch.elapsed());
+    while !answered(&d, "s49999") {
+        assert!(wide_started.elapsed() < TIMEOUT, "index answer missing");
+        thread::sleep(Duration::from_micros(200));
+        let tick = Instant::now();
+        d.app.tick();
+        search_slowest = search_slowest.max(tick.elapsed());
+    }
+    d.ch('n');
     while d
         .view()
         .tree
@@ -343,6 +369,9 @@ fn index_scan_large_library() {
         search_slowest = search_slowest.max(tick.elapsed());
     }
     let wide_hit_search = wide_started.elapsed();
+    // Clearing the term restores every listed row, so the wide listing is fully in view.
+    d.ch('/');
+    d.key(Key::Esc);
     assert_eq!(d.view().tree.rows.len(), BULK_FILES + 4);
 
     println!(

@@ -290,7 +290,7 @@ fn help_lists_the_bindings_of_the_focused_pane_and_the_global_ones() {
             .collect()
     };
     let tree = keys(&h);
-    for k in ["Space", "Shift+Right", "Down/j", "s", "S", "?"] {
+    for k in ["Space", "Shift+Right", "Down, j", "s", "S", "?"] {
         assert!(tree.contains(&k.to_string()), "{k} in {tree:?}");
     }
     assert!(!tree.contains(&"E".to_string()), "no shelves-pane keys");

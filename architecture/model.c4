@@ -67,19 +67,19 @@ model {
 
       keymap = component 'Browser keymap' {
         #accepted
-        description 'Backspace owns collapse/parent in Tree and Shelves; h stays unbound here so the frontend hold key cannot double-dispatch'
+        description 'One binding owns collapse/parent in Tree and Shelves; the hold binding stays unbound here so the frontend hold key cannot double-dispatch'
         technology 'sb-app Keymap'
-        link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
-        metadata { adr 'ADR-0030' }
+        link ./adr/0046-one-search-input.md 'ADR-0046'
+        metadata { adr 'ADR-0046' }
       }
 
-      search = component 'Search source selector' {
+      search = component 'Search input and source selector' {
         #accepted
-        description 'Two confirmed kinds: f searches visible rows; / uses browser state while Building/Degraded and async current-Complete index queries otherwise; n/N follows the latest kind'
+        description 'One input above the file list, focused by dedicated bindings; typing filters loaded rows live; a Complete index adds whole-library hits, badged on their directories and revealed on demand by the match-navigation bindings; Building/Degraded filters loaded rows only'
         technology 'sb-app search'
         link ./adr/0029-complete-index-search-source.md 'ADR-0029'
-        link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
-        metadata { adr 'ADR-0029, ADR-0030' }
+        link ./adr/0046-one-search-input.md 'ADR-0046'
+        metadata { adr 'ADR-0029, ADR-0046' }
       }
     }
 
@@ -92,10 +92,10 @@ model {
 
       keys = component 'Hold and search key routing' {
         #accepted
-        description 'Physical h press/release exclusively owns hold; text f and / reach the app keymap as distinct search kinds; kind-tagged prompts preserve status precedence'
+        description 'The hold binding press/release exclusively owns hold; typed text reaches the app as key presses or, while the search input is focused, as Text; search focus bindings live in the app keymap'
         technology 'egui input + sb-app keymap'
-        link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
-        metadata { adr 'ADR-0030' }
+        link ./adr/0046-one-search-input.md 'ADR-0046'
+        metadata { adr 'ADR-0046' }
       }
     }
 
@@ -332,23 +332,23 @@ model {
     link ./adr/0032-background-tempo-facets.md 'ADR-0032'
     metadata { adr 'ADR-0032' }
   }
-  user -> sb.egui.keys 'hold: h; visible search: f; library search: /' {
+  user -> sb.egui.keys 'hold binding; search focus bindings' {
     #accepted
     technology 'keyboard'
-    link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
-    metadata { adr 'ADR-0030' }
+    link ./adr/0046-one-search-input.md 'ADR-0046'
+    metadata { adr 'ADR-0046' }
   }
-  sb.egui.keys -> sb.app.keymap 'Backspace collapse/parent' {
+  sb.egui.keys -> sb.app.keymap 'collapse/parent binding' {
     #accepted
     technology 'Input::Key'
-    link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
-    metadata { adr 'ADR-0030' }
+    link ./adr/0046-one-search-input.md 'ADR-0046'
+    metadata { adr 'ADR-0046' }
   }
-  sb.egui.keys -> sb.app.search 'kind-tagged f and / prompts' {
+  sb.egui.keys -> sb.app.search 'search focus and text' {
     #accepted
-    technology 'Input::Key, Modal::Search'
-    link ./adr/0030-search-modes-and-keyboard.md 'ADR-0030'
-    metadata { adr 'ADR-0030' }
+    technology 'Input::Key, Input::Text, Input::Action'
+    link ./adr/0046-one-search-input.md 'ADR-0046'
+    metadata { adr 'ADR-0046' }
   }
   user -> sb.tui 'same, in a terminal'
   sb.bin -> sb.app 'constructs with adapters'
@@ -770,7 +770,7 @@ model {
     link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
     metadata { adr 'ADR-0025' }
   }
-  user -> sb.egui 'presses Enter while holding h to keep the loop' {
+  user -> sb.egui 'the confirm binding pressed during a hold keeps the loop' {
     #accepted
     technology 'keyboard'
     link ./adr/0026-loop-points.md 'ADR-0026'

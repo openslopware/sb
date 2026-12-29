@@ -9,8 +9,8 @@ use egui::{
 use sb_core::{
     Action, AppHandle, Basis, EntryKind, IndexPersistence, IndexStatus, Input, Level, ListView,
     LivePeak, LiveTempo, LiveTempoPoint, Modal, NowPlaying, Pane, Peaks, PickerItem, PlayState,
-    Region, ScanCoverage, SearchKind, ShelfRow, StateKey, StateStore, StateStoreExt, TempoSource,
-    TreeRow, ViewModel,
+    Region, ScanCoverage, ShelfRow, StateKey, StateStore, StateStoreExt, TempoSource, TreeRow,
+    ViewModel,
 };
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -444,11 +444,9 @@ impl Frontend {
             }
             self.loop_key(event);
             let view = self.app.view();
-            let text_mode = matches!(
-                view.modal,
-                Some(Modal::ShelfPicker { .. } | Modal::Search { .. })
-            );
-            let browsing = view.modal.is_none() && view.help.is_none();
+            let text_mode =
+                matches!(view.modal, Some(Modal::ShelfPicker { .. })) || view.search.focused;
+            let browsing = view.modal.is_none() && view.help.is_none() && !view.search.focused;
             let looping = view
                 .now_playing
                 .as_ref()
@@ -536,7 +534,10 @@ impl Frontend {
                 ..
             } => {
                 let view = self.app.view();
-                let free = modifiers.is_none() && view.modal.is_none() && view.help.is_none();
+                let free = modifiers.is_none()
+                    && view.modal.is_none()
+                    && view.help.is_none()
+                    && !view.search.focused;
                 *pressed && (self.waveform.hold_key || free)
             }
             Event::WindowFocused(false) => false,
@@ -802,6 +803,7 @@ fn tree_pane(
     let focused = view.focus == Pane::Tree;
     pane_frame(ui, focused)
         .show(ui, |ui| {
+            search_box(ui, theme, view, out);
             ui.label(RichText::new(format!("root: {}", view.root.display())).strong());
             if view.tree.rows.is_empty() {
                 ui.weak("No directories or audio files here.");
@@ -821,6 +823,67 @@ fn tree_pane(
             )
         })
         .inner
+}
+
+/// The search input above the file list (ADR-0046). The core owns the term and the focus, so
+/// this only paints them and turns a click anywhere in the bar into `FocusSearch`; typing
+/// reaches the core through its key routing, not an egui text widget. The bar stretches across
+/// the pane: the frame hugs its content, so the row is padded out to the available width.
+fn search_box(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
+    let focused = view.search.focused;
+    let inner = pane_frame(ui, focused).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (text, weak) = match (focused, view.search.term.is_empty()) {
+                (true, true) => ("type to filter…".to_owned(), true),
+                (true, false) => (fit_search_prompt(ui, "", &view.search.term, "_"), false),
+                (false, true) => ("/ search files".to_owned(), true),
+                (false, false) => (fit_search_prompt(ui, "", &view.search.term, ""), false),
+            };
+            let color = if weak {
+                ui.visuals().weak_text_color()
+            } else {
+                ui.visuals().text_color()
+            };
+            let response = ui.add(
+                egui::Label::new(RichText::new(text).monospace().color(color))
+                    .sense(egui::Sense::click()),
+            );
+            let (_, rest) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), response.rect.height()),
+                egui::Sense::click(),
+            );
+            if response.clicked() || rest.clicked() {
+                out.push(Input::Action(Action::FocusSearch));
+            }
+        });
+    });
+    // Shortcut tooltip while the input holds keyboard focus with an empty term (ADR-0046):
+    // the first typed character hides it. Driven by the view state, so Enter, Esc and
+    // click-away dismiss it together with the focus; non-interactable so clicks pass through
+    // to the rows beneath.
+    if focused && view.search.term.is_empty() && !view.search_hints.is_empty() {
+        let bar = inner.response.rect;
+        egui::Area::new(egui::Id::unique("search_hints"))
+            .order(egui::Order::Tooltip)
+            .constrain(true)
+            .interactable(false)
+            .anchor(
+                egui::Align2::LEFT_TOP,
+                egui::vec2(bar.left(), bar.bottom() + 4.0),
+            )
+            .show(ui.ctx(), |ui| {
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().panel_fill)
+                    .show(ui, |ui| {
+                        for (keys, description) in &view.search_hints {
+                            ui.horizontal(|ui| {
+                                key_pill(ui, theme, keys);
+                                ui.label(description);
+                            });
+                        }
+                    });
+            });
+    }
 }
 
 fn paint_tree_row(
@@ -957,6 +1020,15 @@ fn row_badges(pills: &PillStyle, row: &TreeRow) -> Vec<RowBadge> {
                         }
                     }
                 }
+            }
+            // Left of the tempo column so the tempo pills keep their alignment (ADR-0046).
+            if let Some(count) = row.search_hits {
+                badges.push(RowBadge {
+                    text: format!("{count} {}", if count == 1 { "match" } else { "matches" }),
+                    tint: ColorName::Teal,
+                    min_width: 0.0,
+                    gap_before: if badges.is_empty() { 0.0 } else { PILL_GAP },
+                });
             }
         }
     }
@@ -2083,7 +2155,6 @@ fn pill_button(
 
 fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
     // Flags first, so long index and transient messages truncate instead of pushing them out.
-    let searching = matches!(&view.modal, Some(Modal::Search { .. }));
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -2143,9 +2214,7 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                 Action::ToggleAutoplay,
                 out,
             );
-            if !searching {
-                index_status_line(ui, view);
-            }
+            index_status_line(ui, view);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 status_line(ui, view)
             });
@@ -2271,24 +2340,6 @@ fn fit_search_prompt(ui: &Ui, prefix: &str, text: &str, suffix: &str) -> String 
 }
 
 fn status_line(ui: &mut Ui, view: &ViewModel) {
-    if let Some(Modal::Search { text, kind }) = &view.modal {
-        let (prefix, suffix) = match kind {
-            SearchKind::Visible => ("f", "_".to_owned()),
-            SearchKind::Library => {
-                let source = if view.index_status.as_ref().is_some_and(|status| {
-                    status.root == view.root && status.coverage == ScanCoverage::Complete
-                }) {
-                    "index"
-                } else {
-                    "browser"
-                };
-                ("/", format!("_ · {source}"))
-            }
-        };
-        let prompt = fit_search_prompt(ui, prefix, text, &suffix);
-        ui.add(egui::Label::new(RichText::new(prompt).monospace()).truncate());
-        return;
-    }
     let Some(status) = &view.status else {
         ui.label("");
         return;
@@ -2725,8 +2776,6 @@ fn modals(ui: &Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
                     });
             });
         }
-        // Drawn in the status line, so the highlighted tree stays in view undimmed.
-        Some(Modal::Search { .. }) => {}
         Some(Modal::TapTempo {
             source,
             taps,

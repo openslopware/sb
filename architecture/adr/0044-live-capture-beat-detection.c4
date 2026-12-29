@@ -2,12 +2,12 @@ views {
   dynamic view adr_0044 {
     title 'ADR-0044: live input beat detection as a tempo source for the rate match'
     user -> sb.egui 'opens the tempo dialog in tap mode; toggles live / live-apply, by key or mouse'
-    sb.egui -> sb.app 'mode-switch and apply actions; Esc cancels'
+    sb.egui -> sb.app 'mode-switch and apply actions; the cancel binding cancels'
     sb.app -> sb.audio 'LiveInput.start() / stop(): capture runs only while a live mode is active'
     sb.audio -> pipewire 'input stream from the default source (Direction::Input)'
     sb.audio -> sb.tempo 'feeds mono 44.1 kHz blocks to the realtime estimator'
     sb.audio -[async]-> sb.app 'level peaks + tempo readings (bpm, confidence)'
     sb.app -> sb.egui 'Modal::TapTempo: mode, waveform ring, BPM history, track reference'
-    sb.app -> sb.audio 'SetRate: snapshot on Enter, continuous in live-apply, reverted on Esc'
+    sb.app -> sb.audio 'SetRate: snapshot on the confirm binding, continuous in live-apply, reverted on the cancel binding'
   }
 }

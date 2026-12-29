@@ -1,6 +1,11 @@
+> **SUPERSEDED by ADR-0046** — the two search keys, the kind-tagged modal prompt,
+> confirmation-only queries and kind-following match navigation are replaced by one search input
+> above the file list. The hold-binding and collapse/parent decisions still stand, restated
+> in ADR-0046. Body unchanged for history.
+
 # ADR-0030: Separate visible-row and whole-library search keys
 
-- Status: accepted
+- Status: superseded by ADR-0046 (search portions; hold and collapse decisions stand)
 - Date: 2026-12-23
 - View: adr_0030 (`architecture/images/adr/adr_0030.png`)
 - Builds on: ADR-0025, ADR-0026, ADR-0029

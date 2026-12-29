@@ -18,7 +18,7 @@ The desired behavior is simpler: a Complete index answers whole-library searches
 - Starting a rescan immediately switches the source back to browser state and invalidates in-flight index queries. Results from an older generation are dropped.
 - The current scan state wins even if an older Complete snapshot remains published: `Building` or `Degraded` means browser state, not fallback to the older index.
 - The key binding or mode that exposes whole-library search remains a UI decision (settled by
-  ADR-0030); this ADR defines only the source selection.
+  ADR-0046); this ADR defines only the source selection.
 
 ## Consequences
 

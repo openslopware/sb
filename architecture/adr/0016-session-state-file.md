@@ -11,7 +11,8 @@
 # ADR-0016: Session state is restored per root from an app-owned state file
 
 - Status: superseded in part by ADR-0035 and ADR-0036 (save policy, `SessionStore` port,
-  `[layout]` location, UI-state persistence path)
+  `[layout]` location, UI-state persistence path); amended 2026-12-29 (specific key mention
+  removed per ADR-0041)
 - Date: 2026-12-21
 - View: adr_0016 (`architecture/images/adr/adr_0016.png`)
 - Extends: ADR-0010, ADR-0011
@@ -46,7 +47,7 @@ large, changes constantly and is never hand-edited, so it does not belong in `co
 - A new setting, `audition_restored` (default `false`), plays the restored file the way a cursor
   move does with autoplay. By default the cursor comes back silently.
 - The zoom is frontend state. The waveform keeps one zoom, stored as seconds across the waveform
-  width, so it means the same at any sample rate. A new file no longer resets it; `0` still shows
+  width, so it means the same at any sample rate. A new file no longer resets it; the zoom-reset binding still shows
   the whole file. `sb-egui::run` returns it next to `Layout`. The composition root keeps it in
   the state file's `[waveform]` table (`zoom_seconds`, absent = whole file) and writes it back on
   exit through the store's in-place merge.

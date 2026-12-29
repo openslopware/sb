@@ -7,7 +7,8 @@
   "Frontend owns the view" (state per selected file, reset on a new file, frames-per-pixel unit)
   superseded by ADR-0016: one zoom stored as seconds across the width, kept across files,
   autoplay, play-next and restarts; the follow-rule bullet of section "Frontend owns the view"
-  superseded by ADR-0042: the cursor stays at the centre unless in loop mode
+  superseded by ADR-0042: the cursor stays at the centre unless in loop mode; amended
+  2026-12-29 (binding mentions removed per ADR-0041)
 - Date: 2026-12-21
 - View: adr_0014 (`architecture/images/adr/adr_0014.png`)
 - Builds on: ADR-0008 (point 6: range requests for zoomed waveforms), ADR-0002 (frontend owns
@@ -17,8 +18,8 @@
 
 The user wants to zoom into the waveform down to single samples. While zoomed, the view follows
 the playback cursor and keeps it centred, except near the start and end of the file, where the
-view stops and the cursor moves. Zoom by bound wheel, scroll and pinch gestures, and by bound
-keys. Selecting another file resets the view.
+view stops and the cursor moves. Zoom is reachable through bound gestures and keys.
+Selecting another file resets the view.
 
 Two constraints shape it:
 
@@ -37,12 +38,11 @@ Two constraints shape it:
 - Follow rule: the visible range is centred on the playback position and clamped to the file, so
   near either end the view stops and the cursor moves. This holds whether playing, paused or
   seeking. Zoom is anchored on the cursor.
-- Gestures over the waveform (current bindings in the sb-egui frontend):
-  - zoom: a modified wheel (any unit), a vertical scroll in points, pinch;
-  - seek: an unmodified wheel in lines, a horizontal scroll in points.
-  The deepest zoom is a few pixels per sample; the shallowest is the full file.
-- Zoom keys, handled by the frontend before key routing (current bindings in the frontend).
-  They are free in the app keymap today; the frontend appends them to the help overlay.
+- Gestures over the waveform drive zoom and seek (current bindings in the sb-egui
+  frontend). The deepest zoom is a few pixels per sample; the shallowest is the full file.
+- The zoom bindings are handled by the frontend before key routing (current bindings in the
+  frontend). They are free in the app keymap today; the frontend appends them to the help
+  overlay.
 - Seeks stay whole-file actions. A pointer press becomes `SeekToFraction` of the whole file computed from
   the visible range. A scroll seek scales `SeekByWidthFraction` by visible frames / total frames,
   so one width of scrolling moves by one visible width.
@@ -75,8 +75,8 @@ Two constraints shape it:
   keeps only the newest in flight, and the overview fills any gap.
 - `sb-core` gains one port method, one event and one action; the app gains one pass-through
   field. No zoom state or rule enters the core, so a TUI would implement its own view.
-- The zoom keys live outside the keymap, so they are not rebindable once the keymap is
-  configurable. Acceptable for four keys; revisit with rebinding.
+- The zoom bindings live outside the keymap, so they are not rebindable once the keymap is
+  configurable. Acceptable for a handful of bindings; revisit with rebinding.
 - Region editing (ADR-0008 follow-ups) can reuse the same range peaks.
 
 ## Alternatives considered
