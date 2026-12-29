@@ -31,7 +31,8 @@ rules; `CLAUDE.md` only redirects here.
 
 Each task owns exactly one crate directory under `crates/`. Edit only
 your own crate. `sb-core`, the root `Cargo.toml`, `Makefile` and other crates belong to the
-coordinator.
+coordinator. Features that must span crates need explicit coordinator sign-off first; state the
+crate span in the PR description.
 
 ## Dependency rule
 
@@ -73,6 +74,10 @@ Statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
 - ADRs never name specific keys or gesture bindings: a feature is stated as bound to a key or
   gesture, not which one. Current bindings live in `crates/sb-app/src/keymap.rs` (keys) and the
   sb-egui frontend (gestures); both change often (ADR-0041).
+- Before a docs sweep, check for an existing amendment pass (status lines, the governing ADR —
+  e.g. ADR-0041's 2026-12-27 cleanup) and extend it instead of duplicating it. Sweep the `.c4`
+  view labels and `model.c4` too, regenerate the affected diagrams, and record the pass in the
+  governing ADR plus the touched status lines.
 
 ## Building and the gate
 
@@ -81,6 +86,9 @@ Use your own target dir when sharing the working tree, to avoid cargo lock conte
 
 `make check` (fmt, clippy with `-D warnings` on all targets and features, all tests) must be green
 before handing off. `make fix` applies fmt and clippy fixes.
+
+Prove a regression test guards the bug: temporarily revert the fix and confirm the test fails
+with the reported symptom before trusting it.
 
 ## Debugging playbooks
 
@@ -98,6 +106,10 @@ prefer failing loudly (e.g. an out-of-disk-space error) over documenting workaro
   codes: 0 = Building, 1 = Complete, 2 = Degraded.
 - Before tracing scan code, count real filesystem errors on the tree (`find <root> -xtype l` for
   broken symlinks, `! -readable` for unreadable dirs) and compare with the recorded counts.
+- A leftover `index.sqlite-shm`/`-wal` sidecar (unclean exit: kill, crash, power loss) makes the
+  app refuse the root-local store — `cannot safely use … while …-shm exists` — and reindex into
+  the XDG fallback. Clean exits remove sidecars automatically; verify no process holds the DB
+  (`pgrep -af samplebrowser`) before deleting them.
 
 ### Schema bumps (sb-index sqlite)
 
@@ -152,6 +164,16 @@ interleaved). Gate param offers behind a startup watchdog that fails loudly.
   rubber-banding; `cursor_row_stays_rendered_when_content_size_changes` (sb-egui tests, real App
   + real Frontend) guards it. Reproduce scroll drift with that test's real-app harness, not with
   DemoApp scripted views.
+
+### Frontend behavior bugs: reproduce with the real app
+
+- Scripted ViewModels (DemoApp) miss event timing and state interactions — scroll and focus
+  drift reproduced only with the real `App` inside the sb-egui `Harness` (sb-app dev-dependency,
+  permitted for dev-deps; see `cursor_row_stays_rendered_when_content_size_changes`).
+- Fakes answer synchronously into the event queue; for timing-dependent bugs, inject events in
+  real-adapter order or use the real composition (`samplebrowser` test `Driver`).
+- Read the vendored egui source in the cargo registry before theorizing about layout or scroll
+  behavior — the answer is usually in `Frame::show` / `ScrollArea::prepare` / `scroll_physics.rs`.
 
 ### Container and smoke-test parity
 
