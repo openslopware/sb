@@ -522,12 +522,19 @@ impl Frontend {
     }
 
     /// `Enter` while a hold is active keeps its loop (ADR-0026): the held region becomes the
-    /// file's loop points and loop mode switches on. Returns whether the event was taken from the
-    /// core, where `Enter` would restart the file. A pointer or scroll hold stays inert after the
-    /// lock-in until it ends, as the loop key's does. While the tempo pane holds focus the
-    /// frontend yields `Enter` entirely (ADR-0047 amendment): the pane's contexts are more
-    /// specific than the hold handling, and there `Enter` keeps its file-browser role (the
-    /// activate binding) — apply is the global-while-visible ctrl+Return binding.
+    /// file's loop points and loop mode switches on, and the press never reaches the core,
+    /// where it would restart the file. Returns whether the event was taken from the core. A
+    /// pointer or scroll hold stays inert after the lock-in until it ends, as the loop key's
+    /// does.
+    ///
+    /// The lock-in takes precedence over the tempo-focus yield below — ADR-0026 is
+    /// unconditional while a hold gesture is active. Modified `Enter` (ctrl or alt held)
+    /// yields to the keymap first, so ctrl+Return reaches the global-while-visible apply
+    /// binding even during a hold. Repeats of an already-taken press stay swallowed in any
+    /// focus state. Only when no hold is active does the tempo-focus yield apply (ADR-0047
+    /// amendment): the pane's contexts are more specific than the hold handling, and there
+    /// `Enter` keeps its file-browser role (the activate binding) — apply is the
+    /// global-while-visible ctrl+Return binding.
     fn take_enter(
         &mut self,
         event: &Event,
@@ -539,17 +546,26 @@ impl Frontend {
             Event::Key {
                 key: egui::Key::Enter,
                 pressed: true,
+                modifiers,
                 ..
             } => {
-                if tempo_focused {
+                // Modified Enter yields to the keymap immediately: ctrl+Return is the apply
+                // binding and must not be swallowed by the hold lock-in.
+                if modifiers.ctrl || modifiers.alt {
                     return false;
+                }
+                // Repeats of an already-taken press stay swallowed in any focus state.
+                if self.waveform.enter_taken {
+                    return true;
                 }
                 let holding = self.waveform.hold_key
                     || self.waveform.scrub.is_some()
                     || self.waveform.scroll_holding
                     || self.waveform.pointer_taken
                     || self.waveform.scroll_taken;
-                if !self.waveform.enter_taken && browsing && holding {
+                // The lock-in takes precedence over the tempo-focus yield (ADR-0026):
+                // while a hold is active, Enter never reaches the core.
+                if browsing && holding {
                     self.waveform.enter_taken = true;
                     if looping {
                         self.app.dispatch(Input::Action(Action::LoopHeld));
@@ -558,8 +574,14 @@ impl Frontend {
                             self.waveform.scroll_taken = self.waveform.scroll_holding;
                         }
                     }
+                    return true;
                 }
-                self.waveform.enter_taken
+                // Only with no hold active does the tempo-focus yield apply (ADR-0047):
+                // Enter keeps its file-browser role there.
+                if tempo_focused {
+                    return false;
+                }
+                false
             }
             Event::Key {
                 key: egui::Key::Enter,

@@ -7089,6 +7089,10 @@ fn enter_with_tempo_focused_activates_the_tree_cursor_file() {
         log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
         "Enter reached the app as a plain key: {log:?}"
     );
+    assert!(
+        !actions(&log).contains(&Action::LoopHeld),
+        "no hold is active, so no lock-in: {log:?}"
+    );
     h.settle();
     let np = h
         .view()
@@ -7195,5 +7199,182 @@ fn the_tap_count_renders_inside_the_capture_graph() {
     assert!(
         wave.contains_rect(hint[0]),
         "the hint renders inside the graph: {hint:?} vs {wave:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Enter routing around holds and the tempo pane (ADR-0026 lock-in precedence over
+// the ADR-0047 tempo-focus yield; modified Enter passes through to the keymap).
+// Regression tests for the reported "enter restarts instead of locking in" bug.
+// ---------------------------------------------------------------------------
+
+/// An Enter key repeat event (the key pressed again while already down).
+fn enter_repeat() -> Event {
+    Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: true,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// Scripts a 120 BPM track tempo into the analysis fake.
+fn script_track_tempo(analysis: &FakeAnalysis) {
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+}
+
+#[test]
+fn enter_locks_in_the_hold_while_the_tempo_pane_is_focused() {
+    let (mut h, _, analysis, _) = real_harness(&["a.wav"]);
+    script_track_tempo(&analysis);
+    play_first_file(&mut h);
+    // Focus the tempo pane and start a keyboard hold from the playhead.
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    assert_eq!(h.view().focus, Pane::Tempo);
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "the hold is running"
+    );
+    h.take_log();
+    // ADR-0026: Enter while a hold is active locks it in, unconditionally — even with
+    // the tempo pane focused. The user reported Enter restarting the file instead.
+    h.frame(vec![key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert_eq!(
+        actions(&log),
+        [Action::LoopHeld],
+        "Enter locked the hold in: {log:?}"
+    );
+    assert!(
+        !log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
+        "Enter never reached the keymap, so no restart: {log:?}"
+    );
+    h.settle();
+    let np = h.view().now_playing.as_ref().unwrap();
+    assert!(
+        np.loop_region.is_some(),
+        "the held region became the file's loop points"
+    );
+    assert!(np.hold.is_none(), "the hold ended into the loop");
+}
+
+#[test]
+fn ctrl_return_applies_during_a_hold_while_tree_focused() {
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
+    script_track_tempo(&analysis);
+    play_first_file(&mut h);
+    // Tree focused, pane visible: the tap key records taps without stealing focus.
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_secs(1));
+    }
+    assert_eq!(h.view().focus, Pane::Tree);
+    // Start a keyboard hold, then ctrl+Return: the modified Enter yields to the keymap
+    // immediately, so TempoGlobal's apply binding fires instead of the hold lock-in.
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "the hold is running"
+    );
+    h.take_log();
+    h.frame(vec![ctrl_key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert!(
+        log.contains(&Input::Key(KeyPress::new(Key::Enter, Mods::CTRL))),
+        "ctrl+Return reached the app during the hold: {log:?}"
+    );
+    assert!(
+        !actions(&log).contains(&Action::LoopHeld),
+        "ctrl+Return was not swallowed by the hold lock-in: {log:?}"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "ctrl+Return applied the computable rate during the hold"
+    );
+}
+
+#[test]
+fn enter_locks_in_the_hold_while_tree_focused() {
+    // Unchanged-behavior guard: the plain lock-in path outside the tempo pane.
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    assert_eq!(h.view().focus, Pane::Tree);
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "the hold is running"
+    );
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert_eq!(
+        actions(&log),
+        [Action::LoopHeld],
+        "Enter locked the hold in: {log:?}"
+    );
+    assert!(
+        !log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
+        "Enter never reached the keymap: {log:?}"
+    );
+    h.settle();
+    let np = h.view().now_playing.as_ref().unwrap();
+    assert!(
+        np.loop_region.is_some(),
+        "the held region became the loop points"
+    );
+    assert!(np.hold.is_none(), "the hold ended into the loop");
+}
+
+#[test]
+fn enter_repeats_stay_swallowed_after_a_taken_press() {
+    // Tempo focused: the first Enter locks the hold in; its repeats stay swallowed in
+    // any focus state.
+    let (mut h, _, analysis, _) = real_harness(&["a.wav"]);
+    script_track_tempo(&analysis);
+    play_first_file(&mut h);
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    h.frame(vec![loop_key(true)]);
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter), enter_repeat()]);
+    let log = h.take_log();
+    assert_eq!(
+        actions(&log),
+        [Action::LoopHeld],
+        "one lock-in, the repeat swallowed: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|i| matches!(i, Input::Key(_))),
+        "no Enter press or repeat reached the keymap: {log:?}"
+    );
+    // Tree focused: the same swallowing after a taken press (unchanged behavior).
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    h.frame(vec![loop_key(true)]);
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter), enter_repeat()]);
+    let log = h.take_log();
+    assert_eq!(
+        actions(&log),
+        [Action::LoopHeld],
+        "tree-focused lock-in with the repeat swallowed: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|i| matches!(i, Input::Key(_))),
+        "no Enter press or repeat reached the keymap: {log:?}"
     );
 }
