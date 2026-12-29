@@ -1,8 +1,14 @@
+//! The tempo pane in the tap source (ADR-0043; a pane inside the player region since
+//! ADR-0047, formerly the tap-tempo modal).
+
 mod common;
 
 use common::*;
 use sb_core::fakes::PlayerCall;
-use sb_core::{Action, AdapterEvent, Basis, FacetValue, Key, Modal, Priority, Provenance, Tempo};
+use sb_core::{
+    Action, AdapterEvent, Basis, FacetValue, Key, Pane, Priority, Provenance, Tempo, TempoPane,
+    TempoSource,
+};
 
 const FILES: &[&str] = &["a.wav", "b.wav"];
 
@@ -12,19 +18,12 @@ fn playing() -> H {
     h
 }
 
-/// The tap-tempo modal's data, panicking when another modal or none is shown.
-fn tap_modal(h: &H) -> (usize, Option<f32>, Option<f32>, Option<f32>) {
-    let Some(Modal::TapTempo {
-        taps,
-        tapped_bpm,
-        track_bpm,
-        rate,
-        ..
-    }) = &h.view().modal
-    else {
-        panic!("no tap-tempo modal: {:?}", h.view().modal);
-    };
-    (*taps, *tapped_bpm, *track_bpm, *rate)
+/// The tempo pane's data, panicking when the pane is hidden.
+fn tempo_pane(h: &H) -> TempoPane {
+    h.view()
+        .tempo
+        .clone()
+        .unwrap_or_else(|| panic!("no tempo pane: {:?}", h.view().tempo))
 }
 
 /// Emits a confident Signal tempo reading for a.wav.
@@ -46,9 +45,14 @@ fn track_tempo(h: &mut H, bpm: f32) {
     h.tick();
 }
 
-/// Opens the modal and taps at `offsets` milliseconds from now.
-fn open_and_tap(h: &mut H, offsets_ms: &[u64]) {
-    h.ch('t');
+/// Focuses the tempo pane (ADR-0047: OpenTapTempo shows and focuses it).
+fn focus_tempo(h: &mut H) {
+    h.act(Action::OpenTapTempo);
+}
+
+/// Taps at `offsets` milliseconds from now; the pane is visible by default and the tap key
+/// resolves while it is visible, focused or not (ADR-0047).
+fn tap_at(h: &mut H, offsets_ms: &[u64]) {
     let mut last = 0;
     for &ms in offsets_ms {
         h.advance_ms(ms - last);
@@ -58,50 +62,85 @@ fn open_and_tap(h: &mut H, offsets_ms: &[u64]) {
 }
 
 #[test]
-fn t_opens_the_modal_without_counting_a_tap() {
+fn the_pane_is_visible_by_default_in_the_tap_source() {
+    let h = playing();
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.source, TempoSource::Tap);
+    assert_eq!(pane.taps, 0);
+    assert_eq!(pane.tapped_bpm, None);
+    assert!(pane.live.is_none(), "tap mode shows no live section");
+    assert!(h.view().tree_visible && h.view().shelves_visible);
+}
+
+#[test]
+fn t_taps_while_the_pane_is_visible_but_unfocused() {
     let mut h = playing();
+    assert_eq!(h.view().focus, Pane::Tree);
     h.ch('t');
-    let (taps, tapped_bpm, ..) = tap_modal(&h);
-    assert_eq!(taps, 0, "the opening press only opens");
-    assert_eq!(tapped_bpm, None);
+    let pane = tempo_pane(&h);
+    assert_eq!(
+        pane.taps, 1,
+        "the tap key resolves while the pane is visible"
+    );
+    assert_eq!(
+        h.view().focus,
+        Pane::Tree,
+        "tapping does not move focus (Global's show-and-focus binding is shadowed)"
+    );
+}
+
+#[test]
+fn t_shows_and_focuses_the_pane_while_it_is_hidden() {
+    let mut h = playing();
+    h.ch('p');
+    assert!(h.view().tempo.is_none(), "p hides the tempo pane");
+    h.ch('t');
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 0, "the showing press only shows");
+    assert_eq!(pane.tapped_bpm, None);
+    assert_eq!(h.view().focus, Pane::Tempo, "showing focuses the pane");
 }
 
 #[test]
 fn taps_estimate_the_tempo_from_their_intervals() {
     let mut h = playing();
-    open_and_tap(&mut h, &[0, 500]);
-    let (taps, tapped_bpm, ..) = tap_modal(&h);
-    assert_eq!(taps, 2);
-    assert_eq!(tapped_bpm, Some(120.0));
+    tap_at(&mut h, &[0, 500]);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 2);
+    assert_eq!(pane.tapped_bpm, Some(120.0));
 }
 
 #[test]
 fn a_repeat_close_tap_is_ignored() {
     let mut h = playing();
-    open_and_tap(&mut h, &[0, 50]);
-    let (taps, ..) = tap_modal(&h);
-    assert_eq!(taps, 1, "50 ms apart is a key repeat, not a tap");
+    tap_at(&mut h, &[0, 50]);
+    assert_eq!(
+        tempo_pane(&h).taps,
+        1,
+        "50 ms apart is a key repeat, not a tap"
+    );
 }
 
 #[test]
 fn a_long_gap_restarts_the_series() {
     let mut h = playing();
-    open_and_tap(&mut h, &[0, 500]);
+    tap_at(&mut h, &[0, 500]);
     h.advance_ms(3_000);
     h.ch('t');
-    let (taps, tapped_bpm, ..) = tap_modal(&h);
-    assert_eq!(taps, 1, "the gap started a new series");
-    assert_eq!(tapped_bpm, None);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 1, "the gap started a new series");
+    assert_eq!(pane.tapped_bpm, None);
 }
 
 #[test]
-fn enter_applies_the_matching_rate_and_closes() {
+fn enter_applies_the_matching_rate_and_keeps_the_pane_visible() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
-    open_and_tap(&mut h, &[0, 500]);
-    let (.., track_bpm, rate) = tap_modal(&h);
-    assert_eq!(track_bpm, Some(100.0));
-    assert_eq!(rate, Some(1.2), "120 tapped over 100 track");
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 500]);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.track_bpm, Some(100.0));
+    assert_eq!(pane.rate, Some(1.2), "120 tapped over 100 track");
     h.player.take_calls();
     h.press(Key::Enter);
     let calls = h.player.take_calls();
@@ -109,7 +148,7 @@ fn enter_applies_the_matching_rate_and_closes() {
         panic!("expected one SetRate, got {calls:?}");
     };
     assert!((rate - 1.2).abs() < 1e-6, "rate {rate}");
-    assert!(h.view().modal.is_none(), "Enter closes the modal");
+    assert!(h.view().tempo.is_some(), "Enter keeps the pane visible");
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
         *rate,
@@ -118,39 +157,45 @@ fn enter_applies_the_matching_rate_and_closes() {
 }
 
 #[test]
-fn enter_without_an_estimate_closes_without_applying() {
+fn enter_without_an_estimate_applies_nothing_and_keeps_the_pane() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
-    h.ch('t');
+    focus_tempo(&mut h);
     h.ch('t');
     h.player.take_calls();
     h.press(Key::Enter);
     assert_eq!(h.player.take_calls(), [], "one tap estimates nothing");
-    assert!(h.view().modal.is_none());
+    assert!(h.view().tempo.is_some());
 }
 
 #[test]
-fn enter_without_a_track_tempo_closes_without_applying() {
+fn enter_without_a_track_tempo_applies_nothing_and_keeps_the_pane() {
     let mut h = playing();
-    open_and_tap(&mut h, &[0, 500]);
-    let (.., track_bpm, rate) = tap_modal(&h);
-    assert_eq!(track_bpm, None);
-    assert_eq!(rate, None);
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 500]);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.track_bpm, None);
+    assert_eq!(pane.rate, None);
     h.player.take_calls();
     h.press(Key::Enter);
     assert_eq!(h.player.take_calls(), [], "no track tempo, no rate");
-    assert!(h.view().modal.is_none());
+    assert!(h.view().tempo.is_some());
 }
 
 #[test]
-fn esc_closes_without_applying() {
+fn esc_resets_the_series_but_keeps_the_pane_visible() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
-    open_and_tap(&mut h, &[0, 500]);
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 500]);
     h.player.take_calls();
     h.press(Key::Esc);
     assert_eq!(h.player.take_calls(), []);
-    assert!(h.view().modal.is_none());
+    let pane = tempo_pane(&h);
+    assert!(h.view().tempo.is_some(), "Esc keeps the pane visible");
+    assert_eq!(pane.taps, 0, "Esc clears the tap series");
+    assert_eq!(pane.tapped_bpm, None);
+    assert_eq!(pane.source, TempoSource::Tap);
     assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.0);
 }
 
@@ -158,36 +203,52 @@ fn esc_closes_without_applying() {
 fn the_applied_rate_clamps_to_the_port_range() {
     let mut h = playing();
     track_tempo(&mut h, 60.0);
-    open_and_tap(&mut h, &[0, 100]);
-    let (.., rate) = tap_modal(&h);
-    assert_eq!(rate, Some(4.0), "600 tapped over 60 track clamps");
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 100]);
+    assert_eq!(
+        tempo_pane(&h).rate,
+        Some(4.0),
+        "600 tapped over 60 track clamps"
+    );
     h.player.take_calls();
     h.press(Key::Enter);
     assert_eq!(h.player.take_calls(), [PlayerCall::SetRate(4.0)]);
 }
 
 #[test]
-fn taps_outside_the_modal_are_not_counted() {
+fn hiding_the_pane_preserves_the_tap_series() {
     let mut h = playing();
+    tap_at(&mut h, &[0, 500]);
+    h.ch('p');
+    assert!(h.view().tempo.is_none());
     h.ch('t');
-    h.press(Key::Esc);
-    h.ch('t');
-    let (taps, ..) = tap_modal(&h);
-    assert_eq!(taps, 0, "reopening starts a fresh series");
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.taps, 2, "the series survives hide/show (ADR-0047)");
+    assert_eq!(pane.tapped_bpm, Some(120.0));
+    assert_eq!(
+        pane.source,
+        TempoSource::Tap,
+        "a hidden pane returns to tap"
+    );
 }
 
 #[test]
-fn the_loop_key_and_transport_keys_leave_the_modal_alone() {
+fn transport_keys_work_while_the_pane_is_visible() {
+    // The pane is not modal (ADR-0047): browsing and playback bindings keep working.
     let mut h = playing();
-    h.ch('t');
     h.player.take_calls();
     h.press(Key::Space);
-    assert_eq!(
-        h.player.take_calls(),
-        [],
-        "the modal context takes all keyboard input"
+    assert!(
+        !h.player.take_calls().is_empty(),
+        "Space plays on with the pane visible and the tree focused"
     );
-    assert!(matches!(h.view().modal, Some(Modal::TapTempo { .. })));
-    h.act(Action::Cancel);
-    assert!(h.view().modal.is_none());
+    focus_tempo(&mut h);
+    h.player.take_calls();
+    h.press(Key::Space);
+    assert!(
+        !h.player.take_calls().is_empty(),
+        "Space plays on with the pane focused: its context leaves transport to Global"
+    );
+    h.ch('L');
+    assert!(h.view().looping, "the loop key works with the pane focused");
 }

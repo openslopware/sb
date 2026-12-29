@@ -158,6 +158,8 @@ fn a_shelf_file_continues_in_its_shelf_after_focus_moves_to_the_tree() {
     let set = shelf_set(&[("Set", &["kit/x.wav", "kit/y.wav"])]);
     let mut h = setup(FILES).shelves(set).settings(play_next()).build();
     play_first_member(&mut h);
+    // Focus cycles through the visible panes (ADR-0047): Shelves → Tempo → Tree.
+    h.act(Action::FocusNext);
     h.act(Action::FocusNext);
     assert_eq!(h.view().focus, Pane::Tree);
     end(&mut h, "kit/x.wav");

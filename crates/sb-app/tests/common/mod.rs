@@ -14,7 +14,7 @@ use sb_core::{
     Action, AdapterEvent, AppHandle, EventSink, IndexPersistence, IndexSearchQuery,
     IndexSearchResults, IndexStatus, Input, Key, KeyPress, Library, Mods, ScanCoverage, Session,
     Settings, ShelfItem, ShelfName, ShelfSet, ShelvesState, StateKey, StateStore, StoreError,
-    ViewModel, event_channel,
+    ViewModel, ViewsState, event_channel,
 };
 
 pub const ROOT: &str = "/lib";
@@ -78,6 +78,23 @@ pub fn shelves_state_saves(store: &MemStateStore) -> Vec<ShelvesState> {
         .collect()
 }
 
+/// The views slice stored under [`StateKey::Views`].
+pub fn stored_views(store: &MemStateStore) -> Option<ViewsState> {
+    store
+        .stored(&StateKey::Views)
+        .and_then(|v| v.try_into().ok())
+}
+
+/// Every views slice saved so far, oldest first.
+pub fn views_saves(store: &MemStateStore) -> Vec<ViewsState> {
+    store
+        .saves()
+        .into_iter()
+        .filter(|(key, _)| *key == StateKey::Views)
+        .filter_map(|(_, value)| value.try_into().ok())
+        .collect()
+}
+
 /// A shelf set built from `(shelf, [relative paths])`, in order.
 pub fn shelf_set(shelves: &[(&str, &[&str])]) -> ShelfSet {
     let mut set = ShelfSet::new();
@@ -102,6 +119,7 @@ pub struct Setup {
     root_error: Option<String>,
     state_store: MemStateStore,
     session_error: Option<StoreError>,
+    views_error: Option<StoreError>,
     hold_listings: bool,
     hold_search: bool,
     scan_script: Option<Vec<IndexStatus>>,
@@ -182,6 +200,7 @@ pub fn setup(files: &[&'static str]) -> Setup {
         root_error: None,
         state_store: MemStateStore::new(),
         session_error: None,
+        views_error: None,
         hold_listings: false,
         hold_search: false,
         scan_script: None,
@@ -251,6 +270,19 @@ impl Setup {
     /// Startup gets this error in place of loading the session slice.
     pub fn session_error(mut self, error: StoreError) -> Self {
         self.session_error = Some(error);
+        self
+    }
+
+    /// Stores `views` as the global `[views]` slice before startup (ADR-0047).
+    pub fn views(mut self, views: ViewsState) -> Self {
+        let value = toml::Value::try_from(&views).expect("views serialize");
+        self.state_store = self.state_store.with(StateKey::Views, value);
+        self
+    }
+
+    /// Startup gets this error in place of loading the views slice.
+    pub fn views_error(mut self, error: StoreError) -> Self {
+        self.views_error = Some(error);
         self
     }
 
@@ -329,6 +361,16 @@ impl Setup {
                 Err(e) => Err(e),
             },
         };
+        let views = match self.views_error {
+            Some(error) => Err(error),
+            None => match self.state_store.load_value(&StateKey::Views) {
+                Ok(Some(value)) => value
+                    .try_into()
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e))),
+                Ok(None) => Ok(ViewsState::default()),
+                Err(e) => Err(e),
+            },
+        };
         let ports = Ports {
             library: library_port,
             player: Box::new(player.clone()),
@@ -348,6 +390,7 @@ impl Setup {
             shelves: self.shelves,
             session,
             shelves_state: self.shelves_state,
+            views,
         };
         let app = App::new(ports, startup, queue);
         let mut h = H {
@@ -566,6 +609,16 @@ impl H {
     /// Every shelves state slice saved so far, oldest first.
     pub fn shelves_state_saves(&self) -> Vec<ShelvesState> {
         shelves_state_saves(&self.state_store)
+    }
+
+    /// The views slice stored under [`StateKey::Views`].
+    pub fn stored_views(&self) -> Option<ViewsState> {
+        stored_views(&self.state_store)
+    }
+
+    /// Every views slice saved so far, oldest first.
+    pub fn views_saves(&self) -> Vec<ViewsState> {
+        views_saves(&self.state_store)
     }
 
     /// How often the state store was flushed.

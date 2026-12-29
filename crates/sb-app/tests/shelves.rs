@@ -452,6 +452,8 @@ fn adding_from_the_tree_keeps_the_shelves_cursor_on_its_row() {
     h.press(Key::Down);
     h.press(Key::Down);
     assert_eq!(h.view().shelves.cursor, Some(2), "on Two");
+    // Back to the tree: focus cycles through the visible panes (ADR-0047).
+    h.press(Key::Tab);
     h.press(Key::Tab);
     h.ch('s');
     h.ctrl('1');

@@ -1,5 +1,5 @@
 //! Tap tempo (ADR-0043): estimating an external beat from tap times, and the rate
-//! that matches the loaded track to it. Pure functions; the mode state lives in
+//! that matches the loaded track to it. Pure functions; the pane state lives in
 //! `app`.
 
 use std::time::{Duration, Instant};
