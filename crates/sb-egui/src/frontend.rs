@@ -135,6 +135,12 @@ const TEMPO_SPLIT_GAP: f32 = 6.0;
 /// The narrowest the transport may get while the tempo column is shown: the waveform's
 /// own minimum plus the rate fader strip. The column yields before the transport does.
 const MIN_TRANSPORT_WIDTH: f32 = 160.0 + RATE_FADER_STRIP;
+/// The shelves pane's pinned width inside the top region: the pre-ADR-0047 right panel's
+/// width, now a split of the top region rather than a side panel of the window.
+const SHELVES_WIDTH: f32 = 300.0;
+/// The first-run top-region height as a fraction of the window height minus the status bar,
+/// applied when no files height is persisted yet and clamped to [`Layout::FILES_HEIGHTS`].
+const FIRST_RUN_FILES_FRACTION: f32 = 0.45;
 
 pub(crate) fn row_id(pane: Pane, index: usize) -> Id {
     Id::unique((pane, index))
@@ -215,6 +221,13 @@ pub(crate) struct Frontend {
     shelves: ListScroll,
     page_size: Option<usize>,
     waveform: WaveformPane,
+    /// First run, or a pre-ADR-0047 table without a files height: default the top region's
+    /// height proportionally to the window on the first frame, then persist it so it wins.
+    files_height_proportional: bool,
+    /// The files split's rect within the top region as last rendered; known to tests.
+    pub(crate) files_rect: Option<Rect>,
+    /// The shelves split's rect within the top region as last rendered; known to tests.
+    pub(crate) shelves_rect: Option<Rect>,
 }
 
 /// A drag of the waveform (ADR-0023): the pointer and the playhead's frame at the press, the
@@ -404,7 +417,7 @@ impl Frontend {
     /// Loads the layout and waveform slices from the shared state store (ADR-0036); a missing or
     /// unreadable slice falls back to the default with a warning.
     pub(crate) fn new(app: Box<dyn AppHandle>, theme: Theme, state: Arc<dyn StateStore>) -> Self {
-        let (layout, zoom) = crate::initial_state(&state);
+        let (layout, zoom, files_height_proportional) = crate::initial_state(&state);
         let minimap_height = layout.minimap_height;
         Self {
             app,
@@ -416,6 +429,9 @@ impl Frontend {
             tree: ListScroll::default(),
             shelves: ListScroll::default(),
             page_size: None,
+            files_height_proportional,
+            files_rect: None,
+            shelves_rect: None,
             waveform: WaveformPane {
                 view: WaveView::new(zoom),
                 minimap_height,
@@ -590,28 +606,93 @@ impl Frontend {
         let animating = view.animating;
 
         Panel::bottom("status").show(ui, |ui| status_bar(ui, &self.theme, view, &mut out));
-        // The file browser is a toggleable top panel (ADR-0047): its bottom-edge drag sets
-        // the files height, and the player region below grows into the freed space while it
-        // is hidden. The search input lives inside the pane, so hiding the view hides it
-        // too. Side panels default to a 2 px vertical margin; the central panel uses 8 px
-        // all round.
-        let mut files = None;
-        if view.tree_visible {
-            let shown = Panel::top("files")
+        // First run, or a pre-ADR-0047 table without a files height: default the top
+        // region to a fraction of the window height minus the status bar (known now that
+        // the status panel has been shown), clamped to the range, and persist it so the
+        // size wins from then on.
+        if self.files_height_proportional {
+            let available = ui.available_rect_before_wrap().height();
+            self.layout.files_height = (FIRST_RUN_FILES_FRACTION * available)
+                .clamp(*Layout::FILES_HEIGHTS.start(), *Layout::FILES_HEIGHTS.end());
+            self.files_height_proportional = false;
+            self.save_layout();
+        }
+        // The top region holds the file browser and the shelves pane side by side: files
+        // on the left taking the remaining width, shelves pinned right at its 300pt width,
+        // and a lone visible pane filling the region. It renders whenever either view is
+        // shown; its bottom-edge drag sets the files height, and the player region below
+        // spans the full width and grows into the freed space while the region is hidden.
+        // The search input lives inside the files split, so hiding that view hides it too.
+        // Side panels default to a 2 px vertical margin; the central panel uses 8 px all
+        // round.
+        let mut files_pitch = None;
+        self.files_rect = None;
+        self.shelves_rect = None;
+        let mut browser_height = None;
+        if view.tree_visible || view.shelves_visible {
+            let shown = Panel::top("browser")
                 .frame(egui::Frame::central_panel(ui.style()))
                 .resizable(true)
                 .default_size(self.layout.files_height)
                 .size_range(Layout::FILES_HEIGHTS)
                 .show(ui, |ui| {
-                    tree_pane(ui, &self.theme, view, &mut self.tree, &mut out)
+                    let area = ui.available_rect_before_wrap();
+                    // Shelves is pinned right at its width while the files split shares the
+                    // region; a lone visible pane fills the region's width.
+                    let shelves_w = if view.shelves_visible {
+                        if view.tree_visible {
+                            SHELVES_WIDTH.min(area.width())
+                        } else {
+                            area.width()
+                        }
+                    } else {
+                        0.0
+                    };
+                    if view.tree_visible {
+                        let rect = Rect::from_min_max(
+                            area.min,
+                            pos2(
+                                area.left() + (area.width() - shelves_w).max(0.0),
+                                area.bottom(),
+                            ),
+                        );
+                        let mut files_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min))
+                                .id_salt("files"),
+                        );
+                        files_ui.shrink_clip_rect(rect);
+                        files_pitch = Some(tree_pane(
+                            &mut files_ui,
+                            &self.theme,
+                            view,
+                            &mut self.tree,
+                            &mut out,
+                        ));
+                        self.files_rect = Some(rect);
+                    }
+                    if view.shelves_visible {
+                        let rect = Rect::from_min_max(
+                            pos2(area.right() - shelves_w, area.top()),
+                            area.max,
+                        );
+                        let mut shelves_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min))
+                                .id_salt("shelves"),
+                        );
+                        shelves_ui.shrink_clip_rect(rect);
+                        shelves_pane(&mut shelves_ui, view, &mut self.shelves, &mut out);
+                        self.shelves_rect = Some(rect);
+                    }
+                    // Child uis do not grow their parent: expand the panel's content ui to
+                    // the allotted area so the region keeps its set height and the splits'
+                    // scroll areas fill it, instead of the frame shrinking to the content.
+                    ui.expand_to_include_rect(area);
                 });
-            files = Some((shown.response.rect.height(), shown.inner));
-        }
-        if view.shelves_visible {
-            Panel::right("shelves")
-                .frame(egui::Frame::central_panel(ui.style()))
-                .default_size(300.0)
-                .show(ui, |ui| shelves_pane(ui, view, &mut self.shelves, &mut out));
+            browser_height = Some(shown.response.rect.height());
         }
         // The player region is the invariant central view (ADR-0047): the transport
         // content, with the tempo functions as a toggleable column split off its left
@@ -680,7 +761,7 @@ impl Frontend {
         modals(ui, &self.theme, view);
 
         let layout = Layout {
-            files_height: files.map_or(self.layout.files_height, |(height, _)| height.round()),
+            files_height: browser_height.map_or(self.layout.files_height, |height| height.round()),
             tempo_width: tempo_width.round(),
             minimap_height: self.waveform.minimap_height.round(),
             waveform_pane_height: None,
@@ -695,9 +776,9 @@ impl Frontend {
             self.save_waveform();
         }
 
-        // The page size follows the file browser's list: while the view is hidden no pitch
+        // The page size follows the files split's list: while that view is hidden no pitch
         // is measured and the last reported size stands.
-        if let Some((_, pitch)) = files {
+        if let Some(pitch) = files_pitch {
             let page = self.tree.rows_visible(pitch);
             if self.tree.viewport > 0.0 && self.page_size != Some(page) {
                 self.page_size = Some(page);
@@ -2215,6 +2296,9 @@ fn pill_tooltip(name: &str) -> &'static str {
         }
         "play next" => "Play the next file when this one ends (shift+A)",
         "play on select" => "Play a file as soon as you select it (a)",
+        "files" => "File browser — show or hide the file browser (f)",
+        "shelves" => "Shelves pane — show or hide the shelves pane (c)",
+        "tempo" => "Tempo pane — show or hide the tempo pane (p)",
         _ => "",
     }
 }
@@ -2325,6 +2409,36 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                 "play on select",
                 view.autoplay,
                 Action::ToggleAutoplay,
+                out,
+            );
+            // The view pills: lit while the view is shown, dimmed while hidden; clicking
+            // toggles it (ADR-0047). The bar lays out right-to-left, so calling tempo,
+            // shelves, files reads files, shelves, tempo on screen next to the toggles.
+            pill_button(
+                ui,
+                &pills,
+                "tempo",
+                "tempo",
+                view.tempo.is_some(),
+                Action::TogglePane(Pane::Tempo),
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                "shelves",
+                "shelves",
+                view.shelves_visible,
+                Action::TogglePane(Pane::Shelves),
+                out,
+            );
+            pill_button(
+                ui,
+                &pills,
+                "files",
+                "files",
+                view.tree_visible,
+                Action::TogglePane(Pane::Tree),
                 out,
             );
             index_status_line(ui, view);

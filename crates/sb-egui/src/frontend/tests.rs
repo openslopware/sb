@@ -15,7 +15,7 @@ use sb_core::{
     Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FolderTempo,
     Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo,
     LiveTempoPoint, Mods, NowPlaying, Pane, PlayState, ScanCoverage, StateKey, Tempo, TempoMap,
-    TempoPane, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel,
+    TempoPane, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel, ViewsState,
 };
 
 use super::*;
@@ -132,11 +132,13 @@ impl Harness {
     }
 
     fn showing_with_size(view: ViewModel, size: egui::Vec2) -> Self {
+        // The layout is pinned so geometry tests do not depend on the first-run
+        // proportional files height; the proportional default has its own tests.
         Self::run(
             Box::new(Fixed(view)),
             Rc::default(),
             size,
-            MemStateStore::new(),
+            store_with(Layout::default(), Waveform::default()),
         )
     }
 
@@ -284,10 +286,51 @@ impl Harness {
 }
 
 #[test]
-fn a_missing_slice_loads_the_default() {
+fn a_missing_slice_defaults_the_files_height_proportionally() {
     let h = Harness::with_state(MemStateStore::new());
-    assert_eq!(h.layout(), Layout::default());
-    assert_eq!(h.frontend.zoom, Waveform::default());
+    assert_eq!(
+        h.frontend.zoom,
+        Waveform::default(),
+        "the waveform slice still defaults"
+    );
+    // 45% of the window height minus the ~25pt status bar: 348.75 at 800pt, rounded.
+    assert!(
+        (340.0..360.0).contains(&h.layout().files_height),
+        "proportional first-run height: {}",
+        h.layout().files_height
+    );
+}
+
+#[test]
+fn the_first_run_files_height_scales_with_the_window_and_clamps() {
+    // The status bar height cancels in the difference of two window heights.
+    let tall = Harness::with_state_and_size(MemStateStore::new(), vec2(1200.0, 800.0));
+    let short = Harness::with_state_and_size(MemStateStore::new(), vec2(1200.0, 600.0));
+    let diff = tall.layout().files_height - short.layout().files_height;
+    assert!(
+        (diff - FIRST_RUN_FILES_FRACTION * 200.0).abs() < 2.0,
+        "45% of the height difference: {diff}"
+    );
+    // Clamped to the range at both ends.
+    let tiny = Harness::with_state_and_size(MemStateStore::new(), vec2(1200.0, 200.0));
+    assert_eq!(tiny.layout().files_height, *Layout::FILES_HEIGHTS.start());
+    let huge = Harness::with_state_and_size(MemStateStore::new(), vec2(1200.0, 2000.0));
+    assert_eq!(huge.layout().files_height, *Layout::FILES_HEIGHTS.end());
+}
+
+#[test]
+fn a_persisted_files_height_wins_over_the_proportional_default() {
+    let h = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                files_height: 200.0,
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 800.0),
+    );
+    assert_eq!(h.layout().files_height, 200.0, "the persisted size wins");
 }
 
 #[test]
@@ -1199,7 +1242,7 @@ fn fader_center_x(wave: Rect) -> f32 {
 
 #[test]
 fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
-    let (mut h, clock, analysis) = real_harness(&["a.wav"]);
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
     analysis.script(
         FacetKind::Tempo,
         Ok(Facet {
@@ -1250,7 +1293,7 @@ fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
 
 #[test]
 fn an_in_range_non_dyadic_rate_is_not_snapped_or_requantized_while_untouched() {
-    let (mut h, _, _) = real_harness(&["a.wav"]);
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
     play_first_file(&mut h);
     // A direct SetRate dispatch, as another means of setting the rate within the port
     // range: 1.002 sits near the center detent and off the fader's 3-decimal grid.
@@ -1279,7 +1322,7 @@ fn an_in_range_non_dyadic_rate_is_not_snapped_or_requantized_while_untouched() {
 
 #[test]
 fn dragging_the_fader_emits_setrate_and_moves_the_rate() {
-    let (mut h, _, _) = real_harness(&["a.wav"]);
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
     play_first_file(&mut h);
     assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.0);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
@@ -1307,7 +1350,7 @@ fn dragging_the_fader_emits_setrate_and_moves_the_rate() {
 
 #[test]
 fn scrolling_over_the_fader_still_adjusts_the_rate() {
-    let (mut h, _, _) = real_harness(&["a.wav"]);
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
     play_first_file(&mut h);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let at = pos2(fader_center_x(wave), wave.center().y);
@@ -2335,8 +2378,9 @@ fn badges_keep_their_fill_and_mask_on_the_cursor_row() {
         &[],
     )]);
     view.tree.cursor = Some(0);
-    // A narrow window: the file browser is a top panel spanning the full window width
-    // since ADR-0047, so 300pt is already narrow for the long name.
+    // A narrow window with the shelves view hidden, so the lone files split fills the
+    // top region's width: 300pt is already narrow for the long name.
+    view.shelves_visible = false;
     let mut h = Harness::showing_with_size(view, vec2(300.0, 300.0));
     let output = h.frame(vec![]);
     let accent = h.ctx.global_style().visuals.selection.bg_fill;
@@ -3162,13 +3206,13 @@ fn every_glyph_is_in_the_default_fonts() {
     }
 }
 
-/// The resize handle of a top-level panel, as egui's `Panel` registers it: the root ui's
-/// scope salting the panel's salt, with `"__resize"` (see `resize_widget_id` in egui's
-/// panel.rs). Known to tests so a drag can grab the panel's inner edge exactly.
+/// The resize handle of the top region's panel, as egui's `Panel` registers it: the root
+/// ui's scope salting the panel's salt, with `"__resize"` (see `resize_widget_id` in
+/// egui's panel.rs). Known to tests so a drag can grab the panel's inner edge exactly.
 fn files_resize_id() -> Id {
     egui::ViewportId::ROOT
         .root_ui_id()
-        .with_salt(egui::IdSalt::new("files"))
+        .with_salt(egui::IdSalt::new("browser"))
         .with("__resize")
 }
 
@@ -3607,6 +3651,7 @@ fn minimap_windows(h: &mut Harness) -> usize {
 #[test]
 fn the_minimap_stays_under_the_waveform_at_every_zoom() {
     let mut h = paused_at_start();
+    let before = h.layout();
     // Seek to the middle: at whole-file zoom the centred view then covers the whole file.
     h.frontend
         .app
@@ -3625,7 +3670,7 @@ fn the_minimap_stays_under_the_waveform_at_every_zoom() {
         assert_eq!(h.rect(Id::unique(WAVEFORM_ID)), wave, "after {zoom}");
         assert_eq!(minimap_windows(&mut h), windows, "after {zoom}");
     }
-    assert_eq!(h.layout(), Layout::default(), "the pane keeps its height");
+    assert_eq!(h.layout(), before, "the pane keeps its height");
 }
 
 #[test]
@@ -4330,7 +4375,7 @@ impl TapTempoApp {
             }),
             log,
             vec2(1200.0, 800.0),
-            MemStateStore::new(),
+            store_with(Layout::default(), Waveform::default()),
         )
     }
 
@@ -4550,7 +4595,7 @@ impl TempoPaneApp {
             }),
             log,
             vec2(1200.0, 800.0),
-            MemStateStore::new(),
+            store_with(Layout::default(), Waveform::default()),
         )
     }
 }
@@ -5036,7 +5081,7 @@ fn long_now_playing(name: &str) -> NowPlaying {
 fn tree_titles_head_elide_before_the_badges() {
     let long_file = "a-very-long-file-name-that-reaches-the-trailing-badges.wav";
     let long_folder = "another-very-long-folder-name-that-reaches-the-trailing-pills";
-    let view = tree_with(vec![
+    let mut view = tree_with(vec![
         tree_row(
             long_file,
             Some(reading(120.0, Basis::Signal)),
@@ -5053,10 +5098,11 @@ fn tree_titles_head_elide_before_the_badges() {
             &[],
         ),
     ]);
+    // The shelves view hidden, so the lone files split fills the top region's width.
+    view.shelves_visible = false;
     // (width, file title, folder title): None = skipped (no room for even "…"), Some(true) =
-    // head-elided, Some(false) = full. The file browser is a top panel since ADR-0047, so
-    // its pane is the full window width; the folder row carries three pills and stops
-    // fitting one step earlier.
+    // head-elided, Some(false) = full. The files split spans the window width minus the
+    // panel margins; the folder row carries three pills and stops fitting one step earlier.
     for (width, file_state, folder_state) in [
         (300.0, Some(true), None),
         (400.0, Some(true), Some(true)),
@@ -5101,14 +5147,10 @@ fn transport_title_head_elides_before_position_glyph_and_badges() {
         now_playing: Some(long_now_playing(long_track)),
         ..ViewModel::default()
     };
-    // The transport lives in the player region since ADR-0047, so its width is the window
-    // minus the 300pt shelves panel; the window also needs height for the region to exist.
-    for (width, elided) in [
-        (900.0, true),
-        (1000.0, true),
-        (1200.0, true),
-        (1300.0, false),
-    ] {
+    // The transport lives in the full-width player region, as before ADR-0047, so its
+    // width is the window minus the panel margins; the window also needs height for the
+    // region to exist.
+    for (width, elided) in [(600.0, true), (700.0, true), (900.0, true), (1000.0, false)] {
         let mut h = Harness::showing_with_size(view.clone(), vec2(width, 800.0));
         let output = h.frame(vec![]);
         let leaves = painted_leaves(&output);
@@ -5192,6 +5234,8 @@ struct RealApp {
     app: sb_app::App,
     clock: ManualClock,
     analysis: FakeAnalysis,
+    /// The app's own state store, to assert what the app persisted.
+    state: MemStateStore,
 }
 
 /// Builds the real App over fake adapters, as the binary composes it.
@@ -5215,6 +5259,7 @@ fn real_app(files: &[&str]) -> RealApp {
     });
     let analysis = FakeAnalysis::new(sink.clone());
     let clock = ManualClock::new();
+    let state = MemStateStore::new();
     let ports = Ports {
         library: Box::new(library),
         player: Box::new(player),
@@ -5222,7 +5267,7 @@ fn real_app(files: &[&str]) -> RealApp {
         exporter: Box::new(FakeExporter::new(sink.clone())),
         shelf_store: Box::new(MemShelfStore::new(ShelfSet::new())),
         settings_store: Box::new(MemSettingsStore::new(Settings::default())),
-        state_store: Arc::new(MemStateStore::new()),
+        state_store: Arc::new(state.clone()),
         clock: Box::new(clock.clone()),
         live_input: Box::new(FakeLiveInput::new()),
         file_exists: Box::new(|_| true),
@@ -5240,6 +5285,7 @@ fn real_app(files: &[&str]) -> RealApp {
         app: App::new(ports, startup, queue),
         clock,
         analysis,
+        state,
     }
 }
 
@@ -5399,11 +5445,12 @@ impl AppHandle for RecordingApp {
 
 /// A real-App harness with the production theme installed, plus the fake handles tests
 /// script (the clock drives tap timing, the analysis scripts facet replies).
-fn real_harness(files: &[&str]) -> (Harness, ManualClock, FakeAnalysis) {
+fn real_harness(files: &[&str]) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
     let RealApp {
         app,
         clock,
         analysis,
+        state: app_state,
     } = real_app(files);
     let log = Rc::new(RefCell::new(Vec::new()));
     let app = RecordingApp {
@@ -5418,7 +5465,7 @@ fn real_harness(files: &[&str]) -> (Harness, ManualClock, FakeAnalysis) {
     );
     crate::install(&h.ctx, &crate::Theme::default());
     h.settle();
-    (h, clock, analysis)
+    (h, clock, analysis, app_state)
 }
 
 /// Plays the first file row through the real App and lets the load settle.
@@ -5441,7 +5488,7 @@ fn play_first_file(h: &mut Harness) {
 
 #[test]
 fn the_player_region_fills_the_window_when_the_docks_are_hidden() {
-    let (mut h, _, _) = real_harness(&["a.wav"]);
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
     assert!(
         h.view().tempo.is_some(),
         "the tempo view defaults to visible (ADR-0047)"
@@ -5463,14 +5510,18 @@ fn the_player_region_fills_the_window_when_the_docks_are_hidden() {
         "the player region fills the window: {after:?} (was {before:?})"
     );
     assert!(
-        after.width() > before.width() + 600.0,
-        "the freed docks widen the wave: {before:?} -> {after:?}"
+        after.width() > before.width() + 300.0,
+        "the freed tempo column widens the wave: {before:?} -> {after:?}"
+    );
+    assert!(
+        after.top() < before.top() - 300.0,
+        "the freed top region raises the wave: {before:?} -> {after:?}"
     );
 }
 
 #[test]
 fn the_tempo_column_sits_left_of_the_waveform_only_while_shown() {
-    let (mut h, _, _) = real_harness(&["a.wav"]);
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     let split = h.rect(Id::unique(TEMPO_SPLIT_ID));
     assert!(
@@ -5495,12 +5546,31 @@ fn the_tempo_column_sits_left_of_the_waveform_only_while_shown() {
 }
 
 #[test]
-fn the_file_browser_top_panel_is_absent_while_its_view_is_hidden() {
-    let (mut h, _, _) = real_harness(&["a.wav", "b.wav"]);
+fn the_file_browser_split_is_absent_while_its_view_is_hidden() {
+    let (mut h, _, _, _) = real_harness(&["a.wav", "b.wav"]);
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     assert!(h.ctx.read_response(row_id(Pane::Tree, 0)).is_some());
     assert!(rendered_text(&h.frame(vec![])).contains("root: /lib"));
+    // Side by side in the top region: files left, shelves pinned right, same edges.
+    let files = h.frontend.files_rect.expect("files split");
+    let shelves = h.frontend.shelves_rect.expect("shelves split");
+    assert!(
+        files.right() <= shelves.left(),
+        "files left of shelves: {files:?} {shelves:?}"
+    );
+    assert_eq!(files.top(), shelves.top(), "same top edge");
+    assert_eq!(files.bottom(), shelves.bottom(), "same bottom edge");
+    assert!(
+        (shelves.width() - SHELVES_WIDTH).abs() < 1.0,
+        "shelves pinned at 300pt: {shelves:?}"
+    );
+    assert!(
+        wave.right() > 1200.0 - 120.0,
+        "the player region spans the full width below the top region: {wave:?}"
+    );
 
+    // Hiding the file browser alone leaves the top region up for the shelves pane, which
+    // fills its width; the player region does not grow yet.
     h.frame(vec![text("f")]);
     h.settle();
     assert!(!h.view().tree_visible);
@@ -5511,7 +5581,44 @@ fn the_file_browser_top_panel_is_absent_while_its_view_is_hidden() {
     let shown = rendered_text(&h.frame(vec![]));
     assert!(
         !shown.contains("root: /lib") && !shown.contains("search files"),
-        "the whole pane including the search input is hidden (ADR-0047 decision 5): {shown}"
+        "the files split including the search input is hidden: {shown}"
+    );
+    assert!(
+        shown.contains("SHELVES"),
+        "the shelves pane remains: {shown}"
+    );
+    assert!(h.frontend.files_rect.is_none());
+    let lone = h
+        .frontend
+        .shelves_rect
+        .expect("shelves fills the top region");
+    assert!(
+        lone.left() <= files.left() + 1.0 && lone.width() > files.width() + 200.0,
+        "the lone shelves pane fills the region width: {files:?} -> {lone:?}"
+    );
+    let still = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        (still.top() - wave.top()).abs() < 1.0,
+        "the top region remains for the shelves pane: {wave:?} -> {still:?}"
+    );
+    // The page size follows the files split's list and stands still while it is hidden.
+    h.take_log();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(
+        !actions(&h.take_log())
+            .iter()
+            .any(|a| matches!(a, Action::SetPageSize(_))),
+        "no SetPageSize while the files view is hidden"
+    );
+
+    // Hiding the shelves pane too removes the top region; the player fills the window.
+    h.frame(vec![text("c")]);
+    h.settle();
+    assert!(!h.view().shelves_visible);
+    assert!(
+        h.frontend.shelves_rect.is_none(),
+        "no top region while both are hidden"
     );
     let freed = h.rect(Id::unique(WAVEFORM_ID));
     assert!(
@@ -5519,18 +5626,26 @@ fn the_file_browser_top_panel_is_absent_while_its_view_is_hidden() {
         "the player region grows into the freed space: {wave:?} -> {freed:?}"
     );
 
+    // Re-showing both restores the side-by-side splits.
     h.frame(vec![text("f")]);
+    h.frame(vec![text("c")]);
     h.settle();
-    assert!(h.view().tree_visible);
+    assert!(h.view().tree_visible && h.view().shelves_visible);
     assert!(
         h.ctx.read_response(row_id(Pane::Tree, 0)).is_some(),
-        "the pane comes back"
+        "the files split comes back"
+    );
+    let files = h.frontend.files_rect.expect("files split");
+    let shelves = h.frontend.shelves_rect.expect("shelves split");
+    assert!(
+        files.right() <= shelves.left() && files.top() == shelves.top(),
+        "side by side again: {files:?} {shelves:?}"
     );
 }
 
 #[test]
 fn enter_applies_the_tapped_rate_while_the_tempo_pane_is_focused_even_mid_hold() {
-    let (mut h, clock, analysis) = real_harness(&["a.wav"]);
+    let (mut h, clock, analysis, _) = real_harness(&["a.wav"]);
     analysis.script(
         FacetKind::Tempo,
         Ok(Facet {
@@ -5589,7 +5704,7 @@ fn enter_applies_the_tapped_rate_while_the_tempo_pane_is_focused_even_mid_hold()
 
 #[test]
 fn wave_and_hold_keys_keep_working_while_the_tempo_pane_is_focused() {
-    let (mut h, _, _) = real_harness(&["a.wav"]);
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
     play_first_file(&mut h);
     // Focus the tempo pane: p hides it, t shows and focuses it (the Global binding).
     h.frame(vec![text("p")]);
@@ -5633,7 +5748,7 @@ fn wave_and_hold_keys_keep_working_while_the_tempo_pane_is_focused() {
 fn the_tree_cursor_row_stays_rendered_across_view_toggles() {
     let files: Vec<String> = (0..40).map(|i| format!("f{i:02}.wav")).collect();
     let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-    let (mut h, _, _) = real_harness(&refs);
+    let (mut h, _, _, _) = real_harness(&refs);
     for _ in 0..25 {
         h.frame(vec![key(egui::Key::ArrowDown)]);
     }
@@ -5663,18 +5778,21 @@ fn the_tree_cursor_row_stays_rendered_across_view_toggles() {
 
 #[test]
 fn an_old_layout_table_loads_with_the_player_height_ignored() {
-    // A state file saved before ADR-0047 carried the player height; the slice must still
-    // load (a payload error must not quarantine the file) with the value ignored.
+    // A state file saved before ADR-0047 carried the player height but no files height;
+    // the slice must still load (a payload error must not quarantine the file) with the
+    // old value ignored and the files height defaulted proportionally to the window.
     let state = MemStateStore::new().with(
         StateKey::Layout,
-        toml::from_str::<toml::Value>(
-            "waveform_pane_height = 300.0\nminimap_height = 64.0\nfiles_height = 200.0\n",
-        )
-        .unwrap(),
+        toml::from_str::<toml::Value>("waveform_pane_height = 300.0\nminimap_height = 64.0\n")
+            .unwrap(),
     );
     let h = Harness::with_state(state);
     assert_eq!(h.layout().minimap_height, 64.0, "the other keys survive");
-    assert_eq!(h.layout().files_height, 200.0);
+    assert!(
+        (340.0..360.0).contains(&h.layout().files_height),
+        "the missing files height defaults proportionally: {}",
+        h.layout().files_height
+    );
     assert_eq!(
         h.layout().tempo_width,
         Layout::default().tempo_width,
@@ -5685,6 +5803,22 @@ fn an_old_layout_table_loads_with_the_player_height_ignored() {
         None,
         "the old value is dropped"
     );
+}
+
+#[test]
+fn an_old_table_with_a_files_height_keeps_it() {
+    // Once a files height is persisted — even alongside the ignored pre-ADR-0047 key — it
+    // wins over the proportional first-run default.
+    let state = MemStateStore::new().with(
+        StateKey::Layout,
+        toml::from_str::<toml::Value>(
+            "waveform_pane_height = 300.0\nminimap_height = 64.0\nfiles_height = 200.0\n",
+        )
+        .unwrap(),
+    );
+    let h = Harness::with_state(state);
+    assert_eq!(h.layout().files_height, 200.0, "the persisted size wins");
+    assert_eq!(h.layout().minimap_height, 64.0, "the other keys survive");
 }
 
 #[test]
@@ -5715,5 +5849,91 @@ fn dragging_the_tempo_split_stores_the_column_width() {
     assert_eq!(
         saved.tempo_width, after,
         "the stored slice is the cell's value"
+    );
+}
+
+#[test]
+fn the_status_bar_view_pills_toggle_and_persist_the_views() {
+    let (mut h, _, _, state) = real_harness(&["a.wav"]);
+    let theme = crate::Theme::default();
+    let fill = |name: ColorName, alpha: f32| theme.color(name).linear_multiply(alpha);
+    let lit = fill(ColorName::Green, BUTTON_FILL_ON);
+    let dim = fill(ColorName::Subtext0, BUTTON_FILL_OFF);
+
+    // All views default to visible (ADR-0047): the pills are present, lit, and their ids
+    // stable across frames.
+    for name in ["files", "shelves", "tempo"] {
+        let rect = h.rect(status_button_id(name));
+        h.frame(vec![]);
+        assert_eq!(
+            h.rect(status_button_id(name)),
+            rect,
+            "{name} pill id is stable across frames"
+        );
+        let output = h.frame(vec![]);
+        let text = text_rects(&output, name);
+        assert_eq!(text.len(), 1, "{name} pill drawn once: {text:?}");
+        assert!(
+            rects_with_fill(&output, lit)
+                .iter()
+                .any(|pill| pill.rect.contains_rect(text[0])),
+            "{name} pill is lit while the view is shown"
+        );
+    }
+
+    // Clicking the files pill hides the view, dims the pill, and persists the views slice.
+    h.click(h.rect(status_button_id("files")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(
+        !h.view().tree_visible,
+        "the click toggled the view in the app"
+    );
+    let output = h.frame(vec![]);
+    let text = text_rects(&output, "files");
+    assert_eq!(text.len(), 1, "files pill still drawn once: {text:?}");
+    assert!(
+        rects_with_fill(&output, dim)
+            .iter()
+            .any(|pill| pill.rect.contains_rect(text[0])),
+        "files pill is dimmed while the view is hidden"
+    );
+    let views: ViewsState = state
+        .stored(&StateKey::Views)
+        .expect("the app persisted the views slice")
+        .try_into()
+        .unwrap();
+    assert!(
+        !views.tree && views.shelves && views.tempo,
+        "the files toggle persisted: {views:?}"
+    );
+
+    // The tempo pill toggles its own view the same way.
+    h.click(h.rect(status_button_id("tempo")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(h.view().tempo.is_none(), "the click hid the tempo view");
+    let views: ViewsState = state
+        .stored(&StateKey::Views)
+        .expect("the app persisted the views slice")
+        .try_into()
+        .unwrap();
+    assert!(!views.tempo, "the tempo toggle persisted: {views:?}");
+
+    // Clicking again re-shows the view and lights the pill.
+    h.click(h.rect(status_button_id("tempo")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(
+        h.view().tempo.is_some(),
+        "the click re-showed the tempo view"
+    );
+    let output = h.frame(vec![]);
+    let text = text_rects(&output, "tempo");
+    assert!(
+        rects_with_fill(&output, lit)
+            .iter()
+            .any(|pill| pill.rect.contains_rect(text[0])),
+        "tempo pill is lit again"
     );
 }

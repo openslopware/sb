@@ -58,12 +58,44 @@ pub fn run(
 }
 
 /// The frontend's starting cells: the layout and waveform slices loaded from the shared state
-/// store and clamped into range (ADR-0036).
-pub(crate) fn initial_state(state: &Arc<dyn StateStore>) -> (Layout, Waveform) {
+/// store and clamped into range (ADR-0036). The third return reports whether the persisted
+/// layout table has no `files_height` key — first run, or a pre-ADR-0047 table — so the
+/// frontend can default the top region's height proportionally to the window on its first
+/// frame instead of to the fixed default.
+pub(crate) fn initial_state(state: &Arc<dyn StateStore>) -> (Layout, Waveform, bool) {
+    let (layout, files_height_missing) = load_layout_or(state);
     (
-        load_slice_or::<Layout>(state, &StateKey::Layout, "pane layout").clamped(),
+        layout.clamped(),
         load_slice_or::<Waveform>(state, &StateKey::Waveform, "waveform zoom").clamped(),
+        files_height_missing,
     )
+}
+
+/// Loads the layout slice like [`load_slice_or`], also reporting whether the persisted table
+/// lacks a `files_height` key. A missing table is a first run; a table that fails to parse
+/// falls back to the default without the proportional default — a hand-edited file is not a
+/// first run.
+fn load_layout_or(state: &Arc<dyn StateStore>) -> (Layout, bool) {
+    match state.load_value(&StateKey::Layout) {
+        Ok(Some(value)) => {
+            let files_height_missing = value.get("files_height").is_none();
+            match value.try_into() {
+                Ok(layout) => (layout, files_height_missing),
+                Err(e) => {
+                    log::warn!("cannot load the saved pane layout: {e}; starting from defaults");
+                    (Layout::default(), false)
+                }
+            }
+        }
+        Ok(None) => {
+            log::warn!("no saved pane layout yet; starting from defaults");
+            (Layout::default(), true)
+        }
+        Err(e) => {
+            log::warn!("cannot load the saved pane layout: {e}; starting from defaults");
+            (Layout::default(), false)
+        }
+    }
 }
 
 /// Loads one slice through the store, falling back to `T::default()` with a warning when the

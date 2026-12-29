@@ -194,7 +194,8 @@ mod tests {
         assert_eq!(clamped.waveform_pane_height, None, "the value is dropped");
         assert_eq!(
             clamped.files_height, 280.0,
-            "the files height starts from default"
+            "the files height starts from the default placeholder, which the frontend \\
+             replaces with the proportional first-run default on its first frame"
         );
         assert_eq!(clamped.minimap_height, 64.0, "the other slices survive");
         assert!(
