@@ -770,7 +770,7 @@ model {
     link ./adr/0025-hold-to-loop-around-the-playhead.md 'ADR-0025'
     metadata { adr 'ADR-0025' }
   }
-  user -> sb.egui 'presses Enter while holding h to keep the loop' {
+  user -> sb.egui 'the confirm binding pressed during a hold keeps the loop' {
     #accepted
     technology 'keyboard'
     link ./adr/0026-loop-points.md 'ADR-0026'
