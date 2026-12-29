@@ -10,12 +10,12 @@ use egui::{
     Color32, Context, Event, FullOutput, Modifiers, MouseWheelSource, MouseWheelUnit,
     PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportId, pos2, vec2,
 };
-use sb_core::fakes::{DemoApp, MemStateStore};
+use sb_core::fakes::{DemoApp, FakeAnalysis, ManualClock, MemStateStore};
 use sb_core::{
-    Action, AppHandle, Basis, BeatPhase, EntryKind, FolderTempo, Frame, IndexPersistence,
-    IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo, LiveTempoPoint, Mods,
-    NowPlaying, Pane, PlayState, ScanCoverage, StateKey, Tempo, TempoMap, TempoReading,
-    TempoSource, TempoSpan, TreeRow, ViewModel,
+    Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FolderTempo,
+    Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo,
+    LiveTempoPoint, Mods, NowPlaying, Pane, PlayState, ScanCoverage, StateKey, Tempo, TempoMap,
+    TempoPane, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel,
 };
 
 use super::*;
@@ -792,10 +792,13 @@ fn scrolling_past_the_end_keeps_scrolling_the_view_into_blank() {
     h.move_to(wave.center());
     h.take_log();
     let point = MouseWheelUnit::Point;
-    // Half a view width per step: four steps run the hand two files past the start.
+    // Half a view width per step: five steps run the hand two and a half files past the
+    // start. The view lags the hand by one step (the app reports it a frame late), so it
+    // ends a full file past the end — clearly past, not just at the boundary, where a
+    // column's float rounding would decide whether it still touches the file.
     let step = vec2(-wave.width() / 2.0, 0.0);
     h.scroll(point, step, TouchPhase::Start, Modifiers::NONE);
-    for _ in 0..3 {
+    for _ in 0..4 {
         h.scroll(point, step, TouchPhase::Move, Modifiers::NONE);
     }
     let log = actions(&h.take_log());
@@ -1088,13 +1091,7 @@ fn fader_harness(view: ViewModel) -> Harness {
         Box::new(Fixed(view)),
         Rc::default(),
         vec2(1200.0, 800.0),
-        store_with(
-            Layout {
-                waveform_pane_height: 300.0,
-                ..Layout::default()
-            },
-            Waveform::default(),
-        ),
+        store_with(Layout::default(), Waveform::default()),
     )
 }
 
@@ -1473,7 +1470,9 @@ fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
     );
     let wave = h.rect(Id::unique(WAVEFORM_ID));
     h.take_log();
-    for _ in 0..6 {
+    // Seven steps of 2x: 128x, where one screen column covers less than one sample frame
+    // even in the narrower player region, so every visible sample is drawn.
+    for _ in 0..7 {
         let output = h.frame(vec![text("+")]);
         assert!(!rendered_text(&output).contains("loading waveform"));
     }
@@ -1481,7 +1480,7 @@ fn zoomed_detail_draws_from_decoded_audio_without_sending_anything() {
     assert_eq!(actions(&h.take_log()), vec![]);
     assert!(
         longest_line_in(&output, wave) > 100,
-        "at 64x zoom every visible sample is on the line"
+        "at 128x zoom every visible sample is on the line"
     );
 }
 
@@ -1680,7 +1679,7 @@ fn page_size_is_reported_when_it_changes() {
     let Some(Action::SetPageSize(tall)) = actions(&h.take_log()).pop() else {
         panic!("no page size reported");
     };
-    assert!(tall > 10, "{tall}");
+    assert!(tall >= 10, "{tall}");
     h.settle();
     assert_eq!(
         actions(&h.take_log()),
@@ -1688,7 +1687,18 @@ fn page_size_is_reported_when_it_changes() {
         "unchanged size is not resent"
     );
 
+    // The page size follows the file browser's list, not the window: a shorter window
+    // gives the space to the player region (ADR-0047) until the window is short enough
+    // to clamp the file browser itself.
     h.size = vec2(1200.0, 400.0);
+    h.settle();
+    assert_eq!(
+        actions(&h.take_log()),
+        vec![],
+        "the player region absorbs the shrink: {tall}"
+    );
+
+    h.size = vec2(1200.0, 200.0);
     h.settle();
     let after: Vec<Action> = actions(&h.take_log());
     assert!(
@@ -1727,9 +1737,25 @@ fn tree_viewport(h: &Harness) -> (f32, f32) {
     (top, top + h.frontend.tree.viewport)
 }
 
+/// A harness whose file browser is short (ADR-0047: its height is the layout slice's
+/// files height), so the demo tree overflows the list viewport and the scroll-follow
+/// logic has to work.
+fn short_tree() -> Harness {
+    Harness::with_state_and_size(
+        store_with(
+            Layout {
+                files_height: 160.0,
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(900.0, 300.0),
+    )
+}
+
 #[test]
 fn a_jump_out_of_view_centres_the_cursor_row() {
-    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    let mut h = short_tree();
     h.settle();
     let target = h.view().tree.rows.len() - 3;
     let cursor = h.view().tree.cursor.unwrap();
@@ -1756,7 +1782,7 @@ fn a_jump_out_of_view_centres_the_cursor_row() {
 
 #[test]
 fn moving_down_keeps_scrolloff_rows_below_the_cursor() {
-    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    let mut h = short_tree();
     h.settle();
     let rows = h.view().tree.rows.len();
     let cursor = h.view().tree.cursor.unwrap();
@@ -1781,7 +1807,7 @@ fn moving_down_keeps_scrolloff_rows_below_the_cursor() {
 
 #[test]
 fn clicking_a_row_does_not_scroll() {
-    let mut h = Harness::with_size(vec2(900.0, 300.0));
+    let mut h = short_tree();
     h.settle();
     let cursor = h.view().tree.cursor.unwrap();
     let pitch = h.rect(row_id(Pane::Tree, cursor)).height();
@@ -2170,7 +2196,9 @@ fn badges_keep_their_fill_and_mask_on_the_cursor_row() {
         &[],
     )]);
     view.tree.cursor = Some(0);
-    let mut h = Harness::showing_with_size(view, vec2(600.0, 300.0));
+    // A narrow window: the file browser is a top panel spanning the full window width
+    // since ADR-0047, so 300pt is already narrow for the long name.
+    let mut h = Harness::showing_with_size(view, vec2(300.0, 300.0));
     let output = h.frame(vec![]);
     let accent = h.ctx.global_style().visuals.selection.bg_fill;
 
@@ -2995,44 +3023,54 @@ fn every_glyph_is_in_the_default_fonts() {
     }
 }
 
-#[test]
-fn the_waveform_pane_opens_at_the_stored_height() {
-    let short = Harness::with_layout(Layout::default());
-    let tall = Harness::with_layout(Layout {
-        waveform_pane_height: 300.0,
-        ..Layout::default()
-    });
-    assert_eq!(tall.layout().waveform_pane_height, 300.0);
-    let grown =
-        tall.rect(Id::unique(WAVEFORM_ID)).height() - short.rect(Id::unique(WAVEFORM_ID)).height();
-    assert!((grown - 180.0).abs() < 1.0, "waveform grew by {grown}");
+/// The resize handle of a top-level panel, as egui's `Panel` registers it: the root ui's
+/// scope salting the panel's salt, with `"__resize"` (see `resize_widget_id` in egui's
+/// panel.rs). Known to tests so a drag can grab the panel's inner edge exactly.
+fn files_resize_id() -> Id {
+    egui::ViewportId::ROOT
+        .root_ui_id()
+        .with_salt(egui::IdSalt::new("files"))
+        .with("__resize")
 }
 
 #[test]
-fn dragging_the_pane_edge_stores_the_new_height() {
+fn the_file_browser_opens_at_the_stored_height() {
+    let short = Harness::with_layout(Layout::default());
+    let tall = Harness::with_layout(Layout {
+        files_height: 380.0,
+        ..Layout::default()
+    });
+    assert_eq!(tall.layout().files_height, 380.0);
+    // The player region starts below the file browser: a taller browser pushes the
+    // waveform down by the same amount.
+    let pushed =
+        tall.rect(Id::unique(WAVEFORM_ID)).top() - short.rect(Id::unique(WAVEFORM_ID)).top();
+    assert!((pushed - 100.0).abs() < 1.0, "waveform pushed by {pushed}");
+}
+
+#[test]
+fn dragging_the_files_panel_edge_stores_the_new_height() {
     let mut h = Harness::new();
-    let before = h.layout().waveform_pane_height;
-    let strip = minimap(&h).expect("minimap");
-    let edge = pos2(strip.center().x, strip.bottom() + 8.0 - before);
+    let before = h.layout().files_height;
+    let edge = h.rect(files_resize_id()).center();
     h.move_to(edge);
     h.press(edge);
-    h.move_to(edge - vec2(0.0, 50.0));
-    h.move_to(edge - vec2(0.0, 100.0));
+    h.move_to(edge + vec2(0.0, 50.0));
+    h.move_to(edge + vec2(0.0, 100.0));
     h.release();
     h.settle();
-    let after = h.layout().waveform_pane_height;
+    let after = h.layout().files_height;
     assert!((after - before - 100.0).abs() < 2.0, "{before} -> {after}");
 }
 
 #[test]
-fn a_pane_drag_saves_the_layout_slice() {
+fn a_files_panel_drag_saves_the_layout_slice() {
     let mut h = Harness::new();
-    let before = h.layout().waveform_pane_height;
-    let strip = minimap(&h).expect("minimap");
-    let edge = pos2(strip.center().x, strip.bottom() + 8.0 - before);
+    let before = h.layout().files_height;
+    let edge = h.rect(files_resize_id()).center();
     h.move_to(edge);
     h.press(edge);
-    h.move_to(edge - vec2(0.0, 100.0));
+    h.move_to(edge + vec2(0.0, 100.0));
     h.release();
     h.settle();
     let saved: Layout = h
@@ -3043,9 +3081,9 @@ fn a_pane_drag_saves_the_layout_slice() {
         .unwrap();
     assert_eq!(saved, h.layout(), "the stored slice is the cell's value");
     assert!(
-        (saved.waveform_pane_height - before - 100.0).abs() < 2.0,
+        (saved.files_height - before - 100.0).abs() < 2.0,
         "{before} -> {}",
-        saved.waveform_pane_height
+        saved.files_height
     );
     assert!(
         h.state
@@ -3461,22 +3499,34 @@ fn the_minimap_keeps_its_place_while_nothing_is_loaded() {
 }
 
 #[test]
-fn a_pane_too_short_for_both_shows_no_minimap_and_keeps_its_height() {
-    let mut h = Harness::with_layout(Layout {
-        waveform_pane_height: *Layout::WAVEFORM_PANE_HEIGHTS.start(),
-        ..Layout::default()
-    });
+fn a_player_region_too_short_for_both_shows_no_minimap_and_keeps_the_layout() {
+    // A short window leaves the player region (below the file browser and the status
+    // bar) too short for the waveform and the minimap together.
+    let mut h = Harness::with_state_and_size(
+        store_with(Layout::default(), Waveform::default()),
+        vec2(1200.0, 400.0),
+    );
     let before = h.layout();
     h.frame(vec![]);
     assert_eq!(minimap(&h), None);
     assert_eq!(h.layout(), before);
 }
 
+/// A harness with a zoomed waveform and room for the minimap at its stored height: the
+/// player region fills what the file browser and the status bar leave (ADR-0047), so no
+/// stored pane height is needed — only a window tall enough that the minimap's drag range
+/// stays below its maximum.
 fn zoomed_in_a_tall_pane(minimap_height: f32) -> Harness {
-    let mut h = Harness::with_layout(Layout {
-        waveform_pane_height: 300.0,
-        minimap_height,
-    });
+    let mut h = Harness::with_state_and_size(
+        store_with(
+            Layout {
+                minimap_height,
+                ..Layout::default()
+            },
+            Waveform::default(),
+        ),
+        vec2(1200.0, 600.0),
+    );
     h.frame(vec![text("+")]);
     h.frame(vec![]);
     h
@@ -3491,7 +3541,7 @@ fn the_minimap_opens_at_the_stored_height() {
 #[test]
 fn dragging_the_gap_above_the_minimap_resizes_it_and_stores_the_height() {
     let mut h = zoomed_in_a_tall_pane(MINIMAP_MIN_HEIGHT);
-    let pane = h.layout().waveform_pane_height;
+    let files = h.layout().files_height;
     let strip = minimap(&h).expect("zoomed");
     let gap = pos2(strip.center().x, strip.top() - MINIMAP_GAP / 2.0);
     h.take_log();
@@ -3504,9 +3554,9 @@ fn dragging_the_gap_above_the_minimap_resizes_it_and_stores_the_height() {
     assert_eq!(grown.bottom(), strip.bottom());
     assert_eq!(h.layout().minimap_height, MINIMAP_MIN_HEIGHT + 40.0);
     assert_eq!(
-        h.layout().waveform_pane_height,
-        pane,
-        "the pane keeps its height"
+        h.layout().files_height,
+        files,
+        "the file browser keeps its height"
     );
     assert!(seeks(&h.take_log()).is_empty(), "resizing does not seek");
 
@@ -4120,9 +4170,11 @@ fn ctrl_arrows_reach_the_core_while_h_is_down() {
     );
 }
 
-/// A fake app modeling the tap-tempo modal (ADR-0043) for frontend tests: `t`
-/// opens it when closed and taps when open, Enter applies and closes, Esc closes.
-/// The tempo math itself is tested in sb-app; here the estimate is canned.
+/// A fake app modeling the tempo pane (ADR-0043, presented as a pane since ADR-0047) for
+/// frontend tests: the first `t` shows and focuses the pane, further `t` presses tap,
+/// Enter applies and Esc cancels while the pane holds focus — both leave the pane
+/// visible (ADR-0047). The tempo math itself is tested in sb-app; here the estimate is
+/// canned.
 struct TapTempoApp {
     view: ViewModel,
     log: Rc<RefCell<Vec<Input>>>,
@@ -4143,8 +4195,8 @@ impl TapTempoApp {
         )
     }
 
-    fn modal(&mut self) -> &mut Modal {
-        self.view.modal.as_mut().expect("modal open")
+    fn pane(&mut self) -> &mut TempoPane {
+        self.view.tempo.as_mut().expect("pane open")
     }
 }
 
@@ -4152,10 +4204,11 @@ impl AppHandle for TapTempoApp {
     fn dispatch(&mut self, input: Input) {
         self.log.borrow_mut().push(input.clone());
         let Input::Key(key) = input else { return };
-        let open = self.view.modal.is_some();
+        let open = self.view.tempo.is_some();
+        let focused = self.view.focus == Pane::Tempo;
         match key.key {
             Key::Char('t') if !open => {
-                self.view.modal = Some(Modal::TapTempo {
+                self.view.tempo = Some(TempoPane {
                     source: TempoSource::Tap,
                     taps: 0,
                     tapped_bpm: None,
@@ -4168,24 +4221,25 @@ impl AppHandle for TapTempoApp {
                     apply: "Enter".into(),
                     cancel: "Esc".into(),
                 });
+                self.view.focus = Pane::Tempo;
             }
             Key::Char('t') => {
-                let Modal::TapTempo {
-                    taps,
-                    tapped_bpm,
-                    rate,
-                    ..
-                } = self.modal()
-                else {
-                    unreachable!()
-                };
-                *taps += 1;
-                if *taps >= 2 {
-                    *tapped_bpm = Some(120.0);
-                    *rate = Some(1.0);
+                let pane = self.pane();
+                pane.taps += 1;
+                if pane.taps >= 2 {
+                    pane.tapped_bpm = Some(120.0);
+                    pane.rate = Some(1.0);
                 }
             }
-            Key::Enter | Key::Esc if open => self.view.modal = None,
+            // Apply and cancel leave the pane visible (ADR-0047); cancel clears the
+            // series, apply keeps it.
+            Key::Enter if open && focused => {}
+            Key::Esc if open && focused => {
+                let pane = self.pane();
+                pane.taps = 0;
+                pane.tapped_bpm = None;
+                pane.rate = None;
+            }
             _ => {}
         }
     }
@@ -4206,7 +4260,7 @@ impl AppHandle for TapTempoApp {
 }
 
 #[test]
-fn t_opens_the_tap_tempo_modal_and_further_taps_route_as_keys() {
+fn t_opens_the_tempo_pane_and_further_taps_route_as_keys() {
     let mut h = TapTempoApp::harness();
     h.take_log();
     h.frame(vec![text("t")]);
@@ -4228,7 +4282,7 @@ fn t_opens_the_tap_tempo_modal_and_further_taps_route_as_keys() {
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::plain(Key::Char('t')))],
-        "a tap in the modal is a key press too"
+        "a tap in the pane is a key press too"
     );
     let shown = rendered_text(&h.frame(vec![]));
     assert!(shown.contains("1 tap "), "{shown}");
@@ -4249,7 +4303,7 @@ fn t_opens_the_tap_tempo_modal_and_further_taps_route_as_keys() {
 }
 
 #[test]
-fn enter_and_esc_in_the_tap_tempo_modal_route_as_keys_and_close_it() {
+fn enter_and_esc_with_the_tempo_pane_focused_route_as_keys_and_leave_it_visible() {
     let mut h = TapTempoApp::harness();
     h.frame(vec![text("t")]);
     h.take_log();
@@ -4257,25 +4311,36 @@ fn enter_and_esc_in_the_tap_tempo_modal_route_as_keys_and_close_it() {
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::plain(Key::Enter))],
-        "Enter reaches the app, which applies and closes"
+        "Enter reaches the app, which applies"
     );
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(!shown.contains("Tap tempo"), "closed: {shown}");
+    assert!(
+        shown.contains("Tap tempo"),
+        "apply leaves the pane visible (ADR-0047): {shown}"
+    );
 
+    h.frame(vec![text("t")]);
     h.frame(vec![text("t")]);
     h.take_log();
     h.frame(vec![key(egui::Key::Escape)]);
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::plain(Key::Esc))],
-        "Esc reaches the app, which closes without applying"
+        "Esc reaches the app, which cancels"
     );
     let shown = rendered_text(&h.frame(vec![]));
-    assert!(!shown.contains("Tap tempo"), "closed: {shown}");
+    assert!(
+        shown.contains("Tap tempo"),
+        "cancel leaves the pane visible (ADR-0047): {shown}"
+    );
+    assert!(
+        shown.contains("0 taps"),
+        "cancel clears the series: {shown}"
+    );
 }
 
 #[test]
-fn the_tap_tempo_modal_takes_text_keys_as_keys_not_text() {
+fn the_tempo_pane_takes_text_keys_as_keys_not_text() {
     let mut h = TapTempoApp::harness();
     h.frame(vec![text("t")]);
     h.take_log();
@@ -4283,11 +4348,11 @@ fn the_tap_tempo_modal_takes_text_keys_as_keys_not_text() {
     assert_eq!(
         h.take_log(),
         [Input::Key(KeyPress::plain(Key::Char('t')))],
-        "no Input::Text while the modal is open"
+        "no Input::Text while the pane is open"
     );
 }
 
-/// A canned live reading set for the tempo dialog tests (ADR-0044): `peaks`
+/// A canned live reading set for the tempo pane tests (ADR-0044): `peaks`
 /// capture-wave columns and the `(age, bpm)` history points.
 fn live_tempo(
     bpm: Option<f32>,
@@ -4313,19 +4378,19 @@ fn live_tempo(
     }
 }
 
-/// A fake app showing a canned tempo dialog (ADR-0044) in a chosen source with
+/// A fake app showing a canned tempo pane (ADR-0044) in a chosen source with
 /// canned live data; everything dispatched to it is recorded for assertions.
-/// The dialog itself never changes — the sb-app state machine is tested there.
-struct TempoDialogApp {
+/// The pane itself never changes — the sb-app state machine is tested there.
+struct TempoPaneApp {
     view: ViewModel,
     log: Rc<RefCell<Vec<Input>>>,
 }
 
-impl TempoDialogApp {
+impl TempoPaneApp {
     fn harness(source: TempoSource, live: Option<LiveTempo>, notice: Option<&str>) -> Harness {
         let log = Rc::new(RefCell::new(Vec::new()));
         let mut view = DemoApp::new().view().clone();
-        view.modal = Some(Modal::TapTempo {
+        view.tempo = Some(TempoPane {
             source,
             taps: 2,
             tapped_bpm: Some(120.0),
@@ -4338,6 +4403,7 @@ impl TempoDialogApp {
             apply: "Enter".into(),
             cancel: "Esc".into(),
         });
+        view.focus = Pane::Tempo;
         Harness::run(
             Box::new(Self {
                 view,
@@ -4350,7 +4416,7 @@ impl TempoDialogApp {
     }
 }
 
-impl AppHandle for TempoDialogApp {
+impl AppHandle for TempoPaneApp {
     fn dispatch(&mut self, input: Input) {
         self.log.borrow_mut().push(input);
     }
@@ -4650,7 +4716,7 @@ fn a_reading_below_the_confidence_floor_is_dimmed() {
 }
 
 #[test]
-fn the_notice_shows_in_the_dialog() {
+fn the_notice_shows_in_the_pane() {
     let mut h = settled(
         TempoSource::Live,
         Some(live_tempo(None, None, 0, &[])),
@@ -4674,12 +4740,11 @@ fn tap_mode_shows_no_capture_sections() {
     );
 }
 
-/// A tempo-dialog harness whose modal has settled: an egui area needs a
-/// frame or two to measure and center itself, `read_response` lags one frame,
-/// and the area's fade-in tints painted colors for its first ~0.2 s. Three
-/// extra frames put all of that behind us, so rects are stable and colors exact.
+/// A tempo-pane harness whose column has settled: `read_response` lags one frame
+/// behind the pass that rendered the widget. Three extra frames put that behind
+/// us, so rects are stable and colors exact.
 fn settled(source: TempoSource, live: Option<LiveTempo>, notice: Option<&str>) -> Harness {
-    let mut h = TempoDialogApp::harness(source, live, notice);
+    let mut h = TempoPaneApp::harness(source, live, notice);
     for _ in 0..3 {
         h.frame(vec![]);
     }
@@ -4850,15 +4915,15 @@ fn tree_titles_head_elide_before_the_badges() {
         ),
     ]);
     // (width, file title, folder title): None = skipped (no room for even "…"), Some(true) =
-    // head-elided, Some(false) = full. The harness pane is the window minus the 300pt
-    // shelves panel, so 600pt is already narrow for it; the folder row carries three pills
-    // and stops fitting one step earlier.
+    // head-elided, Some(false) = full. The file browser is a top panel since ADR-0047, so
+    // its pane is the full window width; the folder row carries three pills and stops
+    // fitting one step earlier.
     for (width, file_state, folder_state) in [
-        (600.0, Some(true), None),
-        (700.0, Some(true), Some(true)),
-        (900.0, Some(false), Some(true)),
-        (1000.0, Some(false), Some(false)),
-        (1400.0, Some(false), Some(false)),
+        (300.0, Some(true), None),
+        (400.0, Some(true), Some(true)),
+        (600.0, Some(false), Some(true)),
+        (700.0, Some(false), Some(false)),
+        (1100.0, Some(false), Some(false)),
     ] {
         let mut h = Harness::showing_with_size(view.clone(), vec2(width, 300.0));
         let output = h.frame(vec![]);
@@ -4897,8 +4962,15 @@ fn transport_title_head_elides_before_position_glyph_and_badges() {
         now_playing: Some(long_now_playing(long_track)),
         ..ViewModel::default()
     };
-    for (width, elided) in [(600.0, true), (700.0, true), (900.0, true), (1000.0, false)] {
-        let mut h = Harness::showing_with_size(view.clone(), vec2(width, 300.0));
+    // The transport lives in the player region since ADR-0047, so its width is the window
+    // minus the 300pt shelves panel; the window also needs height for the region to exist.
+    for (width, elided) in [
+        (900.0, true),
+        (1000.0, true),
+        (1200.0, true),
+        (1300.0, false),
+    ] {
+        let mut h = Harness::showing_with_size(view.clone(), vec2(width, 800.0));
         let output = h.frame(vec![]);
         let leaves = painted_leaves(&output);
         let laid = text_of(&leaves, long_track).expect("title painted");
@@ -4942,7 +5014,7 @@ fn any_title_coverage_is_masked() {
                 vec![long_track, "0:00.500 / 0:01.000", "▶"],
             ),
         ] {
-            let mut h = Harness::showing_with_size(view, vec2(width, 300.0));
+            let mut h = Harness::showing_with_size(view, vec2(width, 800.0));
             let output = h.frame(vec![]);
             let background = h.ctx.global_style().visuals.panel_fill;
             let leaves = painted_leaves(&output);
@@ -4975,14 +5047,22 @@ fn any_title_coverage_is_masked() {
     }
 }
 
+/// The real App over fake adapters, as the binary composes it, plus the fake handles
+/// tests script: the clock drives tap timing, the analysis scripts facet replies.
+struct RealApp {
+    app: sb_app::App,
+    clock: ManualClock,
+    analysis: FakeAnalysis,
+}
+
 /// Builds the real App over fake adapters, as the binary composes it.
-fn real_app(files: &[&str]) -> sb_app::App {
+fn real_app(files: &[&str]) -> RealApp {
     use sb_app::{App, Ports, Startup};
     use sb_core::fakes::{
-        FakeAnalysis, FakeExporter, FakeLibrary, FakeLiveInput, FakePlayer, LoadReply, ManualClock,
-        MemSettingsStore, MemShelfStore, MemStateStore,
+        FakeExporter, FakeLibrary, FakeLiveInput, FakePlayer, LoadReply, MemSettingsStore,
+        MemShelfStore, MemStateStore,
     };
-    use sb_core::{Settings, ShelfSet, ShelvesState, event_channel};
+    use sb_core::{Settings, ShelfSet, ShelvesState, ViewsState, event_channel};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -4994,15 +5074,17 @@ fn real_app(files: &[&str]) -> sb_app::App {
         frames: Some(44100),
         sample_rate: 44100,
     });
+    let analysis = FakeAnalysis::new(sink.clone());
+    let clock = ManualClock::new();
     let ports = Ports {
         library: Box::new(library),
         player: Box::new(player),
-        analysis: Box::new(FakeAnalysis::new(sink.clone())),
+        analysis: Box::new(analysis.clone()),
         exporter: Box::new(FakeExporter::new(sink.clone())),
         shelf_store: Box::new(MemShelfStore::new(ShelfSet::new())),
         settings_store: Box::new(MemSettingsStore::new(Settings::default())),
         state_store: Arc::new(MemStateStore::new()),
-        clock: Box::new(ManualClock::new()),
+        clock: Box::new(clock.clone()),
         live_input: Box::new(FakeLiveInput::new()),
         file_exists: Box::new(|_| true),
     };
@@ -5013,8 +5095,13 @@ fn real_app(files: &[&str]) -> sb_app::App {
         shelves: Ok(ShelfSet::new()),
         session: Ok(None),
         shelves_state: Ok(ShelvesState::default()),
+        views: Ok(ViewsState::default()),
     };
-    App::new(ports, startup, queue)
+    RealApp {
+        app: App::new(ports, startup, queue),
+        clock,
+        analysis,
+    }
 }
 
 /// The cursor row must stay rendered when the tree's content size changes under it: dirs
@@ -5036,7 +5123,7 @@ fn cursor_row_stays_rendered_when_content_size_changes() {
 
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut h = Harness::run(
-        Box::new(real_app(&file_refs)),
+        Box::new(real_app(&file_refs).app),
         log,
         vec2(1200.0, 800.0),
         MemStateStore::new(),
@@ -5138,5 +5225,356 @@ fn cursor_row_stays_rendered_when_content_size_changes() {
     assert_eq!(
         h.view().tree.rows[h.view().tree.cursor.unwrap()].name,
         "kick.wav"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Toggleable view panes (ADR-0047): the real App inside the real Frontend.
+// ---------------------------------------------------------------------------
+
+/// Wraps the real App to record every input the frontend dispatches, like `Recorder`
+/// does for `DemoApp`.
+struct RecordingApp {
+    inner: sb_app::App,
+    log: Rc<RefCell<Vec<Input>>>,
+}
+
+impl AppHandle for RecordingApp {
+    fn dispatch(&mut self, input: Input) {
+        self.log.borrow_mut().push(input.clone());
+        self.inner.dispatch(input);
+    }
+    fn tick(&mut self) -> bool {
+        self.inner.tick()
+    }
+    fn view(&self) -> &ViewModel {
+        self.inner.view()
+    }
+    fn should_quit(&self) -> bool {
+        self.inner.should_quit()
+    }
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
+/// A real-App harness with the production theme installed, plus the fake handles tests
+/// script (the clock drives tap timing, the analysis scripts facet replies).
+fn real_harness(files: &[&str]) -> (Harness, ManualClock, FakeAnalysis) {
+    let RealApp {
+        app,
+        clock,
+        analysis,
+    } = real_app(files);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let app = RecordingApp {
+        inner: app,
+        log: log.clone(),
+    };
+    let mut h = Harness::run(
+        Box::new(app),
+        log,
+        vec2(1200.0, 800.0),
+        MemStateStore::new(),
+    );
+    crate::install(&h.ctx, &crate::Theme::default());
+    h.settle();
+    (h, clock, analysis)
+}
+
+/// Plays the first file row through the real App and lets the load settle.
+fn play_first_file(h: &mut Harness) {
+    let index = h
+        .view()
+        .tree
+        .rows
+        .iter()
+        .position(|r| r.kind == EntryKind::File)
+        .expect("a file row");
+    h.frontend.app.dispatch(Input::Action(Action::SelectRow {
+        pane: Pane::Tree,
+        index,
+    }));
+    h.frontend.app.dispatch(Input::Action(Action::Activate));
+    h.settle();
+    assert!(h.view().now_playing.is_some(), "the file loads");
+}
+
+#[test]
+fn the_player_region_fills_the_window_when_the_docks_are_hidden() {
+    let (mut h, _, _) = real_harness(&["a.wav"]);
+    assert!(
+        h.view().tempo.is_some(),
+        "the tempo view defaults to visible (ADR-0047)"
+    );
+    let before = h.rect(Id::unique(WAVEFORM_ID));
+    // f, c, p are the Global view-toggle bindings; per ADR-0041 the keys live in the
+    // app keymap, not here.
+    for key in ["f", "c", "p"] {
+        h.frame(vec![text(key)]);
+    }
+    h.settle();
+    assert!(
+        !h.view().tree_visible && !h.view().shelves_visible && h.view().tempo.is_none(),
+        "all three docks hidden"
+    );
+    let after = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        after.top() < 50.0 && after.width() > 1000.0,
+        "the player region fills the window: {after:?} (was {before:?})"
+    );
+    assert!(
+        after.width() > before.width() + 600.0,
+        "the freed docks widen the wave: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn the_tempo_column_sits_left_of_the_waveform_only_while_shown() {
+    let (mut h, _, _) = real_harness(&["a.wav"]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let split = h.rect(Id::unique(TEMPO_SPLIT_ID));
+    assert!(
+        split.center().x < wave.left(),
+        "the column is left of the wave: {split:?} vs {wave:?}"
+    );
+    assert!(rendered_text(&h.frame(vec![])).contains("Tap tempo"));
+
+    h.frame(vec![text("p")]);
+    h.settle();
+    assert!(h.view().tempo.is_none());
+    assert!(
+        h.ctx.read_response(Id::unique(TEMPO_SPLIT_ID)).is_none(),
+        "no split handle while the pane is hidden"
+    );
+    let reclaimed = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        reclaimed.left() < wave.left() - 300.0,
+        "the wave reclaims the column's width: {wave:?} -> {reclaimed:?}"
+    );
+    assert!(!rendered_text(&h.frame(vec![])).contains("Tap tempo"));
+}
+
+#[test]
+fn the_file_browser_top_panel_is_absent_while_its_view_is_hidden() {
+    let (mut h, _, _) = real_harness(&["a.wav", "b.wav"]);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(h.ctx.read_response(row_id(Pane::Tree, 0)).is_some());
+    assert!(rendered_text(&h.frame(vec![])).contains("root: /lib"));
+
+    h.frame(vec![text("f")]);
+    h.settle();
+    assert!(!h.view().tree_visible);
+    assert!(
+        h.ctx.read_response(row_id(Pane::Tree, 0)).is_none(),
+        "no tree rows while the view is hidden"
+    );
+    let shown = rendered_text(&h.frame(vec![]));
+    assert!(
+        !shown.contains("root: /lib") && !shown.contains("search files"),
+        "the whole pane including the search input is hidden (ADR-0047 decision 5): {shown}"
+    );
+    let freed = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        freed.top() < wave.top() - 200.0,
+        "the player region grows into the freed space: {wave:?} -> {freed:?}"
+    );
+
+    h.frame(vec![text("f")]);
+    h.settle();
+    assert!(h.view().tree_visible);
+    assert!(
+        h.ctx.read_response(row_id(Pane::Tree, 0)).is_some(),
+        "the pane comes back"
+    );
+}
+
+#[test]
+fn enter_applies_the_tapped_rate_while_the_tempo_pane_is_focused_even_mid_hold() {
+    let (mut h, clock, analysis) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.0);
+
+    // p hides the tempo view, so the next t is Global's show-and-focus binding.
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    assert!(h.view().tempo.is_some() && h.view().focus == Pane::Tempo);
+    // Three taps 400 ms apart estimate 150 BPM against the track's 120: rate 1.25,
+    // exact in binary and inside the rate fader's ±25% range, so the fader does not
+    // override the applied rate on the next frame.
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_millis(400));
+    }
+    // A hold is running (h down) — exactly when the frontend's Enter handling would
+    // swallow the key for the hold lock-in (ADR-0026). The focused pane's context is more
+    // specific (ADR-0047): Enter must reach the app as the apply key.
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "the hold is running"
+    );
+    h.take_log();
+    h.frame(vec![key(egui::Key::Enter)]);
+    let log = h.take_log();
+    assert!(
+        log.contains(&Input::Key(KeyPress::plain(Key::Enter))),
+        "Enter reached the app as a key: {log:?}"
+    );
+    assert!(
+        !actions(&log).contains(&Action::LoopHeld),
+        "Enter was not stolen by the hold lock-in: {log:?}"
+    );
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        1.25,
+        "Enter applied the matching rate: {log:?}"
+    );
+    assert!(
+        h.view().tempo.is_some(),
+        "apply leaves the pane visible (ADR-0047)"
+    );
+    h.frame(vec![loop_key(false)]);
+}
+
+#[test]
+fn wave_and_hold_keys_keep_working_while_the_tempo_pane_is_focused() {
+    let (mut h, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    // Focus the tempo pane: p hides it, t shows and focuses it (the Global binding).
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    assert_eq!(h.view().focus, Pane::Tempo);
+
+    // The wave zoom keys are the frontend's own, split from typed text while browsing;
+    // the tempo contexts bind only t/l/Enter/Esc, so there is no conflict (ADR-0047).
+    h.frame(vec![text("+")]);
+    h.settle();
+    assert!(
+        h.zoom().is_some(),
+        "plus zooms the waveform with the pane focused"
+    );
+    h.frame(vec![text("0")]);
+    h.settle();
+    assert_eq!(h.zoom(), None, "zero returns to the whole file");
+
+    // The hold key is the frontend's own too.
+    h.frame(vec![loop_key(true)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_some(),
+        "h holds a loop with the pane focused"
+    );
+    h.frame(vec![loop_key(false)]);
+    assert!(
+        h.view().now_playing.as_ref().unwrap().hold.is_none(),
+        "releasing h lets go"
+    );
+
+    // The pane's own keys pass through untouched: l switches the source.
+    h.frame(vec![text("l")]);
+    assert_eq!(
+        h.view().tempo.as_ref().unwrap().source,
+        TempoSource::Live,
+        "l reaches the app as the mode key"
+    );
+}
+
+#[test]
+fn the_tree_cursor_row_stays_rendered_across_view_toggles() {
+    let files: Vec<String> = (0..40).map(|i| format!("f{i:02}.wav")).collect();
+    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+    let (mut h, _, _) = real_harness(&refs);
+    for _ in 0..25 {
+        h.frame(vec![key(egui::Key::ArrowDown)]);
+    }
+    h.settle();
+    let cursor = h.view().tree.cursor.unwrap();
+    assert!(cursor > 10, "{cursor}");
+    assert!(
+        h.ctx.read_response(row_id(Pane::Tree, cursor)).is_some(),
+        "the cursor row is rendered before hiding"
+    );
+
+    // Hide and re-show the file browser: the scroll position and the followed cursor
+    // survive, in the style of cursor_row_stays_rendered_when_content_size_changes.
+    h.frame(vec![text("f")]);
+    h.settle();
+    assert!(!h.view().tree_visible);
+    h.frame(vec![text("f")]);
+    h.settle();
+    assert!(h.view().tree_visible);
+    assert!(
+        h.ctx.read_response(row_id(Pane::Tree, cursor)).is_some(),
+        "the cursor row is rendered again after the toggle (offset={:.0} viewport={:.0})",
+        h.frontend.tree.offset,
+        h.frontend.tree.viewport
+    );
+}
+
+#[test]
+fn an_old_layout_table_loads_with_the_player_height_ignored() {
+    // A state file saved before ADR-0047 carried the player height; the slice must still
+    // load (a payload error must not quarantine the file) with the value ignored.
+    let state = MemStateStore::new().with(
+        StateKey::Layout,
+        toml::from_str::<toml::Value>(
+            "waveform_pane_height = 300.0\nminimap_height = 64.0\nfiles_height = 200.0\n",
+        )
+        .unwrap(),
+    );
+    let h = Harness::with_state(state);
+    assert_eq!(h.layout().minimap_height, 64.0, "the other keys survive");
+    assert_eq!(h.layout().files_height, 200.0);
+    assert_eq!(
+        h.layout().tempo_width,
+        Layout::default().tempo_width,
+        "the new field starts from its default"
+    );
+    assert_eq!(
+        h.layout().waveform_pane_height,
+        None,
+        "the old value is dropped"
+    );
+}
+
+#[test]
+fn dragging_the_tempo_split_stores_the_column_width() {
+    let mut h = TempoPaneApp::harness(TempoSource::Tap, None, None);
+    let before = h.layout().tempo_width;
+    let wave_before = h.rect(Id::unique(WAVEFORM_ID));
+    let edge = h.rect(Id::unique(TEMPO_SPLIT_ID)).center();
+    h.move_to(edge);
+    h.press(edge);
+    h.move_to(edge + vec2(60.0, 0.0));
+    h.move_to(edge + vec2(120.0, 0.0));
+    h.release();
+    h.settle();
+    let after = h.layout().tempo_width;
+    assert!((after - before - 120.0).abs() < 2.0, "{before} -> {after}");
+    let wave_after = h.rect(Id::unique(WAVEFORM_ID));
+    assert!(
+        wave_after.left() > wave_before.left() + 100.0,
+        "the transport yields the width: {wave_before:?} -> {wave_after:?}"
+    );
+    let saved: Layout = h
+        .state
+        .stored(&StateKey::Layout)
+        .expect("the drag saves the layout slice")
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        saved.tempo_width, after,
+        "the stored slice is the cell's value"
     );
 }
