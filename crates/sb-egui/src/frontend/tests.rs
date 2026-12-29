@@ -1191,6 +1191,145 @@ fn the_range_switch_sits_next_to_reset_below_the_fader() {
     );
 }
 
+/// The fader track's center x: the strip starts `gap` right of the waveform area and the
+/// rail is centered in it (RATE_FADER_STRIP 104, gap 8, strip_w 96).
+fn fader_center_x(wave: Rect) -> f32 {
+    wave.right() + 8.0 + (RATE_FADER_STRIP - 8.0) / 2.0
+}
+
+#[test]
+fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
+    let (mut h, clock, analysis) = real_harness(&["a.wav"]);
+    analysis.script(
+        FacetKind::Tempo,
+        Ok(Facet {
+            value: FacetValue::Tempo(Tempo {
+                bpm: 120.0,
+                basis: Basis::Signal,
+                map: None,
+            }),
+            confidence: Some(0.9),
+        }),
+    );
+    play_first_file(&mut h);
+    // Tempo apply end to end: p hides the view, t shows and focuses it, and three taps
+    // one second apart estimate 60 BPM against the track's 120 — rate 0.5, outside the
+    // fader's ±25% travel (ADR-0043 clamps to the port range, not the fader travel).
+    h.frame(vec![text("p")]);
+    h.frame(vec![text("t")]);
+    for _ in 0..3 {
+        h.frame(vec![text("t")]);
+        clock.advance(Duration::from_secs(1));
+    }
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert_eq!(
+        h.view().now_playing.as_ref().unwrap().rate,
+        0.5,
+        "the tempo pane applied 0.5"
+    );
+    // Untouched, the fader must not override the applied rate (ADR-0040: the fader is a
+    // control, the rate lives in the port range): no SetRate is emitted and the rate
+    // persists across frames, with the handle resting at the travel end.
+    h.take_log();
+    for _ in 0..3 {
+        h.frame(vec![]);
+        assert_eq!(
+            h.view().now_playing.as_ref().unwrap().rate,
+            0.5,
+            "the applied rate persists"
+        );
+    }
+    let log = h.take_log();
+    assert!(
+        !actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::SetRate(_))),
+        "the fader emitted nothing while untouched: {log:?}"
+    );
+}
+
+#[test]
+fn an_in_range_non_dyadic_rate_is_not_snapped_or_requantized_while_untouched() {
+    let (mut h, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    // A direct SetRate dispatch, as another means of setting the rate within the port
+    // range: 1.002 sits near the center detent and off the fader's 3-decimal grid.
+    h.frontend
+        .app
+        .dispatch(Input::Action(Action::SetRate(1.002)));
+    h.settle();
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.002);
+    h.take_log();
+    for _ in 0..3 {
+        h.frame(vec![]);
+        assert_eq!(
+            h.view().now_playing.as_ref().unwrap().rate,
+            1.002,
+            "no detent snap and no re-quantization while untouched"
+        );
+    }
+    let log = h.take_log();
+    assert!(
+        !actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::SetRate(_))),
+        "the fader emitted nothing while untouched: {log:?}"
+    );
+}
+
+#[test]
+fn dragging_the_fader_emits_setrate_and_moves_the_rate() {
+    let (mut h, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.0);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = pos2(fader_center_x(wave), wave.center().y);
+    h.take_log();
+    h.press(at);
+    h.move_to(at - vec2(0.0, 60.0));
+    h.move_to(at - vec2(0.0, 120.0));
+    h.release();
+    h.settle();
+    let log = h.take_log();
+    assert!(
+        actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::SetRate(_))),
+        "the drag emits SetRate: {log:?}"
+    );
+    let rate = h.view().now_playing.as_ref().unwrap().rate;
+    assert!(rate != 1.0, "the drag moved the rate: {rate}");
+    assert!(
+        (0.75..=1.25).contains(&rate),
+        "grabbing the fader takes manual control in-travel: {rate}"
+    );
+}
+
+#[test]
+fn scrolling_over_the_fader_still_adjusts_the_rate() {
+    let (mut h, _, _) = real_harness(&["a.wav"]);
+    play_first_file(&mut h);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let at = pos2(fader_center_x(wave), wave.center().y);
+    h.take_log();
+    // A small point delta (< 8pt) counts as a smooth trackpad scroll and lands in
+    // smooth_scroll_delta the same frame; up is slower.
+    h.wheel(at, MouseWheelUnit::Point, vec2(0.0, 7.0));
+    h.frame(vec![]);
+    let log = h.take_log();
+    assert!(
+        actions(&log)
+            .iter()
+            .any(|a| matches!(a, Action::SetRate(_))),
+        "the scroll emits SetRate: {log:?}"
+    );
+    let rate = h.view().now_playing.as_ref().unwrap().rate;
+    assert!(
+        (0.75..1.0).contains(&rate),
+        "scrolling up slows within the travel: {rate}"
+    );
+}
+
 /// A 60 s file at 44.1 kHz whose first half is a confident 60 BPM section and whose second half
 /// is a confident 600 BPM section, with the playhead at `position_s` seconds.
 fn two_tempo_sections_view(position_s: f64) -> ViewModel {

@@ -2075,6 +2075,15 @@ fn transport(
     let pct = if pane.rate_wide { 0.5 } else { 0.25 };
     // Linear in pitch percent, as on the 1210: t = 0 at the bottom is 1 + pct
     // (faster), t = 1 at the top is 1 - pct (slower), t = 0.5 is exactly 1.00x.
+    // The display derivation is unconditional — while the rate lies outside the
+    // travel the handle rests at the travel end — but the fader is a CONTROL
+    // (ADR-0040), not a regulator: the rate itself lives in the port range and
+    // can be set by other means (tap tempo, ADR-0043, which clamps to the port
+    // range, not the fader travel). So the detent snap, the conversion and the
+    // SetRate push happen only on user interaction; untouched, an applied rate
+    // outside the travel or off the 3-decimal grid persists as set. Grabbing
+    // the fader takes manual control, like a physical fader: the first drag
+    // emits an in-travel rate even from outside the travel.
     let mut t = (0.5 - (f64::from(np.rate) - 1.0) / (2.0 * pct)).clamp(0.0, 1.0);
     // A child ui at the track rect, not `put`: the fader must not advance the
     // cursor or grow the panel. A vertical slider's length is `spacing.slider_width`,
@@ -2089,20 +2098,29 @@ fn transport(
             .show_value(false),
     );
     // Scrolling over the fader moves the handle with the content; up is slower.
+    let mut interacted = response.dragged();
     if response.hovered() {
         let delta = ui.input(|i| i.smooth_scroll_delta.y);
         if delta != 0.0 {
             t = (t + f64::from(delta) * 0.0015).clamp(0.0, 1.0);
+            interacted = true;
         }
     }
-    // The center detent: snap to exactly 1.00x near the middle of the travel.
-    if (t - 0.5).abs() < 0.008 {
-        t = 0.5;
-    }
-    let rate = ((1.0 + (0.5 - t) * 2.0 * pct) * 1000.0).round() / 1000.0;
-    if rate != f64::from(np.rate) {
-        out.push(Input::Action(Action::SetRate(rate as f32)));
-    }
+    // While untouched the readouts show the true rate; while the user works the
+    // fader they show the handle's rate.
+    let rate = if interacted {
+        // The center detent: snap to exactly 1.00x near the middle of the travel.
+        if (t - 0.5).abs() < 0.008 {
+            t = 0.5;
+        }
+        let rate = ((1.0 + (0.5 - t) * 2.0 * pct) * 1000.0).round() / 1000.0;
+        if rate != f64::from(np.rate) {
+            out.push(Input::Action(Action::SetRate(rate as f32)));
+        }
+        rate
+    } else {
+        f64::from(np.rate)
+    };
     // The factor shows as a tooltip only while the handle is being dragged.
     if response.dragged() {
         response.show_tooltip_text(format!("{rate:.2}x"));
