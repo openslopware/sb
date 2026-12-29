@@ -1,6 +1,13 @@
+> **SUPERSEDED IN PART by ADR-0047** — the tempo dialog's modal presentation is replaced:
+> Decision 3's `Modal::TapTempo` contract (modal context takes all keyboard input, framed
+> modal presentation) and Decision 1's modal opening now describe a toggleable pane inside
+> the player region per [ADR-0047](0047-toggleable-view-panes.md). The tap-matching
+> mechanism (Decisions 1, 2 and 4: tap series, estimate, matching through the rate port,
+> scope) stands. Body unchanged for history.
+
 # ADR-0043: Tap tempo matches the loaded track's rate to an external beat
 
-- Status: accepted
+- Status: superseded in part by ADR-0047 (modal presentation only; the tap-matching mechanism stands)
 - Date: 2026-12-26
 - View: adr_0043 (`architecture/images/adr/adr_0043.png`)
 - Builds on: ADR-0040 (manual playback rate — this lands its reserved tempo-match),

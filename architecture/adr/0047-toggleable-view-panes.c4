@@ -1,0 +1,10 @@
+views {
+  view adr_0047 {
+    title 'ADR-0047: toggleable view panes'
+    include user, sb.egui, sb.egui.keys, sb.app, sb.app.visibility, sb.app.search, sb.shelves, sb.stateFile
+    exclude * -> *
+    include user -> sb.egui.keys,
+      sb.egui.keys -> sb.app.search,
+      * -> * where metadata.adr is 'ADR-0047'
+  }
+}

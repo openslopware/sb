@@ -1,6 +1,13 @@
+> **SUPERSEDED IN PART by ADR-0047** — the modal presentation aspects only are replaced:
+> the tempo dialog as a modal (Decision 1's "closing the dialog", Decision 5's modal layout
+> and 420 pt max width, Decision 6's dialog-open/dialog-closed conditions) now describes a
+> toggleable pane inside the player region per
+> [ADR-0047](0047-toggleable-view-panes.md). The live sources (Decisions 2–4) and the
+> live-apply revert mechanism stand. Body unchanged for history.
+
 # ADR-0044: Live input beat detection as a tempo source for the rate match
 
-- Status: accepted
+- Status: superseded in part by ADR-0047 (modal presentation only; live sources and the live-apply revert mechanism stand)
 - Date: 2026-12-26
 - View: adr_0044 (`architecture/images/adr/adr_0044.png`)
 - Builds on: ADR-0043 (tap tempo — iteration 1 of the tempo match, this is iteration 2),
