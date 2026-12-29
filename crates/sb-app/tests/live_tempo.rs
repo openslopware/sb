@@ -4,11 +4,8 @@
 mod common;
 
 use common::*;
-use sb_core::fakes::{LiveInputCall, PlayerCall};
-use sb_core::{
-    Action, AdapterEvent, Basis, FacetValue, Key, LivePeak, Pane, Priority, Provenance, Tempo,
-    TempoPane, TempoSource,
-};
+use sb_core::fakes::LiveInputCall;
+use sb_core::{Action, AdapterEvent, Key, LivePeak, Pane, TempoSource};
 
 const FILES: &[&str] = &["a.wav", "b.wav"];
 
@@ -16,33 +13,6 @@ fn playing() -> H {
     let mut h = setup(FILES).build();
     h.play("a.wav");
     h
-}
-
-/// The tempo pane's data, panicking when the pane is hidden.
-fn tempo_pane(h: &H) -> TempoPane {
-    h.view()
-        .tempo
-        .clone()
-        .unwrap_or_else(|| panic!("no tempo pane: {:?}", h.view().tempo))
-}
-
-/// Emits a confident Signal tempo reading for a.wav.
-fn track_tempo(h: &mut H, bpm: f32) {
-    h.sink.emit(AdapterEvent::FacetReady {
-        path: path("a.wav"),
-        value: FacetValue::Tempo(Tempo {
-            bpm,
-            basis: Basis::Signal,
-            map: None,
-        }),
-        provenance: Provenance {
-            provider: "test".into(),
-            version: "1".into(),
-            confidence: Some(0.9),
-        },
-        priority: Priority::Interactive,
-    });
-    h.tick();
 }
 
 /// Emits one capture-waveform bucket and processes it.
@@ -66,38 +36,10 @@ fn live_error(h: &mut H, message: &str) {
     h.tick();
 }
 
-/// Focuses the tempo pane (ADR-0047: OpenTapTempo shows and focuses it); the source-toggle,
-/// apply and cancel keys resolve only while the pane holds focus.
-fn focus_tempo(h: &mut H) {
-    h.act(Action::OpenTapTempo);
-}
-
 /// Switches the pane to the Ext source (the source-toggle key, pane-focused).
 fn to_ext(h: &mut H) {
     focus_tempo(h);
     h.ch('e');
-}
-
-/// Taps at `offsets` milliseconds from now.
-fn tap_at(h: &mut H, offsets_ms: &[u64]) {
-    let mut last = 0;
-    for &ms in offsets_ms {
-        h.advance_ms(ms - last);
-        h.ch('t');
-        last = ms;
-    }
-}
-
-/// The rates of the `SetRate` calls recorded since the last take.
-fn set_rates(h: &mut H) -> Vec<f32> {
-    h.player
-        .take_calls()
-        .into_iter()
-        .filter_map(|c| match c {
-            PlayerCall::SetRate(rate) => Some(rate),
-            _ => None,
-        })
-        .collect()
 }
 
 #[test]

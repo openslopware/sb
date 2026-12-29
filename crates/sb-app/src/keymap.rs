@@ -16,13 +16,16 @@ pub(crate) enum Context {
     Search,
     Confirm,
     Help,
-    TapTempo,
-    /// The tempo pane in the Ext source (ADR-0044): `t` returns to tapping.
+    /// The tempo pane focused, Tap source (ADR-0043): the tap key records, the source
+    /// toggle switches to Ext, Enter activates the tree cursor row, Esc cancels.
+    TempoTap,
+    /// The tempo pane focused, Ext source (ADR-0044): `t` returns to tapping, `e` toggles
+    /// the source, Enter activates the tree cursor row, Esc cancels.
     TempoExt,
     /// The tap key while the tempo pane is visible but does not hold focus (ADR-0047):
     /// binds only the tap key, shadowing `Global`'s show-the-pane binding of the same key.
     /// Text entry and the focused pane's context shadow it in turn.
-    TempoTap,
+    TempoTapGlobal,
     /// The tempo pane's global-while-visible keys (ADR-0047 amendment): the auto-apply
     /// flag key and the apply key, resolved while the pane is visible whatever the focus.
     /// Text entry shadows them while typing.
@@ -348,13 +351,13 @@ impl Default for Keymap {
         bind(Help, &[plain(Key::Esc)], Cancel, "close help");
 
         bind(
-            Context::TapTempo,
+            Context::TempoTap,
             &[ch('t')],
             Action::TapTempo,
             "tap the beat",
         );
         bind(
-            Context::TapTempo,
+            Context::TempoTap,
             &[ch('e')],
             Action::ToggleTempoSource,
             "external source: detect the beat on the input device",
@@ -362,12 +365,12 @@ impl Default for Keymap {
         // Enter is left to the file browser while the tempo pane holds focus
         // (ADR-0047 amendment): it activates the tree cursor row, as with tree focus.
         bind(
-            Context::TapTempo,
+            Context::TempoTap,
             &[plain(Key::Enter)],
             Action::Activate,
             "expand / collapse, or play from the start",
         );
-        bind(Context::TapTempo, &[plain(Key::Esc)], Cancel, "cancel");
+        bind(Context::TempoTap, &[plain(Key::Esc)], Cancel, "cancel");
 
         bind(
             Context::TempoExt,
@@ -392,7 +395,7 @@ impl Default for Keymap {
         // The tap key resolves while the tempo pane is visible but unfocused (ADR-0047),
         // shadowing Global's show-the-pane binding of the same key.
         bind(
-            Context::TempoTap,
+            Context::TempoTapGlobal,
             &[ch('t')],
             Action::TapTempo,
             "tap the beat",
@@ -556,24 +559,24 @@ mod tests {
             Some(Action::OpenTapTempo)
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempo], ch('t')),
+            map.resolve(&[Context::TempoTap], ch('t')),
             Some(Action::TapTempo)
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempo], ch('e')),
+            map.resolve(&[Context::TempoTap], ch('e')),
             Some(Action::ToggleTempoSource)
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempo], plain(Key::Enter)),
+            map.resolve(&[Context::TempoTap], plain(Key::Enter)),
             Some(Action::Activate),
             "Enter is left to the file browser while the pane holds focus"
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempo], plain(Key::Esc)),
+            map.resolve(&[Context::TempoTap], plain(Key::Esc)),
             Some(Action::Cancel)
         );
         assert_eq!(
-            map.resolve(&[Context::TapTempo], ch('l')),
+            map.resolve(&[Context::TempoTap], ch('l')),
             None,
             "l left the tempo contexts (ADR-0047 amendment)"
         );
@@ -614,19 +617,19 @@ mod tests {
         // The tap key while the pane is visible but unfocused (ADR-0047): only the tap
         // binding, shadowing Global's OpenTapTempo.
         assert_eq!(
-            map.resolve(&[Context::TempoTap], ch('t')),
+            map.resolve(&[Context::TempoTapGlobal], ch('t')),
             Some(Action::TapTempo)
         );
         assert_eq!(
-            map.resolve(&[Context::TempoTap, Context::Global], ch('t')),
+            map.resolve(&[Context::TempoTapGlobal, Context::Global], ch('t')),
             Some(Action::TapTempo),
-            "TempoTap shadows Global's show-the-pane binding"
+            "TempoTapGlobal shadows Global's show-the-pane binding"
         );
         for key in [plain(Key::Enter), plain(Key::Esc), ch('l'), ch('e')] {
             assert_eq!(
-                map.resolve(&[Context::TempoTap], key),
+                map.resolve(&[Context::TempoTapGlobal], key),
                 None,
-                "TempoTap binds only the tap key"
+                "TempoTapGlobal binds only the tap key"
             );
         }
         // The tempo pane's global-while-visible keys (ADR-0047 amendment): only in
@@ -654,7 +657,7 @@ mod tests {
             Context::Global,
             Context::Tree,
             Context::Shelves,
-            Context::TapTempo,
+            Context::TempoTap,
             Context::TempoExt,
             Context::TempoGlobal,
             Context::Picker,
@@ -690,7 +693,7 @@ mod tests {
         )));
         assert!(rows.contains(&("Ctrl+Enter".into(), "apply the matching rate".into())));
         // The tempo contexts' Enter row reads like the tree's.
-        let rows = map.help(&[Context::TapTempo]);
+        let rows = map.help(&[Context::TempoTap]);
         assert!(rows.contains(&(
             "Enter".into(),
             "expand / collapse, or play from the start".into()
@@ -713,9 +716,9 @@ mod tests {
                 Context::Shelves,
                 Context::Search,
                 Context::Picker,
-                Context::TapTempo,
-                Context::TempoExt,
                 Context::TempoTap,
+                Context::TempoExt,
+                Context::TempoTapGlobal,
                 Context::TempoGlobal,
             ] {
                 assert_eq!(

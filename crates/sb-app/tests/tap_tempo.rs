@@ -6,10 +6,7 @@ mod common;
 
 use common::*;
 use sb_core::fakes::PlayerCall;
-use sb_core::{
-    Action, AdapterEvent, Basis, FacetValue, Key, Pane, Priority, Provenance, Tempo, TempoPane,
-    TempoSource,
-};
+use sb_core::{Key, Pane, TempoSource};
 
 const FILES: &[&str] = &["a.wav", "b.wav"];
 
@@ -17,61 +14,6 @@ fn playing() -> H {
     let mut h = setup(FILES).build();
     h.play("a.wav");
     h
-}
-
-/// The tempo pane's data, panicking when the pane is hidden.
-fn tempo_pane(h: &H) -> TempoPane {
-    h.view()
-        .tempo
-        .clone()
-        .unwrap_or_else(|| panic!("no tempo pane: {:?}", h.view().tempo))
-}
-
-/// Emits a confident Signal tempo reading for a.wav.
-fn track_tempo(h: &mut H, bpm: f32) {
-    h.sink.emit(AdapterEvent::FacetReady {
-        path: path("a.wav"),
-        value: FacetValue::Tempo(Tempo {
-            bpm,
-            basis: Basis::Signal,
-            map: None,
-        }),
-        provenance: Provenance {
-            provider: "test".into(),
-            version: "1".into(),
-            confidence: Some(0.9),
-        },
-        priority: Priority::Interactive,
-    });
-    h.tick();
-}
-
-/// Focuses the tempo pane (ADR-0047: OpenTapTempo shows and focuses it).
-fn focus_tempo(h: &mut H) {
-    h.act(Action::OpenTapTempo);
-}
-
-/// Taps at `offsets` milliseconds from now; the pane is visible by default and the tap key
-/// resolves while it is visible, focused or not (ADR-0047).
-fn tap_at(h: &mut H, offsets_ms: &[u64]) {
-    let mut last = 0;
-    for &ms in offsets_ms {
-        h.advance_ms(ms - last);
-        h.ch('t');
-        last = ms;
-    }
-}
-
-/// The rates of the `SetRate` calls recorded since the last take.
-fn set_rates(h: &mut H) -> Vec<f32> {
-    h.player
-        .take_calls()
-        .into_iter()
-        .filter_map(|c| match c {
-            PlayerCall::SetRate(rate) => Some(rate),
-            _ => None,
-        })
-        .collect()
 }
 
 #[test]
@@ -277,6 +219,10 @@ fn tap_auto_sets_the_rate_on_each_tap_without_enter() {
         Some(1.2),
         "with the flag on the pane shows the tracked rate"
     );
+    // Tap+auto fills the graph payloads too (the Ext analog asserts live in panes.rs).
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.tap_marks.len(), 2, "Tap+auto fills the trigger graph");
+    assert_eq!(pane.tap_estimates.len(), 1, "Tap+auto fills the BPM plot");
     // A third tap at the same interval changes no estimate: no redundant SetRate.
     h.advance_ms(500);
     h.ch('t');

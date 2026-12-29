@@ -294,6 +294,11 @@ fn help_lists_the_bindings_of_the_focused_pane_and_the_global_ones() {
         assert!(tree.contains(&k.to_string()), "{k} in {tree:?}");
     }
     assert!(!tree.contains(&"E".to_string()), "no shelves-pane keys");
+    // The tempo pane is visible by default, so its global-while-visible keys are listed
+    // (ADR-0047 amendment).
+    for k in ["Ctrl+a", "Ctrl+Enter"] {
+        assert!(tree.contains(&k.to_string()), "{k} in {tree:?}");
+    }
     assert_eq!(h.view().modal, None, "help is not a picker or confirm");
     h.press(Key::Tab);
     assert_eq!(keys(&h), tree, "help takes all input");
@@ -307,4 +312,48 @@ fn help_lists_the_bindings_of_the_focused_pane_and_the_global_ones() {
     assert!(!shelves.contains(&"S".to_string()));
     h.ch('?');
     assert_eq!(h.view().help, None, "? toggles");
+}
+
+/// The open help overlay's `(keys, description)` rows.
+fn help_rows(h: &H) -> Vec<(String, String)> {
+    h.view().help.clone().expect("help open")
+}
+
+#[test]
+fn help_lists_the_global_tempo_keys_only_while_the_pane_is_visible() {
+    let mut h = setup(FILES).build();
+    // Tree focused, tempo pane visible: flag, apply and the unfocused tap key appear.
+    h.ch('?');
+    let rows = help_rows(&h);
+    assert!(rows.iter().any(|(k, _)| k == "Ctrl+a"), "{rows:?}");
+    assert!(rows.iter().any(|(k, _)| k == "Ctrl+Enter"), "{rows:?}");
+    assert!(
+        rows.iter().any(|(k, d)| k == "t" && d == "tap the beat"),
+        "the visible-unfocused tap row: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter().filter(|(_, d)| d == "tap the beat").count(),
+        1,
+        "no duplicate tap row: {rows:?}"
+    );
+    h.press(Key::Esc);
+    // Tempo focused: the pane context's own tap row, still exactly one.
+    h.act(Action::OpenTapTempo);
+    h.ch('?');
+    let rows = help_rows(&h);
+    assert_eq!(
+        rows.iter().filter(|(_, d)| d == "tap the beat").count(),
+        1,
+        "the focused pane context's tap row, no duplicate: {rows:?}"
+    );
+    assert!(rows.iter().any(|(k, _)| k == "Ctrl+Enter"), "{rows:?}");
+    h.press(Key::Esc);
+    // Pane hidden: no global tempo rows.
+    h.ch('p');
+    h.ch('?');
+    let rows = help_rows(&h);
+    assert!(
+        !rows.iter().any(|(k, _)| k == "Ctrl+a" || k == "Ctrl+Enter"),
+        "no tempo rows while hidden: {rows:?}"
+    );
 }

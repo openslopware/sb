@@ -11,10 +11,11 @@ use sb_core::fakes::{
     MemSettingsStore, MemShelfStore, MemStateStore, PlayerCall,
 };
 use sb_core::{
-    Action, AdapterEvent, AppHandle, EventSink, IndexPersistence, IndexSearchQuery,
-    IndexSearchResults, IndexStatus, Input, Key, KeyPress, Library, Mods, ScanCoverage, Session,
-    Settings, ShelfItem, ShelfName, ShelfSet, ShelvesState, StateKey, StateStore, StoreError,
-    ViewModel, ViewsState, event_channel,
+    Action, AdapterEvent, AppHandle, Basis, EventSink, FacetValue, IndexPersistence,
+    IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Key, KeyPress, Library, Mods,
+    Priority, Provenance, ScanCoverage, Session, Settings, ShelfItem, ShelfName, ShelfSet,
+    ShelvesState, StateKey, StateStore, StoreError, Tempo, TempoPane, ViewModel, ViewsState,
+    event_channel,
 };
 
 pub const ROOT: &str = "/lib";
@@ -92,6 +93,62 @@ pub fn views_saves(store: &MemStateStore) -> Vec<ViewsState> {
         .into_iter()
         .filter(|(key, _)| *key == StateKey::Views)
         .filter_map(|(_, value)| value.try_into().ok())
+        .collect()
+}
+
+/// The tempo pane's data, panicking when the pane is hidden.
+pub fn tempo_pane(h: &H) -> TempoPane {
+    h.view()
+        .tempo
+        .clone()
+        .unwrap_or_else(|| panic!("no tempo pane: {:?}", h.view().tempo))
+}
+
+/// Emits a confident Signal tempo reading for a.wav.
+pub fn track_tempo(h: &mut H, bpm: f32) {
+    h.sink.emit(AdapterEvent::FacetReady {
+        path: path("a.wav"),
+        value: FacetValue::Tempo(Tempo {
+            bpm,
+            basis: Basis::Signal,
+            map: None,
+        }),
+        provenance: Provenance {
+            provider: "test".into(),
+            version: "1".into(),
+            confidence: Some(0.9),
+        },
+        priority: Priority::Interactive,
+    });
+    h.tick();
+}
+
+/// Focuses the tempo pane (ADR-0047: OpenTapTempo shows and focuses it); the source-toggle,
+/// apply and cancel keys resolve only while the pane holds focus.
+pub fn focus_tempo(h: &mut H) {
+    h.act(Action::OpenTapTempo);
+}
+
+/// Taps at `offsets` milliseconds from now; the pane is visible by default and the tap key
+/// resolves while it is visible, focused or not (ADR-0047).
+pub fn tap_at(h: &mut H, offsets_ms: &[u64]) {
+    let mut last = 0;
+    for &ms in offsets_ms {
+        h.advance_ms(ms - last);
+        h.ch('t');
+        last = ms;
+    }
+}
+
+/// The rates of the `SetRate` calls recorded since the last take.
+pub fn set_rates(h: &mut H) -> Vec<f32> {
+    h.player
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::SetRate(rate) => Some(rate),
+            _ => None,
+        })
         .collect()
 }
 

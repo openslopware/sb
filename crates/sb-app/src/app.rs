@@ -530,7 +530,7 @@ impl App {
         }
         let mut contexts = Vec::with_capacity(4);
         if self.views.tempo && self.focus != Pane::Tempo {
-            contexts.push(Context::TempoTap);
+            contexts.push(Context::TempoTapGlobal);
         }
         if self.views.tempo {
             contexts.push(Context::TempoGlobal);
@@ -539,7 +539,7 @@ impl App {
             Pane::Tree => Context::Tree,
             Pane::Shelves => Context::Shelves,
             Pane::Tempo => match self.tempo.source {
-                TempoSource::Tap => Context::TapTempo,
+                TempoSource::Tap => Context::TempoTap,
                 TempoSource::Ext => Context::TempoExt,
             },
         });
@@ -1171,32 +1171,28 @@ impl App {
         }
         let now = self.ports.clock.now();
         let previous = self.tap_rate();
-        let len_before = self.tempo.taps.len();
-        let last_before = self.tempo.taps.last().copied();
-        tap_tempo::push_tap(&mut self.tempo.taps, now);
-        // A tap is recorded when push_tap accepted it into the series; key repeats are
-        // ignored and leave no mark.
-        let recorded =
-            self.tempo.taps.len() != len_before || self.tempo.taps.last().copied() != last_before;
-        if recorded {
-            push_display_ring(&mut self.tempo.tap_marks, now, |at| *at, now);
-            if let Some(bpm) = tap_tempo::estimate_bpm(&self.tempo.taps) {
-                push_display_ring(
-                    &mut self.tempo.tap_estimates,
-                    (now, bpm),
-                    |point| point.0,
-                    now,
-                );
-            }
+        // A key repeat is ignored: no mark, no estimate point, no tracking.
+        if !tap_tempo::push_tap(&mut self.tempo.taps, now) {
+            return;
         }
-        if self.tempo.auto_apply {
-            let rate = self.tap_rate();
-            if rate.is_some()
-                && rate != previous
-                && let Some(rate) = rate
-            {
-                self.set_rate(rate);
-            }
+        // Display history for the tap graphs (ADR-0047 amendment): every recorded tap
+        // marks the trigger graph, and every computable estimate points the BPM plot —
+        // from the second tap of a series onward. Display history only: the 2 s series
+        // gap does not reset it, source switches and hide preserve it, cancel clears it.
+        push_display_ring(&mut self.tempo.tap_marks, now, |at| *at, now);
+        if let Some(bpm) = tap_tempo::estimate_bpm(&self.tempo.taps) {
+            push_display_ring(
+                &mut self.tempo.tap_estimates,
+                (now, bpm),
+                |point| point.0,
+                now,
+            );
+        }
+        if self.tempo.auto_apply
+            && let Some(rate) = self.tap_rate()
+            && Some(rate) != previous
+        {
+            self.set_rate(rate);
         }
     }
 
@@ -1228,11 +1224,7 @@ impl App {
             return;
         }
         self.tempo.held_rate = self.current.as_ref().map_or(1.0, |cur| cur.rate);
-        let rate = match self.tempo.source {
-            TempoSource::Tap => self.tap_rate(),
-            TempoSource::Ext => self.live_rate(),
-        };
-        if let Some(rate) = rate {
+        if let Some(rate) = self.estimated_rate() {
             self.set_rate(rate);
         }
     }
@@ -1244,11 +1236,7 @@ impl App {
         if !self.views.tempo || self.tempo.auto_apply {
             return;
         }
-        let rate = match self.tempo.source {
-            TempoSource::Tap => self.tap_rate(),
-            TempoSource::Ext => self.live_rate(),
-        };
-        if let Some(rate) = rate {
+        if let Some(rate) = self.estimated_rate() {
             self.set_rate(rate);
         }
     }
@@ -1308,6 +1296,17 @@ impl App {
             self.tempo.reading = None;
             self.tempo.notice = None;
             self.ports.live_input.start();
+        }
+    }
+
+    /// The rate the pane currently estimates (ADR-0043, ADR-0044): the tapped tempo in
+    /// the Tap source, the latest confident reading in Ext, each over the track's source
+    /// tempo at the playhead. `None` when no estimate or no usable track tempo exists —
+    /// the apply key then applies nothing.
+    fn estimated_rate(&self) -> Option<f32> {
+        match self.tempo.source {
+            TempoSource::Tap => self.tap_rate(),
+            TempoSource::Ext => self.live_rate(),
         }
     }
 
@@ -2543,7 +2542,7 @@ impl App {
         let tempo = self.views.tempo.then(|| {
             let source = self.tempo.source;
             let context = match source {
-                TempoSource::Tap => Context::TapTempo,
+                TempoSource::Tap => Context::TempoTap,
                 TempoSource::Ext => Context::TempoExt,
             };
             let tapped_bpm = tap_tempo::estimate_bpm(&self.tempo.taps);
@@ -2572,21 +2571,12 @@ impl App {
             });
             // With the flag off, the rate the apply key would apply; with it on, the rate
             // the tracking currently holds (ADR-0044 decision 6, ADR-0047 amendment).
+            // The estimate itself is the shared helper's; tapped_bpm and track_bpm above
+            // stay precomputed for the display fields.
             let rate = if self.tempo.auto_apply {
                 self.current.as_ref().map(|cur| cur.rate)
             } else {
-                match source {
-                    TempoSource::Tap => tapped_bpm
-                        .zip(track_bpm)
-                        .map(|(tapped, track)| tap_tempo::matching_rate(tapped, track)),
-                    TempoSource::Ext => self
-                        .tempo
-                        .reading
-                        .filter(|(_, confidence)| *confidence >= hold::MIN_CONFIDENCE)
-                        .map(|(bpm, _)| bpm)
-                        .zip(track_bpm)
-                        .map(|(bpm, track)| tap_tempo::matching_rate(bpm, track)),
-                }
+                self.estimated_rate()
             };
             // The tap graphs (ADR-0047 amendment): trigger ages for the upper capture graph
             // and (age, BPM) estimate points for the lower plot, on the same age time base
@@ -2645,11 +2635,22 @@ impl App {
                 Pane::Tree => Context::Tree,
                 Pane::Shelves => Context::Shelves,
                 Pane::Tempo => match self.tempo.source {
-                    TempoSource::Tap => Context::TapTempo,
+                    TempoSource::Tap => Context::TempoTap,
                     TempoSource::Ext => Context::TempoExt,
                 },
             };
-            self.keymap.help(&[pane, Context::Global])
+            let mut contexts = vec![pane];
+            if self.views.tempo {
+                // The global-while-visible tempo keys belong in the overlay too
+                // (ADR-0047 amendment). The visible-unfocused tap context only joins
+                // when the pane is not focused, so "tap the beat" never appears twice.
+                contexts.push(Context::TempoGlobal);
+                if self.focus != Pane::Tempo {
+                    contexts.push(Context::TempoTapGlobal);
+                }
+            }
+            contexts.push(Context::Global);
+            self.keymap.help(&contexts)
         });
         // Shortcut rows for the search input's tooltip (ADR-0046), labelled from the keymap so
         // they cannot drift from the bindings.
