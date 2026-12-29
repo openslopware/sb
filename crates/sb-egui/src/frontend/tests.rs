@@ -3220,6 +3220,70 @@ fn the_search_box_renders_its_hint_term_and_cursor() {
     assert!(shown.contains("type to filter…"), "{shown}");
 }
 
+/// The stroked frame rect containing `point`, smallest first: the search bar rather than the
+/// pane frame around it.
+fn stroked_rect_containing(output: &FullOutput, point: Pos2) -> Rect {
+    fn walk(shape: &Shape, point: Pos2, found: &mut Vec<Rect>) {
+        match shape {
+            Shape::Rect(r) if r.stroke.width > 0.0 && r.rect.contains(point) => {
+                found.push(r.rect);
+            }
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    walk(s, point, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, point, &mut found);
+    }
+    found.sort_by_key(|rect| rect.width() as u32);
+    *found
+        .first()
+        .expect("a stroked rect contains the hint text")
+}
+
+fn hint_text_pos(output: &FullOutput) -> Pos2 {
+    fn walk(shape: &Shape, found: &mut Option<Pos2>) {
+        match shape {
+            Shape::Text(t) if t.galley.text() == "/ search files" => *found = Some(t.pos),
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    walk(s, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut found);
+    }
+    found.expect("the hint text is rendered")
+}
+
+#[test]
+fn the_search_box_spans_the_pane_and_clicks_anywhere_focus_it() {
+    let mut h = Harness::new();
+    h.settle();
+    let output = h.frame(vec![]);
+    let bar = stroked_rect_containing(&output, hint_text_pos(&output));
+    assert!(
+        bar.width() > 800.0,
+        "the bar {bar:?} does not span the pane"
+    );
+
+    h.take_log();
+    h.click(pos2(bar.right() - 20.0, bar.center().y));
+    assert!(
+        h.take_log().contains(&Input::Action(Action::FocusSearch)),
+        "clicking the empty stretch of the bar focuses the input"
+    );
+}
+
 #[test]
 fn long_search_terms_keep_the_typed_tail_and_cursor_visible() {
     let mut view = DemoApp::new().view().clone();

@@ -843,29 +843,36 @@ fn tree_pane(
 }
 
 /// The search input above the file list (ADR-0046). The core owns the term and the focus, so
-/// this only paints them and turns a click into `FocusSearch`; typing reaches the core through
-/// its key routing, not an egui text widget.
+/// this only paints them and turns a click anywhere in the bar into `FocusSearch`; typing
+/// reaches the core through its key routing, not an egui text widget. The bar stretches across
+/// the pane: the frame hugs its content, so the row is padded out to the available width.
 fn search_box(ui: &mut Ui, view: &ViewModel, out: &mut Vec<Input>) {
     let focused = view.search.focused;
     pane_frame(ui, focused).show(ui, |ui| {
-        let (text, weak) = match (focused, view.search.term.is_empty()) {
-            (true, true) => ("type to filter…".to_owned(), true),
-            (true, false) => (fit_search_prompt(ui, "", &view.search.term, "_"), false),
-            (false, true) => ("/ search files".to_owned(), true),
-            (false, false) => (fit_search_prompt(ui, "", &view.search.term, ""), false),
-        };
-        let color = if weak {
-            ui.visuals().weak_text_color()
-        } else {
-            ui.visuals().text_color()
-        };
-        let response = ui.add(
-            egui::Label::new(RichText::new(text).monospace().color(color))
-                .sense(egui::Sense::click()),
-        );
-        if response.clicked() {
-            out.push(Input::Action(Action::FocusSearch));
-        }
+        ui.horizontal(|ui| {
+            let (text, weak) = match (focused, view.search.term.is_empty()) {
+                (true, true) => ("type to filter…".to_owned(), true),
+                (true, false) => (fit_search_prompt(ui, "", &view.search.term, "_"), false),
+                (false, true) => ("/ search files".to_owned(), true),
+                (false, false) => (fit_search_prompt(ui, "", &view.search.term, ""), false),
+            };
+            let color = if weak {
+                ui.visuals().weak_text_color()
+            } else {
+                ui.visuals().text_color()
+            };
+            let response = ui.add(
+                egui::Label::new(RichText::new(text).monospace().color(color))
+                    .sense(egui::Sense::click()),
+            );
+            let (_, rest) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), response.rect.height()),
+                egui::Sense::click(),
+            );
+            if response.clicked() || rest.clicked() {
+                out.push(Input::Action(Action::FocusSearch));
+            }
+        });
     });
 }
 
