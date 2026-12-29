@@ -4415,8 +4415,10 @@ impl AppHandle for TapTempoApp {
             Key::Char('t') => {
                 let pane = self.pane();
                 pane.taps += 1;
+                pane.tap_marks.push(0.0); // age 0: the tap just happened
                 if pane.taps >= 2 {
                     pane.tapped_bpm = Some(120.0);
+                    pane.tap_estimates.push((0.0, 120.0));
                 }
             }
             // Apply and cancel leave the pane visible (ADR-0047 amendment); cancel
@@ -4434,6 +4436,8 @@ impl AppHandle for TapTempoApp {
                 pane.taps = 0;
                 pane.tapped_bpm = None;
                 pane.rate = None;
+                pane.tap_marks.clear();
+                pane.tap_estimates.clear();
             }
             _ => {}
         }
@@ -4469,7 +4473,10 @@ fn t_opens_the_tempo_pane_and_further_taps_route_as_keys() {
         shown.contains("Autoapply"),
         "the pane's mode selector is shown: {shown}"
     );
-    assert!(shown.contains("0 taps"), "{shown}");
+    assert!(
+        shown.contains("no taps yet"),
+        "the empty trigger graph hint: {shown}"
+    );
     assert!(shown.contains("track 120.0 BPM"), "{shown}");
     assert!(
         shown.contains("—.— BPM"),
@@ -4560,8 +4567,8 @@ fn ctrl_return_and_esc_with_the_tempo_pane_focused_route_as_keys_and_leave_it_vi
         "cancel leaves the pane visible (ADR-0047): {shown}"
     );
     assert!(
-        shown.contains("0 taps"),
-        "cancel clears the series: {shown}"
+        shown.contains("no taps yet"),
+        "cancel clears the series and the graphs: {shown}"
     );
 }
 
@@ -4838,20 +4845,11 @@ fn the_fixed_sections_match_the_source_and_the_flag() {
                 !shown.contains("→ rate") && !shown.contains("→"),
                 "no track/arrow/target in the preview, {source:?}/auto_apply={auto_apply}: {shown}"
             );
-            // The preview is set smaller than body text.
-            let (_, preview_font, _) = bpm_pill_metrics(&output, "1.000x");
-            let (_, body_font, _) = bpm_pill_metrics(&output, "Autoapply");
-            assert!(
-                preview_font.size < body_font.size,
-                "the preview font ({}) is smaller than body ({})",
-                preview_font.size,
-                body_font.size
-            );
-            // The tap count is its own small label in the Tap source only.
+            // The tap count renders inside the Tap capture graph, not in Ext.
             assert_eq!(
                 shown.contains("2 taps"),
                 source == TempoSource::Tap,
-                "{source:?}/auto_apply={auto_apply} tap count label: {shown}"
+                "{source:?}/auto_apply={auto_apply} tap count in the graph: {shown}"
             );
             let line = match source {
                 TempoSource::Tap => "auto-apply: the rate follows the tapped beat",
@@ -6787,44 +6785,84 @@ fn the_tap_plot_draws_the_estimate_line_and_the_track_reference() {
 }
 
 #[test]
-fn the_rate_preview_is_factor_only_and_smaller_than_body() {
-    // The factor alone, in the fader's tooltip style, smaller than body text.
+fn the_rate_preview_and_apply_button_share_one_row() {
+    // The factor and the Apply pill share one centered row, both at body size.
     let mut pane = tap_graph_pane(&[], &[]);
     pane.rate = Some(1.005);
     let mut h = TempoPaneApp::harness_with_pane(pane);
     h.settle();
     let output = h.frame(vec![]);
     let shown = rendered_text(&output);
+    let column = h.frontend.tempo_rect.expect("tempo column");
     assert!(shown.contains("1.005x"), "the factor preview: {shown}");
     assert!(!shown.contains("→"), "no arrow in the preview: {shown}");
     assert!(
         !shown.contains("track 120.0 BPM →"),
         "no track BPM in the preview: {shown}"
     );
-    let (_, preview_font, _) = bpm_pill_metrics(&output, "1.005x");
-    let (_, body_font, _) = bpm_pill_metrics(&output, "Autoapply");
+    let factor = text_rects(&output, "1.005x");
+    let button_label = text_rects(&output, "Apply");
+    assert_eq!(factor.len(), 1, "factor drawn once: {factor:?}");
+    assert_eq!(
+        button_label.len(),
+        1,
+        "apply label drawn once: {button_label:?}"
+    );
+    // Same row: their vertical bands overlap.
     assert!(
-        preview_font.size < body_font.size,
-        "the preview font ({}) is smaller than body ({})",
-        preview_font.size,
-        body_font.size
+        factor[0].top() < button_label[0].bottom() && button_label[0].top() < factor[0].bottom(),
+        "factor and Apply pill share one row: {factor:?} vs {button_label:?}"
+    );
+    // Same font size: the factor's galley font equals the Apply pill text's.
+    let (_, factor_font, _) = bpm_pill_metrics(&output, "1.005x");
+    let (_, button_font, _) = bpm_pill_metrics(&output, "Apply");
+    assert_eq!(
+        factor_font.size, button_font.size,
+        "the factor and the Apply pill text share the body font size"
+    );
+    // The row is centered in the column: factor left edge to button right edge.
+    let button = h.rect(tempo_apply_button_id());
+    let row_center = (factor[0].left() + button.right()) / 2.0;
+    assert!(
+        (row_center - column.center().x).abs() < 2.0,
+        "the preview row is centered: {row_center} vs {column:?}"
     );
 
-    // No rate yet (track known): the dim placeholder, mirroring the pill.
+    // No rate yet (track known): the dim placeholder stays on the same row as the
+    // dimmed Apply pill.
     let mut pane = tap_graph_pane(&[], &[]);
     pane.rate = None;
     let mut h = TempoPaneApp::harness_with_pane(pane);
     h.settle();
-    let shown = rendered_text(&h.frame(vec![]));
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
     assert!(shown.contains("—.—x"), "the placeholder preview: {shown}");
+    let placeholder = text_rects(&output, "—.—x");
+    let button_label = text_rects(&output, "Apply");
+    assert_eq!(
+        placeholder.len(),
+        1,
+        "placeholder drawn once: {placeholder:?}"
+    );
+    assert_eq!(
+        button_label.len(),
+        1,
+        "apply label drawn once: {button_label:?}"
+    );
+    assert!(
+        placeholder[0].top() < button_label[0].bottom()
+            && button_label[0].top() < placeholder[0].bottom(),
+        "the placeholder shares the row with the dimmed Apply pill: {placeholder:?} vs {button_label:?}"
+    );
 
-    // No usable track tempo: the warning takes the preview's place.
+    // No usable track tempo: the warning keeps its own row, the dimmed button beneath.
     let mut pane = tap_graph_pane(&[], &[]);
     pane.track_bpm = None;
     pane.rate = None;
     let mut h = TempoPaneApp::harness_with_pane(pane);
     h.settle();
-    let shown = rendered_text(&h.frame(vec![]));
+    let output = h.frame(vec![]);
+    let shown = rendered_text(&output);
     assert!(
         shown.contains("no usable track tempo · Ctrl+Enter applies nothing"),
         "the no-track warning: {shown}"
@@ -6832,6 +6870,21 @@ fn the_rate_preview_is_factor_only_and_smaller_than_body() {
     assert!(
         !shown.contains("—.—x"),
         "no placeholder without a track: {shown}"
+    );
+    let warning = text_rects(
+        &output,
+        "no usable track tempo · Ctrl+Enter applies nothing",
+    );
+    let button_label = text_rects(&output, "Apply");
+    assert_eq!(warning.len(), 1, "warning drawn once: {warning:?}");
+    assert_eq!(
+        button_label.len(),
+        1,
+        "apply label drawn once: {button_label:?}"
+    );
+    assert!(
+        warning[0].bottom() < button_label[0].top(),
+        "the warning keeps its own row above the button: {warning:?} vs {button_label:?}"
     );
 }
 
@@ -7044,4 +7097,103 @@ fn enter_with_tempo_focused_activates_the_tree_cursor_file() {
         .expect("the cursor file plays");
     assert_eq!(np.name, "a.wav", "Enter played the tree cursor file");
     assert_eq!(np.state, PlayState::Playing, "the file plays");
+}
+
+#[test]
+fn the_tap_count_renders_inside_the_capture_graph() {
+    // Plural count inside the graph rect...
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&[25.0, 12.0, 3.0], &[]));
+    h.settle();
+    let output = h.frame(vec![]);
+    let column = h.frontend.tempo_rect.expect("tempo column");
+    let wave = h.rect(tap_wave_id());
+    let plot = h.rect(tap_plot_id());
+    let count = text_rects(&output, "3 taps");
+    assert_eq!(count.len(), 1, "count drawn once: {count:?}");
+    assert!(
+        wave.contains_rect(count[0]),
+        "the count renders inside the capture graph: {count:?} vs {wave:?}"
+    );
+    // ...and no standalone count label remains in the fixed sections: no visible text
+    // outside the two graph rects carries a count.
+    fn collect_outside(
+        shape: &Shape,
+        clip: Rect,
+        column: Rect,
+        wave: Rect,
+        plot: Rect,
+        out: &mut Vec<String>,
+    ) {
+        match shape {
+            Shape::Text(t) => {
+                let rect = t.visual_bounding_rect();
+                if column.intersects(rect)
+                    && clip.contains_rect(rect)
+                    && !wave.contains_rect(rect)
+                    && !plot.contains_rect(rect)
+                {
+                    out.push(t.galley.text().to_owned());
+                }
+            }
+            Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_outside(shape, clip, column, wave, plot, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut outside = Vec::new();
+    for clipped in &output.shapes {
+        collect_outside(
+            &clipped.shape,
+            clipped.clip_rect,
+            column,
+            wave,
+            plot,
+            &mut outside,
+        );
+    }
+    assert!(
+        !outside
+            .iter()
+            .any(|t| t.ends_with(" taps") || t.ends_with(" tap")),
+        "no standalone tap count outside the graphs: {outside:?}"
+    );
+
+    // Singular handled.
+    let mut pane = tap_graph_pane(&[5.0], &[]);
+    pane.taps = 1;
+    let mut h = TempoPaneApp::harness_with_pane(pane);
+    h.settle();
+    let output = h.frame(vec![]);
+    let wave = h.rect(tap_wave_id());
+    let count = text_rects(&output, "1 tap");
+    assert_eq!(count.len(), 1, "singular count drawn once: {count:?}");
+    assert!(
+        wave.contains_rect(count[0]),
+        "the singular count renders inside the graph: {count:?} vs {wave:?}"
+    );
+    assert!(text_rects(&output, "1 taps").is_empty(), "no wrong plural");
+
+    // Zero marks: the centered empty-state hint still shows, with no corner count.
+    let mut h = TempoPaneApp::harness_with_pane(tap_graph_pane(&[], &[]));
+    h.settle();
+    let output = h.frame(vec![]);
+    let wave = h.rect(tap_wave_id());
+    let shown = rendered_text(&output);
+    assert!(
+        shown.contains("no taps yet"),
+        "the empty-state hint: {shown}"
+    );
+    assert!(
+        !shown.contains("0 taps"),
+        "no corner count at zero: {shown}"
+    );
+    let hint = text_rects(&output, "no taps yet");
+    assert_eq!(hint.len(), 1, "hint drawn once: {hint:?}");
+    assert!(
+        wave.contains_rect(hint[0]),
+        "the hint renders inside the graph: {hint:?} vs {wave:?}"
+    );
 }

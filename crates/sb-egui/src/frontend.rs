@@ -2696,15 +2696,17 @@ fn no_track_tempo_label(pane: &TempoPane) -> String {
 
 /// Render the tempo pane's fixed sections top-aligned: the source selector with the
 /// auto-apply flag pill, the auto-apply line while the flag is on, the BPM pill, the
-/// rate preview with the apply button beneath it, the tap count (Tap source) and the
-/// notice. The active source and flag show in the selector's highlights, so no separate
-/// heading is rendered.
+/// rate preview row and the notice. The active source and flag show in the selector's
+/// highlights, so no separate heading is rendered.
 ///
-/// The rate preview under the pill is factor-only (ADR-0047 amendment): the rate factor
-/// like the fader's tooltip style, smaller than body text, with a dim placeholder while
-/// no rate exists. The track BPM and the corrected target BPM are dropped from it — the
-/// track BPM is the lower plot's reference line and the target equals the pill's BPM.
-/// Without a usable track tempo the no-track warning takes the preview's place.
+/// The rate preview row (ADR-0047 amendment) holds the factor and the apply button side
+/// by side, centered, both at body size: the factor like the fader's tooltip style, with
+/// a dim placeholder while no rate exists. The row is measured and allocated at its
+/// natural width so the shared centered layout centers it. The track BPM and the corrected target BPM
+/// are dropped from it — the track BPM is the lower plot's reference line and the target
+/// equals the pill's BPM. Without a usable track tempo the no-track warning keeps its own
+/// row and the dimmed apply button sits beneath it. The tap count lives inside the Tap
+/// capture graph ([`tap_trigger_graph`]), not here.
 ///
 /// `sense` is [`Sense::hover`] for the invisible measuring pass — no id-clash check, no
 /// clicks, no cursor changes — and [`Sense::click`] for the real render, so the selector
@@ -2740,30 +2742,45 @@ fn tempo_fixed_sections(
             }
         }
         ui.add_space(SECTION_PAD);
-        // The rate preview: the factor alone, a bit smaller than body text.
+        // The rate preview row: the factor and the apply button side by side, centered,
+        // both at body size. Without a usable track tempo the warning keeps its own row
+        // and the dimmed button sits beneath it.
         match (pane.track_bpm, pane.rate) {
-            (_, Some(rate)) => {
-                ui.label(RichText::new(format!("{rate:.3}x")).small());
-            }
             (None, _) => {
                 ui.label(
                     RichText::new(no_track_tempo_label(pane)).color(ui.visuals().warn_fg_color),
                 );
+                ui.add_space(SECTION_PAD);
+                tempo_apply_pill(ui, theme, pane, out, sense);
             }
-            (Some(_), None) => {
-                ui.label(RichText::new("—.—x").small().weak());
+            (_, rate) => {
+                // Measure the row, then allocate it at its natural width so the shared
+                // centered layout centers it (a horizontal child ui would hug the left
+                // edge inside vertical_centered).
+                let (text, color) = match rate {
+                    Some(rate) => (format!("{rate:.3}x"), ui.visuals().text_color()),
+                    None => ("—.—x".to_owned(), ui.visuals().weak_text_color()),
+                };
+                let font = TextStyle::Body.resolve(ui.style());
+                let factor = ui.painter().layout_no_wrap(text.clone(), font, color);
+                let pill = text_pill_parts(ui, "Apply", apply_pill_color(theme, rate.is_some()));
+                let gap = 8.0_f32;
+                // The label allocates the galley's advance size, not its ink bounds, and
+                // the row layout inserts its item spacing between the widgets.
+                let row = vec2(
+                    factor.size().x + ui.spacing().item_spacing.x + gap + pill.size.x,
+                    factor.size().y.max(pill.size.y),
+                );
+                ui.allocate_ui_with_layout(
+                    row,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(text).color(color));
+                        ui.add_space(gap);
+                        tempo_apply_pill(ui, theme, pane, out, sense);
+                    },
+                );
             }
-        }
-        ui.add_space(SECTION_PAD);
-        tempo_apply_pill(ui, theme, pane, out, sense);
-        if pane.source == TempoSource::Tap {
-            ui.add_space(SECTION_PAD);
-            let plural = if pane.taps == 1 { "tap" } else { "taps" };
-            ui.label(
-                RichText::new(format!("{} {plural}", pane.taps))
-                    .small()
-                    .weak(),
-            );
         }
         if let Some(notice) = pane.notice.as_deref() {
             ui.add_space(SECTION_PAD);
@@ -2782,7 +2799,7 @@ fn tempo_flexible(ui: &mut Ui, theme: &Theme, pane: &TempoPane, wave_h: f32, plo
     ui.add_space(SECTION_PAD);
     ui.weak("capture");
     match pane.source {
-        TempoSource::Tap => tap_trigger_graph(ui, theme, &pane.tap_marks, wave_h),
+        TempoSource::Tap => tap_trigger_graph(ui, theme, pane, wave_h),
         TempoSource::Ext => {
             if let Some(live) = pane.live.as_ref() {
                 live_capture_wave(ui, theme, &live.wave, wave_h);
@@ -2841,7 +2858,8 @@ fn measure_invisible<R>(ui: &mut Ui, column: Rect, add: impl FnOnce(&mut Ui) -> 
 /// as a pane since ADR-0047, formerly the tap-tempo modal): one pane, two sources
 /// (Tap, Ext) with an independent auto-apply flag (ADR-0047 amendment). The pane
 /// consumes the column's full height in every state: the fixed sections (source
-/// selector, BPM pill, rate preview, tap count, notice) keep their natural height and
+/// selector, BPM pill, rate preview row with the apply button, notice) keep their
+/// natural height and
 /// the flexible middle takes all that remains down to the column bottom — both sources
 /// render the same two graphs there, the capture graph and the BPM plot sharing it
 /// ([`LIVE_WAVE_SHARE`] to the capture graph, each at or above its minimum). When the
@@ -3271,6 +3289,16 @@ fn tempo_auto_apply_pill(
     );
 }
 
+/// The apply button's color: the pane's accent while a rate is computable, dimmed
+/// (Subtext0, the status-pill off language) when none is.
+fn apply_pill_color(theme: &Theme, lit: bool) -> Color32 {
+    theme.color(if lit {
+        ColorName::Sky
+    } else {
+        ColorName::Subtext0
+    })
+}
+
 /// The apply button of the tempo pane (ADR-0047 amendment): a text-only pill beneath
 /// the rate preview, in the pane's accent while a rate is computable and dimmed
 /// (Subtext0, the status-pill off language) when none is — the app applies nothing
@@ -3286,12 +3314,7 @@ fn tempo_apply_pill(
     sense: Sense,
 ) {
     let lit = pane.rate.is_some();
-    let color = theme.color(if lit {
-        ColorName::Sky
-    } else {
-        ColorName::Subtext0
-    });
-    let parts = text_pill_parts(ui, "Apply", color);
+    let parts = text_pill_parts(ui, "Apply", apply_pill_color(theme, lit));
     let (rect, _) = ui.allocate_exact_size(parts.size, Sense::hover());
     let mut response = ui.interact(rect, tempo_apply_button_id(), sense);
     if sense.senses_click() {
@@ -3325,14 +3348,26 @@ fn tempo_apply_pill(
 /// spikes rising from the bottom edge at each mark's age position, in the theme's sky —
 /// on the same framed background as the Ext capture wave and on the same ~30 s time
 /// axis as the BPM plot (age 0 at the right edge, oldest at the left, the app-pruned
-/// ring window). Empty marks render an empty graph with a centered hint, like the Ext
-/// wave before its first reading.
-fn tap_trigger_graph(ui: &mut Ui, theme: &Theme, marks: &[f32], height: f32) {
+/// ring window). The tap count renders inside the graph as weak small text in the
+/// top-left corner (ADR-0047 amendment); empty marks render a centered hint, like the
+/// Ext wave before its first reading.
+fn tap_trigger_graph(ui: &mut Ui, theme: &Theme, pane: &TempoPane, height: f32) {
+    let marks = &pane.tap_marks;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.interact(rect, tap_wave_id(), Sense::hover());
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    if pane.taps > 0 {
+        let plural = if pane.taps == 1 { "tap" } else { "taps" };
+        painter.text(
+            egui::pos2(rect.left() + 4.0, rect.top() + 2.0),
+            Align2::LEFT_TOP,
+            format!("{} {plural}", pane.taps),
+            TextStyle::Small.resolve(ui.style()),
+            visuals.weak_text_color(),
+        );
+    }
     if marks.is_empty() {
         painter.text(
             rect.center(),
