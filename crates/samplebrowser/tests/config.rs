@@ -174,6 +174,8 @@ fn a_bad_theme_falls_back_without_losing_the_settings() {
 fn ui_state_lives_in_the_state_file_through_the_shared_store() {
     // ADR-0036/ADR-0047: [layout], [waveform] and [views] are StateStore slices in
     // state.toml, written through the shared store; the config file is not involved.
+    // The layout slice persists the player height; the deprecated browser/player height
+    // keys are never written.
     let tmp = tempfile::tempdir().unwrap();
     let locations = locations(tmp.path());
     fs::create_dir_all(locations.config.parent().unwrap()).unwrap();
@@ -181,7 +183,8 @@ fn ui_state_lives_in_the_state_file_through_the_shared_store() {
 
     let store = TomlStateStore::new(&locations.state);
     let layout = Layout {
-        files_height: 333.0,
+        files_height: None,
+        player_height: Some(500.0),
         tempo_width: 360.0,
         minimap_height: 96.0,
         waveform_pane_height: None,
@@ -204,6 +207,9 @@ fn ui_state_lives_in_the_state_file_through_the_shared_store() {
     assert!(state.contains("[layout]"), "{state}");
     assert!(state.contains("[waveform]"), "{state}");
     assert!(state.contains("[views]"), "{state}");
+    assert!(state.contains("player_height"), "{state}");
+    assert!(!state.contains("files_height"), "{state}");
+    assert!(!state.contains("waveform_pane_height"), "{state}");
     assert_eq!(
         store.load_slice::<Layout>(&StateKey::Layout).unwrap(),
         layout
