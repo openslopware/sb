@@ -1,0 +1,12 @@
+views {
+  view adr_0048 {
+    title 'ADR-0048: command entry and folder sort orders'
+    include user, sb.egui.keys, sb.app.keymap, sb.app.commands, sb.library.interactive, fs
+    exclude * -> *
+    include user -> sb.egui.keys,
+      sb.egui.keys -> sb.app.keymap,
+      sb.egui.keys -> sb.app.commands,
+      sb.library.interactive -> fs,
+      * -> * where metadata.adr is 'ADR-0048'
+  }
+}

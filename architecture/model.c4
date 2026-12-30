@@ -67,10 +67,11 @@ model {
 
       keymap = component 'Browser keymap' {
         #accepted
-        description 'One binding owns collapse/parent in Tree and Shelves; the hold binding stays unbound here so the frontend hold key cannot double-dispatch'
+        description 'One binding owns collapse/parent in Tree and Shelves; the hold binding stays unbound here so the frontend hold key cannot double-dispatch; a dedicated Global binding opens the command entry, whose context takes confirm, complete, delete and cancel while every character key stays free for the command text'
         technology 'sb-app Keymap'
         link ./adr/0046-one-search-input.md 'ADR-0046'
-        metadata { adr 'ADR-0046' }
+        link ./adr/0048-command-entry-and-folder-sort.md 'ADR-0048'
+        metadata { adr 'ADR-0046, ADR-0048' }
       }
 
       search = component 'Search input and source selector' {
@@ -81,6 +82,14 @@ model {
         link ./adr/0046-one-search-input.md 'ADR-0046'
         link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
         metadata { adr 'ADR-0029, ADR-0046, ADR-0047' }
+      }
+
+      commands = component 'Command entry and folder sort' {
+        #accepted
+        description 'A status-bar command entry with core-owned text and focus (the ADR-0046 input pattern), opened by a dedicated keymap binding; one registry shared by prefix completion and execution mirrors the existing view, mode and transport actions, plus the folder sort orders (iname default; mtime/btime/ctime newest first, missing times last, files always in the adapter natural order). The sort applies at row derivation over listings that keep the adapter order, so switching back restores it exactly; the mode persists in the per-root session slice. DirEntry carries EntryTimes, read live by the listing adapter (index-restored nodes carry none)'
+        technology 'sb-app commands + tree'
+        link ./adr/0048-command-entry-and-folder-sort.md 'ADR-0048'
+        metadata { adr 'ADR-0048' }
       }
 
       visibility = component 'View visibility and focus' {
@@ -101,10 +110,11 @@ model {
 
       keys = component 'Hold and search key routing' {
         #accepted
-        description 'The hold binding press/release exclusively owns hold; typed text reaches the app as key presses or, while the search input is focused, as Text; search focus bindings live in the app keymap'
+        description 'The hold binding press/release exclusively owns hold; typed text reaches the app as key presses or, while a text input (search or command entry) is focused, as Text; the search and command focus bindings live in the app keymap; the waveform zoom and hold keys stay inert while a text input holds focus'
         technology 'egui input + sb-app keymap'
         link ./adr/0046-one-search-input.md 'ADR-0046'
-        metadata { adr 'ADR-0046' }
+        link ./adr/0048-command-entry-and-folder-sort.md 'ADR-0048'
+        metadata { adr 'ADR-0046, ADR-0048' }
       }
     }
 
@@ -343,12 +353,13 @@ model {
     link ./adr/0032-background-tempo-facets.md 'ADR-0032'
     metadata { adr 'ADR-0032' }
   }
-  user -> sb.egui.keys 'hold binding; search focus and view toggle bindings' {
+  user -> sb.egui.keys 'hold binding; search focus, command entry and view toggle bindings' {
     #accepted
     technology 'keyboard'
     link ./adr/0046-one-search-input.md 'ADR-0046'
     link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
-    metadata { adr 'ADR-0046, ADR-0047' }
+    link ./adr/0048-command-entry-and-folder-sort.md 'ADR-0048'
+    metadata { adr 'ADR-0046, ADR-0047, ADR-0048' }
   }
   sb.egui.keys -> sb.app.keymap 'collapse/parent binding' {
     #accepted
@@ -361,6 +372,12 @@ model {
     technology 'Input::Key, Input::Text, Input::Action'
     link ./adr/0046-one-search-input.md 'ADR-0046'
     metadata { adr 'ADR-0046' }
+  }
+  sb.egui.keys -> sb.app.commands 'command entry text and editing keys' {
+    #accepted
+    technology 'Input::Key, Input::Text, Input::Action'
+    link ./adr/0048-command-entry-and-folder-sort.md 'ADR-0048'
+    metadata { adr 'ADR-0048' }
   }
   sb.egui.keys -> sb.app.visibility 'view toggle and focus actions' {
     #accepted
@@ -623,11 +640,12 @@ model {
     link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
     metadata { adr 'ADR-0027' }
   }
-  sb.library.interactive -> fs 'reads on demand' {
+  sb.library.interactive -> fs 'reads on demand, including the entry times (ADR-0048)' {
     #accepted
     technology 'read_dir, metadata'
     link ./adr/0027-adapter-owned-library-index.md 'ADR-0027'
-    metadata { adr 'ADR-0027' }
+    link ./adr/0048-command-entry-and-folder-sort.md 'ADR-0048'
+    metadata { adr 'ADR-0027, ADR-0048' }
   }
   sb.library.indexer -> fs 'scans and revalidates' {
     #accepted
