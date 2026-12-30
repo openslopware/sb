@@ -122,6 +122,7 @@ pub struct FsLibrary {
     index: Sender<IndexRequest>,
     pending: Arc<Mutex<HashSet<PathBuf>>>,
     shared: Arc<Shared>,
+    store: Arc<dyn IndexSnapshotStore>,
     workers: Mutex<Option<Vec<JoinHandle<()>>>>,
 }
 
@@ -221,10 +222,19 @@ impl FsLibrary {
         };
         let index_worker = {
             let shared = shared.clone();
+            let worker_store = store.clone();
             thread::Builder::new()
                 .name("sb-library-index".into())
                 .spawn(move || {
-                    run_index(&index_queue, sink, clock, &reader, &shared, store, analysis)
+                    run_index(
+                        &index_queue,
+                        sink,
+                        clock,
+                        &reader,
+                        &shared,
+                        worker_store,
+                        analysis,
+                    )
                 })
                 .expect("spawning the index library worker")
         };
@@ -235,6 +245,7 @@ impl FsLibrary {
                 index,
                 pending,
                 shared,
+                store,
                 workers: Mutex::new(None),
             },
             Workers {
@@ -274,6 +285,11 @@ impl Library for FsLibrary {
             );
             return false;
         }
+        // Sessions are opened per operation, so another instance may have published since
+        // this process read the floor at construction; refresh it before allocating.
+        self.shared
+            .generation
+            .fetch_max(self.store.generation(), Ordering::SeqCst);
         let next = self.shared.generation.load(Ordering::SeqCst) + 1;
         let generation = if scan.started || scan.reindex {
             next
