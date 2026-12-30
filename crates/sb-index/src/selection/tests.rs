@@ -70,6 +70,21 @@ fn fixture() -> Fixture {
     }
 }
 
+/// Fast timeouts for tests that wait out idle sessions. The reaper tick is 250 ms, so an
+/// idle session is released within ~idle + 250 ms; the lock waits must outlast that.
+fn fast_timeouts() -> SessionTimeouts {
+    SessionTimeouts {
+        contention: Duration::from_secs(5),
+        verify: Duration::from_secs(3),
+        idle: Duration::from_millis(300),
+    }
+}
+
+/// Sleeps past an idle session's release (idle timeout plus one reaper tick, with margin).
+fn wait_for_idle_release() {
+    std::thread::sleep(Duration::from_millis(800));
+}
+
 fn xdg_db_path(fixture: &Fixture) -> PathBuf {
     fixture
         .xdg
@@ -106,18 +121,19 @@ fn root_local_is_selected_with_locks_outside_the_root() {
 fn second_instance_shares_the_root_local_store() {
     let f = fixture();
     let _guard = lock_hold_guard();
-    let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let first = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     assert_eq!(first.store.persistence(), IndexPersistence::RootLocal);
     first.store.publish(&snapshot(3)).unwrap();
 
-    // The first instance holds no lock between operations, so the second instance selects
-    // the same root-local store instead of falling back to a divergent XDG database.
-    let second = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    assert_eq!(second.store.persistence(), IndexPersistence::RootLocal);
-    assert_eq!(second.warning, None);
-    second.store.publish(&snapshot(4)).unwrap();
+    // The first instance holds the lock during its idle window, so the second startup probe
+    // is contended and health reports Locked until the first operation re-verifies.
+    let second = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    assert_eq!(second.store.persistence(), IndexPersistence::Locked);
 
-    // Both instances see the same store: the second publish advanced the shared generation.
+    // The first operation waits out the first instance's idle session, then verifies and
+    // shares the same root-local store instead of falling back to a divergent database.
+    second.store.publish(&snapshot(4)).unwrap();
+    assert_eq!(second.store.persistence(), IndexPersistence::RootLocal);
     assert_eq!(first.store.generation(), 4);
     assert_eq!(first.store.load().unwrap().active.unwrap().generation, 4);
     assert!(
@@ -171,17 +187,21 @@ fn xdg_fallback_is_shared_between_instances() {
     let f = fixture();
     fs::write(f.root.join(".samplebrowser"), b"user data").unwrap();
     let _guard = lock_hold_guard();
-    let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let first = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     assert_eq!(first.store.persistence(), IndexPersistence::XdgFallback);
     first.store.publish(&snapshot(2)).unwrap();
 
-    // The XDG lock is also held only during operations: a second instance shares the store.
-    let second = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    assert_eq!(second.store.persistence(), IndexPersistence::XdgFallback);
+    // The XDG lock is held during the first instance's idle window, so the second startup
+    // probe is contended there too and health reports Locked until re-verification.
+    let second = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    assert_eq!(second.store.persistence(), IndexPersistence::Locked);
+
+    // The first operation waits out the idle session, re-verifies the XDG tier, and shares it.
     second.store.publish(&snapshot(5)).unwrap();
+    assert_eq!(second.store.persistence(), IndexPersistence::XdgFallback);
     assert_eq!(first.store.load().unwrap().active.unwrap().generation, 5);
 
-    // Both tiers' lock files exist on disk but are held only while an operation runs.
+    // Both tiers' lock files exist on disk but are held only while a session is live.
     let lock_names: Vec<String> = fs::read_dir(&f.locks)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -288,8 +308,12 @@ fn corrupt_root_local_is_quarantined_with_a_notice() {
 #[test]
 fn external_connection_without_the_lock_bypasses_the_store() {
     let f = fixture();
-    let selected = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     selected.store.publish(&snapshot(1)).unwrap();
+    // Let the session idle out so the next operation re-opens and re-classifies recovery
+    // state; within a live session the store cannot change underneath us.
+    wait_for_idle_release();
 
     // An external connection that does not take the interprocess lock leaves WAL sidecars
     // behind; with the lock free they are indistinguishable from crash-left recovery state,
@@ -609,8 +633,11 @@ fn invalid_input_does_not_disable_the_primary() {
 #[test]
 fn metadata_corruption_between_sessions_is_quarantined_and_rebuilt() {
     let f = fixture();
-    let selected = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     selected.store.publish(&snapshot(5)).unwrap();
+    // Let the session idle out so the next operation re-opens and re-validates the metadata.
+    wait_for_idle_release();
 
     // Corrupt the generation metadata behind the store's back. Every operation re-opens and
     // re-validates, so the next write session quarantines and rebuilds the app-owned store
@@ -655,11 +682,15 @@ fn contended_startup_switches_to_the_xdg_tier_on_the_first_operation() {
 
     // The startup probe is contended: the selection stays root-local but unverified, and
     // health reports the contention ahead of any store that could still be opened.
-    let selected = open_stores_with_contention_timeout(
+    let selected = open_stores_with_timeouts(
         &f.root,
         Some(&f.xdg),
         Some(&f.locks),
-        Duration::from_millis(50),
+        SessionTimeouts {
+            contention: Duration::from_millis(500),
+            verify: Duration::from_millis(300),
+            idle: Duration::from_millis(200),
+        },
     );
     assert_eq!(selected.store.persistence(), IndexPersistence::Locked);
     assert!(
@@ -681,29 +712,42 @@ fn contended_startup_switches_to_the_xdg_tier_on_the_first_operation() {
 }
 
 #[test]
-fn operations_hold_the_lock_only_while_running() {
+fn lock_held_while_session_idle_then_released() {
     use fs2::FileExt;
     use std::fs::OpenOptions;
 
     let f = fixture();
-    let selected = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     selected.store.publish(&snapshot(3)).unwrap();
-    let _ = selected.store.load().unwrap();
 
-    // Between operations no lock is held: an external acquirer gets it immediately.
     let key = sqlite::root_key(&f.root);
     let lock_path = f.locks.join(format!("sb-index-{key}.root.lock"));
-    let probe = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .unwrap();
-    probe
+    let probe = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap()
+    };
+
+    // Within the idle window the live session still holds the lock.
+    let held = probe();
+    assert!(
+        held.try_lock_exclusive().is_err(),
+        "the idle session still holds the lock"
+    );
+    drop(held);
+
+    // After the idle timeout plus a reaper tick, the lock is released.
+    wait_for_idle_release();
+    let released = probe();
+    released
         .try_lock_exclusive()
-        .expect("no lock is held between operations");
-    drop(probe);
+        .expect("the idle session released the lock");
+    drop(released);
 
     assert_eq!(selected.store.generation(), 3);
 }
@@ -711,11 +755,15 @@ fn operations_hold_the_lock_only_while_running() {
 #[test]
 fn clean_sessions_leave_no_recovery_state() {
     let f = fixture();
-    let selected = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     selected.store.publish(&snapshot(3)).unwrap();
     let _ = selected.store.load().unwrap();
     selected.store.generation();
 
+    // While a session is open the WAL sidecars exist; once it idles out, the close
+    // checkpoints and removes them.
+    wait_for_idle_release();
     let db = f.root.join(".samplebrowser/index.sqlite");
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = db.as_os_str().to_os_string();
@@ -730,8 +778,11 @@ fn clean_sessions_leave_no_recovery_state() {
 #[test]
 fn reopen_revalidates_the_schema_version() {
     let f = fixture();
-    let selected = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     selected.store.publish(&snapshot(3)).unwrap();
+    // Let the session idle out so the next operation re-opens and re-validates the version.
+    wait_for_idle_release();
 
     // A newer client migrates the store between our operations.
     let db = f.root.join(".samplebrowser/index.sqlite");
@@ -771,8 +822,8 @@ fn reopen_revalidates_the_schema_version() {
 #[test]
 fn generation_floor_refreshes_across_sessions() {
     let f = fixture();
-    let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    let second = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let first = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    let second = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     first.store.publish(&snapshot(3)).unwrap();
 
     // The second instance probed before the publish; its next operation re-opens and

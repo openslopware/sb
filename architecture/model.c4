@@ -153,7 +153,7 @@ model {
 
     indexStore = container 'sb-index (support crate)' {
       #accepted
-      description 'Root-bound SQLite snapshots and tempo facets, raw relative path/time encoding, migrations, per-operation session locks (held only while an operation runs, so instances share one store), and dynamic root-local/XDG/volatile fallback behind sb-core ports'
+      description 'Root-bound SQLite snapshots and tempo facets, raw relative path/time encoding, migrations, session locks held across operation bursts and released when idle (so instances share one store), and dynamic root-local/XDG/volatile fallback behind sb-core ports'
       technology 'Rust, SQLite'
       link ./adr/0028-portable-root-local-index.md 'ADR-0028'
       link ./adr/0031-resumable-snapshot-store-contract.md 'ADR-0031'

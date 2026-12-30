@@ -1,11 +1,11 @@
 //! Store selection for one canonical root (ADR-0028/0031): root-local SQLite primary, XDG
 //! fallback, volatile last resort, guarded by advisory locks outside the media root.
 //!
-//! Sessions are on demand: every store operation acquires the exclusive interprocess lock,
-//! classifies recovery state, opens a fully re-validated session (read-only connection for
-//! reads, read-write for writes), runs the operation, and closes everything again. Nothing
-//! is held between operations, so multiple instances take turns using the same index at
-//! operation granularity instead of one instance holding it for its lifetime.
+//! Sessions are on demand: an operation reuses the live session or opens a fully re-validated
+//! one (exclusive lock, recovery-state classification, read-write open), and a background
+//! reaper closes sessions that idle out. The lock is therefore held across bursts of
+//! operations but released whenever the instance is idle, so multiple instances take turns
+//! using the same index instead of one instance holding it for its lifetime.
 //!
 //! Health priority: lock contention is reported as [`IndexPersistence::Locked`] ahead of any
 //! store that could still be opened; without contention the active store reports
@@ -30,20 +30,44 @@ use sb_core::{
 use crate::sqlite::{self, OpenError, OpenedStore, SqliteIndexStore};
 use crate::volatile::VolatileIndexStore;
 
-/// How long an operation waits for the interprocess lock before reporting contention.
-///
-/// A session holds the lock only for one operation; the bound must exceed the longest
+/// Default lock wait for an operation on a verified selection. Must exceed the longest
 /// operation (a whole-snapshot publish) with margin so a second instance waits out a busy
-/// first instance instead of degrading. Measured against a large publish during development.
+/// first instance instead of degrading.
 const CONTENTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the first operation waits when startup could not verify the selection because
-/// the lock was contended. Short enough to not stall startup behind another instance,
-/// long enough to slip between its operations.
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default lock wait for the first operation of an unverified selection. Must exceed
+/// IDLE_TIMEOUT plus one reaper tick, so a second instance waits out the first instance's
+/// idle session instead of switching tiers.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default time a session stays open after its last operation. Long enough to cover the gap
+/// between a facet lookup and the analysis it gates, short enough that an idle instance
+/// releases the lock quickly.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often the reaper checks for idle sessions.
+const REAPER_TICK: Duration = Duration::from_millis(250);
 
 /// Backoff between lock acquisition retries.
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Lock waits and session lifetime, injectable for tests.
+#[derive(Copy, Clone, Debug)]
+pub struct SessionTimeouts {
+    pub contention: Duration,
+    pub verify: Duration,
+    pub idle: Duration,
+}
+
+impl Default for SessionTimeouts {
+    fn default() -> Self {
+        Self {
+            contention: CONTENTION_TIMEOUT,
+            verify: VERIFY_TIMEOUT,
+            idle: IDLE_TIMEOUT,
+        }
+    }
+}
 
 /// The store selected for one canonical root, plus a human-readable reason whenever the
 /// root-local primary could not be used.
@@ -77,24 +101,31 @@ impl Selection {
 /// without waiting: an acquired lock is opened read-write (full validation, migration and
 /// quarantine included) and closed again, producing the startup warning; a contended lock
 /// leaves the selection unverified so the first operation re-verifies it with a bounded
-/// wait. Every later operation opens its own session, so the locks are held only while an
-/// operation runs. Missing directories are created; every failure is non-fatal and degrades
-/// to the next store with a warning.
+/// wait. Operations reuse the live session and open a fresh one only after it idles out, so
+/// locks are held across bursts of operations and released when the instance is idle.
+/// Missing directories are created; every failure is non-fatal and degrades to the next
+/// store with a warning.
 pub fn open_stores(
     canonical_root: &Path,
     xdg_dir: Option<&Path>,
     lock_dir: Option<&Path>,
 ) -> SelectedStore {
-    open_stores_with_contention_timeout(canonical_root, xdg_dir, lock_dir, CONTENTION_TIMEOUT)
+    open_stores_with_timeouts(
+        canonical_root,
+        xdg_dir,
+        lock_dir,
+        SessionTimeouts::default(),
+    )
 }
 
-/// [`open_stores`] with an explicit contention timeout, for tests that hold locks.
+/// [`open_stores`] with explicit timeouts, for tests that hold locks or wait out idle
+/// sessions.
 #[doc(hidden)]
-pub fn open_stores_with_contention_timeout(
+pub fn open_stores_with_timeouts(
     canonical_root: &Path,
     xdg_dir: Option<&Path>,
     lock_dir: Option<&Path>,
-    contention_timeout: Duration,
+    timeouts: SessionTimeouts,
 ) -> SelectedStore {
     let mut warnings: Vec<String> = Vec::new();
     let key = sqlite::root_key(canonical_root);
@@ -130,7 +161,7 @@ pub fn open_stores_with_contention_timeout(
                         xdg_dir,
                         &key,
                         &lock_dir,
-                        contention_timeout,
+                        timeouts,
                         true,
                         floors,
                         false,
@@ -151,7 +182,7 @@ pub fn open_stores_with_contention_timeout(
                 xdg_dir,
                 &key,
                 &lock_dir,
-                contention_timeout,
+                timeouts,
                 false,
                 (0, 0),
                 true,
@@ -181,7 +212,7 @@ pub fn open_stores_with_contention_timeout(
                                 Some(xdg_dir),
                                 &key,
                                 &lock_dir,
-                                contention_timeout,
+                                timeouts,
                                 true,
                                 floors,
                                 false,
@@ -194,6 +225,19 @@ pub fn open_stores_with_contention_timeout(
                 Ok(Lock::Contended) => {
                     contended = true;
                     warnings.push("another process holds the XDG index lock".to_string());
+                    // Unverified: the first operation re-probes the XDG tier with a bounded
+                    // wait instead of falling straight to volatile memory.
+                    session = Some(SessionStore::new(
+                        Selection::Xdg,
+                        canonical_root,
+                        Some(xdg_dir),
+                        &key,
+                        &lock_dir,
+                        timeouts,
+                        false,
+                        (0, 0),
+                        true,
+                    ));
                 }
                 Err(error) => {
                     warnings.push(format!("cannot lock {}: {error}", xdg_lock_path.display()))
@@ -204,10 +248,14 @@ pub fn open_stores_with_contention_timeout(
     }
 
     let inner: Arc<dyn IndexSnapshotStore> = match session {
-        Some(session) => Arc::new(FallbackStore::new(
-            Arc::new(session),
-            Arc::new(VolatileIndexStore::new()),
-        )),
+        Some(session) => {
+            let session = Arc::new(session);
+            spawn_reaper(&session);
+            Arc::new(FallbackStore::new(
+                session,
+                Arc::new(VolatileIndexStore::new()),
+            ))
+        }
         None => Arc::new(FixedHealthStore::new(
             Arc::new(VolatileIndexStore::new()),
             if contended {
@@ -344,6 +392,17 @@ struct SessionState {
     contended: bool,
     floor_generation: u64,
     facet_generation: u64,
+    /// The live session, reused by operations until it idles out.
+    session: Option<OpenSession>,
+}
+
+/// A live session: the open store, the held lock, and the last operation time. Fields drop
+/// in declaration order, so the connection checkpoints and closes before the flock releases
+/// and no other instance can open the store mid-checkpoint.
+struct OpenSession {
+    store: SqliteIndexStore,
+    _lock: File,
+    last_used: Instant,
 }
 
 /// The outcome of probing the XDG tier while switching an unverified selection.
@@ -353,18 +412,31 @@ struct XdgSwitch {
     notice: Option<String>,
 }
 
-/// The session-managed primary store: every operation opens its own session.
+/// Why opening a fresh session did not produce one.
+enum OpenFreshError {
+    /// The lock stayed contended past the verification wait on an unverified root-local
+    /// selection: the caller should try the XDG tier.
+    SwitchToXdg,
+    Failed(IndexStoreError),
+}
+
+/// The session-managed primary store: operations reuse the live session and open a fresh one
+/// only after it idles out.
 ///
-/// The state mutex is the in-process gate: it is held across the whole operation, including
-/// the lock wait, so two threads of this process never hold sessions at the same time (their
-/// flocks would contend with each other). Cross-process, the exclusive flock serializes
-/// operations; between operations nothing is held.
+/// The state mutex is the in-process gate: it is held across each operation, including the
+/// lock wait, so two threads of this process never run operations at the same time (their
+/// flocks would contend with each other). Cross-process, the exclusive flock is held from
+/// before recovery-state classification until the connection closes, so classification and
+/// open are atomic with respect to other processes: lock acquired plus sidecars present
+/// means crash-left recovery state and the store is bypassed, never auto-recovered
+/// (ADR-0031). A background reaper closes sessions that idle out, so the lock is released
+/// even when no further operations arrive.
 pub(crate) struct SessionStore {
     root: PathBuf,
     xdg_dir: Option<PathBuf>,
     key: String,
     xdg_lock_path: PathBuf,
-    contention_timeout: Duration,
+    timeouts: SessionTimeouts,
     state: Mutex<SessionState>,
 }
 
@@ -376,7 +448,7 @@ impl SessionStore {
         xdg_dir: Option<&Path>,
         key: &str,
         lock_dir: &Path,
-        contention_timeout: Duration,
+        timeouts: SessionTimeouts,
         verified: bool,
         floors: (u64, u64),
         contended: bool,
@@ -397,16 +469,17 @@ impl SessionStore {
             xdg_dir: xdg_dir.map(Path::to_path_buf),
             key: key.to_string(),
             xdg_lock_path,
-            contention_timeout,
+            timeouts,
             state: Mutex::new(SessionState {
                 selection,
-                lock_path: lock_path.to_path_buf(),
+                lock_path,
                 db_path,
                 verified,
                 health: selection.health(),
                 contended,
                 floor_generation: floors.0,
                 facet_generation: floors.1,
+                session: None,
             }),
         }
     }
@@ -465,28 +538,54 @@ impl SessionStore {
         })
     }
 
-    /// Runs `op` against a fresh session, updating health and the generation floors.
+    /// Runs `op` against the live session, opening a fresh one when none is live or the
+    /// current one has idled out. `writes` marks operations that can advance the generation
+    /// floors, which are then refreshed from the open connection.
     ///
-    /// Every session opens read-write through the full validation path: a read-only
-    /// connection closing as the last connection cannot checkpoint the WAL and would leave
-    /// recovery state behind, poisoning the crash-left classification for the next opener.
-    /// The read-only probe inside the open still runs first, so newer or foreign databases
-    /// gain no sidecars from inspection (ADR-0031). Read operations simply call only read
-    /// methods on the session.
-    ///
-    /// The exclusive lock is held from before recovery-state classification until after the
-    /// connection closes, so classification and open are atomic with respect to other
-    /// processes: lock acquired plus sidecars present means crash-left recovery state and
-    /// the store is bypassed, never auto-recovered (ADR-0031).
+    /// Version re-validation happens on every open, not every operation: while the flock is
+    /// held no other cooperating instance can open the store, so the database cannot change
+    /// underneath a live session. Sessions open read-write through the full validation path
+    /// (a read-only last close cannot checkpoint the WAL and would leave recovery state
+    /// behind, poisoning the crash-left classification for the next opener); read operations
+    /// simply call only read methods on the session.
     fn with_session<T>(
         &self,
+        writes: bool,
         op: impl FnOnce(&SqliteIndexStore) -> Result<T, IndexStoreError>,
     ) -> Result<T, IndexStoreError> {
         let mut state = self.lock_state();
+        let reusable = state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.last_used.elapsed() < self.timeouts.idle);
+        if !reusable {
+            if let Some(stale) = state.session.take() {
+                drop(stale);
+            }
+            match self.open_fresh(&mut state) {
+                Ok(()) => {}
+                Err(OpenFreshError::SwitchToXdg) => {
+                    return self.with_xdg_switch(state, writes, op);
+                }
+                Err(OpenFreshError::Failed(error)) => return Err(error),
+            }
+        }
+        let result = {
+            let session = state.session.as_ref().expect("a session is open");
+            op(&session.store)
+        };
+        self.after_op(&mut state, writes, &result);
+        result
+    }
+
+    /// Opens a fresh session: acquire the lock, classify recovery state, open with full
+    /// validation, refresh the floors, and store the session. The lock file moves into the
+    /// session, so it is held until the session closes.
+    fn open_fresh(&self, state: &mut SessionState) -> Result<(), OpenFreshError> {
         let timeout = if state.verified {
-            self.contention_timeout
+            self.timeouts.contention
         } else {
-            VERIFY_TIMEOUT
+            self.timeouts.verify
         };
         let lock = match acquire_lock(&state.lock_path, timeout) {
             Ok(lock) => lock,
@@ -494,19 +593,105 @@ impl SessionStore {
                 if !state.verified && state.selection == Selection::RootLocal {
                     // Startup could not verify the root-local store; try the XDG tier once
                     // before reporting contention.
-                    return self.with_xdg_switch(state, op);
+                    return Err(OpenFreshError::SwitchToXdg);
                 }
                 state.contended = true;
-                return Err(contention_error(&state.lock_path));
+                return Err(OpenFreshError::Failed(contention_error(&state.lock_path)));
             }
             Err(AcquireError::Io(error)) => {
                 state.health = IndexPersistence::Unavailable;
-                return Err(IndexStoreError::Io(error));
+                return Err(OpenFreshError::Failed(IndexStoreError::Io(error)));
             }
         };
-        let result = self.run_session(&mut state, op);
-        drop(lock);
-        result
+        let fail = |state: &mut SessionState, error: IndexStoreError| {
+            state.health = IndexPersistence::Unavailable;
+            OpenFreshError::Failed(error)
+        };
+        let sidecar = match sqlite::recovery_sidecar_present(&state.db_path) {
+            Ok(present) => present,
+            Err(error) => {
+                drop(lock);
+                return Err(fail(state, IndexStoreError::Unavailable(error.warning())));
+            }
+        };
+        if let Some(suffix) = sidecar {
+            let mut sidecar_path = state.db_path.as_os_str().to_os_string();
+            sidecar_path.push(suffix);
+            drop(lock);
+            return Err(fail(
+                state,
+                IndexStoreError::Unavailable(format!(
+                    "cannot safely use {} while {} exists; leaving recovery state untouched",
+                    state.db_path.display(),
+                    PathBuf::from(sidecar_path).display()
+                )),
+            ));
+        }
+        let opened = match self.open_session(state) {
+            Ok(opened) => opened,
+            Err(error) => {
+                drop(lock);
+                return Err(fail(state, IndexStoreError::Unavailable(error.warning())));
+            }
+        };
+        let OpenedStore { store, notice } = opened;
+        if let Some(notice) = notice {
+            log::warn!("sb-index: {notice}");
+        }
+        // Another instance may have advanced the store while no session was open; never
+        // lower the floors this process has already reported.
+        let floor = store.generation();
+        let facet_floor = store.facet_generation();
+        state.floor_generation = state.floor_generation.max(floor);
+        state.facet_generation = state.facet_generation.max(facet_floor);
+        state.verified = true;
+        state.session = Some(OpenSession {
+            store,
+            _lock: lock,
+            last_used: Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// Health, floor, and idle bookkeeping after an operation on the live session.
+    fn after_op<T>(
+        &self,
+        state: &mut SessionState,
+        writes: bool,
+        result: &Result<T, IndexStoreError>,
+    ) {
+        if let Some(session) = &mut state.session {
+            session.last_used = Instant::now();
+        }
+        match result {
+            Ok(_) => {
+                state.contended = false;
+                state.health = state.selection.health();
+                if writes {
+                    // Our own write may have advanced the floors; refresh them from the open
+                    // connection (no reopen needed while the lock is held).
+                    let (floor, facet_floor) = state.session.as_ref().map_or((0, 0), |session| {
+                        (session.store.generation(), session.store.facet_generation())
+                    });
+                    state.floor_generation = state.floor_generation.max(floor);
+                    state.facet_generation = state.facet_generation.max(facet_floor);
+                }
+            }
+            Err(error) => {
+                if is_contention(error) {
+                    state.contended = true;
+                }
+                if is_store_failure(error) {
+                    state.health = IndexPersistence::Unavailable;
+                    // A failed operation may have left the connection unusable or recovery
+                    // state behind; close the session so the next operation re-opens and
+                    // re-validates.
+                    if let Some(stale) = state.session.take() {
+                        drop(stale);
+                    }
+                }
+            }
+        }
     }
 
     /// Retries an unverified operation on the XDG tier after the root-local lock stayed
@@ -514,8 +699,12 @@ impl SessionStore {
     fn with_xdg_switch<T>(
         &self,
         mut state: MutexGuard<'_, SessionState>,
+        writes: bool,
         op: impl FnOnce(&SqliteIndexStore) -> Result<T, IndexStoreError>,
     ) -> Result<T, IndexStoreError> {
+        if let Some(stale) = state.session.take() {
+            drop(stale);
+        }
         match self.probe_xdg_switch() {
             Ok(switch) => {
                 if let Some(notice) = switch.notice {
@@ -530,7 +719,7 @@ impl SessionStore {
                 state.floor_generation = state.floor_generation.max(switch.floors.0);
                 state.facet_generation = state.facet_generation.max(switch.floors.1);
                 drop(state);
-                self.with_session(op)
+                self.with_session(writes, op)
             }
             Err(error) => {
                 state.contended = true;
@@ -539,60 +728,40 @@ impl SessionStore {
         }
     }
 
-    /// Classification, open, floor refresh, operation, and health bookkeeping for one
-    /// acquired lock. The caller holds the lock file across this call and drops it after.
-    fn run_session<T>(
-        &self,
-        state: &mut SessionState,
-        op: impl FnOnce(&SqliteIndexStore) -> Result<T, IndexStoreError>,
-    ) -> Result<T, IndexStoreError> {
-        if let Some(suffix) = match sqlite::recovery_sidecar_present(&state.db_path) {
-            Ok(present) => present,
-            Err(error) => {
-                state.health = IndexPersistence::Unavailable;
-                return Err(IndexStoreError::Unavailable(error.warning()));
-            }
-        } {
-            let mut sidecar = state.db_path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            state.health = IndexPersistence::Unavailable;
-            return Err(IndexStoreError::Unavailable(format!(
-                "cannot safely use {} while {} exists; leaving recovery state untouched",
-                state.db_path.display(),
-                PathBuf::from(sidecar).display()
-            )));
-        }
-        let opened = match self.open_session(state) {
-            Ok(opened) => opened,
-            Err(error) => {
-                state.health = IndexPersistence::Unavailable;
-                return Err(IndexStoreError::Unavailable(error.warning()));
-            }
+    /// Closes the session if it has idled out. Called by the reaper thread; the close happens
+    /// outside the gate so a slow checkpoint does not block operations (a new session opening
+    /// meanwhile simply waits out the old lock).
+    fn reap_idle(&self) {
+        let stale = {
+            let mut state = self.lock_state();
+            let expired = state
+                .session
+                .as_ref()
+                .is_some_and(|session| session.last_used.elapsed() >= self.timeouts.idle);
+            if expired { state.session.take() } else { None }
         };
-        let OpenedStore { store, notice } = opened;
-        if let Some(notice) = notice {
-            log::warn!("sb-index: {notice}");
+        if let Some(stale) = stale {
+            drop(stale);
         }
-        // Another instance may have advanced the store while no session was open; never
-        // lower the floors this process has already reported.
-        state.floor_generation = state.floor_generation.max(store.generation());
-        state.facet_generation = state.facet_generation.max(store.facet_generation());
-        state.verified = true;
-        let result = op(&store);
-        match &result {
-            Ok(_) => {
-                state.contended = false;
-                state.health = state.selection.health();
-            }
-            Err(error) if is_contention(error) => state.contended = true,
-            Err(error) if is_store_failure(error) => state.health = IndexPersistence::Unavailable,
-            Err(_) => {}
-        }
-        // Dropping the store closes the connection; as the last connection it checkpoints
-        // the WAL and removes the sidecars, leaving no recovery state behind.
-        drop(store);
-        result
     }
+}
+
+/// Spawns the reaper that closes idle sessions. It holds only a weak reference and exits
+/// once the store is dropped.
+fn spawn_reaper(store: &Arc<SessionStore>) {
+    let weak = Arc::downgrade(store);
+    thread::Builder::new()
+        .name("sb-index-reaper".into())
+        .spawn(move || {
+            loop {
+                thread::sleep(REAPER_TICK);
+                let Some(store) = weak.upgrade() else {
+                    break;
+                };
+                store.reap_idle();
+            }
+        })
+        .expect("spawning the index session reaper");
 }
 
 fn contention_error(lock_path: &Path) -> IndexStoreError {
@@ -604,19 +773,19 @@ fn contention_error(lock_path: &Path) -> IndexStoreError {
 
 impl FacetStore for SessionStore {
     fn get(&self, file: &FacetFile, key: &FacetKey) -> Result<Option<Facet>, IndexStoreError> {
-        self.with_session(|store| store.get(file, key))
+        self.with_session(false, |store| store.get(file, key))
     }
 
     fn put(&self, file: &FacetFile, key: FacetKey, facet: Facet) -> Result<(), IndexStoreError> {
-        self.with_session(|store| store.put(file, key.clone(), facet.clone()))
+        self.with_session(true, |store| store.put(file, key.clone(), facet.clone()))
     }
 
     fn clear(&self) -> Result<(), IndexStoreError> {
-        self.with_session(|store| store.clear())
+        self.with_session(true, |store| store.clear())
     }
 
     fn retain(&self, present: &HashSet<PathBuf>) -> Result<(), IndexStoreError> {
-        self.with_session(|store| store.retain(present))
+        self.with_session(true, |store| store.retain(present))
     }
 }
 
@@ -624,12 +793,12 @@ impl IndexSnapshotStore for SessionStore {
     fn generation(&self) -> u64 {
         // Refresh the floor when a session can be opened; serve the cached floor otherwise.
         // The floor only ever grows, so a stale read never reuses an old generation.
-        let _ = self.with_session(|_| Ok(()));
+        let _ = self.with_session(false, |_| Ok(()));
         self.lock_state().floor_generation
     }
 
     fn resume_generation(&self) -> Option<u64> {
-        self.with_session(|store| Ok(store.resume_generation()))
+        self.with_session(false, |store| Ok(store.resume_generation()))
             .unwrap_or_default()
     }
 
@@ -643,15 +812,15 @@ impl IndexSnapshotStore for SessionStore {
     }
 
     fn load(&self) -> Result<StoredIndex, IndexStoreError> {
-        self.with_session(|store| store.load())
+        self.with_session(false, |store| store.load())
     }
 
     fn save_checkpoint(&self, value: &ScanCheckpoint) -> Result<(), IndexStoreError> {
-        self.with_session(|store| store.save_checkpoint(value))
+        self.with_session(true, |store| store.save_checkpoint(value))
     }
 
     fn publish(&self, value: &LibrarySnapshot) -> Result<(), IndexStoreError> {
-        self.with_session(|store| store.publish(value))
+        self.with_session(true, |store| store.publish(value))
     }
 }
 

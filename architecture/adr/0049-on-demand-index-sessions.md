@@ -20,10 +20,13 @@ being the liveness signal, which only works if every open connection holds it.
 
 ## Decision
 
-- **Per-operation sessions.** Every store operation acquires the exclusive interprocess
-  flock, classifies recovery state, opens a fully re-validated session, runs the operation,
-  and closes everything again. Nothing is held between operations; instances take turns at
-  operation granularity instead of one instance owning the store for its lifetime.
+- **Burst sessions with idle release.** An operation reuses the live session or opens a
+  fresh one — exclusive flock, recovery-state classification, fully re-validated read-write
+  open — and a background reaper closes sessions that idle out (~2 s). The lock is held
+  across bursts of operations but released whenever the instance is idle, so instances take
+  turns instead of one instance owning the store for its lifetime. Version re-validation
+  happens on every open, not every operation: while the flock is held no other cooperating
+  instance can open the store, so the database cannot change underneath a live session.
 - **Every open re-validates.** The full read-only probe (schema, filter, encoding, XDG root
   collision) runs before every read-write open, so a store migrated, replaced, or corrupted
   by another instance between operations is migrated, bypassed, or quarantined before any
@@ -57,14 +60,16 @@ being the liveness signal, which only works if every open connection holds it.
 
 ## Consequences
 
-- Multiple instances share one root-local index, serializing at operation granularity. A long
-  operation (a whole-snapshot publish) blocks other instances' operations up to the
-  contention timeout (30 s) instead of failing them over; readers do not run concurrently
-  with a writer in this increment.
-- Per-operation cost measured at ~700 µs (open + probe + validate + close), paid per facet
-  put during tempo enumeration and per checkpoint during scans. Facet write batching is
-  deferred: the put rate is decode-bound, and a write-behind buffer would change durability
-  semantics and needs its own measurement.
+- Multiple instances share one root-local index. The lock is held across operation bursts
+  and released ~2 s after the last operation, so a second instance waits out an active burst
+  (up to the 30 s contention timeout, then reports contention) and takes over once the first
+  instance idles. Readers do not run concurrently with a writer in this increment.
+- A fresh session open costs ~700 µs measured locally (more on network mounts); operations
+  within a burst reuse the connection at in-process query cost. This matters on slow
+  storage: strictly per-operation opens made each facet lookup cost ~30 ms over NFS,
+  stretching a 16k-file tempo enumeration to many minutes; burst sessions reduce that to one
+  open per burst. Facet write batching remains deferred: a write-behind buffer would change
+  durability semantics and needs its own measurement.
 - Concurrent scans of the same root can allocate the same generation; the database-side
   stale checks make one publish a no-op, and the loser reloads the published state at scan
   end with a warning logged.
@@ -77,6 +82,9 @@ being the liveness signal, which only works if every open connection holds it.
 
 ## Alternatives considered
 
+- **Strictly per-operation sessions** — the first increment of this decision; replaced by
+  burst sessions because per-lookup opens over network mounts made each facet lookup cost
+  ~30 ms, stretching a 16k-file tempo enumeration to many minutes per launch.
 - **Read-only connections for read operations** — rejected: a read-only last close cannot
   checkpoint and leaves WAL sidecars behind, poisoning the crash-left classification for
   every subsequent opener (verified empirically).
