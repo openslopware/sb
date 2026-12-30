@@ -5,16 +5,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sb_core::{
-    Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, EntryKind,
-    EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo, Frame,
-    IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level, Library,
-    ListView, LiveInput, LivePeak, LiveTempo, LiveTempoPoint, MAX_RATE, MIN_RATE, Modal,
+    Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, CommandBox,
+    EntryKind, EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo,
+    Frame, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level,
+    Library, ListView, LiveInput, LivePeak, LiveTempo, LiveTempoPoint, MAX_RATE, MIN_RATE, Modal,
     NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
     SearchBox, Session, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
     ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError, Tempo,
     TempoPane, TempoReading, TempoSource, TreeRow, ViewModel, ViewsState, find_match as find,
 };
 
+use crate::commands;
 use crate::hold::{self, Anchor};
 use crate::keymap::{Context, Keymap};
 use crate::rubber::Hand;
@@ -198,6 +199,16 @@ struct Search {
     focused: bool,
     query: Option<QueryIdentity>,
     results: Option<IndexSearchResults>,
+}
+
+/// The command entry in the status bar (ADR-0048): the live text without the leading `:`,
+/// whether the entry holds keyboard focus, and the highlighted completion candidate (an index
+/// into the candidates matching the text). Mutually exclusive with the search input's focus.
+#[derive(Default)]
+struct CommandLine {
+    text: String,
+    focused: bool,
+    selected: Option<usize>,
 }
 
 struct Audition {
@@ -407,6 +418,8 @@ pub struct App {
     mode: Mode,
     /// The search input above the file list (ADR-0046).
     search: Search,
+    /// The command entry in the status bar (ADR-0048).
+    command: CommandLine,
     next_query_id: u64,
     /// Whether the "index search unavailable" warning has been shown this run.
     search_unavailable_warned: bool,
@@ -444,6 +457,7 @@ impl App {
             focus = first;
         }
         let mut tree = Tree::new(startup.root.clone());
+        tree.set_sort(session.tree.sort);
         let restored_dirs = tree.restore(
             session
                 .tree
@@ -479,6 +493,7 @@ impl App {
             focus,
             mode: Mode::Browse,
             search: Search::default(),
+            command: CommandLine::default(),
             next_query_id: 1,
             search_unavailable_warned: false,
             page_size: DEFAULT_PAGE_SIZE,
@@ -512,11 +527,11 @@ impl App {
     }
 
     /// The contexts a key press resolves through, most specific first (ADR-0047). Modal
-    /// contexts take all input. Text entry (the search input) shadows every pane binding —
-    /// the tap, flag and apply keys included — so typing still works. Otherwise the tap key
-    /// resolves while the tempo pane is visible but unfocused, the tempo pane's
-    /// global-while-visible keys (auto-apply flag and apply) while the pane is visible
-    /// whatever the focus, then the focused pane's context, then `Global`;
+    /// contexts take all input. Text entry (the search input, ADR-0046, or the command entry,
+    /// ADR-0048) shadows every pane binding — the tap, flag and apply keys included — so typing
+    /// still works. Otherwise the tap key resolves while the tempo pane is visible but
+    /// unfocused, the tempo pane's global-while-visible keys (auto-apply flag and apply) while
+    /// the pane is visible whatever the focus, then the focused pane's context, then `Global`;
     /// `Global`'s binding of the tap key therefore only fires while the pane is hidden.
     fn contexts(&self) -> Vec<Context> {
         match &self.mode {
@@ -524,6 +539,9 @@ impl App {
             Mode::Confirm(_) => return vec![Context::Confirm],
             Mode::Help => return vec![Context::Help],
             Mode::Browse => {}
+        }
+        if self.command.focused {
+            return vec![Context::Command];
         }
         if self.search.focused {
             return vec![Context::Search];
@@ -603,6 +621,8 @@ impl App {
     fn browse(&mut self, action: Action) {
         let page = self.page_size as isize;
         match action {
+            Action::CursorUp if self.command.focused => self.step_command(-1),
+            Action::CursorDown if self.command.focused => self.step_command(1),
             Action::CursorUp => self.move_by(-1),
             Action::CursorDown => self.move_by(1),
             Action::PageUp => self.move_by(-page),
@@ -620,6 +640,7 @@ impl App {
             Action::Restart => self.restart(),
             Action::Stop => self.stop(),
             Action::Cancel if self.search.focused => self.leave_search(true),
+            Action::Cancel if self.command.focused => self.close_command(),
             Action::Cancel if self.focus == Pane::Tempo && self.views.tempo => self.cancel_tempo(),
             Action::Cancel => self.stop(),
             Action::OpenTapTempo => self.open_tempo_pane(),
@@ -665,10 +686,20 @@ impl App {
                 term.pop();
                 self.set_term(term);
             }
+            Action::Delete if self.command.focused => {
+                self.command.text.pop();
+                self.command.selected = None;
+            }
             Action::Delete => self.delete_in_shelves(),
             Action::ExportShelf => self.export_selected_shelf(),
             Action::ToggleHelp => self.mode = Mode::Help,
-            Action::FocusSearch => self.search.focused = true,
+            Action::FocusSearch => {
+                self.command.focused = false;
+                self.search.focused = true;
+            }
+            Action::FocusCommand => self.open_command(),
+            Action::CommandDone => self.run_command(),
+            Action::CommandComplete => self.complete_command(),
             Action::SearchDone => self.leave_search(false),
             Action::ClearSearch => self.set_term(String::new()),
             Action::SearchNext => self.step_search(true),
@@ -736,14 +767,15 @@ impl App {
     }
 
     /// Focuses `pane` and puts its cursor on `index`, saving the session when either changed.
-    /// Pointer selection also leaves the search input for the list (ADR-0046). The tempo pane
-    /// has no rows: a click on it only takes focus (ADR-0047). A click on a hidden pane is
-    /// ignored.
+    /// Pointer selection also leaves the search input and the command entry for the list
+    /// (ADR-0046, ADR-0048). The tempo pane has no rows: a click on it only takes focus
+    /// (ADR-0047). A click on a hidden pane is ignored.
     fn focus_row(&mut self, pane: Pane, index: usize) {
         if !self.visible(pane) {
             return;
         }
         self.search.focused = false;
+        self.command.focused = false;
         if pane == Pane::Tempo {
             if self.focus != pane {
                 self.focus = pane;
@@ -1078,6 +1110,14 @@ impl App {
     /// The current file, unless it failed to load.
     fn playable(&mut self) -> Option<&mut Current> {
         self.current.as_mut().filter(|c| c.media != Media::Failed)
+    }
+
+    /// The current file's transport, unless it failed to load.
+    fn transport(&self) -> Option<Transport> {
+        self.current
+            .as_ref()
+            .filter(|c| c.media != Media::Failed)
+            .map(|c| c.transport)
     }
 
     fn toggle_play(&mut self) {
@@ -1766,6 +1806,97 @@ impl App {
         {
             self.focus = target;
             self.save_session();
+        }
+    }
+
+    // ---- command entry (ADR-0048) ----
+
+    /// Opens the command entry in the status bar with an empty text, leaving the search input
+    /// if it holds focus: the two text entries are mutually exclusive.
+    fn open_command(&mut self) {
+        self.search.focused = false;
+        self.command.text.clear();
+        self.command.selected = None;
+        self.command.focused = true;
+    }
+
+    /// Leaves the command entry without running anything.
+    fn close_command(&mut self) {
+        self.command.focused = false;
+        self.command.text.clear();
+        self.command.selected = None;
+    }
+
+    /// Runs the entry's text. A highlighted candidate runs directly; otherwise a known command
+    /// executes and the entry closes, while an unknown name keeps the entry open and reports
+    /// the error, so a typo can be corrected in place.
+    fn run_command(&mut self) {
+        let selected = self.command.selected.and_then(|index| {
+            commands::completing(&self.command.text)
+                .nth(index)
+                .map(|command| command.name)
+        });
+        let text = selected
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.command.text.trim().to_owned());
+        let Some(command) = commands::find(&text) else {
+            self.say(Level::Warn, format!("unknown command: {text}"));
+            return;
+        };
+        self.close_command();
+        self.execute_command(command);
+    }
+
+    /// Moves the highlighted completion candidate by `delta`, wrapping around the candidates
+    /// matching the current text (ADR-0048). Without a highlight, the down key selects the
+    /// first candidate and the up key the last.
+    fn step_command(&mut self, delta: isize) {
+        let count = commands::completing(&self.command.text).count();
+        if count == 0 {
+            return;
+        }
+        let next = match self.command.selected {
+            Some(index) => (index + count).saturating_add_signed(delta) % count,
+            None if delta >= 0 => 0,
+            None => count - 1,
+        };
+        self.command.selected = Some(next);
+    }
+
+    /// Tab completion (ADR-0048): extends the text to the longest common prefix of the
+    /// matching command names. An ambiguous prefix that is already that common prefix stays
+    /// as it is; the completion list shows the candidates.
+    fn complete_command(&mut self) {
+        let names: Vec<&str> = commands::completing(&self.command.text)
+            .map(|command| command.name)
+            .collect();
+        let Some(prefix) = longest_common_prefix(&names) else {
+            return;
+        };
+        if prefix.len() > self.command.text.len() {
+            self.command.text = prefix;
+            self.command.selected = None;
+        }
+    }
+
+    fn execute_command(&mut self, command: &commands::Command) {
+        match &command.effect {
+            commands::Effect::Sort(sort) => {
+                self.tree.set_sort(*sort);
+                self.save_session();
+                self.say(Level::Info, command.description);
+            }
+            commands::Effect::Action(action) => self.apply(action.clone()),
+            commands::Effect::Play => {
+                if self.transport() != Some(Transport::Playing) {
+                    self.toggle_play();
+                }
+            }
+            commands::Effect::Pause => {
+                if self.transport() == Some(Transport::Playing) {
+                    self.toggle_play();
+                }
+            }
         }
     }
 
@@ -2691,6 +2822,17 @@ impl App {
                     || c.rubber_at.is_some()
                     || (c.transport == Transport::Playing && c.media != Media::Failed)
             });
+        let command_hints: Vec<(String, String)> = if self.command.focused {
+            commands::completing(&self.command.text)
+                .map(|command| (command.name.to_owned(), command.description.to_owned()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let command_selected = self
+            .command
+            .selected
+            .filter(|index| *index < command_hints.len());
         ViewModel {
             root: self.tree.root().to_path_buf(),
             focus: self.focus,
@@ -2699,6 +2841,12 @@ impl App {
                 focused: self.search.focused,
             },
             search_hints,
+            command: CommandBox {
+                text: self.command.text.clone(),
+                focused: self.command.focused,
+            },
+            command_hints,
+            command_selected,
             tree,
             tree_visible: self.views.tree,
             shelves,
@@ -2753,6 +2901,9 @@ impl AppHandle for App {
                 } else if self.search.focused {
                     let term = format!("{}{text}", self.search.term);
                     self.set_term(term);
+                } else if self.command.focused {
+                    self.command.text.push_str(&text);
+                    self.command.selected = None;
                 }
             }
             Input::Action(action) => self.apply(action),
@@ -2922,6 +3073,23 @@ fn now_playing(cur: &Current) -> NowPlaying {
         hand: cur.rubber_hand,
         scrubbing: cur.rubber_at.is_some() || cur.spun_up_at.is_some(),
     }
+}
+
+/// The longest common prefix of `names`; `None` when the list is empty. Command names are
+/// ASCII, but the result is still cut on a character boundary.
+fn longest_common_prefix(names: &[&str]) -> Option<String> {
+    let first = names.first()?;
+    let mut end = first.len();
+    for name in &names[1..] {
+        end = end.min(name.len());
+        while end > 0 && first.as_bytes()[..end] != name.as_bytes()[..end] {
+            end -= 1;
+        }
+    }
+    while !first.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(first[..end].to_owned())
 }
 
 fn display_name(path: &Path) -> String {

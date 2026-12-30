@@ -23,7 +23,7 @@ use crate::analysis::{
     DecodeError, Decoder, Facet, FacetFile, FacetKey, FacetKind, FacetStore, FileAnalyzer,
     Priority, Provenance, ProviderInfo,
 };
-use crate::event::{AdapterEvent, DirEntry, EventSink};
+use crate::event::{AdapterEvent, DirEntry, EntryTimes, EventSink};
 use crate::index::{
     IndexPersistence, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexSnapshotStore,
     IndexStatus, IndexStoreError, LibrarySnapshot, ScanCheckpoint, ScanCoverage, StoredIndex,
@@ -473,6 +473,7 @@ fn entry(path: &Path, kind: EntryKind) -> DirEntry {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         kind,
+        times: EntryTimes::default(),
     }
 }
 

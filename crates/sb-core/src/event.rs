@@ -6,7 +6,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -108,6 +108,18 @@ pub struct DirEntry {
     /// The display name (final path component, lossily decoded).
     pub name: String,
     pub kind: EntryKind,
+    /// The entry's filesystem times, for the tree's folder sort modes (ADR-0048). An adapter
+    /// that cannot provide a time leaves it `None`; missing values sort after present ones.
+    pub times: EntryTimes,
+}
+
+/// The filesystem times of a listed entry (ADR-0048). `changed` is the Unix ctime:
+/// metadata last changed, not creation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryTimes {
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub changed: Option<SystemTime>,
 }
 
 type WakeFn = Box<dyn Fn() + Send + Sync>;

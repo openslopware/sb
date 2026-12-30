@@ -36,6 +36,7 @@ fn session(root: &str) -> Session {
         tree: TreeSession {
             expanded: vec![format!("{root}/drums").into(), format!("{root}/fx").into()],
             cursor: Some(format!("{root}/drums/kick.wav").into()),
+            sort: Default::default(),
         },
         shelves: ShelvesSession {
             expanded: vec![keepers.clone()],

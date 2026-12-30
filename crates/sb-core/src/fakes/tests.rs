@@ -1,6 +1,6 @@
 use super::*;
 use crate::analysis::{AudioSpec, Basis, Codec, FacetValue, Tempo};
-use crate::event::{EventQueue, event_channel};
+use crate::event::{EntryTimes, EventQueue, event_channel};
 use crate::index::{FileStamp, IndexNode};
 use crate::input::{Action, Input, Key, KeyPress, Pane};
 use crate::session::Session;
@@ -222,6 +222,7 @@ fn fake_library_search_matches_its_tree_with_the_shared_matcher() {
             path: "/outside/kick_03.wav".into(),
             name: "kick_03.wav".into(),
             kind: EntryKind::File,
+            times: EntryTimes::default(),
         }],
     );
 
@@ -377,6 +378,7 @@ fn fake_library_default_scan_reports_counts_generation_and_soft_failures() {
             path: "/outside/other.wav".into(),
             name: "other.wav".into(),
             kind: EntryKind::File,
+            times: EntryTimes::default(),
         }],
     );
 

@@ -556,12 +556,16 @@ impl Frontend {
             }
             self.loop_key(event);
             let view = self.app.view();
-            let text_mode =
-                matches!(view.modal, Some(Modal::ShelfPicker { .. })) || view.search.focused;
+            let text_mode = matches!(view.modal, Some(Modal::ShelfPicker { .. }))
+                || view.search.focused
+                || view.command.focused;
             // The tempo pane is not a text entry and not a modal: browsing stays true while
             // it holds focus, so the wave and hold keys keep working; its own keys resolve
             // in the app's pane context.
-            let browsing = view.modal.is_none() && view.help.is_none() && !view.search.focused;
+            let browsing = view.modal.is_none()
+                && view.help.is_none()
+                && !view.search.focused
+                && !view.command.focused;
             let looping = view
                 .now_playing
                 .as_ref()
@@ -673,7 +677,8 @@ impl Frontend {
                 let free = modifiers.is_none()
                     && view.modal.is_none()
                     && view.help.is_none()
-                    && !view.search.focused;
+                    && !view.search.focused
+                    && !view.command.focused;
                 *pressed && (self.waveform.hold_key || free)
             }
             Event::WindowFocused(false) => false,
@@ -2541,6 +2546,9 @@ fn pill_button(
 }
 
 fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>) {
+    // The bar's rect, captured before any allocation shrinks the child uis: the completion
+    // list anchors to it.
+    let bar = ui.max_rect();
     // Flags first, so long index and transient messages truncate instead of pushing them out.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2633,10 +2641,64 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             );
             index_status_line(ui, view);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                status_line(ui, view)
+                if view.command.focused {
+                    command_line(ui, view);
+                } else {
+                    status_line(ui, view);
+                }
             });
         });
     });
+    // The completion list while the command entry holds focus (ADR-0048), opened above the
+    // status bar the way the search hints open below their input. Driven by the view state,
+    // so Enter, Esc and click-away dismiss it together with the focus; non-interactable so
+    // clicks pass through to the panes beneath.
+    if view.command.focused && !view.command_hints.is_empty() {
+        egui::Area::new(egui::Id::unique("command_hints"))
+            .order(egui::Order::Tooltip)
+            .constrain(true)
+            .interactable(false)
+            .anchor(
+                egui::Align2::LEFT_BOTTOM,
+                egui::vec2(bar.left(), bar.top() - 4.0),
+            )
+            .show(ui.ctx(), |ui| {
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().panel_fill)
+                    .show(ui, |ui| {
+                        for (index, (name, description)) in view.command_hints.iter().enumerate() {
+                            let row = |ui: &mut Ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(name).monospace());
+                                    ui.weak(description);
+                                });
+                            };
+                            if view.command_selected == Some(index) {
+                                egui::Frame::new()
+                                    .fill(ui.visuals().selection.bg_fill)
+                                    .show(ui, row);
+                            } else {
+                                row(ui);
+                            }
+                        }
+                    });
+            });
+    }
+}
+
+/// The command entry in the status bar (ADR-0048). The core owns the text and the focus, so
+/// this only paints them; typing reaches the core through its key routing, not an egui text
+/// widget. The trailing underscore is the cursor.
+fn command_line(ui: &mut Ui, view: &ViewModel) {
+    let text = format!(":{}_", view.command.text);
+    ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .monospace()
+                .color(ui.visuals().text_color()),
+        )
+        .truncate(),
+    );
 }
 
 fn index_status_line(ui: &mut Ui, view: &ViewModel) {

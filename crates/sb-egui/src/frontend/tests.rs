@@ -8198,3 +8198,111 @@ fn the_graphs_have_no_standalone_header_labels() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Command entry (ADR-0048): the real App inside the real Frontend.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_command_entry_opens_with_colon_completes_with_tab_and_runs_with_enter() {
+    let (mut h, _, _, app_state) =
+        real_harness(&["a/kick.wav", "b/snare.wav", "c/hat.wav", "top.wav"]);
+
+    // ':' in browse mode arrives as text and resolves through the app keymap.
+    h.frame(vec![text(":")]);
+    assert!(h.view().command.focused, "':' opens the entry");
+    assert_eq!(h.view().command.text, "");
+
+    // While the entry holds focus, typed text reaches the core as text, not key presses.
+    h.frame(vec![text("sort-folders-by-m")]);
+    assert_eq!(h.view().command.text, "sort-folders-by-m");
+    assert_eq!(
+        h.view()
+            .command_hints
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["sort-folders-by-mtime"],
+        "the completion candidates follow the text"
+    );
+    let output = h.frame(vec![]);
+    assert!(
+        !text_rects(&output, ":sort-folders-by-m_").is_empty(),
+        "the entry paints in the status bar with its cursor"
+    );
+    assert!(
+        !text_rects(&output, "sort-folders-by-mtime").is_empty(),
+        "the completion list paints the candidate above the bar"
+    );
+
+    // Tab completes the unique candidate; Enter runs it and closes the entry.
+    h.frame(vec![key(egui::Key::Tab)]);
+    assert_eq!(h.view().command.text, "sort-folders-by-mtime");
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert!(!h.view().command.focused);
+    assert_eq!(h.view().command.text, "");
+    assert_eq!(
+        h.view().status.as_ref().unwrap().text,
+        "folders by modification time, newest first"
+    );
+    let stored = app_state
+        .stored(&StateKey::RootSession("/lib".into()))
+        .expect("the sort command saves the session");
+    let session: sb_core::Session = stored.try_into().unwrap();
+    assert_eq!(session.tree.sort, sb_core::FolderSort::Mtime);
+}
+
+#[test]
+fn typing_in_the_command_entry_never_reaches_the_waveform_keys() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    let zoom_before = h.zoom();
+    h.frame(vec![text(":")]);
+    assert!(h.view().command.focused);
+    // '-', '0' and 'v' are waveform keys in browse mode; in the entry they are text.
+    h.frame(vec![text("-0v")]);
+    assert_eq!(h.view().command.text, "-0v");
+    assert_eq!(h.zoom(), zoom_before, "no waveform zoom while typing");
+    h.frame(vec![key(egui::Key::Escape)]);
+    assert!(!h.view().command.focused);
+    assert_eq!(h.view().command.text, "", "Esc clears the entry");
+}
+
+#[test]
+fn an_unknown_command_warns_and_keeps_the_entry_open() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    h.frame(vec![text(":")]);
+    h.frame(vec![text("nosuch")]);
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert!(h.view().command.focused, "a typo stays open for correction");
+    assert_eq!(
+        h.view().status.as_ref().unwrap().text,
+        "unknown command: nosuch"
+    );
+}
+
+#[test]
+fn cursor_keys_highlight_a_completion_candidate_and_enter_runs_it() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    h.frame(vec![text(":")]);
+    h.frame(vec![text("toggle-")]);
+    assert!(h.view().command.focused);
+    assert_eq!(h.view().command_hints.len(), 8);
+    assert_eq!(h.view().command_selected, None);
+
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(h.view().command_selected, Some(0));
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(h.view().command_selected, Some(1));
+    h.frame(vec![key(egui::Key::ArrowUp)]);
+    assert_eq!(h.view().command_selected, Some(0));
+
+    // Enter runs the highlighted candidate (toggle-shelves), not the typed prefix.
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert!(!h.view().command.focused);
+    assert!(
+        !h.view().shelves_visible,
+        "the highlighted toggle-shelves ran through the real frontend"
+    );
+    assert!(h.view().tree_visible);
+}

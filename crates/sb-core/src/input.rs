@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 pub enum Input {
     /// Resolved by the core's context-aware keymap.
     Key(KeyPress),
-    /// Typed text; the core only consumes it while the shelf picker is open or the search input
-    /// holds keyboard focus (ADR-0046).
+    /// Typed text; the core only consumes it while the shelf picker is open or a text input
+    /// (the search input, ADR-0046, or the command entry, ADR-0048) holds keyboard focus.
     Text(String),
     /// Bypasses the keymap: mouse and touchpad input, and frontend reports such as page size.
     Action(Action),
@@ -211,6 +211,14 @@ pub enum Action {
     SearchDone,
     /// Clear the search term from anywhere, keeping keyboard focus (ADR-0046).
     ClearSearch,
+    /// Focus the command entry in the status bar (ADR-0048); bound to a key and sent by
+    /// frontends for their own command shortcuts.
+    FocusCommand,
+    /// Run the command entry's text as a command (ADR-0048).
+    CommandDone,
+    /// Complete the command entry's text to the longest common prefix of the matching
+    /// command names (ADR-0048).
+    CommandComplete,
     /// Cursor to the next / previous row matching the active search term, wrapping.
     SearchNext,
     SearchPrev,

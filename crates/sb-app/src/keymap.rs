@@ -14,6 +14,9 @@ pub(crate) enum Context {
     Shelves,
     Picker,
     Search,
+    /// The command entry in the status bar (ADR-0048): Enter runs, Tab completes, Esc cancels,
+    /// Backspace deletes; every character key stays free for the command text.
+    Command,
     Confirm,
     Help,
     /// The tempo pane focused, Tap source (ADR-0043): the tap key records, the source
@@ -251,6 +254,7 @@ impl Default for Keymap {
             "search files",
         );
         bind(Global, &[ctrl(Key::Char('l'))], ClearSearch, "clear search");
+        bind(Global, &[ch(':')], FocusCommand, "command entry");
         bind(
             Global,
             &[ch('t')],
@@ -342,6 +346,38 @@ impl Default for Keymap {
         );
         bind(Search, &[plain(Key::Esc)], Cancel, "clear the search");
         bind(Search, &[ctrl(Key::Char('l'))], ClearSearch, "clear search");
+
+        bind(
+            Command,
+            &[plain(Key::Enter)],
+            CommandDone,
+            "run the command",
+        );
+        bind(
+            Command,
+            &[plain(Key::Tab)],
+            CommandComplete,
+            "complete the command",
+        );
+        bind(
+            Command,
+            &[plain(Key::Backspace)],
+            Delete,
+            "delete the last character",
+        );
+        bind(
+            Command,
+            &[plain(Key::Up)],
+            CursorUp,
+            "highlight the previous command",
+        );
+        bind(
+            Command,
+            &[plain(Key::Down)],
+            CursorDown,
+            "highlight the next command",
+        );
+        bind(Command, &[plain(Key::Esc)], Cancel, "cancel the command");
 
         bind(Confirm, &[ch('y'), plain(Key::Enter)], ConfirmYes, "yes");
         bind(Confirm, &[ch('n')], ConfirmNo, "no");
@@ -539,6 +575,48 @@ mod tests {
         for c in ['/', 'f', 'n', 'q', ' '] {
             assert_eq!(map.resolve(&[Context::Search], ch(c)), None, "{c}");
         }
+    }
+
+    #[test]
+    fn the_command_entry_context_leaves_text_keys_free() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.resolve(&[Context::Global], ch(':')),
+            Some(Action::FocusCommand)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Command], plain(Key::Enter)),
+            Some(Action::CommandDone)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Command], plain(Key::Tab)),
+            Some(Action::CommandComplete)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Command], plain(Key::Backspace)),
+            Some(Action::Delete)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Command], plain(Key::Esc)),
+            Some(Action::Cancel)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Command], plain(Key::Up)),
+            Some(Action::CursorUp),
+            "the cursor keys highlight candidates"
+        );
+        assert_eq!(
+            map.resolve(&[Context::Command], plain(Key::Down)),
+            Some(Action::CursorDown)
+        );
+        for c in [':', '/', 'f', 'n', 'q', ' ', 's'] {
+            assert_eq!(map.resolve(&[Context::Command], ch(c)), None, "{c}");
+        }
+        let rows = map.help(&[Context::Global]);
+        assert!(
+            rows.contains(&(":".into(), "command entry".into())),
+            "{rows:?}"
+        );
     }
 
     #[test]

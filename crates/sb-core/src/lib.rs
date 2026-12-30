@@ -56,7 +56,9 @@ pub use analysis::{
     FacetKey, FacetKind, FacetStore, FacetValue, FileAnalyzer, PeakBucket, Peaks, Priority,
     Provenance, ProviderInfo, SelectionPolicy, Tempo, TempoMap, TempoSpan,
 };
-pub use event::{AdapterEvent, DirEntry, EventQueue, EventSink, WakeSlot, event_channel};
+pub use event::{
+    AdapterEvent, DirEntry, EntryTimes, EventQueue, EventSink, WakeSlot, event_channel,
+};
 pub use index::{
     FileStamp, IndexNode, IndexPersistence, IndexSearchHit, IndexSearchQuery, IndexSearchResults,
     IndexSnapshotStore, IndexStatus, IndexStoreError, LibrarySnapshot, ScanCheckpoint,
@@ -69,13 +71,13 @@ pub use ports::{
     MAX_RATE, MIN_RATE, Player, ScrubFeel, SettingsStore, ShelfStore, StoreError, SystemClock,
 };
 pub use search::find as find_match;
-pub use session::{Session, ShelfCursor, ShelvesSession, TreeSession};
+pub use session::{FolderSort, Session, ShelfCursor, ShelvesSession, TreeSession};
 pub use settings::{LoopUnit, SeekStep, SeekStepError, Settings};
 pub use shelf::{AddOutcome, Shelf, ShelfError, ShelfItem, ShelfName, ShelfSet};
 pub use state::{ShelvesState, StateKey, StateStore, StateStoreExt, ViewsState};
 pub use timeline::{Frame, InvalidRegion, Region};
 pub use view::{
-    AppHandle, EntryKind, FolderTempo, HoldWidth, Level, ListView, LivePeak, LiveTempo,
+    AppHandle, CommandBox, EntryKind, FolderTempo, HoldWidth, Level, ListView, LivePeak, LiveTempo,
     LiveTempoPoint, Modal, NowPlaying, PickerItem, PlayState, SearchBox, ShelfRow, Status,
     TempoPane, TempoReading, TreeRow, ViewModel,
 };

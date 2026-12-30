@@ -23,6 +23,25 @@ pub struct TreeSession {
     pub expanded: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<PathBuf>,
+    /// The directory order of the tree (ADR-0048); missing loads as `Iname`.
+    pub sort: FolderSort,
+}
+
+/// The order the tree lists a directory's subdirectories in (ADR-0048). Files always keep the
+/// adapter's natural case-insensitive order; only the directories' order changes. The serde
+/// names match the command names.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderSort {
+    /// Directories first, in natural case-insensitive name order — the adapter's display order.
+    #[default]
+    Iname,
+    /// Newest modification time first.
+    Mtime,
+    /// Newest creation (birth) time first; directories without one sort last.
+    Btime,
+    /// Newest metadata-change time (Unix ctime) first; directories without one sort last.
+    Ctime,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -87,6 +106,7 @@ mod tests {
             tree: TreeSession {
                 expanded: vec!["/home/u/samples/drums".into()],
                 cursor: Some("/home/u/samples/drums/kick.wav".into()),
+                sort: FolderSort::Mtime,
             },
             shelves: ShelvesSession {
                 expanded: vec![name("Keepers")],
@@ -105,6 +125,7 @@ focus = "shelves"
 [tree]
 expanded = ["/home/u/samples/drums"]
 cursor = "/home/u/samples/drums/kick.wav"
+sort = "mtime"
 [shelves]
 expanded = ["Keepers"]
 cursor = { shelf = "Keepers", member = "/home/u/samples/drums/kick.wav" }
@@ -116,6 +137,7 @@ cursor = { shelf = "Keepers", member = "/home/u/samples/drums/kick.wav" }
     fn toml_roundtrip_preserves_every_field() {
         let text = toml::to_string(&full()).unwrap();
         assert!(text.contains("focus = \"shelves\""), "pane form:\n{text}");
+        assert!(text.contains("sort = \"mtime\""), "sort form:\n{text}");
         assert_eq!(toml::from_str::<Session>(&text).unwrap(), full());
 
         let mut on_shelf = full();
@@ -141,5 +163,10 @@ cursor = { shelf = "Keepers", member = "/home/u/samples/drums/kick.wav" }
         assert_eq!(s.focus, Pane::Tree);
         assert_eq!(s.tree.expanded, Vec::<PathBuf>::new());
         assert_eq!(s.tree.cursor, Some("/a.wav".into()));
+        assert_eq!(
+            s.tree.sort,
+            FolderSort::Iname,
+            "a missing sort loads the default"
+        );
     }
 }
