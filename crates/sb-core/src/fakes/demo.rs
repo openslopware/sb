@@ -8,8 +8,8 @@ use crate::input::{Action, Input, Key, KeyPress, Pane};
 use crate::ports::{Clock, SystemClock};
 use crate::timeline::Frame;
 use crate::view::{
-    AppHandle, EntryKind, FolderTempo, HoldWidth, Level, ListView, Modal, NowPlaying, PickerItem,
-    PlayState, SearchBox, ShelfRow, Status, TreeRow, ViewModel,
+    AppHandle, CommandBox, EntryKind, FolderTempo, HoldWidth, Level, ListView, Modal, NowPlaying,
+    PickerItem, PlayState, SearchBox, ShelfRow, Status, TreeRow, ViewModel,
 };
 
 const RATE: u32 = 44_100;
@@ -462,6 +462,8 @@ fn canned_view() -> ViewModel {
         focus: Pane::Tree,
         search: SearchBox::default(),
         search_hints: Vec::new(),
+        command: CommandBox::default(),
+        command_hints: Vec::new(),
         tree: ListView {
             rows: tree,
             cursor: Some(3),

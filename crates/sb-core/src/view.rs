@@ -36,6 +36,11 @@ pub struct ViewModel {
     /// (ADR-0046). `(keys, description)` rows produced from the app keymap, so they cannot
     /// drift from the real bindings.
     pub search_hints: Vec<(String, String)>,
+    /// The command entry in the status bar (ADR-0048).
+    pub command: CommandBox,
+    /// Completion candidates for the command entry while it holds focus (ADR-0048):
+    /// `(name, description)` rows of the commands matching the current text.
+    pub command_hints: Vec<(String, String)>,
     pub tree: ListView<TreeRow>,
     /// Whether the file browser (tree pane) is shown (ADR-0047). App-owned view state,
     /// persisted as the top-level `[views]` table; defaults to visible.
@@ -82,6 +87,8 @@ impl Default for ViewModel {
             focus: Pane::default(),
             search: SearchBox::default(),
             search_hints: Vec::new(),
+            command: CommandBox::default(),
+            command_hints: Vec::new(),
             tree: ListView::default(),
             tree_visible: true,
             shelves: ListView::default(),
@@ -130,6 +137,15 @@ pub enum EntryKind {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchBox {
     pub term: String,
+    pub focused: bool,
+}
+
+/// The command entry in the status bar (ADR-0048): the live command text without the leading
+/// `:`, and whether the entry holds keyboard focus. Always present; an empty text means no
+/// command is being typed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommandBox {
+    pub text: String,
     pub focused: bool,
 }
 
