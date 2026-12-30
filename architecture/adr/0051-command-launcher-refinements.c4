@@ -1,0 +1,11 @@
+views {
+  view adr_0051 {
+    title 'ADR-0051: command launcher matching and selection refinements'
+    include user, sb.egui.keys, sb.app.keymap, sb.app.commands
+    exclude * -> *
+    include user -> sb.egui.keys,
+      sb.egui.keys -> sb.app.keymap,
+      sb.egui.keys -> sb.app.commands,
+      * -> * where metadata.adr is 'ADR-0051'
+  }
+}
