@@ -804,6 +804,11 @@ impl SqliteIndexStore {
         self.generation.load(Ordering::SeqCst)
     }
 
+    /// The facet generation loaded at open, for the session layer's cross-session floor.
+    pub(crate) fn facet_generation(&self) -> u64 {
+        self.facet_generation.load(Ordering::SeqCst)
+    }
+
     /// Consistent live backup of the whole database via `VACUUM INTO`. Safe while the source
     /// runs in WAL mode; the destination must not exist yet.
     pub(crate) fn backup_to(&self, destination: &Path) -> Result<(), IndexStoreError> {
@@ -995,6 +1000,44 @@ pub(crate) fn open_xdg(xdg_dir: &Path, root: &Path, key: &str) -> Result<OpenedS
     open_database(&dir.join(format!("{key}.sqlite")), StoreKind::Xdg, root)
 }
 
+/// The root-local database path, for recovery-state classification outside the open path.
+pub(crate) fn root_local_db_path(root: &Path) -> PathBuf {
+    root.join(ROOT_LOCAL_DIR).join(ROOT_LOCAL_DB)
+}
+
+/// The XDG database path for `key`, for recovery-state classification outside the open path.
+pub(crate) fn xdg_db_path(xdg_dir: &Path, key: &str) -> PathBuf {
+    xdg_dir.join(XDG_STORE_DIR).join(format!("{key}.sqlite"))
+}
+
+/// Which WAL recovery sidecar (`-wal`/`-shm`) exists next to `path`, if any.
+///
+/// The session layer calls this while holding the exclusive interprocess lock: lock held
+/// plus sidecars present means no live process has the database open, so the sidecars are
+/// crash-left recovery state and the store must be bypassed, exactly like
+/// [`ensure_no_wal_recovery_state`]. A symlinked sidecar counts as present (bypassing is
+/// the safe direction); the open paths reject symlinked sidecars separately.
+pub(crate) fn recovery_sidecar_present(path: &Path) -> Result<Option<&'static str>, OpenError> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(Path::new(&sidecar)) {
+            Ok(_) => return Ok(Some(suffix)),
+            // NotFound: no sidecar. NotADirectory: a path component is a plain file, so no
+            // sidecar can exist either; the open path reports the real problem.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => {
+                return Err(OpenError::Failed(format!(
+                    "cannot stat {}: {error}",
+                    PathBuf::from(sidecar).display()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Rejects a symbolic link at an app-owned path before any follow-up metadata or I/O operation.
 /// Missing paths are fine; the caller's normal creation/existence handling decides what to do.
 fn ensure_not_symlink(path: &Path) -> Result<(), OpenError> {
@@ -1168,16 +1211,25 @@ fn open_read_write(path: &Path, create: bool) -> Result<Connection, rusqlite::Er
     Connection::open_with_flags(path, flags)
 }
 
-fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, OpenError> {
-    // Even a read-only WAL open can create or update SHM before the schema version is known.
-    // Recovery state is therefore bypassed whole, not inspected and cleaned up afterwards.
-    ensure_no_wal_recovery_state(path)?;
-    // Nothing below this probe may write until ownership and supported versions are established.
-    // In particular, a newer or foreign database must not gain sidecars or recover a hot journal
-    // merely because an older client inspected it.
-    let conn = open_read_only(path)
-        .map_err(|error| OpenError::Failed(format!("cannot open {}: {error}", path.display())))?;
+/// The read-only probe's verdict on an existing database, before any read-write open.
+enum Probe {
+    /// An accepted schema version with matching filter/encoding and no root collision.
+    Open(u64),
+    /// App-owned but unusable content: a write session quarantines and rebuilds.
+    Rebuild { tag: &'static str, reason: String },
+    /// Leave untouched and bypass.
+    Bypass(OpenError),
+}
 
+/// Probes an existing database read-only: schema version, XDG root collision, and
+/// filter/encoding versions. Nothing here may write; a newer or foreign database must not
+/// gain sidecars or recover a hot journal merely because a client inspected it.
+fn probe_existing(
+    conn: &Connection,
+    path: &Path,
+    kind: StoreKind,
+    root: &Path,
+) -> Result<Probe, OpenError> {
     // Probe the schema version. The error decides between "app-owned but corrupt" (rebuild),
     // "not our database" (bypass untouched) and real I/O failures.
     let schema_version = {
@@ -1192,14 +1244,14 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
             Ok(Some(bytes)) => match decode_u64_bytes(&bytes) {
                 Ok(version) => version,
                 Err(_) => {
-                    return Ok(Existing::Rebuild {
+                    return Ok(Probe::Rebuild {
                         tag: "corrupt",
                         reason: format!("{} has a malformed schema version", path.display()),
                     });
                 }
             },
             Ok(None) => {
-                return Ok(Existing::Bypass(OpenError::Unknown(format!(
+                return Ok(Probe::Bypass(OpenError::Unknown(format!(
                     "{} is not an app index database; leaving it untouched",
                     path.display()
                 ))));
@@ -1210,7 +1262,7 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
                     ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt
                 ) =>
             {
-                return Ok(Existing::Rebuild {
+                return Ok(Probe::Rebuild {
                     tag: "corrupt",
                     reason: format!("{} is not a readable SQLite database", path.display()),
                 });
@@ -1218,7 +1270,7 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
             Err(rusqlite::Error::SqliteFailure(_, Some(ref message)))
                 if message.contains("no such table") =>
             {
-                return Ok(Existing::Bypass(OpenError::Unknown(format!(
+                return Ok(Probe::Bypass(OpenError::Unknown(format!(
                     "{} has no index meta table; leaving it untouched",
                     path.display()
                 ))));
@@ -1234,7 +1286,7 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
 
     match schema_version {
         version if version > SCHEMA_VERSION => {
-            return Ok(Existing::Bypass(OpenError::Unsupported(format!(
+            return Ok(Probe::Bypass(OpenError::Unsupported(format!(
                 "schema {version} in {} is newer than the supported {SCHEMA_VERSION}; leaving it untouched",
                 path.display()
             ))));
@@ -1242,7 +1294,7 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
         SCHEMA_VERSION_V1 | SCHEMA_VERSION_V2 | SCHEMA_VERSION_V3 | SCHEMA_VERSION_V4
         | SCHEMA_VERSION => {}
         version => {
-            return Ok(Existing::Bypass(OpenError::Unknown(format!(
+            return Ok(Probe::Bypass(OpenError::Unknown(format!(
                 "unrecognized schema {version} in {}; leaving it untouched",
                 path.display()
             ))));
@@ -1251,16 +1303,16 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
 
     if kind == StoreKind::Xdg {
         // The raw root in meta detects SHA-256 key collisions; a mismatch is never overwritten.
-        match meta_get(&conn, META_ROOT) {
+        match meta_get(conn, META_ROOT) {
             Ok(Some(stored)) if stored.as_slice() == os_str_bytes(root.as_os_str()).as_ref() => {}
             Ok(Some(_)) => {
-                return Ok(Existing::Bypass(OpenError::Collision(format!(
+                return Ok(Probe::Bypass(OpenError::Collision(format!(
                     "{} belongs to a different root; leaving it untouched",
                     path.display()
                 ))));
             }
             Ok(None) => {
-                return Ok(Existing::Bypass(OpenError::Collision(format!(
+                return Ok(Probe::Bypass(OpenError::Collision(format!(
                     "{} records no root; leaving it untouched",
                     path.display()
                 ))));
@@ -1276,16 +1328,44 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
 
     // v1 predates these keys and receives them during migration. For v2+, reject newer or
     // invalidated stores before the read-write connection is opened.
-    if schema_version >= SCHEMA_VERSION_V2
-        && let Err(existing) = check_filter_encoding(&conn, path)
-    {
-        return Ok(existing);
+    if schema_version >= SCHEMA_VERSION_V2 {
+        match check_filter_encoding(conn, path) {
+            Ok(()) => {}
+            Err(Existing::Bypass(error)) => return Ok(Probe::Bypass(error)),
+            Err(Existing::Rebuild { tag, reason }) => {
+                return Ok(Probe::Rebuild { tag, reason });
+            }
+            Err(Existing::Open(..)) => unreachable!("a filter/encoding check never opens"),
+        }
     }
-    if schema_version == SCHEMA_VERSION_V1
-        && let Err(existing) = check_v1_filter_encoding(&conn, path)
-    {
-        return Ok(existing);
+    if schema_version == SCHEMA_VERSION_V1 {
+        match check_v1_filter_encoding(conn, path) {
+            Ok(()) => {}
+            Err(Existing::Bypass(error)) => return Ok(Probe::Bypass(error)),
+            Err(Existing::Rebuild { tag, reason }) => {
+                return Ok(Probe::Rebuild { tag, reason });
+            }
+            Err(Existing::Open(..)) => unreachable!("a filter/encoding check never opens"),
+        }
     }
+    Ok(Probe::Open(schema_version))
+}
+
+fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, OpenError> {
+    // Even a read-only WAL open can create or update SHM before the schema version is known.
+    // Recovery state is therefore bypassed whole, not inspected and cleaned up afterwards.
+    ensure_no_wal_recovery_state(path)?;
+    // Nothing below this probe may write until ownership and supported versions are established.
+    // In particular, a newer or foreign database must not gain sidecars or recover a hot journal
+    // merely because an older client inspected it.
+    let conn = open_read_only(path)
+        .map_err(|error| OpenError::Failed(format!("cannot open {}: {error}", path.display())))?;
+
+    let schema_version = match probe_existing(&conn, path, kind, root)? {
+        Probe::Open(version) => version,
+        Probe::Rebuild { tag, reason } => return Ok(Existing::Rebuild { tag, reason }),
+        Probe::Bypass(error) => return Ok(Existing::Bypass(error)),
+    };
     drop(conn);
 
     let conn = open_read_write(path, false)
