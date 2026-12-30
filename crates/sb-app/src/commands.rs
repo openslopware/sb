@@ -2,7 +2,7 @@
 //! the two cannot drift apart. Command names are domain vocabulary; the key bound to open the
 //! entry lives in the keymap, not here.
 
-use sb_core::{Action, FolderSort, Pane};
+use sb_core::{Action, FolderSort, Pane, find_match};
 
 /// One command of the status-bar command entry (ADR-0048).
 pub(crate) struct Command {
@@ -109,11 +109,25 @@ pub(crate) fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|command| command.name == name)
 }
 
-/// The commands whose name starts with `text`, in registry order: the completion candidates.
+/// The commands matching `text` as a case-insensitive substring, in registry order: the
+/// completion candidates (ADR-0051 amendment: substrings match, not only prefixes). An empty
+/// text offers every command. A command whose name equals the text exactly (ignoring case)
+/// ranks first, so typing a full command name highlights that command rather than an earlier
+/// command that merely contains it.
 pub(crate) fn completing(text: &str) -> impl Iterator<Item = &'static Command> {
-    COMMANDS
-        .iter()
-        .filter(move |command| command.name.starts_with(text))
+    let mut exact = Vec::new();
+    let mut rest = Vec::new();
+    for command in COMMANDS {
+        if !text.is_empty() && find_match(command.name, text).is_none() {
+            continue;
+        }
+        if !text.is_empty() && command.name.eq_ignore_ascii_case(text) {
+            exact.push(command);
+        } else {
+            rest.push(command);
+        }
+    }
+    exact.into_iter().chain(rest)
 }
 
 #[cfg(test)]
@@ -142,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn find_is_exact_and_completing_is_a_prefix_match() {
+    fn find_is_exact_and_completing_matches_substrings() {
         assert_eq!(find("play").unwrap().name, "play");
         assert!(find("pla").is_none(), "find does not complete");
         assert!(find(" toggle-files").is_none(), "find does not trim");
@@ -163,5 +177,33 @@ mod tests {
         );
         assert_eq!(completing("").count(), COMMANDS.len());
         assert_eq!(completing("zzz").count(), 0);
+    }
+
+    #[test]
+    fn completing_matches_substrings_case_insensitively() {
+        assert_eq!(
+            completing("time").map(|c| c.name).collect::<Vec<_>>(),
+            [
+                "sort-folders-by-mtime",
+                "sort-folders-by-btime",
+                "sort-folders-by-ctime"
+            ],
+            "a substring in the middle matches"
+        );
+        assert_eq!(
+            completing("SHE").map(|c| c.name).collect::<Vec<_>>(),
+            ["toggle-shelves"],
+            "matching ignores case"
+        );
+        assert_eq!(
+            completing("folders").count(),
+            4,
+            "a substring shared by the sort commands matches all of them"
+        );
+        assert_eq!(
+            completing("play").map(|c| c.name).collect::<Vec<_>>(),
+            ["play", "toggle-play-next", "toggle-play-on-select"],
+            "an exact match ranks first, then registry order"
+        );
     }
 }

@@ -1,6 +1,12 @@
+> **AMENDED by ADR-0051** — the completion matching (substrings, exact match ranks first), the
+> highlight behavior (follows the first match while typing; last selection remembered) and the
+> completion list placement (right of the text cursor) are refined by
+> [ADR-0051](0051-command-launcher-refinements.md). Everything else in this ADR stands. Body
+> unchanged for history.
+
 # ADR-0048: Command entry and folder sort orders
 
-- Status: accepted
+- Status: accepted (amended by ADR-0051: matching, highlight and popup placement only; everything else stands)
 - Date: 2026-12-30
 - View: adr_0048 (`architecture/images/adr/adr_0048.png`)
 - Builds on: ADR-0046 (core-owned text input pattern), ADR-0047 (status-bar pills and view toggles)

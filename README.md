@@ -119,7 +119,7 @@ Press `?` in the app for the full list.
 | `Left` / `Right` | Seek (`Shift` for bigger steps) |
 | `r` | Restart the file |
 | `/`, `n`, `N` | Search visible rows, next / previous match |
-| `:` | Command entry in the status bar: type a command, `Tab` completes, `Enter` runs, `Esc` cancels — sort the folders (`:sort-folders-by-iname` / `…-mtime` / `…-btime` / `…-ctime`, newest first, tracks keep their name order), toggle the panes and modes, `:play` / `:pause` |
+| `:` | Command entry in the status bar: type any part of a command (substrings match, an exact name ranks first), `Up`/`Down` pick a match, `Tab` completes, `Enter` runs the highlighted match, `Esc` cancels; the last pick is remembered on reopening — sort the folders (`:sort-folders-by-iname` / `…-mtime` / `…-btime` / `…-ctime`, newest first, tracks keep their name order), toggle the panes and modes, `:play` / `:pause` |
 | `s` / `S` | Add to a shelf / add to the last-used shelf |
 | `Tab` | Cycle focus through the visible panes (file browser, shelves, tempo); with every list pane hidden, brings back the most recently hidden one |
 | `f` / `c` / `p` | Show / hide the file browser / shelves / tempo pane — the player always stays and takes the freed space |

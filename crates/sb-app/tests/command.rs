@@ -271,15 +271,23 @@ fn the_colon_key_is_bound_globally_and_the_entry_context_takes_the_editing_keys(
 }
 
 #[test]
-fn cursor_keys_highlight_a_candidate_and_enter_runs_it() {
+fn typing_focuses_the_first_match_and_the_cursor_keys_move_the_highlight() {
     let mut h = setup(&["a.wav"]).build();
     h.ch(':');
-    h.text("toggle-");
-    assert_eq!(h.view().command_selected, None);
-    assert_eq!(h.view().command_hints.len(), 8);
+    assert_eq!(
+        h.view().command_selected,
+        Some(0),
+        "an empty text offers every command, first highlighted"
+    );
 
-    h.press(Key::Down);
-    assert_eq!(h.view().command_selected, Some(0));
+    h.text("toggle-");
+    assert_eq!(h.view().command_hints.len(), 8);
+    assert_eq!(
+        h.view().command_selected,
+        Some(0),
+        "typing focuses the first match (ADR-0051)"
+    );
+
     h.press(Key::Down);
     assert_eq!(h.view().command_selected, Some(1));
     h.press(Key::Up);
@@ -312,34 +320,51 @@ fn cursor_keys_highlight_a_candidate_and_enter_runs_it() {
 }
 
 #[test]
-fn editing_the_text_resets_the_highlight() {
+fn editing_the_text_moves_the_highlight_to_the_first_match() {
     let mut h = setup(&["a.wav"]).build();
     h.ch(':');
-    h.press(Key::Down);
+    h.text("toggle-t");
+    assert_eq!(
+        h.view()
+            .command_hints
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["toggle-tempo"]
+    );
     assert_eq!(h.view().command_selected, Some(0));
 
-    h.text("s");
-    assert_eq!(
-        h.view().command_selected,
-        None,
-        "typing resets the highlight"
-    );
     h.press(Key::Down);
-    assert_eq!(h.view().command_selected, Some(0));
-    h.press(Key::Backspace);
     assert_eq!(
         h.view().command_selected,
-        None,
-        "backspace resets the highlight"
+        Some(0),
+        "one candidate, wraps to itself"
+    );
+    h.text("empo");
+    assert_eq!(
+        h.view().command_selected,
+        Some(0),
+        "typing keeps the focus on the first match"
+    );
+    h.press(Key::Backspace);
+    h.press(Key::Backspace);
+    h.press(Key::Backspace);
+    h.press(Key::Backspace);
+    assert_eq!(h.view().command.text, "toggle-t");
+    assert_eq!(
+        h.view().command_selected,
+        Some(0),
+        "backspace re-focuses the first match"
     );
 
     h.text("zzz");
-    h.press(Key::Down);
     assert_eq!(
         h.view().command_selected,
         None,
         "no candidates, nothing to highlight"
     );
+    h.press(Key::Down);
+    assert_eq!(h.view().command_selected, None);
     h.press(Key::Enter);
     assert!(
         h.view().command.focused,
@@ -348,18 +373,61 @@ fn editing_the_text_resets_the_highlight() {
 }
 
 #[test]
-fn esc_clears_the_highlight_with_the_entry() {
+fn substrings_match_and_an_exact_match_ranks_first() {
+    let mut h = setup(&["a.wav"]).build();
+    h.ch(':');
+    h.text("she");
+    assert_eq!(
+        h.view()
+            .command_hints
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["toggle-shelves"],
+        "a substring in the middle matches (ADR-0051)"
+    );
+    h.press(Key::Enter);
+    assert!(!h.view().shelves_visible, "the substring match ran");
+
+    // Typing a full command name highlights that command, not an earlier command that
+    // merely contains it.
+    h.ch(':');
+    h.text("play");
+    assert_eq!(
+        h.view().command_hints[0].0,
+        "play",
+        "the exact match ranks first"
+    );
+    assert_eq!(h.view().command_selected, Some(0));
+}
+
+#[test]
+fn the_last_selection_is_remembered_across_reopening() {
     let mut h = setup(&["a.wav"]).build();
     h.ch(':');
     h.press(Key::Down);
-    assert_eq!(h.view().command_selected, Some(0));
+    h.press(Key::Down);
+    assert_eq!(h.view().command_selected, Some(2));
+    assert_eq!(h.view().command_hints[2].0, "sort-folders-by-btime");
     h.press(Key::Esc);
     assert!(!h.view().command.focused);
     assert_eq!(h.view().command_selected, None);
+
     h.ch(':');
     assert_eq!(
         h.view().command_selected,
-        None,
-        "reopening starts without a highlight"
+        Some(2),
+        "reopening highlights the remembered command (ADR-0051)"
+    );
+    assert_eq!(h.view().command_hints[2].0, "sort-folders-by-btime");
+
+    // An executed command is remembered too.
+    h.press(Key::Enter);
+    assert!(!h.view().command.focused);
+    h.ch(':');
+    assert_eq!(
+        h.view().command_selected,
+        Some(2),
+        "the executed command stays remembered"
     );
 }

@@ -86,10 +86,11 @@ model {
 
       commands = component 'Command entry and folder sort' {
         #accepted
-        description 'A status-bar command entry with core-owned text and focus (the ADR-0046 input pattern), opened by a dedicated keymap binding; one registry shared by prefix completion and execution mirrors the existing view, mode and transport actions, plus the folder sort orders (iname default; mtime/btime/ctime newest first, missing times last, files always in the adapter natural order). The sort applies at row derivation over listings that keep the adapter order, so switching back restores it exactly; the mode persists in the per-root session slice. DirEntry carries EntryTimes, read live by the listing adapter (index-restored nodes carry none)'
+        description 'A status-bar command entry with core-owned text and focus (the ADR-0046 input pattern), opened by a dedicated keymap binding; one registry shared by completion and execution mirrors the existing view, mode and transport actions, plus the folder sort orders (iname default; mtime/btime/ctime newest first, missing times last, files always in the adapter natural order). Completion matches case-insensitive substrings with an exact match ranked first (ADR-0051); the highlight follows the first match while typing, the cursor keys move it, Enter runs it, and the last selection is remembered across reopening; the completion list opens right of the text cursor so the input stays visible. The sort applies at row derivation over listings that keep the adapter order, so switching back restores it exactly; the mode persists in the per-root session slice. DirEntry carries EntryTimes, read live by the listing adapter (index-restored nodes carry none)'
         technology 'sb-app commands + tree'
         link ./adr/0048-command-entry-and-folder-sort.md 'ADR-0048'
-        metadata { adr 'ADR-0048' }
+        link ./adr/0051-command-launcher-refinements.md 'ADR-0051'
+        metadata { adr 'ADR-0048, ADR-0051' }
       }
 
       visibility = component 'View visibility and focus' {
