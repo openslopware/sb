@@ -2671,15 +2671,30 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                     .fill(ui.visuals().panel_fill)
                     .show(ui, |ui| {
                         for (index, (name, description)) in view.command_hints.iter().enumerate() {
+                            // The highlighted row inverts like the file browser's focused
+                            // cursor row: the selection's background fill behind its
+                            // contrasting stroke color, not the default text color (which is
+                            // unreadable on that fill).
+                            let selected = view.command_selected == Some(index);
+                            let visuals = ui.visuals();
+                            let color = if selected {
+                                visuals.selection.stroke.color
+                            } else {
+                                visuals.text_color()
+                            };
                             let row = |ui: &mut Ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(name).monospace());
-                                    ui.weak(description);
+                                    ui.label(RichText::new(name).monospace().color(color));
+                                    if selected {
+                                        ui.label(RichText::new(description).color(color));
+                                    } else {
+                                        ui.weak(description);
+                                    }
                                 });
                             };
-                            if view.command_selected == Some(index) {
+                            if selected {
                                 egui::Frame::new()
-                                    .fill(ui.visuals().selection.bg_fill)
+                                    .fill(visuals.selection.bg_fill)
                                     .show(ui, row);
                             } else {
                                 row(ui);

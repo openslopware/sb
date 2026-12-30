@@ -8350,3 +8350,48 @@ fn substrings_match_and_the_last_selection_is_remembered_through_the_frontend() 
     let selected = h.view().command_selected.expect("a remembered highlight");
     assert_eq!(h.view().command_hints[selected].0, "toggle-shelves");
 }
+
+#[test]
+fn the_highlighted_completion_row_inverts_like_the_file_browser_cursor() {
+    /// The layout-section colors of the painted text `wanted`: egui's Label paints the
+    /// galley's section colors, and `TextShape::fallback_color` is only the unused fallback.
+    fn section_colors(output: &FullOutput, wanted: &str) -> Vec<Color32> {
+        fn collect(shape: &Shape, wanted: &str, out: &mut Vec<Color32>) {
+            match shape {
+                Shape::Text(t) if t.galley.text() == wanted => {
+                    out.extend(t.galley.job.sections.iter().map(|sec| sec.format.color));
+                }
+                Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, wanted, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, wanted, &mut out);
+        }
+        out
+    }
+
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    h.frame(vec![text(":")]);
+    h.frame(vec![text("sort-folders-by-")]);
+    assert_eq!(h.view().command_selected, Some(0));
+    let output = h.frame(vec![]);
+
+    let visuals = h.ctx.global_style().visuals.clone();
+    assert_eq!(
+        section_colors(&output, "sort-folders-by-iname"),
+        vec![visuals.selection.stroke.color],
+        "the highlighted name paints in the selection's contrasting stroke color"
+    );
+    assert_eq!(
+        section_colors(&output, "folders A to Z, tracks in name order"),
+        vec![visuals.selection.stroke.color],
+        "the highlighted description inverts too"
+    );
+    assert_eq!(
+        section_colors(&output, "sort-folders-by-mtime"),
+        vec![visuals.text_color()],
+        "unhighlighted rows keep the default text color"
+    );
+}
