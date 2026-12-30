@@ -148,7 +148,7 @@ pub fn open_stores_with_timeouts(
     // Root-local probe: one try, no waiting.
     match try_lock(&root_lock_path) {
         Ok(Lock::Acquired(file)) => {
-            match probe_store(Selection::RootLocal, canonical_root, xdg_dir, &key) {
+            match sqlite::open_root_local(canonical_root) {
                 Ok(OpenedStore { store, notice }) => {
                     let floors = (store.generation(), store.facet_generation());
                     if let Some(notice) = notice {
@@ -199,7 +199,7 @@ pub fn open_stores_with_timeouts(
         match xdg_dir {
             Some(xdg_dir) => match try_lock(&xdg_lock_path) {
                 Ok(Lock::Acquired(file)) => {
-                    match probe_store(Selection::Xdg, canonical_root, Some(xdg_dir), &key) {
+                    match sqlite::open_xdg(xdg_dir, canonical_root, &key) {
                         Ok(OpenedStore { store, notice }) => {
                             let floors = (store.generation(), store.facet_generation());
                             if let Some(notice) = notice {
@@ -273,33 +273,6 @@ pub fn open_stores_with_timeouts(
     SelectedStore {
         store: inner,
         warning,
-    }
-}
-
-/// One startup probe on an acquired lock: classify recovery state, then open read-write
-/// with full validation. The caller drops the returned store, closing the session.
-fn probe_store(
-    selection: Selection,
-    root: &Path,
-    xdg_dir: Option<&Path>,
-    key: &str,
-) -> Result<OpenedStore, OpenError> {
-    let db_path = match selection {
-        Selection::RootLocal => sqlite::root_local_db_path(root),
-        Selection::Xdg => sqlite::xdg_db_path(xdg_dir.expect("XDG probe has a directory"), key),
-    };
-    if let Some(suffix) = sqlite::recovery_sidecar_present(&db_path)? {
-        let mut sidecar = db_path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        return Err(OpenError::Failed(format!(
-            "cannot safely use {} while {} exists; leaving recovery state untouched",
-            db_path.display(),
-            PathBuf::from(sidecar).display()
-        )));
-    }
-    match selection {
-        Selection::RootLocal => sqlite::open_root_local(root),
-        Selection::Xdg => sqlite::open_xdg(xdg_dir.expect("XDG probe has a directory"), root, key),
     }
 }
 
@@ -524,7 +497,7 @@ impl SessionStore {
                 )));
             }
         };
-        let result = probe_store(Selection::Xdg, &self.root, Some(xdg_dir), &self.key);
+        let result = sqlite::open_xdg(xdg_dir, &self.root, &self.key);
         drop(file);
         result.map(|OpenedStore { store, notice }| {
             let floors = (store.generation(), store.facet_generation());
@@ -603,35 +576,14 @@ impl SessionStore {
                 return Err(OpenFreshError::Failed(IndexStoreError::Io(error)));
             }
         };
-        let fail = |state: &mut SessionState, error: IndexStoreError| {
-            state.health = IndexPersistence::Unavailable;
-            OpenFreshError::Failed(error)
-        };
-        let sidecar = match sqlite::recovery_sidecar_present(&state.db_path) {
-            Ok(present) => present,
-            Err(error) => {
-                drop(lock);
-                return Err(fail(state, IndexStoreError::Unavailable(error.warning())));
-            }
-        };
-        if let Some(suffix) = sidecar {
-            let mut sidecar_path = state.db_path.as_os_str().to_os_string();
-            sidecar_path.push(suffix);
-            drop(lock);
-            return Err(fail(
-                state,
-                IndexStoreError::Unavailable(format!(
-                    "cannot safely use {} while {} exists; leaving recovery state untouched",
-                    state.db_path.display(),
-                    PathBuf::from(sidecar_path).display()
-                )),
-            ));
-        }
         let opened = match self.open_session(state) {
             Ok(opened) => opened,
             Err(error) => {
                 drop(lock);
-                return Err(fail(state, IndexStoreError::Unavailable(error.warning())));
+                state.health = IndexPersistence::Unavailable;
+                return Err(OpenFreshError::Failed(IndexStoreError::Unavailable(
+                    error.warning(),
+                )));
             }
         };
         let OpenedStore { store, notice } = opened;
