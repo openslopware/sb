@@ -106,10 +106,13 @@ prefer failing loudly (e.g. an out-of-disk-space error) over documenting workaro
   codes: 0 = Building, 1 = Complete, 2 = Degraded.
 - Before tracing scan code, count real filesystem errors on the tree (`find <root> -xtype l` for
   broken symlinks, `! -readable` for unreadable dirs) and compare with the recorded counts.
-- A leftover `index.sqlite-shm`/`-wal` sidecar (unclean exit: kill, crash, power loss) makes the
-  app refuse the root-local store — `cannot safely use … while …-shm exists` — and reindex into
-  the XDG fallback. Clean exits remove sidecars automatically; verify no process holds the DB
-  (`pgrep -af samplebrowser`) before deleting them.
+- A leftover `index.sqlite-shm`/`-wal` sidecar makes the app refuse the root-local store —
+  `cannot safely use … while …-shm exists` — and fall back to XDG/volatile (ADR-0049: the
+  flock is held only during an operation, so lock free + sidecars means crash-left — unclean
+  exit, kill, crash, power loss — or an external tool holding the DB open, a safe false
+  positive). Clean session closes remove sidecars automatically; before deleting them verify
+  no process holds the DB (`pgrep -af samplebrowser`, plus `fuser`/`lsof` on the sidecars for
+  external tools).
 
 ### Schema bumps (sb-index sqlite)
 

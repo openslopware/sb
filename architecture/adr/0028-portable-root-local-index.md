@@ -1,6 +1,16 @@
+> **SUPERSEDED in part by ADR-0049.** The single-writer lock lifetime ("Initially enforce
+> one writer per canonical root with an interprocess lock outside the media root; a second
+> process uses the XDG fallback or volatile memory and reports why") and the clause "SQLite
+> busy/lock failure also disables root-local persistence rather than risking a write" are
+> replaced by per-operation sessions ([ADR-0049](0049-on-demand-index-sessions.md)): the
+> flock is held only during an operation, instances share the store, and contention
+> propagates instead of disabling persistence. Everything else — root-local layout, path
+> encoding, generations, checkpoints, freshness — still stands. Body kept unchanged for
+> history.
+
 # ADR-0028: Make the metadata index portable with the library
 
-- Status: accepted
+- Status: superseded in part by ADR-0049 (single-writer lock lifetime); rest accepted
 - Date: 2026-12-23
 - View: adr_0028 (`architecture/images/adr/adr_0028.png`)
 - Narrows: ADR-0006's index location and keying; extends its closed facet model later for tags/artwork. The analyzer SPI, lanes, and provider versioning remain unchanged.

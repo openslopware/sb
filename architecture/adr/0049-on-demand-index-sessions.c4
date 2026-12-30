@@ -1,0 +1,11 @@
+views {
+  view adr_0049 {
+    title 'ADR-0049: on-demand index sessions share the store between instances'
+    include sb.library.indexer, sb.indexStore, sb.portableDb, sb.metaDb
+    exclude * -> *
+    include sb.library.indexer -> sb.indexStore,
+      sb.indexStore -> sb.portableDb,
+      sb.indexStore -> sb.metaDb,
+      * -> * where metadata.adr is 'ADR-0049'
+  }
+}
