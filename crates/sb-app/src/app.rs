@@ -209,6 +209,9 @@ struct CommandLine {
     text: String,
     focused: bool,
     selected: Option<usize>,
+    /// The last explicitly highlighted or executed command, remembered across entry
+    /// close/reopen (ADR-0051 amendment). In-memory only; not persisted.
+    last_selected: Option<String>,
 }
 
 struct Audition {
@@ -688,7 +691,7 @@ impl App {
             }
             Action::Delete if self.command.focused => {
                 self.command.text.pop();
-                self.command.selected = None;
+                self.follow_first_match();
             }
             Action::Delete => self.delete_in_shelves(),
             Action::ExportShelf => self.export_selected_shelf(),
@@ -1809,27 +1812,50 @@ impl App {
         }
     }
 
-    // ---- command entry (ADR-0048) ----
+    // ---- command entry (ADR-0048, refined by ADR-0051) ----
 
     /// Opens the command entry in the status bar with an empty text, leaving the search input
-    /// if it holds focus: the two text entries are mutually exclusive.
+    /// if it holds focus: the two text entries are mutually exclusive. The highlight starts on
+    /// the remembered command when it is still offered, else on the first candidate.
     fn open_command(&mut self) {
         self.search.focused = false;
         self.command.text.clear();
-        self.command.selected = None;
         self.command.focused = true;
+        self.command.selected = self.initial_selection();
     }
 
-    /// Leaves the command entry without running anything.
+    /// The highlight when the entry opens (ADR-0051 amendment): the remembered command's
+    /// position among the candidates, else the first candidate.
+    fn initial_selection(&self) -> Option<usize> {
+        let names: Vec<&str> = commands::completing(&self.command.text)
+            .map(|command| command.name)
+            .collect();
+        if let Some(name) = self.command.last_selected.as_deref()
+            && let Some(index) = names.iter().position(|candidate| *candidate == name)
+        {
+            return Some(index);
+        }
+        (!names.is_empty()).then_some(0)
+    }
+
+    /// Leaves the command entry without running anything; the remembered command stays.
     fn close_command(&mut self) {
         self.command.focused = false;
         self.command.text.clear();
         self.command.selected = None;
     }
 
+    /// After the text changed, the highlight follows the first matching candidate
+    /// (ADR-0051 amendment).
+    fn follow_first_match(&mut self) {
+        self.command.selected =
+            (commands::completing(&self.command.text).next().is_some()).then_some(0);
+    }
+
     /// Runs the entry's text. A highlighted candidate runs directly; otherwise a known command
     /// executes and the entry closes, while an unknown name keeps the entry open and reports
-    /// the error, so a typo can be corrected in place.
+    /// the error, so a typo can be corrected in place. An executed command becomes the
+    /// remembered selection (ADR-0051 amendment).
     fn run_command(&mut self) {
         let selected = self.command.selected.and_then(|index| {
             commands::completing(&self.command.text)
@@ -1843,13 +1869,15 @@ impl App {
             self.say(Level::Warn, format!("unknown command: {text}"));
             return;
         };
+        self.command.last_selected = Some(command.name.to_owned());
         self.close_command();
         self.execute_command(command);
     }
 
     /// Moves the highlighted completion candidate by `delta`, wrapping around the candidates
     /// matching the current text (ADR-0048). Without a highlight, the down key selects the
-    /// first candidate and the up key the last.
+    /// first candidate and the up key the last. The newly highlighted command becomes the
+    /// remembered selection (ADR-0051 amendment).
     fn step_command(&mut self, delta: isize) {
         let count = commands::completing(&self.command.text).count();
         if count == 0 {
@@ -1861,11 +1889,17 @@ impl App {
             None => count - 1,
         };
         self.command.selected = Some(next);
+        if let Some(command) = commands::completing(&self.command.text).nth(next) {
+            self.command.last_selected = Some(command.name.to_owned());
+        }
     }
 
-    /// Tab completion (ADR-0048): extends the text to the longest common prefix of the
-    /// matching command names. An ambiguous prefix that is already that common prefix stays
-    /// as it is; the completion list shows the candidates.
+    /// Tab completion (ADR-0048, guarded by ADR-0051): extends the text to the longest common
+    /// prefix of the matching command names, but only when that prefix still starts with the
+    /// typed text — with substring matching (ADR-0051) the candidates may share no prefix with
+    /// it, and replacing the text with an unrelated prefix would lose what the user typed. An
+    /// ambiguous prefix that is already that common prefix stays as it is; the completion list
+    /// shows the candidates.
     fn complete_command(&mut self) {
         let names: Vec<&str> = commands::completing(&self.command.text)
             .map(|command| command.name)
@@ -1873,9 +1907,9 @@ impl App {
         let Some(prefix) = longest_common_prefix(&names) else {
             return;
         };
-        if prefix.len() > self.command.text.len() {
+        if prefix.len() > self.command.text.len() && prefix.starts_with(&self.command.text) {
             self.command.text = prefix;
-            self.command.selected = None;
+            self.follow_first_match();
         }
     }
 
@@ -2903,7 +2937,7 @@ impl AppHandle for App {
                     self.set_term(term);
                 } else if self.command.focused {
                     self.command.text.push_str(&text);
-                    self.command.selected = None;
+                    self.follow_first_match();
                 }
             }
             Input::Action(action) => self.apply(action),
