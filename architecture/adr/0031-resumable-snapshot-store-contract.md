@@ -1,4 +1,4 @@
-> **SUPERSEDED in part by ADR-0049.** The lock-lifetime sentences in "Root identity and
+> **SUPERSEDED in part by ADR-0049 and ADR-0050.** The lock-lifetime sentences in "Root identity and
 > fallback" ("A process falling back from root-local holds the XDG lock too, preventing two
 > XDG writers", and contention on either lock reporting `Locked` as a sticky selection
 > outcome) and the contention-failover behavior in "Checkpoint and generation rules" are
@@ -10,7 +10,7 @@
 
 # ADR-0031: Resumable snapshot store contract and fallback semantics
 
-- Status: superseded in part by ADR-0049 (lock lifetime, contention failover); rest accepted
+- Status: superseded in part by ADR-0049 (lock lifetime, contention failover) and ADR-0050 (crash-left bypass); rest accepted
 - Date: 2026-12-23
 - View: adr_0031 (`architecture/images/adr/adr_0031.png`)
 - Builds on: ADR-0027, ADR-0028, ADR-0029

@@ -1,6 +1,6 @@
 # ADR-0049: On-demand index sessions share the store between instances
 
-- Status: accepted
+- Status: accepted; amended by ADR-0050 (filesystem-aware journal mode, native crash recovery)
 - Date: 2026-12-30
 - View: adr_0049 (`architecture/images/adr/adr_0049.png`)
 - Supersedes in part: ADR-0028 (single-writer lock lifetime), ADR-0031 (lock lifetime and
