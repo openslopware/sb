@@ -2666,11 +2666,20 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                 egui::Frame::group(ui.style())
                     .fill(ui.visuals().panel_fill)
                     .show(ui, |ui| {
-                        for (name, description) in &view.command_hints {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).monospace());
-                                ui.weak(description);
-                            });
+                        for (index, (name, description)) in view.command_hints.iter().enumerate() {
+                            let row = |ui: &mut Ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(name).monospace());
+                                    ui.weak(description);
+                                });
+                            };
+                            if view.command_selected == Some(index) {
+                                egui::Frame::new()
+                                    .fill(ui.visuals().selection.bg_fill)
+                                    .show(ui, row);
+                            } else {
+                                row(ui);
+                            }
                         }
                     });
             });

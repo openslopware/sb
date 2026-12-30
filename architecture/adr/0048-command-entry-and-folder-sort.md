@@ -29,13 +29,17 @@ app needs one discoverable place to reach all of them without remembering every 
   flags, the hold-width cycle, and the folder sorts below. `:play` and `:pause` resolve
   against the current transport inside the app (play unless playing, pause unless playing),
   so no new transport actions enter the core contract.
-- **Completion by prefix.** While the entry holds focus, the view carries the matching
-  commands (`ViewModel.command_hints`) and the frontend lists them above the status bar. The
-  completion binding extends the text to the longest common prefix of the candidates; an
-  ambiguous prefix that already is that common prefix stays, and the list shows the
-  candidates. The confirm binding runs the text: a known command executes and the entry
-  closes; an unknown name warns on the status line and keeps the entry open so a typo can be
-  corrected in place. The cancel binding closes the entry and clears the text; the delete
+- **Completion by prefix, with cursor-key selection.** While the entry holds focus, the view
+  carries the matching commands (`ViewModel.command_hints`) and the frontend lists them above
+  the status bar. The completion binding extends the text to the longest common prefix of the
+  candidates; an ambiguous prefix that already is that common prefix stays, and the list shows
+  the candidates. The cursor bindings highlight a candidate (`ViewModel.command_selected`),
+  wrapping through the list — the down key from no highlight selects the first candidate, the up
+  key the last — and the frontend paints the highlighted row; editing the text (typing, delete,
+  completion) clears the highlight. The confirm binding runs the highlighted candidate when one
+  is highlighted and the text otherwise: a known command executes and the entry closes; an
+  unknown name warns on the status line and keeps the entry open so a typo can be corrected in
+  place. The cancel binding closes the entry and clears the text and the highlight; the delete
   binding erases the last character.
 - **Folder sort orders** (`FolderSort`, persisted as `TreeSession.sort` in the per-root
   session slice, default `iname`): `iname` keeps the adapter's display order (directories
@@ -61,8 +65,9 @@ app needs one discoverable place to reach all of them without remembering every 
 - `Action::FocusCommand`, `CommandDone` and `CommandComplete` join the core contract;
   `Cancel` and `Delete` are reused for the entry's cancel and backspace, as the search input
   already does. `ViewModel` gains `command` and `command_hints`.
-- The keymap gains a `Command` context (confirm, complete, delete, cancel; every character key
-  stays free for the command text) and a Global binding that opens the entry.
+- The keymap gains a `Command` context (confirm, complete, cursor-key highlight, delete,
+  cancel; every character key stays free for the command text) and a Global binding that opens
+  the entry.
 - The frontend's text routing treats the command entry like the search input: typing reaches
   the core as `Input::Text`, and the waveform's zoom and hold keys stay inert while it holds
   focus.

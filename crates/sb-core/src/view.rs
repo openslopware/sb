@@ -41,6 +41,10 @@ pub struct ViewModel {
     /// Completion candidates for the command entry while it holds focus (ADR-0048):
     /// `(name, description)` rows of the commands matching the current text.
     pub command_hints: Vec<(String, String)>,
+    /// The highlighted completion candidate (ADR-0048): an index into `command_hints`,
+    /// moved by the cursor keys and run by the confirm binding. `None` when no candidate
+    /// is highlighted.
+    pub command_selected: Option<usize>,
     pub tree: ListView<TreeRow>,
     /// Whether the file browser (tree pane) is shown (ADR-0047). App-owned view state,
     /// persisted as the top-level `[views]` table; defaults to visible.
@@ -89,6 +93,7 @@ impl Default for ViewModel {
             search_hints: Vec::new(),
             command: CommandBox::default(),
             command_hints: Vec::new(),
+            command_selected: None,
             tree: ListView::default(),
             tree_visible: true,
             shelves: ListView::default(),

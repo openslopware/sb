@@ -365,6 +365,18 @@ impl Default for Keymap {
             Delete,
             "delete the last character",
         );
+        bind(
+            Command,
+            &[plain(Key::Up)],
+            CursorUp,
+            "highlight the previous command",
+        );
+        bind(
+            Command,
+            &[plain(Key::Down)],
+            CursorDown,
+            "highlight the next command",
+        );
         bind(Command, &[plain(Key::Esc)], Cancel, "cancel the command");
 
         bind(Confirm, &[ch('y'), plain(Key::Enter)], ConfirmYes, "yes");
@@ -587,6 +599,15 @@ mod tests {
         assert_eq!(
             map.resolve(&[Context::Command], plain(Key::Esc)),
             Some(Action::Cancel)
+        );
+        assert_eq!(
+            map.resolve(&[Context::Command], plain(Key::Up)),
+            Some(Action::CursorUp),
+            "the cursor keys highlight candidates"
+        );
+        assert_eq!(
+            map.resolve(&[Context::Command], plain(Key::Down)),
+            Some(Action::CursorDown)
         );
         for c in [':', '/', 'f', 'n', 'q', ' ', 's'] {
             assert_eq!(map.resolve(&[Context::Command], ch(c)), None, "{c}");

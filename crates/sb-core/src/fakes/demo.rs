@@ -464,6 +464,7 @@ fn canned_view() -> ViewModel {
         search_hints: Vec::new(),
         command: CommandBox::default(),
         command_hints: Vec::new(),
+        command_selected: None,
         tree: ListView {
             rows: tree,
             cursor: Some(3),

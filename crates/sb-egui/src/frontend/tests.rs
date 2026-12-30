@@ -8279,3 +8279,30 @@ fn an_unknown_command_warns_and_keeps_the_entry_open() {
         "unknown command: nosuch"
     );
 }
+
+#[test]
+fn cursor_keys_highlight_a_completion_candidate_and_enter_runs_it() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    h.frame(vec![text(":")]);
+    h.frame(vec![text("toggle-")]);
+    assert!(h.view().command.focused);
+    assert_eq!(h.view().command_hints.len(), 8);
+    assert_eq!(h.view().command_selected, None);
+
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(h.view().command_selected, Some(0));
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(h.view().command_selected, Some(1));
+    h.frame(vec![key(egui::Key::ArrowUp)]);
+    assert_eq!(h.view().command_selected, Some(0));
+
+    // Enter runs the highlighted candidate (toggle-shelves), not the typed prefix.
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert!(!h.view().command.focused);
+    assert!(
+        !h.view().shelves_visible,
+        "the highlighted toggle-shelves ran through the real frontend"
+    );
+    assert!(h.view().tree_visible);
+}

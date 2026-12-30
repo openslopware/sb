@@ -202,12 +202,13 @@ struct Search {
 }
 
 /// The command entry in the status bar (ADR-0048): the live text without the leading `:`,
-/// and whether the entry holds keyboard focus. Mutually exclusive with the search input's
-/// focus.
+/// whether the entry holds keyboard focus, and the highlighted completion candidate (an index
+/// into the candidates matching the text). Mutually exclusive with the search input's focus.
 #[derive(Default)]
 struct CommandLine {
     text: String,
     focused: bool,
+    selected: Option<usize>,
 }
 
 struct Audition {
@@ -620,6 +621,8 @@ impl App {
     fn browse(&mut self, action: Action) {
         let page = self.page_size as isize;
         match action {
+            Action::CursorUp if self.command.focused => self.step_command(-1),
+            Action::CursorDown if self.command.focused => self.step_command(1),
             Action::CursorUp => self.move_by(-1),
             Action::CursorDown => self.move_by(1),
             Action::PageUp => self.move_by(-page),
@@ -685,6 +688,7 @@ impl App {
             }
             Action::Delete if self.command.focused => {
                 self.command.text.pop();
+                self.command.selected = None;
             }
             Action::Delete => self.delete_in_shelves(),
             Action::ExportShelf => self.export_selected_shelf(),
@@ -1812,6 +1816,7 @@ impl App {
     fn open_command(&mut self) {
         self.search.focused = false;
         self.command.text.clear();
+        self.command.selected = None;
         self.command.focused = true;
     }
 
@@ -1819,18 +1824,43 @@ impl App {
     fn close_command(&mut self) {
         self.command.focused = false;
         self.command.text.clear();
+        self.command.selected = None;
     }
 
-    /// Runs the entry's text. A known command executes and the entry closes; an unknown name
-    /// keeps the entry open and reports the error, so a typo can be corrected in place.
+    /// Runs the entry's text. A highlighted candidate runs directly; otherwise a known command
+    /// executes and the entry closes, while an unknown name keeps the entry open and reports
+    /// the error, so a typo can be corrected in place.
     fn run_command(&mut self) {
-        let text = self.command.text.trim().to_owned();
+        let selected = self.command.selected.and_then(|index| {
+            commands::completing(&self.command.text)
+                .nth(index)
+                .map(|command| command.name)
+        });
+        let text = selected
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.command.text.trim().to_owned());
         let Some(command) = commands::find(&text) else {
             self.say(Level::Warn, format!("unknown command: {text}"));
             return;
         };
         self.close_command();
         self.execute_command(command);
+    }
+
+    /// Moves the highlighted completion candidate by `delta`, wrapping around the candidates
+    /// matching the current text (ADR-0048). Without a highlight, the down key selects the
+    /// first candidate and the up key the last.
+    fn step_command(&mut self, delta: isize) {
+        let count = commands::completing(&self.command.text).count();
+        if count == 0 {
+            return;
+        }
+        let next = match self.command.selected {
+            Some(index) => (index + count).saturating_add_signed(delta) % count,
+            None if delta >= 0 => 0,
+            None => count - 1,
+        };
+        self.command.selected = Some(next);
     }
 
     /// Tab completion (ADR-0048): extends the text to the longest common prefix of the
@@ -1845,6 +1875,7 @@ impl App {
         };
         if prefix.len() > self.command.text.len() {
             self.command.text = prefix;
+            self.command.selected = None;
         }
     }
 
@@ -2791,6 +2822,17 @@ impl App {
                     || c.rubber_at.is_some()
                     || (c.transport == Transport::Playing && c.media != Media::Failed)
             });
+        let command_hints: Vec<(String, String)> = if self.command.focused {
+            commands::completing(&self.command.text)
+                .map(|command| (command.name.to_owned(), command.description.to_owned()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let command_selected = self
+            .command
+            .selected
+            .filter(|index| *index < command_hints.len());
         ViewModel {
             root: self.tree.root().to_path_buf(),
             focus: self.focus,
@@ -2803,13 +2845,8 @@ impl App {
                 text: self.command.text.clone(),
                 focused: self.command.focused,
             },
-            command_hints: if self.command.focused {
-                commands::completing(&self.command.text)
-                    .map(|command| (command.name.to_owned(), command.description.to_owned()))
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            command_hints,
+            command_selected,
             tree,
             tree_visible: self.views.tree,
             shelves,
@@ -2866,6 +2903,7 @@ impl AppHandle for App {
                     self.set_term(term);
                 } else if self.command.focused {
                     self.command.text.push_str(&text);
+                    self.command.selected = None;
                 }
             }
             Input::Action(action) => self.apply(action),

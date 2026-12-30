@@ -269,3 +269,97 @@ fn the_colon_key_is_bound_globally_and_the_entry_context_takes_the_editing_keys(
     assert!(h.view().command.focused, "q typed, not quit");
     assert!(!h.app.should_quit());
 }
+
+#[test]
+fn cursor_keys_highlight_a_candidate_and_enter_runs_it() {
+    let mut h = setup(&["a.wav"]).build();
+    h.ch(':');
+    h.text("toggle-");
+    assert_eq!(h.view().command_selected, None);
+    assert_eq!(h.view().command_hints.len(), 8);
+
+    h.press(Key::Down);
+    assert_eq!(h.view().command_selected, Some(0));
+    h.press(Key::Down);
+    assert_eq!(h.view().command_selected, Some(1));
+    h.press(Key::Up);
+    assert_eq!(h.view().command_selected, Some(0));
+    h.press(Key::Up);
+    assert_eq!(
+        h.view().command_selected,
+        Some(7),
+        "up from the first candidate wraps to the last"
+    );
+    h.press(Key::Down);
+    assert_eq!(
+        h.view().command_selected,
+        Some(0),
+        "down from the last wraps to the first"
+    );
+
+    // Enter runs the highlighted candidate, not the typed prefix.
+    h.press(Key::Down);
+    h.press(Key::Enter);
+    assert!(!h.view().command.focused);
+    assert!(
+        !h.view().shelves_visible,
+        "the highlighted toggle-shelves ran"
+    );
+    assert!(
+        h.view().tree_visible,
+        "the typed prefix alone is not a command"
+    );
+}
+
+#[test]
+fn editing_the_text_resets_the_highlight() {
+    let mut h = setup(&["a.wav"]).build();
+    h.ch(':');
+    h.press(Key::Down);
+    assert_eq!(h.view().command_selected, Some(0));
+
+    h.text("s");
+    assert_eq!(
+        h.view().command_selected,
+        None,
+        "typing resets the highlight"
+    );
+    h.press(Key::Down);
+    assert_eq!(h.view().command_selected, Some(0));
+    h.press(Key::Backspace);
+    assert_eq!(
+        h.view().command_selected,
+        None,
+        "backspace resets the highlight"
+    );
+
+    h.text("zzz");
+    h.press(Key::Down);
+    assert_eq!(
+        h.view().command_selected,
+        None,
+        "no candidates, nothing to highlight"
+    );
+    h.press(Key::Enter);
+    assert!(
+        h.view().command.focused,
+        "an unknown text still keeps the entry open"
+    );
+}
+
+#[test]
+fn esc_clears_the_highlight_with_the_entry() {
+    let mut h = setup(&["a.wav"]).build();
+    h.ch(':');
+    h.press(Key::Down);
+    assert_eq!(h.view().command_selected, Some(0));
+    h.press(Key::Esc);
+    assert!(!h.view().command.focused);
+    assert_eq!(h.view().command_selected, None);
+    h.ch(':');
+    assert_eq!(
+        h.view().command_selected,
+        None,
+        "reopening starts without a highlight"
+    );
+}
