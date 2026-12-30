@@ -3375,7 +3375,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "samplebrowser"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "clap",
  "directories",
@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "sb-analysis"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "log",
  "lru",
@@ -3411,14 +3411,14 @@ dependencies = [
 
 [[package]]
 name = "sb-analyzer-peaks"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "sb-core",
 ]
 
 [[package]]
 name = "sb-analyzer-tempo"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rustfft",
  "sb-core",
@@ -3426,7 +3426,7 @@ dependencies = [
 
 [[package]]
 name = "sb-app"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "log",
  "sb-core",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "sb-audio"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "env_logger",
  "libspa-sys",
@@ -3450,7 +3450,7 @@ dependencies = [
 
 [[package]]
 name = "sb-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "hound",
@@ -3463,7 +3463,7 @@ dependencies = [
 
 [[package]]
 name = "sb-decode"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "hound",
  "rubato",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "sb-egui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "sb-export"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -3500,14 +3500,14 @@ dependencies = [
 
 [[package]]
 name = "sb-extract-filename"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "sb-core",
 ]
 
 [[package]]
 name = "sb-index"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "fs2",
  "libc",
@@ -3520,7 +3520,7 @@ dependencies = [
 
 [[package]]
 name = "sb-library"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "log",
  "natord",
@@ -3530,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "sb-stores"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "directories",
  "log",
