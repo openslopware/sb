@@ -658,7 +658,7 @@ fn read_hot_journal(path: &Path) -> Vec<u8> {
 
 #[cfg(unix)]
 #[test]
-fn crash_left_hot_rollback_journal_uses_fallback_without_touching_root() {
+fn crash_left_hot_rollback_journal_is_recovered_natively() {
     let (_dir, root) = temp_root();
     let store = open_root(&root);
     store.publish(&snapshot(1)).unwrap();
@@ -668,8 +668,6 @@ fn crash_left_hot_rollback_journal_uses_fallback_without_touching_root() {
 
     let journal = root.join(ROOT_LOCAL_DIR).join("index.sqlite-journal");
     let journal_before = read_hot_journal(&journal);
-    let main_before = fs::read(&db).unwrap();
-    let names_before = sidecar_names(&root.join(ROOT_LOCAL_DIR));
     let xdg = TempDir::new().unwrap();
     let locks = TempDir::new().unwrap();
     // Taken only after the spawn above (the spawn helper holds the mutex itself): held across
@@ -677,25 +675,39 @@ fn crash_left_hot_rollback_journal_uses_fallback_without_touching_root() {
     // (see selection::lock_hold_guard).
     let _guard = crate::selection::lock_hold_guard();
     let selected = crate::open_stores(&root, Some(xdg.path()), Some(locks.path()));
-    assert_eq!(
-        selected.store.persistence(),
-        IndexPersistence::XdgFallback,
-        "a hot journal needs recovery write access during the read-only probe"
-    );
-    assert!(selected.warning.is_some());
-    assert_eq!(fs::read(&db).unwrap(), main_before);
-    assert_eq!(fs::read(&journal).unwrap(), journal_before);
-    assert_eq!(sidecar_names(&root.join(ROOT_LOCAL_DIR)), names_before);
 
+    // The hot journal needs write access to recover, so the open goes read-write and SQLite
+    // rolls the uncommitted transaction back natively (ADR-0050); the store stays root-local.
+    assert_eq!(selected.store.persistence(), IndexPersistence::RootLocal);
+    let warning = selected.warning.as_deref().expect("recovery notice");
+    assert!(warning.contains("recovered crash-left state"), "{warning}");
+    assert!(
+        !journal.exists(),
+        "the recovered journal is deleted after the open"
+    );
+    let conn = Connection::open(&db).unwrap();
+    let generation: Vec<u8> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'generation'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        generation,
+        1u64.to_be_bytes(),
+        "the uncommitted generation 99 was rolled back"
+    );
+    drop(conn);
+
+    // The recovered store is fully usable.
     selected.store.publish(&snapshot(4)).unwrap();
     assert_eq!(selected.store.load().unwrap().active.unwrap().generation, 4);
-    assert_eq!(fs::read(&db).unwrap(), main_before);
-    assert_eq!(fs::read(&journal).unwrap(), journal_before);
-    assert_eq!(sidecar_names(&root.join(ROOT_LOCAL_DIR)), names_before);
 
-    // The missing-main creation path must preserve an orphaned hot journal too.
+    // The missing-main creation path must still preserve an orphaned hot journal.
     drop(selected);
     fs::remove_file(&db).unwrap();
+    fs::write(&journal, &journal_before).unwrap();
     let orphan_names = sidecar_names(&root.join(ROOT_LOCAL_DIR));
     let selected = crate::open_stores(&root, Some(xdg.path()), Some(locks.path()));
     assert_eq!(selected.store.persistence(), IndexPersistence::XdgFallback);
@@ -785,7 +797,7 @@ fn newer_versions_are_bypassed_untouched() {
 }
 
 #[test]
-fn wal_probe_leaves_database_and_sidecars_untouched() {
+fn newer_version_in_live_wal_is_bypassed_without_touching_bytes() {
     let (_dir, root) = temp_root();
     let store = open_root(&root);
     store.publish(&snapshot(3)).unwrap();
@@ -808,7 +820,14 @@ fn wal_probe_leaves_database_and_sidecars_untouched() {
     let before_wal = fs::read(&wal).unwrap();
     let before_names = sidecar_names(&root.join(ROOT_LOCAL_DIR));
 
-    assert!(matches!(open_root_local(&root), Err(OpenError::Failed(_))));
+    // Recovery state is present, so the open goes read-write and lets SQLite recover
+    // natively; the version is validated on that connection before any application write,
+    // and the newer schema is bypassed. Our connection is not the last one (store and conn
+    // are still open), so closing it checkpoints nothing and no bytes change.
+    assert!(matches!(
+        open_root_local(&root),
+        Err(OpenError::Unsupported(_))
+    ));
     assert_eq!(fs::read(&db).unwrap(), before_db);
     assert_eq!(fs::read(&wal).unwrap(), before_wal);
     assert_eq!(sidecar_names(&root.join(ROOT_LOCAL_DIR)), before_names);
@@ -1419,7 +1438,7 @@ fn live_backup_is_consistent_in_wal_mode() {
 }
 
 #[test]
-fn crash_left_wal_is_bypassed_without_creating_shm() {
+fn crash_left_wal_is_recovered_natively_then_bypassed_when_newer() {
     let (_dir, root) = temp_root();
     let store = open_root(&root);
     store.publish(&snapshot(1)).unwrap();
@@ -1441,9 +1460,9 @@ fn crash_left_wal_is_bypassed_without_creating_shm() {
         .unwrap();
     }
 
-    // Copy only while the source is idle between committed writes. The main DB still says v2;
-    // schema 99 exists only in the copied WAL, and no SHM is copied. This is a crash fixture, not
-    // the production backup mechanism (which uses VACUUM INTO).
+    // Copy only while the source is idle between committed writes. The main DB still says an
+    // older schema; schema 99 exists only in the copied WAL. This is a crash fixture, not the
+    // production backup mechanism (which uses VACUUM INTO).
     let source = db_path(&root);
     let mut wal_name = source.as_os_str().to_os_string();
     wal_name.push("-wal");
@@ -1463,30 +1482,43 @@ fn crash_left_wal_is_bypassed_without_creating_shm() {
     copied_wal_name.push("-wal");
     let copied_wal = PathBuf::from(copied_wal_name);
     fs::copy(&wal, &copied_wal).unwrap();
+    let before_wal = fs::read(&copied_wal).unwrap();
     drop(store);
 
-    let before_db = fs::read(&copied_db).unwrap();
-    let before_wal = fs::read(&copied_wal).unwrap();
-    let before_names = sidecar_names(&copied_root.join(ROOT_LOCAL_DIR));
     let xdg = TempDir::new().unwrap();
     let locks = TempDir::new().unwrap();
-    // Held across the drop-then-relock below: a crash-helper child forked in between would
-    // inherit the lock fds and keep the flocks alive until its exec
-    // (see selection::lock_hold_guard).
     let _guard = crate::selection::lock_hold_guard();
     let selected = crate::open_stores(&copied_root, Some(xdg.path()), Some(locks.path()));
+
+    // Recovery state is present, so the open goes read-write: SQLite recovers the WAL
+    // natively (our connection is the last one, so closing checkpoints it into the main DB
+    // and removes the sidecars), the post-open version check then sees schema 99 and bypasses.
     assert_eq!(selected.store.persistence(), IndexPersistence::XdgFallback);
-    assert_eq!(fs::read(&copied_db).unwrap(), before_db);
-    assert_eq!(fs::read(&copied_wal).unwrap(), before_wal);
-    assert_eq!(
-        sidecar_names(&copied_root.join(ROOT_LOCAL_DIR)),
-        before_names,
-        "probing a newer crash-left WAL must not create SHM"
+    let warning = selected.warning.as_deref().expect("bypass warning");
+    assert!(warning.contains("newer"), "{warning}");
+    assert!(
+        !copied_wal.exists(),
+        "the recovered WAL is checkpointed and removed"
     );
+    let conn = Connection::open(&copied_db).unwrap();
+    let schema: Vec<u8> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        schema,
+        99u64.to_be_bytes(),
+        "the recovered main DB now carries the WAL's schema"
+    );
+    drop(conn);
+    drop(selected);
 
     // Nor may fresh creation consume an orphaned WAL when the main DB is absent.
-    drop(selected);
     fs::remove_file(&copied_db).unwrap();
+    fs::write(&copied_wal, &before_wal).unwrap();
     let orphan_names = sidecar_names(&copied_root.join(ROOT_LOCAL_DIR));
     let selected = crate::open_stores(&copied_root, Some(xdg.path()), Some(locks.path()));
     assert_eq!(selected.store.persistence(), IndexPersistence::XdgFallback);
@@ -1705,4 +1737,38 @@ fn invalid_dtos_are_rejected_on_write() {
     assert_eq!(store.load().unwrap(), StoredIndex::default());
     assert_eq!(store.generation(), 0);
     assert_eq!(store.persistence(), IndexPersistence::RootLocal);
+}
+
+#[test]
+fn journal_mode_follows_the_filesystem() {
+    // Local tempdirs are not network filesystems, so WAL is desired (ADR-0050).
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("index.sqlite");
+    assert_eq!(desired_journal_mode(&db), "wal");
+}
+
+#[cfg(unix)]
+#[test]
+fn network_filesystem_magics_are_recognized() {
+    assert!(is_network_filesystem(0x6969), "NFS");
+    assert!(is_network_filesystem(0xFF534D42), "CIFS");
+    assert!(is_network_filesystem(0xFE534D42), "SMB2");
+    assert!(is_network_filesystem(0x01021997), "9P");
+    assert!(!is_network_filesystem(0xEF53), "ext4");
+    assert!(!is_network_filesystem(0x9123683E), "btrfs");
+    assert!(!is_network_filesystem(0x2FC12FC1), "zfs");
+}
+
+#[test]
+fn sqlite_header_check_reads_plain_bytes() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("index.sqlite");
+    assert!(!has_sqlite_header(&db), "a missing file has no header");
+    fs::write(&db, b"corrupt main database").unwrap();
+    assert!(!has_sqlite_header(&db), "garbage is not a SQLite header");
+    fs::remove_file(&db).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE t (x INTEGER)").unwrap();
+    drop(conn);
+    assert!(has_sqlite_header(&db));
 }

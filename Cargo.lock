@@ -3510,6 +3510,7 @@ name = "sb-index"
 version = "0.8.0"
 dependencies = [
  "fs2",
+ "libc",
  "log",
  "rusqlite",
  "sb-core",

@@ -153,13 +153,14 @@ model {
 
     indexStore = container 'sb-index (support crate)' {
       #accepted
-      description 'Root-bound SQLite snapshots and tempo facets, raw relative path/time encoding, migrations, session locks held across operation bursts and released when idle (so instances share one store), and dynamic root-local/XDG/volatile fallback behind sb-core ports'
+      description 'Root-bound SQLite snapshots and tempo facets, raw relative path/time encoding, migrations, filesystem-aware journal mode with native crash recovery, session locks held across operation bursts and released when idle (so instances share one store), and dynamic root-local/XDG/volatile fallback behind sb-core ports'
       technology 'Rust, SQLite'
       link ./adr/0028-portable-root-local-index.md 'ADR-0028'
       link ./adr/0031-resumable-snapshot-store-contract.md 'ADR-0031'
       link ./adr/0032-background-tempo-facets.md 'ADR-0032'
       link ./adr/0049-on-demand-index-sessions.md 'ADR-0049'
-      metadata { adr 'ADR-0028, ADR-0031, ADR-0032, ADR-0049' }
+      link ./adr/0050-native-recovery-journal-mode.md 'ADR-0050'
+      metadata { adr 'ADR-0028, ADR-0031, ADR-0032, ADR-0049, ADR-0050' }
     }
 
     audio = container 'sb-audio' {

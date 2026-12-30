@@ -12,6 +12,7 @@ rusqlite.workspace = true
 fs2.workspace = true
 sha2.workspace = true
 log.workspace = true
+libc = "=0.2.192"
 
 [dev-dependencies]
 sb-core = { workspace = true, features = ["fakes"] }

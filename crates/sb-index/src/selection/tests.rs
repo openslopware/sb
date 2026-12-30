@@ -305,34 +305,78 @@ fn corrupt_root_local_is_quarantined_with_a_notice() {
     assert_eq!(selected.store.load().unwrap(), StoredIndex::default());
 }
 
+/// Helper process holding SQLite's write lock like an external tool would. Releases after a
+/// short hold so the test can verify the store recovers once the lock is gone.
 #[test]
-fn external_connection_without_the_lock_bypasses_the_store() {
+fn external_write_lock_helper() {
+    let Some(db) = std::env::var_os("SB_INDEX_LOCK_HELPER") else {
+        return;
+    };
+    let conn = Connection::open(PathBuf::from(db)).unwrap();
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         INSERT OR REPLACE INTO meta (key, value) VALUES ('blocker', x'00');",
+    )
+    .unwrap();
+    println!("SB_INDEX_LOCK_HELD");
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    conn.execute_batch("ROLLBACK;").unwrap();
+}
+
+#[test]
+fn external_write_lock_causes_contention_error_not_bypass() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
     let f = fixture();
+    let _guard = lock_hold_guard();
     let selected =
         open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     selected.store.publish(&snapshot(1)).unwrap();
-    // Let the session idle out so the next operation re-opens and re-classifies recovery
-    // state; within a live session the store cannot change underneath us.
-    wait_for_idle_release();
 
-    // An external connection that does not take the interprocess lock leaves WAL sidecars
-    // behind; with the lock free they are indistinguishable from crash-left recovery state,
-    // so the store is bypassed (the safe direction) and the operation fails over.
-    let blocker = Connection::open(f.root.join(".samplebrowser/index.sqlite")).unwrap();
-    blocker
-        .execute_batch(
-            "BEGIN IMMEDIATE;
-             INSERT OR REPLACE INTO meta (key, value) VALUES ('blocker', x'00');",
-        )
+    // An external process that does not take the interprocess lock holds SQLite's write
+    // lock. Recovery state is delegated to SQLite (ADR-0050), so this must not bypass the
+    // store. The operation fails fast with a contention error: save_checkpoint reads meta
+    // before writing in one deferred transaction, and SQLite's shared-to-reserved upgrade
+    // against another process's write lock returns SQLITE_BUSY immediately (deadlock
+    // avoidance, without the busy handler) — pre-existing behavior, pinned here.
+    let db = f.root.join(".samplebrowser/index.sqlite");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg("selection::tests::external_write_lock_helper")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("SB_INDEX_LOCK_HELPER", &db)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
         .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(
+            lines.read_line(&mut line).unwrap() > 0,
+            "lock helper exited"
+        );
+        if line.starts_with("SB_INDEX_LOCK_HELD") {
+            break;
+        }
+    }
 
     let value = checkpoint(7, ScanCoverage::Building);
-    selected.store.save_checkpoint(&value).unwrap();
-    assert_eq!(selected.store.persistence(), IndexPersistence::Unavailable);
-    blocker.execute_batch("ROLLBACK;").unwrap();
-    drop(blocker);
+    let result = selected.store.save_checkpoint(&value);
+    assert!(
+        matches!(result, Err(IndexStoreError::Sqlite(_))),
+        "an external write lock surfaces as a contention error, not a bypass: {result:?}"
+    );
+    assert!(child.wait().unwrap().success());
 
-    // The fallback retained the write; the primary stays disabled for the session.
+    // Contention is reported, the primary stays enabled, and once the lock is gone the
+    // next operation succeeds on the same store.
+    assert_eq!(selected.store.persistence(), IndexPersistence::Locked);
+    selected.store.save_checkpoint(&value).unwrap();
+    assert_eq!(selected.store.persistence(), IndexPersistence::RootLocal);
     assert_eq!(selected.store.load().unwrap().checkpoint, Some(value));
 }
 

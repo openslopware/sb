@@ -1,0 +1,11 @@
+views {
+  view adr_0050 {
+    title 'ADR-0050: native crash recovery and filesystem-aware journal mode'
+    include sb.library.indexer, sb.indexStore, sb.portableDb, sb.metaDb
+    exclude * -> *
+    include sb.library.indexer -> sb.indexStore,
+      sb.indexStore -> sb.portableDb,
+      sb.indexStore -> sb.metaDb,
+      * -> * where metadata.adr is 'ADR-0050'
+  }
+}

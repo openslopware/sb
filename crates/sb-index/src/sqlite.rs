@@ -72,7 +72,11 @@ const SCOPE_REMAINING: i64 = 0;
 const SCOPE_VISITED: i64 = 1;
 const SCOPE_AUTHORITATIVE: i64 = 2;
 
-const BUSY_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// How long a connection waits for SQLite file locks before failing with "database is
+/// locked". Rollback-journal mode (network mounts, ADR-0050) makes readers and writers
+/// exclude each other, and a publish or a full-tree load on a network mount takes seconds,
+/// so the wait must cover those; the interprocess flock still bounds whole operations.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Schema v5. `meta` values are BLOBs: versions and generations are 8-byte big-endian, the XDG
 /// root is the raw OsStr bytes. Tempo facets share the root-relative path encoding. v5 adds the
@@ -1010,15 +1014,14 @@ pub(crate) fn xdg_db_path(xdg_dir: &Path, key: &str) -> PathBuf {
     xdg_dir.join(XDG_STORE_DIR).join(format!("{key}.sqlite"))
 }
 
-/// Which WAL recovery sidecar (`-wal`/`-shm`) exists next to `path`, if any.
+/// Which recovery sidecar (`-wal`/`-shm`/`-journal`) exists next to `path`, if any.
 ///
-/// The session layer calls this while holding the exclusive interprocess lock: lock held
-/// plus sidecars present means no live process has the database open, so the sidecars are
-/// crash-left recovery state and the store must be bypassed, exactly like
-/// [`ensure_no_wal_recovery_state`]. A symlinked sidecar counts as present (bypassing is
-/// the safe direction); the open paths reject symlinked sidecars separately.
+/// Used to route the open flow (ADR-0050): with recovery state present the read-only probe
+/// is skipped and the store is opened read-write so SQLite recovers natively; without it the
+/// read-only probe guards newer/foreign stores before any write. A symlinked sidecar counts
+/// as present; the open paths reject symlinked sidecars separately.
 pub(crate) fn recovery_sidecar_present(path: &Path) -> Result<Option<&'static str>, OpenError> {
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
         match fs::symlink_metadata(Path::new(&sidecar)) {
@@ -1087,10 +1090,6 @@ fn ensure_no_recovery_sidecars(path: &Path, suffixes: &[&str]) -> Result<(), Ope
         }
     }
     Ok(())
-}
-
-fn ensure_no_wal_recovery_state(path: &Path) -> Result<(), OpenError> {
-    ensure_no_recovery_sidecars(path, &["-wal", "-shm"])
 }
 
 /// Ensures `dir` is owned by the app: created with our marker when missing, validated when
@@ -1352,33 +1351,90 @@ fn probe_existing(
 }
 
 fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, OpenError> {
-    // Even a read-only WAL open can create or update SHM before the schema version is known.
-    // Recovery state is therefore bypassed whole, not inspected and cleaned up afterwards.
-    ensure_no_wal_recovery_state(path)?;
-    // Nothing below this probe may write until ownership and supported versions are established.
-    // In particular, a newer or foreign database must not gain sidecars or recover a hot journal
-    // merely because an older client inspected it.
-    let conn = open_read_only(path)
-        .map_err(|error| OpenError::Failed(format!("cannot open {}: {error}", path.display())))?;
+    // Crash-left recovery state (WAL sidecars or a hot rollback journal) is recovered
+    // natively by SQLite on a read-write open (ADR-0050); the application no longer bypasses
+    // it, which removes the permanent-fallback failure mode. The read-only probe guards the
+    // clean case: a newer or foreign database is bypassed before any read-write open touches
+    // it. When recovery state is present, or the probe cannot read (a hot journal needs write
+    // access to recover), the store is opened read-write directly — but only over a valid
+    // SQLite header, so corrupt files and their recovery state stay untouched — and the
+    // version is validated on that connection before any application-level write.
+    let recovering = recovery_sidecar_present(path)?.is_some();
+    if !recovering && let Ok(conn) = open_read_only(path) {
+        let probed = probe_existing(&conn, path, kind, root);
+        drop(conn);
+        match probed {
+            Ok(Probe::Open(version)) => {
+                return open_read_write_validated(path, kind, root, Some(version), false);
+            }
+            Ok(Probe::Rebuild { tag, reason }) => {
+                return Ok(Existing::Rebuild { tag, reason });
+            }
+            Ok(Probe::Bypass(error)) => return Ok(Existing::Bypass(error)),
+            // Probe I/O error: the read-write open below re-validates authoritatively.
+            Err(_) => {}
+        }
+    }
+    // No usable read-only probe (recovery state present, or the probe failed): the
+    // read-write open below re-validates authoritatively.
+    if !has_sqlite_header(path) {
+        return Err(OpenError::Failed(format!(
+            "{} is not a readable SQLite database; leaving it and its recovery state untouched",
+            path.display()
+        )));
+    }
+    open_read_write_validated(path, kind, root, None, recovering)
+}
 
-    let schema_version = match probe_existing(&conn, path, kind, root)? {
-        Probe::Open(version) => version,
-        Probe::Rebuild { tag, reason } => return Ok(Existing::Rebuild { tag, reason }),
-        Probe::Bypass(error) => return Ok(Existing::Bypass(error)),
-    };
-    drop(conn);
-
+/// Opens read-write, letting SQLite recover any crash-left state natively, then validates
+/// the schema/filter/encoding versions on that connection before any application-level
+/// write (migration, generation reconcile, journal-mode configure). `probed_version` is the
+/// version an earlier read-only probe already validated in the clean case.
+fn open_read_write_validated(
+    path: &Path,
+    kind: StoreKind,
+    root: &Path,
+    probed_version: Option<u64>,
+    recovering: bool,
+) -> Result<Existing, OpenError> {
     let conn = open_read_write(path, false)
         .map_err(|error| OpenError::Failed(format!("cannot open {}: {error}", path.display())))?;
+    let schema_version = match probed_version {
+        Some(version) => version,
+        None => match probe_existing(&conn, path, kind, root) {
+            Ok(Probe::Open(version)) => version,
+            Ok(Probe::Rebuild { tag, reason }) => {
+                drop(conn);
+                return Ok(Existing::Rebuild { tag, reason });
+            }
+            Ok(Probe::Bypass(error)) => {
+                drop(conn);
+                return Ok(Existing::Bypass(error));
+            }
+            Err(error) => {
+                drop(conn);
+                return Err(error);
+            }
+        },
+    };
     let store = SqliteIndexStore {
         conn: Mutex::new(conn),
         health: Mutex::new(kind.health()),
         generation: AtomicU64::new(0),
         facet_generation: AtomicU64::new(0),
     };
-    let mut notice = None;
+    let mut notice = recovering.then(|| {
+        format!(
+            "recovered crash-left state in {} natively (ADR-0050)",
+            path.display()
+        )
+    });
     if schema_version != SCHEMA_VERSION {
-        notice = Some(migrate_to_current(&store, path, schema_version)?);
+        let migration = migrate_to_current(&store, path, schema_version)?;
+        notice = Some(match notice {
+            Some(existing) => format!("{existing}; {migration}"),
+            None => migration,
+        });
     }
 
     let conn = store.lock();
@@ -1406,7 +1462,7 @@ fn open_existing(path: &Path, kind: StoreKind, root: &Path) -> Result<Existing, 
             });
         }
     }
-    configure(&conn)?;
+    configure(&conn, path)?;
     drop(conn);
     Ok(Existing::Open(store, notice))
 }
@@ -1609,19 +1665,93 @@ fn create_fresh(path: &Path, kind: StoreKind, root: &Path) -> Result<OpenedStore
             path.display()
         )));
     }
-    configure(&store.lock())?;
+    configure(&store.lock(), path)?;
     Ok(OpenedStore {
         store,
         notice: None,
     })
 }
 
+/// The first 16 bytes of every SQLite database file.
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// The journal mode a database on this filesystem should use (ADR-0050). WAL needs a
+/// shared-memory wal-index whose coherence network filesystems do not provide; the rollback
+/// journal coordinates through file locks alone, which NFS/CIFS honor. Measured on an NFSv4
+/// mount: session opens cost 0.8 ms in delete mode vs 7.9 ms in WAL, and crash recovery is
+/// automatic in both, but only delete mode recovers without leaving permanent sidecars.
+#[cfg(unix)]
+fn desired_journal_mode(db_path: &Path) -> &'static str {
+    match filesystem_magic(db_path) {
+        Some(magic) if is_network_filesystem(magic) => "delete",
+        _ => "wal",
+    }
+}
+
+#[cfg(not(unix))]
+fn desired_journal_mode(_db_path: &Path) -> &'static str {
+    // No statfs on Windows; network drives keep WAL (same limitation as before ADR-0050).
+    "wal"
+}
+
+#[cfg(unix)]
+fn filesystem_magic(path: &Path) -> Option<i64> {
+    use std::os::unix::ffi::OsStrExt;
+    // statfs needs an existing path; the database's parent directory always exists here.
+    let dir = path.parent()?;
+    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is a valid NUL-terminated string and stat points to writable memory.
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    (rc == 0).then_some(stat.f_type as i64)
+}
+
+#[cfg(unix)]
+fn is_network_filesystem(magic: i64) -> bool {
+    matches!(
+        magic,
+        0x6969     // NFS
+        | 0xFF534D42 // CIFS
+        | 0xFE534D42 // SMB2
+        | 0x01021997 // 9P
+        | 0x00C36400 // Ceph
+        | 0x5346414F // AFS
+        | 0x73757245 // CODA
+        | 0x564C // NCP
+    )
+}
+
+/// True when the file starts with the SQLite header. Reads plain bytes, so it never
+/// triggers SQLite recovery or creates sidecars; used to keep corrupt files untouched
+/// when recovery state is present.
+fn has_sqlite_header(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).is_ok() && &header == SQLITE_HEADER
+}
+
 /// WAL gives consistent live backups (`VACUUM INTO`) and readers that never block the writer.
-/// On media that cannot create the -wal file SQLite silently stays in delete mode.
-fn configure(conn: &Connection) -> Result<(), OpenError> {
-    let _journal_mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-        .map_err(|error| OpenError::Failed(format!("cannot set WAL journal mode: {error}")))?;
+/// On media that cannot create the -wal file SQLite silently stays in delete mode. The mode
+/// is chosen per filesystem (ADR-0050) and converted if the file last saw a different one;
+/// the conversion runs under the caller's interprocess lock.
+fn configure(conn: &Connection, db_path: &Path) -> Result<(), OpenError> {
+    let desired = desired_journal_mode(db_path);
+    let actual: String = conn
+        .query_row(&format!("PRAGMA journal_mode = {desired}"), [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| {
+            OpenError::Failed(format!("cannot set journal mode {desired}: {error}"))
+        })?;
+    if actual != desired {
+        return Err(OpenError::Failed(format!(
+            "cannot set journal mode {desired} on {}: SQLite reports {actual}",
+            db_path.display()
+        )));
+    }
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|error| OpenError::Failed(format!("cannot set the busy timeout: {error}")))?;
     Ok(())
