@@ -205,7 +205,7 @@ fn restored_snapshot_search_reveals_ancestors_after_process_restart() {
 }
 
 #[test]
-fn second_process_uses_fallback_and_reports_the_lock() {
+fn second_process_shares_the_index_while_the_first_is_idle() {
     let tmp = tempfile::tempdir().unwrap();
     let lib = tmp.path().join("library");
     fs::create_dir_all(&lib).unwrap();
@@ -230,16 +230,20 @@ fn second_process_uses_fallback_and_reports_the_lock() {
         }
     };
     assert_eq!(first_status["persistence"], "RootLocal");
+    assert_eq!(first_status["generation"], "1");
 
+    // The first process is idle and holds no lock between operations, so the second process
+    // shares the same root-local store instead of falling back to a divergent database.
     let second = run_helper("once", &lib, tmp.path());
     assert_eq!(second["coverage"], "Complete");
-    assert_eq!(second["persistence"], "Locked");
+    assert_eq!(second["persistence"], "RootLocal");
+    assert_eq!(second["generation"], "2");
 
     first.stdin.take().unwrap().write_all(b"\n").unwrap();
     assert!(first.wait().unwrap().success());
     let third = run_helper("once", &lib, tmp.path());
     assert_eq!(third["persistence"], "RootLocal");
-    assert_eq!(third["generation"], "2");
+    assert_eq!(third["generation"], "3");
 }
 
 #[test]
