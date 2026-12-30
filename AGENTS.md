@@ -96,6 +96,15 @@ Lessons from landed increments. Add to this section when a debugging session cos
 hour; delete rules that stop being true. Not every environment error scenario needs an entry —
 prefer failing loudly (e.g. an out-of-disk-space error) over documenting workarounds.
 
+### Regression reports: reproduce on master first
+
+- Before assuming a regression, simulate the user's scenario on master and on the branch with
+  the same script (e.g. a multi-launch run printing index status and DB state after each
+  launch). "The indexer starts new on every relaunch" turned out to be pre-existing
+  behavior: `App::new` requests a scan unconditionally (sb-app `app.rs`) and `FsLibrary::scan`
+  allocates a fresh generation unless a Building checkpoint resumes. Compare both revisions
+  before changing behavior.
+
 ### Index and scan issues: read the store before the code
 
 - Primary store is root-local: `<root>/.samplebrowser/index.sqlite`; the XDG cache under
@@ -112,6 +121,17 @@ prefer failing loudly (e.g. an out-of-disk-space error) over documenting workaro
   WAL on local disks, rollback journal (`-journal`, no shared memory) on network mounts. If a
   launch still falls back to XDG/volatile, the WARN line names the reason (permissions,
   newer schema, lock contention, corrupt file).
+- Inspecting a WAL database read-only creates `-shm`/`-wal` sidecars, and a read-only last
+  close cannot checkpoint, so they persist. Inspect real databases with
+  `sqlite3 "file:…?immutable=1"` (ignores the WAL, creates nothing) or on a copy; afterwards
+  remove any sidecars your inspection created (`pgrep -af samplebrowser` first). Never open a
+  user's live database read-write for inspection, and never delete sidecars while the app is
+  running — they are its live WAL state, not crash residue.
+- The library may live on a network mount — check `/proc/mounts` early when storage behaves
+  oddly (ownership squashed to `nobody`, slow opens). Journal mode is filesystem-aware since
+  ADR-0050, and measured costs differ by an order of magnitude between local disk and NFS
+  (session open 0.8 ms vs 7.9 ms): measure timing constants on the deployment filesystem,
+  not on local tempdirs.
 
 ### Schema bumps (sb-index sqlite)
 
@@ -119,6 +139,18 @@ Touch all of: the DDL const (rename to the new version), the accepted-versions m
 migration `ALTER TABLE` guarded by `column_exists`, old-version fixture DDL consts
 (`#[cfg(test)]`), migration notice strings in tests (`"from schema vN to vM"`), and raw test
 `INSERT`s (new NOT NULL columns need values or defaults).
+
+### SQLite locking: busy errors and test doubles
+
+- SQLITE_BUSY returns immediately — without the busy handler — when a read-then-write
+  transaction's shared→reserved upgrade conflicts with another process's write lock
+  (deadlock avoidance). Busy timeouts only help pure writes and reader/writer exclusion;
+  pin the fast-fail behavior with a test instead of assuming operations wait (pinned in
+  sb-index: `external_write_lock_causes_contention_error_not_bypass`).
+- Threads cannot model an external lock holder: same-process lock conflicts also return
+  SQLITE_BUSY immediately. Use a helper subprocess (pattern: `external_write_lock_helper`
+  in sb-index selection tests, spawned via `std::env::current_exe()` with an env var) when
+  testing external lock behavior.
 
 ### Audio playback issues: silent probes and outside observation
 
