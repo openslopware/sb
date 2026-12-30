@@ -70,6 +70,21 @@ fn fixture() -> Fixture {
     }
 }
 
+/// Fast timeouts for tests that wait out idle sessions. The reaper tick is 250 ms, so an
+/// idle session is released within ~idle + 250 ms; the lock waits must outlast that.
+fn fast_timeouts() -> SessionTimeouts {
+    SessionTimeouts {
+        contention: Duration::from_secs(5),
+        verify: Duration::from_secs(3),
+        idle: Duration::from_millis(300),
+    }
+}
+
+/// Sleeps past an idle session's release (idle timeout plus one reaper tick, with margin).
+fn wait_for_idle_release() {
+    std::thread::sleep(Duration::from_millis(800));
+}
+
 fn xdg_db_path(fixture: &Fixture) -> PathBuf {
     fixture
         .xdg
@@ -103,44 +118,28 @@ fn root_local_is_selected_with_locks_outside_the_root() {
 }
 
 #[test]
-fn second_process_uses_xdg_then_memory() {
+fn second_instance_shares_the_root_local_store() {
     let f = fixture();
-    // Held across the drop-then-relock below: a crash-helper child forked in between would
-    // inherit the lock fds and keep the flocks alive until its exec (see lock_hold_guard).
     let _guard = lock_hold_guard();
-    let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let first = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     assert_eq!(first.store.persistence(), IndexPersistence::RootLocal);
+    first.store.publish(&snapshot(3)).unwrap();
 
-    // The second process cannot get the root lock, gets the XDG lock and uses XDG. Lock
-    // contention has health priority over the store that could still be opened.
-    let second = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    // The first instance holds the lock during its idle window, so the second startup probe
+    // is contended and health reports Locked until the first operation re-verifies.
+    let second = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     assert_eq!(second.store.persistence(), IndexPersistence::Locked);
-    assert!(second.warning.is_some());
+
+    // The first operation waits out the first instance's idle session, then verifies and
+    // shares the same root-local store instead of falling back to a divergent database.
     second.store.publish(&snapshot(4)).unwrap();
-    assert!(xdg_db_path(&f).is_file());
-
-    // Both locks held: memory only. Its writes must not reach the XDG database.
-    let third = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    assert_eq!(third.store.persistence(), IndexPersistence::Locked);
-    third.store.publish(&snapshot(9)).unwrap();
-    {
-        let conn = Connection::open(xdg_db_path(&f)).unwrap();
-        let generation: Vec<u8> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'generation'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(generation, 4u64.to_be_bytes());
-    }
-
-    // Once the second process exits, a new process reads the XDG data (generation 4, not 9).
-    drop(second);
-    let fourth = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    assert_eq!(fourth.store.persistence(), IndexPersistence::Locked);
-    let loaded = fourth.store.load().unwrap();
-    assert_eq!(loaded.active.unwrap().generation, 4);
+    assert_eq!(second.store.persistence(), IndexPersistence::RootLocal);
+    assert_eq!(first.store.generation(), 4);
+    assert_eq!(first.store.load().unwrap().active.unwrap().generation, 4);
+    assert!(
+        !xdg_db_path(&f).exists(),
+        "no divergent XDG store is created"
+    );
 }
 
 #[test]
@@ -184,43 +183,30 @@ fn root_local_failure_falls_back_to_xdg_or_memory() {
 }
 
 #[test]
-fn xdg_fallback_holds_both_locks_and_contention_is_reported() {
+fn xdg_fallback_is_shared_between_instances() {
     let f = fixture();
     fs::write(f.root.join(".samplebrowser"), b"user data").unwrap();
-    // Held across the drop-then-relock below: a crash-helper child forked in between would
-    // inherit the lock fds and keep the flocks alive until its exec (see lock_hold_guard).
     let _guard = lock_hold_guard();
-    let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let first = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     assert_eq!(first.store.persistence(), IndexPersistence::XdgFallback);
     first.store.publish(&snapshot(2)).unwrap();
+
+    // The XDG lock is held during the first instance's idle window, so the second startup
+    // probe is contended there too and health reports Locked until re-verification.
+    let second = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    assert_eq!(second.store.persistence(), IndexPersistence::Locked);
+
+    // The first operation waits out the idle session, re-verifies the XDG tier, and shares it.
+    second.store.publish(&snapshot(5)).unwrap();
+    assert_eq!(second.store.persistence(), IndexPersistence::XdgFallback);
+    assert_eq!(first.store.load().unwrap().active.unwrap().generation, 5);
+
+    // Both tiers' lock files exist on disk but are held only while a session is live.
     let lock_names: Vec<String> = fs::read_dir(&f.locks)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(lock_names.len(), 2, "root and XDG locks are both held");
-
-    let second = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    assert_eq!(second.store.persistence(), IndexPersistence::Locked);
-    second.store.publish(&snapshot(9)).unwrap();
-    let conn = Connection::open(xdg_db_path(&f)).unwrap();
-    let generation: Vec<u8> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'generation'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        generation,
-        2u64.to_be_bytes(),
-        "the memory-only second process cannot overwrite XDG"
-    );
-    drop(conn);
-    drop(first);
-
-    let third = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    assert_eq!(third.store.persistence(), IndexPersistence::XdgFallback);
-    assert_eq!(third.store.load().unwrap().active.unwrap().generation, 2);
+    assert_eq!(lock_names.len(), 2, "{lock_names:?}");
 }
 
 #[test]
@@ -320,12 +306,18 @@ fn corrupt_root_local_is_quarantined_with_a_notice() {
 }
 
 #[test]
-fn busy_primary_fails_over_to_memory() {
+fn external_connection_without_the_lock_bypasses_the_store() {
     let f = fixture();
-    let store = sqlite::open_root_local(&f.root).unwrap().store;
-    let wrapper = FallbackStore::new(Arc::new(store), Arc::new(VolatileIndexStore::new()));
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    selected.store.publish(&snapshot(1)).unwrap();
+    // Let the session idle out so the next operation re-opens and re-classifies recovery
+    // state; within a live session the store cannot change underneath us.
+    wait_for_idle_release();
 
-    // Another connection holds the write lock; the primary's write times out as busy.
+    // An external connection that does not take the interprocess lock leaves WAL sidecars
+    // behind; with the lock free they are indistinguishable from crash-left recovery state,
+    // so the store is bypassed (the safe direction) and the operation fails over.
     let blocker = Connection::open(f.root.join(".samplebrowser/index.sqlite")).unwrap();
     blocker
         .execute_batch(
@@ -335,15 +327,13 @@ fn busy_primary_fails_over_to_memory() {
         .unwrap();
 
     let value = checkpoint(7, ScanCoverage::Building);
-    wrapper.save_checkpoint(&value).unwrap();
+    selected.store.save_checkpoint(&value).unwrap();
+    assert_eq!(selected.store.persistence(), IndexPersistence::Unavailable);
     blocker.execute_batch("ROLLBACK;").unwrap();
+    drop(blocker);
 
-    // Busy is lock contention: the degraded health is Locked, and the write survived on the
-    // fallback with its generation intact.
-    assert_eq!(wrapper.persistence(), IndexPersistence::Locked);
-    assert_eq!(wrapper.load().unwrap().checkpoint, Some(value.clone()));
-    assert!(wrapper.generation() >= 7);
-    assert_eq!(wrapper.resume_generation(), Some(7));
+    // The fallback retained the write; the primary stays disabled for the session.
+    assert_eq!(selected.store.load().unwrap().checkpoint, Some(value));
 }
 
 #[test]
@@ -533,21 +523,28 @@ fn load_failure_disables_the_primary_and_serves_the_fallback() {
 }
 
 #[test]
-fn write_failure_retries_on_the_fallback_and_reports_contention() {
+fn contention_propagates_without_disabling_the_primary() {
     let primary = Arc::new(StubStore::new(
         IndexPersistence::RootLocal,
         Some(StubFailure::Busy),
     ));
     let wrapper = FallbackStore::new(primary.clone(), Arc::new(VolatileIndexStore::new()));
 
+    // Contention is transient between sessions: it propagates instead of failing over, so
+    // the primary stays enabled and reads and writes never split between the two stores.
     let value = checkpoint(6, ScanCoverage::Building);
-    wrapper.save_checkpoint(&value).unwrap();
-    assert_eq!(wrapper.persistence(), IndexPersistence::Locked);
-    assert_eq!(wrapper.load().unwrap().checkpoint, Some(value));
-    assert!(wrapper.generation() >= 6);
-    // Resume metadata is now served by the fallback.
-    assert_eq!(wrapper.resume_generation(), Some(6));
+    assert!(matches!(
+        wrapper.save_checkpoint(&value),
+        Err(IndexStoreError::Sqlite(_))
+    ));
     assert_eq!(primary.calls().saves, 1);
+    assert!(!wrapper.is_disabled());
+
+    // The primary is retried on the next operation.
+    primary.set_failure(None);
+    wrapper.save_checkpoint(&value).unwrap();
+    assert_eq!(primary.calls().saves, 2);
+    assert_eq!(wrapper.load().unwrap().checkpoint, Some(value));
 }
 
 #[test]
@@ -559,16 +556,16 @@ fn facet_clear_never_hides_an_uncleared_primary_behind_the_fallback() {
     wrapper.clear().unwrap();
     assert_eq!((primary.calls().clears, fallback.calls().clears), (1, 1));
 
+    // A contended primary clear propagates: the reindex barrier is not hidden behind the
+    // fallback, and the primary stays enabled for the next attempt.
     primary.set_failure(Some(StubFailure::Busy));
     assert!(wrapper.clear().is_err());
     assert_eq!((primary.calls().clears, fallback.calls().clears), (2, 2));
-    assert_eq!(wrapper.persistence(), IndexPersistence::Locked);
+    assert!(!wrapper.is_disabled());
 
-    assert!(
-        wrapper.clear().is_err(),
-        "an already-disabled primary still cannot guarantee a reindex clear"
-    );
-    assert_eq!((primary.calls().clears, fallback.calls().clears), (2, 3));
+    primary.set_failure(None);
+    wrapper.clear().unwrap();
+    assert_eq!((primary.calls().clears, fallback.calls().clears), (3, 3));
 }
 
 #[test]
@@ -634,10 +631,17 @@ fn invalid_input_does_not_disable_the_primary() {
 }
 
 #[test]
-fn sqlite_metadata_corruption_marks_health_and_fails_over() {
+fn metadata_corruption_between_sessions_is_quarantined_and_rebuilt() {
     let f = fixture();
-    let selected = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
     selected.store.publish(&snapshot(5)).unwrap();
+    // Let the session idle out so the next operation re-opens and re-validates the metadata.
+    wait_for_idle_release();
+
+    // Corrupt the generation metadata behind the store's back. Every operation re-opens and
+    // re-validates, so the next write session quarantines and rebuilds the app-owned store
+    // instead of failing over on a connection that was opened before the corruption.
     let conn = Connection::open(f.root.join(".samplebrowser/index.sqlite")).unwrap();
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('generation', ?1)",
@@ -646,25 +650,187 @@ fn sqlite_metadata_corruption_marks_health_and_fails_over() {
     .unwrap();
     drop(conn);
 
-    assert_eq!(selected.store.generation(), 5);
-    assert_eq!(selected.store.persistence(), IndexPersistence::Unavailable);
     selected.store.publish(&snapshot(6)).unwrap();
-    assert_eq!(selected.store.persistence(), IndexPersistence::Unavailable);
-    assert_eq!(
-        selected.store.load().unwrap().active.unwrap().generation,
-        6,
-        "the in-memory fallback retains the new Complete snapshot"
+    assert_eq!(selected.store.persistence(), IndexPersistence::RootLocal);
+    assert_eq!(selected.store.load().unwrap().active.unwrap().generation, 6);
+
+    // The corrupt file was quarantined aside, not overwritten in place.
+    let quarantined = fs::read_dir(f.root.join(".samplebrowser"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"));
+    assert!(quarantined, "the corrupt database is quarantined aside");
+}
+
+#[test]
+fn contended_startup_switches_to_the_xdg_tier_on_the_first_operation() {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+
+    let f = fixture();
+    let key = sqlite::root_key(&f.root);
+    let lock_path = f.locks.join(format!("sb-index-{key}.root.lock"));
+    fs::create_dir_all(&f.locks).unwrap();
+    let blocker = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    blocker.try_lock_exclusive().unwrap();
+
+    // The startup probe is contended: the selection stays root-local but unverified, and
+    // health reports the contention ahead of any store that could still be opened.
+    let selected = open_stores_with_timeouts(
+        &f.root,
+        Some(&f.xdg),
+        Some(&f.locks),
+        SessionTimeouts {
+            contention: Duration::from_millis(500),
+            verify: Duration::from_millis(300),
+            idle: Duration::from_millis(200),
+        },
+    );
+    assert_eq!(selected.store.persistence(), IndexPersistence::Locked);
+    assert!(
+        selected
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("root-local index lock"))
+    );
+
+    // The first operation waits out the verification bound, then switches to the XDG tier
+    // instead of stalling behind the lock holder, and succeeds there.
+    selected.store.publish(&snapshot(2)).unwrap();
+    assert_eq!(selected.store.persistence(), IndexPersistence::XdgFallback);
+    assert!(xdg_db_path(&f).is_file());
+    assert!(
+        !f.root.join(".samplebrowser/index.sqlite").exists(),
+        "the contended root-local store is never opened underneath the lock holder"
     );
 }
 
 #[test]
-fn selected_store_delegates_and_reports_contention_with_priority() {
+fn lock_held_while_session_idle_then_released() {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+
     let f = fixture();
-    let first = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    let second = open_stores(&f.root, Some(&f.xdg), Some(&f.locks));
-    // Even though the second process writes a persistent XDG store, contention wins.
-    assert_eq!(second.store.persistence(), IndexPersistence::Locked);
-    second.store.publish(&snapshot(2)).unwrap();
-    assert_eq!(second.store.generation(), 2);
-    assert_eq!(first.store.persistence(), IndexPersistence::RootLocal);
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    selected.store.publish(&snapshot(3)).unwrap();
+
+    let key = sqlite::root_key(&f.root);
+    let lock_path = f.locks.join(format!("sb-index-{key}.root.lock"));
+    let probe = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap()
+    };
+
+    // Within the idle window the live session still holds the lock.
+    let held = probe();
+    assert!(
+        held.try_lock_exclusive().is_err(),
+        "the idle session still holds the lock"
+    );
+    drop(held);
+
+    // After the idle timeout plus a reaper tick, the lock is released.
+    wait_for_idle_release();
+    let released = probe();
+    released
+        .try_lock_exclusive()
+        .expect("the idle session released the lock");
+    drop(released);
+
+    assert_eq!(selected.store.generation(), 3);
+}
+
+#[test]
+fn clean_sessions_leave_no_recovery_state() {
+    let f = fixture();
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    selected.store.publish(&snapshot(3)).unwrap();
+    let _ = selected.store.load().unwrap();
+    selected.store.generation();
+
+    // While a session is open the WAL sidecars exist; once it idles out, the close
+    // checkpoints and removes them.
+    wait_for_idle_release();
+    let db = f.root.join(".samplebrowser/index.sqlite");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = db.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        assert!(
+            !PathBuf::from(sidecar).exists(),
+            "a clean session close leaves no {suffix} behind"
+        );
+    }
+}
+
+#[test]
+fn reopen_revalidates_the_schema_version() {
+    let f = fixture();
+    let selected =
+        open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    selected.store.publish(&snapshot(3)).unwrap();
+    // Let the session idle out so the next operation re-opens and re-validates the version.
+    wait_for_idle_release();
+
+    // A newer client migrates the store between our operations.
+    let db = f.root.join(".samplebrowser/index.sqlite");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+        [99u64.to_be_bytes().as_slice()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // The next operation re-probes on its fresh session, bypasses the newer store and fails
+    // over instead of writing it with an older client.
+    selected.store.publish(&snapshot(4)).unwrap();
+    assert_eq!(selected.store.persistence(), IndexPersistence::Unavailable);
+
+    // The newer store is left untouched.
+    let conn = Connection::open(&db).unwrap();
+    let version: Vec<u8> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, 99u64.to_be_bytes());
+    let active: Vec<u8> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'active_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active, 3u64.to_be_bytes());
+}
+
+#[test]
+fn generation_floor_refreshes_across_sessions() {
+    let f = fixture();
+    let first = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    let second = open_stores_with_timeouts(&f.root, Some(&f.xdg), Some(&f.locks), fast_timeouts());
+    first.store.publish(&snapshot(3)).unwrap();
+
+    // The second instance probed before the publish; its next operation re-opens and
+    // refreshes the floor from the store.
+    assert_eq!(second.store.generation(), 3);
+
+    // A stale write cannot replace the newer state; the database-side check no-ops it.
+    first.store.publish(&snapshot(2)).unwrap();
+    assert_eq!(second.store.load().unwrap().active.unwrap().generation, 3);
 }

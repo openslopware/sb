@@ -517,6 +517,27 @@ impl IndexState {
         } else {
             ScanCoverage::Degraded
         };
+        // Sessions are opened per operation, so another instance may have advanced the store
+        // past this scan while it ran. Our pending writes would be stale no-ops; reload the
+        // published state before applying anything.
+        let floor = self.store.generation();
+        if floor > self.generation {
+            log::warn!(
+                "index generation {} diverged: the store advanced to generation {floor}; reloading the published state",
+                self.generation
+            );
+            if let Ok(stored) = self.store.load()
+                && let Some(active) = stored.active
+            {
+                let root = self.root.clone().unwrap_or_default();
+                self.active = Self::restore_snapshot(&root, &active).map(Arc::new);
+            }
+            self.traversal = None;
+            self.in_flight = None;
+            self.last_progress = Some(self.clock.now());
+            self.emit_status();
+            return;
+        }
         match self.coverage {
             ScanCoverage::Complete => {
                 self.merge_retained();

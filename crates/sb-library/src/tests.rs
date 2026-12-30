@@ -1025,6 +1025,7 @@ fn a_failed_scan_send_does_not_consume_a_generation() {
         index,
         pending: Arc::new(Mutex::new(HashSet::new())),
         shared: shared.clone(),
+        store: Arc::new(FakeIndexSnapshotStore::default()),
         workers: Mutex::new(None),
     };
 
@@ -2190,4 +2191,43 @@ fn failed_reindex_clear_degrades_without_poisoning_checkpoints() {
     assert_eq!(terminal.errors, 1);
     assert!(!state.has_tempo());
     assert!(analysis.requests().is_empty());
+}
+
+#[test]
+fn finish_scan_reloads_the_published_state_when_the_store_advanced() {
+    let (mut state, _clock, _queue, store) = index_state_with_store();
+    let root = Path::new("/music");
+    state.start_scan(root, 1);
+    scan_read(
+        &mut state,
+        root,
+        1,
+        reading(vec![file(&root.join("ours.wav"))]),
+    );
+    assert!(state.next_dir().is_none());
+
+    // Another instance published a newer generation while our scan ran; sessions are opened
+    // per operation, so the store changed underneath us.
+    store
+        .publish(&LibrarySnapshot {
+            generation: 2,
+            nodes: vec![node("theirs.wav", EntryKind::File)],
+        })
+        .unwrap();
+
+    state.finish_scan();
+
+    // Our stale publish was skipped and the published state was reloaded instead.
+    assert_eq!(
+        store.publications().len(),
+        1,
+        "only the other instance published"
+    );
+    let active = state.active().expect("the reloaded active snapshot");
+    assert_eq!(active.generation, 2);
+    assert_eq!(
+        active.arena.live_len(),
+        2,
+        "the root and the published file"
+    );
 }
