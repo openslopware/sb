@@ -2,8 +2,9 @@ use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use sb_core::{DirEntry, EntryKind, FileStamp};
+use sb_core::{DirEntry, EntryKind, EntryTimes, FileStamp};
 
 pub(crate) const INDEX_DIRECTORY: &str = ".samplebrowser";
 
@@ -15,14 +16,22 @@ pub(crate) struct EntryMeta {
     pub(crate) search_name: String,
     pub(crate) kind: EntryKind,
     pub(crate) stamp: FileStamp,
+    /// The entry's filesystem times, for the tree's folder sort modes (ADR-0048). Only live
+    /// reads fill them; nodes restored from the index carry none.
+    pub(crate) times: EntryTimes,
 }
 
 impl EntryMeta {
     pub(crate) fn new(raw_name: OsString, kind: EntryKind) -> Self {
-        Self::with_stamp(raw_name, kind, FileStamp::default())
+        Self::with_stamp(raw_name, kind, FileStamp::default(), EntryTimes::default())
     }
 
-    pub(crate) fn with_stamp(raw_name: OsString, kind: EntryKind, stamp: FileStamp) -> Self {
+    pub(crate) fn with_stamp(
+        raw_name: OsString,
+        kind: EntryKind,
+        stamp: FileStamp,
+        times: EntryTimes,
+    ) -> Self {
         let display_name = raw_name.to_string_lossy().into_owned();
         let search_name = display_name.to_lowercase();
         Self {
@@ -31,6 +40,7 @@ impl EntryMeta {
             search_name,
             kind,
             stamp,
+            times,
         }
     }
 }
@@ -59,6 +69,7 @@ impl VisibleEntry {
             path: self.path.clone(),
             name: self.meta.display_name.clone(),
             kind: self.meta.kind,
+            times: self.meta.times,
         }
     }
 }
@@ -123,10 +134,10 @@ fn visible_entry(entry: &fs::DirEntry) -> std::io::Result<Option<VisibleEntry>> 
     if kind == EntryKind::File && !is_audio(&path) {
         return Ok(None);
     }
-    let stamp = read_stamp(&path)?;
+    let (stamp, times) = read_stamp(&path)?;
     Ok(Some(VisibleEntry {
         path,
-        meta: EntryMeta::with_stamp(raw_name, kind, stamp),
+        meta: EntryMeta::with_stamp(raw_name, kind, stamp, times),
     }))
 }
 
@@ -144,12 +155,35 @@ fn classify(entry: &fs::DirEntry, path: &Path) -> std::io::Result<Option<EntryKi
     Ok(file_type.is_file().then_some(EntryKind::File))
 }
 
-fn read_stamp(path: &Path) -> std::io::Result<FileStamp> {
+fn read_stamp(path: &Path) -> std::io::Result<(FileStamp, EntryTimes)> {
     let metadata = fs::metadata(path)?;
-    Ok(FileStamp {
+    let modified = metadata.modified().ok();
+    let stamp = FileStamp {
         size: metadata.len(),
-        modified: metadata.modified().ok(),
-    })
+        modified,
+    };
+    let times = EntryTimes {
+        modified,
+        created: metadata.created().ok(),
+        changed: changed_time(&metadata),
+    };
+    Ok((stamp, times))
+}
+
+/// The Unix ctime — metadata last changed, not creation — as a `SystemTime`. `None` off Unix
+/// and when the raw value cannot represent one.
+#[cfg(unix)]
+fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let seconds = metadata.ctime();
+    let nanos = metadata.ctime_nsec();
+    (seconds >= 0 && (0..1_000_000_000).contains(&nanos))
+        .then(|| UNIX_EPOCH + Duration::new(seconds as u64, nanos as u32))
+}
+
+#[cfg(not(unix))]
+fn changed_time(_metadata: &fs::Metadata) -> Option<SystemTime> {
+    None
 }
 
 fn is_audio(path: &Path) -> bool {

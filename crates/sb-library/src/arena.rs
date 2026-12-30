@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use sb_core::{DirEntry, EntryKind, IndexNode, IndexStoreError};
+use sb_core::{DirEntry, EntryKind, EntryTimes, IndexNode, IndexStoreError};
 
 use crate::listing::{EntryMeta, Reading, display_order};
 
@@ -171,7 +171,12 @@ impl Arena {
                 .file_name()
                 .expect("a validated node has a final component")
                 .to_os_string();
-            let meta = EntryMeta::with_stamp(raw_name, node.kind, node.stamp.clone());
+            let meta = EntryMeta::with_stamp(
+                raw_name,
+                node.kind,
+                node.stamp.clone(),
+                EntryTimes::default(),
+            );
             arena.ensure_node(&relative, meta, true);
         }
         Ok(arena)
@@ -299,6 +304,7 @@ impl Arena {
                         path: root.join(node.relative.as_path()),
                         name: node.meta.display_name.clone(),
                         kind: node.meta.kind,
+                        times: node.meta.times,
                     }
                 })
                 .collect(),

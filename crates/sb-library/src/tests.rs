@@ -756,6 +756,25 @@ fn raw_non_utf8_names_have_stable_order_and_listing_parity() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn live_listings_carry_the_entry_times() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("kick.wav"), b"").unwrap();
+    fs::create_dir(tmp.path().join("album")).unwrap();
+
+    let entries = listing::read_listing(tmp.path()).unwrap().dir_entries();
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        assert!(entry.times.modified.is_some(), "{}: mtime", entry.name);
+        assert!(
+            entry.times.changed.is_some(),
+            "{}: ctime on unix",
+            entry.name
+        );
+    }
+}
+
 #[test]
 fn urgent_listing_finishes_while_the_index_read_is_blocked() {
     let tmp = TempDir::new().unwrap();
