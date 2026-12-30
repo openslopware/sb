@@ -8287,10 +8287,12 @@ fn cursor_keys_highlight_a_completion_candidate_and_enter_runs_it() {
     h.frame(vec![text("toggle-")]);
     assert!(h.view().command.focused);
     assert_eq!(h.view().command_hints.len(), 8);
-    assert_eq!(h.view().command_selected, None);
+    assert_eq!(
+        h.view().command_selected,
+        Some(0),
+        "typing focuses the first match (ADR-0051)"
+    );
 
-    h.frame(vec![key(egui::Key::ArrowDown)]);
-    assert_eq!(h.view().command_selected, Some(0));
     h.frame(vec![key(egui::Key::ArrowDown)]);
     assert_eq!(h.view().command_selected, Some(1));
     h.frame(vec![key(egui::Key::ArrowUp)]);
@@ -8305,4 +8307,46 @@ fn cursor_keys_highlight_a_completion_candidate_and_enter_runs_it() {
         "the highlighted toggle-shelves ran through the real frontend"
     );
     assert!(h.view().tree_visible);
+}
+
+#[test]
+fn the_completion_list_opens_right_of_the_cursor_and_keeps_the_input_visible() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    h.frame(vec![text(":")]);
+    h.frame(vec![text("toggle-")]);
+    let output = h.frame(vec![]);
+
+    let input = text_rects(&output, ":toggle-_");
+    assert_eq!(input.len(), 1, "the typed input is painted");
+    let candidate = text_rects(&output, "toggle-files");
+    assert_eq!(candidate.len(), 1, "the completion list is painted");
+    assert!(
+        candidate[0].left() >= input[0].right(),
+        "the list opens right of the cursor, not over the input: input={input:?} candidate={candidate:?}"
+    );
+}
+
+#[test]
+fn substrings_match_and_the_last_selection_is_remembered_through_the_frontend() {
+    let (mut h, _, _, _) = real_harness(&["a.wav"]);
+    h.frame(vec![text(":")]);
+    h.frame(vec![text("she")]);
+    assert_eq!(
+        h.view()
+            .command_hints
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["toggle-shelves"],
+        "a substring matches (ADR-0051)"
+    );
+    assert_eq!(h.view().command_selected, Some(0));
+    h.frame(vec![key(egui::Key::Enter)]);
+    assert!(!h.view().shelves_visible);
+
+    // The executed command is remembered: reopening highlights it again.
+    h.frame(vec![text(":")]);
+    assert!(h.view().command.focused);
+    let selected = h.view().command_selected.expect("a remembered highlight");
+    assert_eq!(h.view().command_hints[selected].0, "toggle-shelves");
 }

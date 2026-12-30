@@ -2549,6 +2549,9 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
     // The bar's rect, captured before any allocation shrinks the child uis: the completion
     // list anchors to it.
     let bar = ui.max_rect();
+    // The text cursor's x, captured while painting the command line: the completion list
+    // opens to its right (ADR-0051 amendment).
+    let mut cursor_x = bar.left();
     // Flags first, so long index and transient messages truncate instead of pushing them out.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2642,17 +2645,18 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             index_status_line(ui, view);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if view.command.focused {
-                    command_line(ui, view);
+                    cursor_x = command_line(ui, view);
                 } else {
                     status_line(ui, view);
                 }
             });
         });
     });
-    // The completion list while the command entry holds focus (ADR-0048), opened above the
-    // status bar the way the search hints open below their input. Driven by the view state,
-    // so Enter, Esc and click-away dismiss it together with the focus; non-interactable so
-    // clicks pass through to the panes beneath.
+    // The completion list while the command entry holds focus (ADR-0048, placement refined by
+    // ADR-0051): it opens above the status bar with its left edge at the text cursor, so the
+    // typed input stays visible instead of being overlaid. Driven by the view state, so Enter,
+    // Esc and click-away dismiss it together with the focus; non-interactable so clicks pass
+    // through to the panes beneath.
     if view.command.focused && !view.command_hints.is_empty() {
         egui::Area::new(egui::Id::unique("command_hints"))
             .order(egui::Order::Tooltip)
@@ -2660,7 +2664,7 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
             .interactable(false)
             .anchor(
                 egui::Align2::LEFT_BOTTOM,
-                egui::vec2(bar.left(), bar.top() - 4.0),
+                egui::vec2(cursor_x + 8.0, bar.top() - 4.0),
             )
             .show(ui.ctx(), |ui| {
                 egui::Frame::group(ui.style())
@@ -2688,8 +2692,9 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
 
 /// The command entry in the status bar (ADR-0048). The core owns the text and the focus, so
 /// this only paints them; typing reaches the core through its key routing, not an egui text
-/// widget. The trailing underscore is the cursor.
-fn command_line(ui: &mut Ui, view: &ViewModel) {
+/// widget. The trailing underscore is the cursor. Returns the cursor's x — the right edge of
+/// the painted text — for the completion list's anchor (ADR-0051 amendment).
+fn command_line(ui: &mut Ui, view: &ViewModel) -> f32 {
     let text = format!(":{}_", view.command.text);
     ui.add(
         egui::Label::new(
@@ -2698,7 +2703,9 @@ fn command_line(ui: &mut Ui, view: &ViewModel) {
                 .color(ui.visuals().text_color()),
         )
         .truncate(),
-    );
+    )
+    .rect
+    .right()
 }
 
 fn index_status_line(ui: &mut Ui, view: &ViewModel) {
