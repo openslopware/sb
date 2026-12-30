@@ -29,7 +29,12 @@ fn now_playing(h: &H) -> (PathBuf, PlayState) {
 fn dir_entry(rel: &str, kind: EntryKind) -> DirEntry {
     let path = path(rel);
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    DirEntry { path, name, kind }
+    DirEntry {
+        path,
+        name,
+        kind,
+        times: sb_core::EntryTimes::default(),
+    }
 }
 
 #[test]

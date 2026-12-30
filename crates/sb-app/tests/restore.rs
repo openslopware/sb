@@ -41,6 +41,7 @@ fn tree_session(expanded: &[&str], cursor: Option<&str>) -> Session {
         tree: TreeSession {
             expanded: expanded.iter().map(|d| path(d)).collect(),
             cursor: cursor.map(path),
+            sort: Default::default(),
         },
         ..Session::default()
     }
@@ -105,6 +106,7 @@ fn close_saves_the_tree_the_shelves_pane_and_the_focus() {
         tree: TreeSession {
             expanded: vec![path("drums"), path("drums/kicks")],
             cursor: Some(path("drums/kicks/kick_02.wav")),
+            sort: Default::default(),
         },
         shelves: ShelvesSession {
             expanded: vec![name("One")],
@@ -133,6 +135,7 @@ fn a_fresh_root_saves_the_first_row_and_no_expanded_directories() {
             tree: TreeSession {
                 expanded: vec![],
                 cursor: Some(path("drums")),
+                sort: Default::default(),
             },
             shelves: ShelvesSession::default(),
         }
@@ -288,6 +291,7 @@ fn saved_directories_that_vanished_or_lie_outside_the_root_are_dropped_silently(
         tree: TreeSession {
             expanded: vec![path("drums"), path("gone"), "/elsewhere/dir".into()],
             cursor: None,
+            sort: Default::default(),
         },
         ..Session::default()
     };
@@ -464,6 +468,7 @@ fn a_tree_restore_settling_under_the_shelves_focus_auditions_nothing_more() {
     session.tree = TreeSession {
         expanded: vec![path("drums")],
         cursor: Some(path("drums/snare.wav")),
+        sort: Default::default(),
     };
     let mut h = setup(LIBRARY)
         .settings(audition_restored())

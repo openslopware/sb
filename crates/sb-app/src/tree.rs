@@ -3,13 +3,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use sb_core::{DirEntry, EntryKind, TreeSession, find_match as find};
+use sb_core::{DirEntry, EntryKind, FolderSort, TreeSession, find_match as find};
 
 pub(crate) struct Tree {
     root: PathBuf,
     dirs: HashMap<PathBuf, Dir>,
     /// Derived from `dirs` by `rebuild`; never edited directly.
     rows: Vec<Row>,
+    /// The directory order (ADR-0048); files keep the adapter's natural order in every mode.
+    sort: FolderSort,
     /// Index into `rows`; meaningless while `rows` is empty.
     cursor: usize,
     /// A restored cursor path that has no visible row yet. Cleared by any cursor move, expand
@@ -88,6 +90,7 @@ impl Tree {
             root,
             dirs,
             rows: Vec::new(),
+            sort: FolderSort::default(),
             cursor: 0,
             pending_cursor: None,
             parked: None,
@@ -161,7 +164,22 @@ impl Tree {
             .clone()
             .or_else(|| self.parked.clone())
             .or_else(|| self.selected().map(|r| r.entry.path.clone()));
-        TreeSession { expanded, cursor }
+        TreeSession {
+            expanded,
+            cursor,
+            sort: self.sort,
+        }
+    }
+
+    /// Switches the directory order (ADR-0048) and re-derives the rows. Stored listings keep
+    /// the adapter's display order, so switching back to `Iname` restores it exactly; files
+    /// keep their natural order in every mode.
+    pub(crate) fn set_sort(&mut self, sort: FolderSort) {
+        if sort == self.sort {
+            return;
+        }
+        self.sort = sort;
+        self.rebuild();
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -450,7 +468,7 @@ impl Tree {
         else {
             return;
         };
-        for entry in entries {
+        for entry in sorted_entries(entries, self.sort) {
             if let Some(visible) = visible
                 && !visible.contains(&entry.path)
             {
@@ -466,6 +484,40 @@ impl Tree {
             }
         }
     }
+}
+
+/// The entries of one listing in the tree's folder-sort order (ADR-0048). `Iname` keeps the
+/// adapter's display order untouched. The time modes re-order only the directories, newest
+/// first, with the adapter's order breaking ties and entries missing the asked time sorting
+/// last; files keep their natural order behind the directories, so play next still follows
+/// the tracks' order.
+fn sorted_entries(entries: &[DirEntry], sort: FolderSort) -> Vec<&DirEntry> {
+    if sort == FolderSort::Iname {
+        return entries.iter().collect();
+    }
+    let time = |entry: &DirEntry| match sort {
+        FolderSort::Iname => None,
+        FolderSort::Mtime => entry.times.modified,
+        FolderSort::Btime => entry.times.created,
+        FolderSort::Ctime => entry.times.changed,
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries {
+        if entry.kind == EntryKind::Dir {
+            dirs.push(entry);
+        } else {
+            files.push(entry);
+        }
+    }
+    dirs.sort_by(|a, b| match (time(a), time(b)) {
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    dirs.extend(files);
+    dirs
 }
 
 /// Adds `path` and its ancestors up to `root` to `visible`; paths outside the root are ignored.
@@ -541,6 +593,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             kind,
+            times: sb_core::EntryTimes::default(),
         }
     }
 
@@ -743,5 +796,106 @@ mod tests {
             ["other", "hat.wav"],
             "a filename match inside other/ keeps that directory visible"
         );
+    }
+
+    fn timed(path: &Path, kind: EntryKind, secs: Option<u64>) -> DirEntry {
+        DirEntry {
+            times: sb_core::EntryTimes {
+                modified: secs.map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)),
+                created: secs.map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)),
+                changed: secs.map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)),
+            },
+            ..entry(path, kind)
+        }
+    }
+
+    /// Root lists, in adapter order, the directories `a` (100s), `b` (300s), `c` (200s) and
+    /// `undated` (no time), then the files `z.wav` and `y.wav`.
+    fn sorted_tree() -> Tree {
+        let root = PathBuf::from("/lib");
+        let mut tree = Tree::new(root.clone());
+        tree.listed(
+            &root,
+            Ok(vec![
+                timed(&root.join("a"), EntryKind::Dir, Some(100)),
+                timed(&root.join("b"), EntryKind::Dir, Some(300)),
+                timed(&root.join("c"), EntryKind::Dir, Some(200)),
+                timed(&root.join("undated"), EntryKind::Dir, None),
+                timed(&root.join("z.wav"), EntryKind::File, Some(50)),
+                timed(&root.join("y.wav"), EntryKind::File, Some(10)),
+            ]),
+        )
+        .unwrap();
+        tree
+    }
+
+    #[test]
+    fn time_sorts_order_directories_newest_first_and_keep_the_files_natural_order() {
+        let mut tree = sorted_tree();
+        assert_eq!(
+            names(&tree),
+            ["a", "b", "c", "undated", "z.wav", "y.wav"],
+            "Iname keeps the adapter's display order"
+        );
+        for sort in [FolderSort::Mtime, FolderSort::Btime, FolderSort::Ctime] {
+            tree.set_sort(sort);
+            assert_eq!(
+                names(&tree),
+                ["b", "c", "a", "undated", "z.wav", "y.wav"],
+                "{sort:?}: newest first, missing times last, files untouched"
+            );
+        }
+        tree.set_sort(FolderSort::Iname);
+        assert_eq!(
+            names(&tree),
+            ["a", "b", "c", "undated", "z.wav", "y.wav"],
+            "switching back restores the adapter's order exactly"
+        );
+    }
+
+    #[test]
+    fn equal_times_keep_the_adapter_order_and_the_cursor_follows_its_row() {
+        let root = PathBuf::from("/lib");
+        let mut tree = Tree::new(root.clone());
+        tree.listed(
+            &root,
+            Ok(vec![
+                timed(&root.join("a"), EntryKind::Dir, Some(100)),
+                timed(&root.join("b"), EntryKind::Dir, Some(100)),
+                timed(&root.join("c"), EntryKind::Dir, Some(100)),
+            ]),
+        )
+        .unwrap();
+        tree.set_cursor(2);
+        let before = tree.selected().unwrap().entry.path.clone();
+        tree.set_sort(FolderSort::Mtime);
+        assert_eq!(names(&tree), ["a", "b", "c"], "ties keep the adapter order");
+        assert_eq!(
+            tree.selected().unwrap().entry.path,
+            before,
+            "the cursor follows its row across the re-sort"
+        );
+    }
+
+    #[test]
+    fn the_sort_applies_within_expanded_subdirectories_and_rides_the_session() {
+        let root = PathBuf::from("/lib");
+        let dir = root.join("a");
+        let mut tree = Tree::new(root.clone());
+        tree.listed(&root, Ok(vec![timed(&dir, EntryKind::Dir, Some(100))]))
+            .unwrap();
+        expand(&mut tree, &dir);
+        tree.listed(
+            &dir,
+            Ok(vec![
+                timed(&dir.join("x"), EntryKind::Dir, Some(1)),
+                timed(&dir.join("y"), EntryKind::Dir, Some(2)),
+                timed(&dir.join("kick.wav"), EntryKind::File, Some(3)),
+            ]),
+        )
+        .unwrap();
+        tree.set_sort(FolderSort::Ctime);
+        assert_eq!(names(&tree), ["a", "y", "x", "kick.wav"]);
+        assert_eq!(tree.session().sort, FolderSort::Ctime);
     }
 }
