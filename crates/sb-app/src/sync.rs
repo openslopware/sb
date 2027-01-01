@@ -8,10 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sb_core::{
-    Basis, Frame, MAX_RATE, MIN_RATE, PeerTransport, PhaseState, SyncPeer, TempoMap, TempoReading,
+    Basis, Frame, MAX_RATE, MIN_RATE, PeerTransport, PhaseState, SyncGrid, SyncPeer, TempoMap,
+    TempoReading,
 };
-
-use crate::hold;
 
 /// How often the core publishes its own sync state (ADR-0053 heartbeat cadence).
 pub(crate) const PUBLISH_EVERY: Duration = Duration::from_millis(100);
@@ -91,15 +90,16 @@ pub(crate) struct Grid {
 }
 
 /// The continuous sync phase at source frame `at` (ADR-0053): the confident Signal
-/// reading's map, chained across spans. `None` when no usable grid covers the frame —
-/// sync is unavailable for the track then.
-pub(crate) fn grid_at(readings: &[TempoReading], at: u64, sample_rate: u32) -> Option<Grid> {
+/// reading's map, chained across spans. `phase_shift` moves every grid by that many
+/// beats (0.5 for the offbeat toggle), as the displayed markers do. `None` when no
+/// usable grid covers the frame — sync is unavailable for the track then.
+pub(crate) fn grid_at(readings: &[TempoReading], at: u64, grid: SyncGrid) -> Option<Grid> {
     let signal = readings.iter().find(|r| r.tempo.basis == Basis::Signal)?;
     let map = signal.tempo.map.as_ref()?;
-    if sample_rate == 0 {
+    if grid.rate == 0 {
         return None;
     }
-    let (phase, bpm) = map.sync_phase(at, sample_rate, hold::MIN_CONFIDENCE)?;
+    let (phase, bpm) = map.sync_phase(at, grid)?;
     Some(Grid {
         phase,
         bpm,
@@ -184,6 +184,16 @@ pub(crate) fn transport_label(transport: PeerTransport) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hold;
+
+    fn sgrid(shift: f64) -> SyncGrid {
+        SyncGrid {
+            rate: 48_000,
+            min_confidence: hold::MIN_CONFIDENCE,
+            phase_shift: shift,
+        }
+    }
+
     use sb_core::{BeatPhase, Tempo, TempoMap, TempoSpan};
     use std::sync::Arc;
 
@@ -224,17 +234,17 @@ mod tests {
     fn grid_phase_is_rate_independent_and_wraps() {
         // 120 BPM at 48 kHz: 24000 source frames per beat, grid origin at frame 1000.
         let readings = [reading(120.0, 1000, 0.0)];
-        let grid = grid_at(&readings, 1000 + 6000, 48_000).unwrap();
+        let grid = grid_at(&readings, 1000 + 6000, sgrid(0.0)).unwrap();
         assert_eq!(grid.bpm, 120.0);
         assert_eq!(grid.phase, 0.25, "quarter beat in");
         // Past the beat, the phase wraps.
-        let grid = grid_at(&readings, 1000 + 24000 + 12000, 48_000).unwrap();
+        let grid = grid_at(&readings, 1000 + 24000 + 12000, sgrid(0.0)).unwrap();
         assert_eq!(grid.phase, 0.5);
     }
 
     #[test]
     fn grid_requires_a_confident_signal_grid() {
-        assert!(grid_at(&[], 0, 48_000).is_none());
+        assert!(grid_at(&[], 0, sgrid(0.0)).is_none());
         // No beat grid on the span.
         let no_grid = TempoReading {
             tempo: Tempo {
@@ -251,7 +261,7 @@ mod tests {
             },
             confidence: Some(1.0),
         };
-        assert!(grid_at(&[no_grid], 0, 48_000).is_none());
+        assert!(grid_at(&[no_grid], 0, sgrid(0.0)).is_none());
         // Weak span confidence.
         let weak = TempoReading {
             tempo: Tempo {
@@ -271,7 +281,7 @@ mod tests {
             },
             confidence: Some(1.0),
         };
-        assert!(grid_at(&[weak], 0, 48_000).is_none());
+        assert!(grid_at(&[weak], 0, sgrid(0.0)).is_none());
     }
 
     #[test]
@@ -290,9 +300,9 @@ mod tests {
             },
             confidence: Some(1.0),
         }];
-        let before = grid_at(&readings, 23999, 48_000).unwrap();
-        let at = grid_at(&readings, 24000, 48_000).unwrap();
-        let after = grid_at(&readings, 24001, 48_000).unwrap();
+        let before = grid_at(&readings, 23999, sgrid(0.0)).unwrap();
+        let at = grid_at(&readings, 24000, sgrid(0.0)).unwrap();
+        let after = grid_at(&readings, 24001, sgrid(0.0)).unwrap();
         assert!(before.phase > 0.99, "before: {}", before.phase);
         assert!(
             at.phase < 0.01 || at.phase > 0.99,

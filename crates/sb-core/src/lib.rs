@@ -54,7 +54,7 @@ pub use analysis::{
     Analyzer, AnalyzerFactory, AudioProps, AudioSpec, Basis, Beat, BeatPhase, BlockSink,
     CancelToken, Candidate, Channels, Codec, Cost, DecodeError, Decoder, Facet, FacetFile,
     FacetKey, FacetKind, FacetStore, FacetValue, FileAnalyzer, PeakBucket, Peaks, Priority,
-    Provenance, ProviderInfo, SelectionPolicy, Tempo, TempoMap, TempoSpan,
+    Provenance, ProviderInfo, SelectionPolicy, SyncGrid, Tempo, TempoMap, TempoSpan,
 };
 pub use event::{
     AdapterEvent, DirEntry, EntryTimes, EventQueue, EventSink, WakeSlot, event_channel,

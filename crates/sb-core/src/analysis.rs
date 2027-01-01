@@ -201,7 +201,7 @@ impl TempoMap {
     /// absorbs each boundary jump so the phase stays continuous while each span keeps its
     /// local tempo. Spans below the confidence floor extend the previous region (the grid
     /// mode inheritance), and frames before the first confident span have no reference.
-    fn sync_regions(&self, rate: u32, min_confidence: f32) -> Vec<SyncRegion> {
+    fn sync_regions(&self, grid: SyncGrid) -> Vec<SyncRegion> {
         let mut regions: Vec<SyncRegion> = Vec::new();
         let mut chain = 0.0f64;
         let mut open: Option<SyncRegion> = None;
@@ -210,10 +210,11 @@ impl TempoMap {
                 .spans
                 .get(index + 1)
                 .map_or(u64::MAX, |next| next.start);
-            match span.beat_grid(min_confidence, rate) {
+            match span.beat_grid(grid.min_confidence, grid.rate) {
                 Some(beat) => {
-                    let period = span.period_frames(rate);
-                    let origin = span.start as f64 + f64::from(beat.offset);
+                    let period = span.period_frames(grid.rate);
+                    let origin =
+                        span.start as f64 + f64::from(beat.offset) + grid.phase_shift * period;
                     if let Some(prev) = open.take() {
                         // Chain the new grid onto the previous one at this boundary.
                         let b = span.start as f64;
@@ -246,11 +247,12 @@ impl TempoMap {
     }
 
     /// The continuous sync phase at source frame `frame` (ADR-0053), `0.0..1.0`, and the
-    /// local tempo there. `None` when no confident grid covers the frame. Both instances
+    /// local tempo there. `phase_shift` moves every grid by that many beats (0.5 for
+    /// the offbeat toggle), as `for_each_beat` does for the displayed markers. `None` when no confident grid covers the frame. Both instances
     /// compute the same function from the same map, so their phases are comparable.
-    pub fn sync_phase(&self, frame: u64, rate: u32, min_confidence: f32) -> Option<(f32, f32)> {
+    pub fn sync_phase(&self, frame: u64, grid: SyncGrid) -> Option<(f32, f32)> {
         let region = self
-            .sync_regions(rate, min_confidence)
+            .sync_regions(grid)
             .into_iter()
             .find(|r| frame >= r.start && frame < r.end)?;
         let phase = (region.chain + (frame as f64 - region.origin) / region.period).rem_euclid(1.0);
@@ -265,8 +267,7 @@ impl TempoMap {
         &self,
         target: f32,
         near: u64,
-        rate: u32,
-        min_confidence: f32,
+        grid: SyncGrid,
         frames: u64,
         bounds: Option<Region>,
     ) -> Option<u64> {
@@ -274,7 +275,7 @@ impl TempoMap {
         let (lo_bound, hi_bound) =
             bounds.map_or((0, frames), |r| (r.start().0, r.end().0.min(frames)));
         let mut best: Option<(u64, u64)> = None;
-        for region in self.sync_regions(rate, min_confidence) {
+        for region in self.sync_regions(grid) {
             // phase(f) = (chain + (f - origin) / period) mod 1 == target
             // <=> f = origin + (target - chain + k) * period for integer k in the region.
             let start = region.start.max(lo_bound);
@@ -302,6 +303,15 @@ impl TempoMap {
         }
         best.map(|(frame, _)| frame)
     }
+}
+
+/// The grid parameters for the continuous sync phase (ADR-0053): the source sample
+/// rate, the confidence floor, and the offbeat phase shift in beats.
+#[derive(Copy, Clone, Debug)]
+pub struct SyncGrid {
+    pub rate: u32,
+    pub min_confidence: f32,
+    pub phase_shift: f64,
 }
 
 /// One region of the continuous sync phase reference (ADR-0053): `start..end` source
@@ -943,6 +953,13 @@ mod tests {
 #[cfg(test)]
 mod sync_phase_tests {
     use super::*;
+    fn grid(shift: f64) -> SyncGrid {
+        SyncGrid {
+            rate: 48_000,
+            min_confidence: 0.1,
+            phase_shift: shift,
+        }
+    }
 
     fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
         TempoSpan {
@@ -965,9 +982,9 @@ mod sync_phase_tests {
         // Span 0: origin 0, period 24000 (120 BPM at 48 kHz). Span 1 starts at 24000
         // with origin 36000: the raw per-span phase jumps from ~1.0 to 0.5 there.
         let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)]);
-        let (before, _) = map.sync_phase(23999, 48_000, 0.1).unwrap();
-        let (at, _) = map.sync_phase(24000, 48_000, 0.1).unwrap();
-        let (after, _) = map.sync_phase(24001, 48_000, 0.1).unwrap();
+        let (before, _) = map.sync_phase(23999, grid(0.0)).unwrap();
+        let (at, _) = map.sync_phase(24000, grid(0.0)).unwrap();
+        let (after, _) = map.sync_phase(24001, grid(0.0)).unwrap();
         assert!(before > 0.99, "before: {before}");
         assert!(at < 0.01 || at > 0.99, "at: {at}");
         assert!(after < 0.01, "after: {after}");
@@ -980,13 +997,13 @@ mod sync_phase_tests {
     fn sync_phase_tracks_the_local_tempo() {
         // Second span at 60 BPM: the phase advances half as fast there.
         let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 60.0, 0.0)]);
-        let (p0, b0) = map.sync_phase(12000, 48_000, 0.1).unwrap();
-        let (p1, b1) = map.sync_phase(24000 + 12000, 48_000, 0.1).unwrap();
+        let (p0, b0) = map.sync_phase(12000, grid(0.0)).unwrap();
+        let (p1, b1) = map.sync_phase(24000 + 12000, grid(0.0)).unwrap();
         assert_eq!(b0, 120.0);
         assert_eq!(b1, 60.0);
         // 12000 frames into the 60 BPM span (period 48000) is a quarter beat, chained
         // continuously from the boundary phase.
-        let (boundary, _) = map.sync_phase(24000, 48_000, 0.1).unwrap();
+        let (boundary, _) = map.sync_phase(24000, grid(0.0)).unwrap();
         let expected = (boundary + 0.25).rem_euclid(1.0);
         assert!((p1 - expected).abs() < 1e-5, "{p1} vs {expected}");
         assert!((p0 - 0.5).abs() < 1e-5, "{p0}");
@@ -998,7 +1015,7 @@ mod sync_phase_tests {
         weak.confidence = 0.0;
         let map = make_map(vec![span(0, 120.0, 0.0), weak, span(48000, 120.0, 0.0)]);
         // Inside the weak span the first grid still governs, continuously.
-        let (p, b) = map.sync_phase(36000, 48_000, 0.1).unwrap();
+        let (p, b) = map.sync_phase(36000, grid(0.0)).unwrap();
         assert_eq!(b, 120.0);
         assert!((p - 0.5).abs() < 1e-5, "{p}");
         // Before the first confident span there is no reference.
@@ -1010,8 +1027,8 @@ mod sync_phase_tests {
             },
             span(24000, 120.0, 0.0),
         ]);
-        assert!(map.sync_phase(100, 48_000, 0.1).is_none());
-        assert!(map.sync_phase(24000, 48_000, 0.1).is_some());
+        assert!(map.sync_phase(100, grid(0.0)).is_none());
+        assert!(map.sync_phase(24000, grid(0.0)).is_some());
     }
 
     #[test]
@@ -1019,27 +1036,27 @@ mod sync_phase_tests {
         let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)]);
         for target in [0.0, 0.25, 0.5, 0.75, 0.9] {
             let f = map
-                .frame_at_sync_phase(target, 30000, 48_000, 0.1, 96000, None)
+                .frame_at_sync_phase(target, 30000, grid(0.0), 96000, None)
                 .unwrap();
-            let (phase, _) = map.sync_phase(f, 48_000, 0.1).unwrap();
+            let (phase, _) = map.sync_phase(f, grid(0.0)).unwrap();
             let d = (phase - target + 0.5).rem_euclid(1.0) - 0.5;
             assert!(d.abs() < 0.001, "target {target}: frame {f} phase {phase}");
         }
         // Nearest to `near`, clamped to the file.
         let f = map
-            .frame_at_sync_phase(0.25, 100, 48_000, 0.1, 30000, None)
+            .frame_at_sync_phase(0.25, 100, grid(0.0), 30000, None)
             .unwrap();
         assert!(f <= 30000, "clamped: {f}");
-        let (phase, _) = map.sync_phase(f, 48_000, 0.1).unwrap();
+        let (phase, _) = map.sync_phase(f, grid(0.0)).unwrap();
         assert!((phase - 0.25).abs() < 0.001, "{phase}");
         // No grid at all: None.
         let empty = make_map(vec![]);
         assert!(
             empty
-                .frame_at_sync_phase(0.5, 0, 48_000, 0.1, 1000, None)
+                .frame_at_sync_phase(0.5, 0, grid(0.0), 1000, None)
                 .is_none()
         );
-        assert!(empty.sync_phase(0, 48_000, 0.1).is_none());
+        assert!(empty.sync_phase(0, grid(0.0)).is_none());
     }
 }
 
@@ -1047,6 +1064,13 @@ mod sync_phase_tests {
 mod sync_bounds_tests {
     use super::*;
     use crate::timeline::Frame;
+    fn grid(shift: f64) -> SyncGrid {
+        SyncGrid {
+            rate: 48_000,
+            min_confidence: 0.1,
+            phase_shift: shift,
+        }
+    }
 
     fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
         TempoSpan {
@@ -1072,27 +1096,80 @@ mod sync_bounds_tests {
         // Target phase 0.5 has matches at 12000, 36000, 60000…; near 47000 the nearest
         // in-bounds match is 36000 (60000 lies outside the bounds).
         let f = map
-            .frame_at_sync_phase(0.5, 47000, 48_000, 0.1, 96000, Some(bounds))
+            .frame_at_sync_phase(0.5, 47000, grid(0.0), 96000, Some(bounds))
             .unwrap();
         assert!((24000..48000).contains(&f), "inside bounds: {f}");
-        let (phase, _) = map.sync_phase(f, 48_000, 0.1).unwrap();
+        let (phase, _) = map.sync_phase(f, grid(0.0)).unwrap();
         assert!((phase - 0.5).abs() < 0.001, "phase {phase}");
         // A target whose only nearby matches lie outside the bounds yields none inside.
         let narrow = Region::new(Frame(1000), Frame(2000)).unwrap();
         assert!(
-            map.frame_at_sync_phase(0.5, 1500, 48_000, 0.1, 96000, Some(narrow))
+            map.frame_at_sync_phase(0.5, 1500, grid(0.0), 96000, Some(narrow))
                 .is_none(),
             "no phase-0.5 frame inside a 1000-frame window"
         );
         // Unbounded, the nearest match to 55000 is 60000 (outside the loop); bounded,
         // the search must stay inside and pick 36000.
         let f = map
-            .frame_at_sync_phase(0.5, 55000, 48_000, 0.1, 96000, None)
+            .frame_at_sync_phase(0.5, 55000, grid(0.0), 96000, None)
             .unwrap();
         assert_eq!(f, 60000, "unbounded nearest to 55000");
         let f = map
-            .frame_at_sync_phase(0.5, 55000, 48_000, 0.1, 96000, Some(bounds))
+            .frame_at_sync_phase(0.5, 55000, grid(0.0), 96000, Some(bounds))
             .unwrap();
         assert_eq!(f, 36000, "bounded nearest to 55000 stays inside");
+    }
+}
+
+#[cfg(test)]
+mod sync_shift_tests {
+    use super::*;
+    fn grid(shift: f64) -> SyncGrid {
+        SyncGrid {
+            rate: 48_000,
+            min_confidence: 0.1,
+            phase_shift: shift,
+        }
+    }
+
+    fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: 1.0,
+            }),
+        }
+    }
+
+    /// The offbeat toggle must shift the sync phase like it shifts the displayed
+    /// markers, without breaking continuity or the align round-trip.
+    #[test]
+    fn sync_phase_respects_the_offbeat_shift() {
+        let map = TempoMap {
+            spans: vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)],
+        };
+        let (plain, _) = map.sync_phase(6000, grid(0.0)).unwrap();
+        let (shifted, _) = map.sync_phase(6000, grid(0.5)).unwrap();
+        let diff = (shifted - plain).rem_euclid(1.0);
+        assert!(
+            (diff - 0.5).abs() < 1e-5,
+            "shift moves phase by half a beat: {plain} -> {shifted}"
+        );
+
+        // Continuity across the discontinuous boundary is preserved with the shift.
+        let (before, _) = map.sync_phase(23999, grid(0.5)).unwrap();
+        let (at, _) = map.sync_phase(24000, grid(0.5)).unwrap();
+        let step = (at - before + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(step.abs() < 0.001, "shifted boundary step {step}");
+
+        // Align round-trip on the shifted reference.
+        let f = map
+            .frame_at_sync_phase(0.25, 30000, grid(0.5), 96000, None)
+            .unwrap();
+        let (phase, _) = map.sync_phase(f, grid(0.5)).unwrap();
+        assert!((phase - 0.25).abs() < 0.001, "shifted align phase {phase}");
     }
 }

@@ -12,9 +12,9 @@ use sb_core::{
     NowPlaying, OutputDevices, OutputPane, OutputTarget, OutputTargetRow, OwnSyncState, Pane, Pcm,
     Peaks, PeerTransport, PhaseState, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
     SearchBox, Session, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
-    ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError, SyncPane,
-    SyncPeer, SyncPeerRow, SyncPeers, Tempo, TempoPane, TempoReading, TempoSource, TreeRow,
-    ViewModel, ViewsState, find_match as find,
+    ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError, SyncGrid,
+    SyncPane, SyncPeer, SyncPeerRow, SyncPeers, Tempo, TempoPane, TempoReading, TempoSource,
+    TreeRow, ViewModel, ViewsState, find_match as find,
 };
 
 use crate::commands;
@@ -1647,6 +1647,21 @@ impl App {
         self.select_sync_peer(id);
     }
 
+    /// The grid phase shift for sync (ADR-0053): the offbeat toggle moves every grid by
+    /// half a beat, and sync must respect it like the displayed markers do.
+    fn sync_phase_shift(&self) -> f64 {
+        if self.settings.offbeat { 0.5 } else { 0.0 }
+    }
+
+    /// The sync grid parameters for the current settings (ADR-0053).
+    fn sync_grid(&self, sample_rate: u32) -> SyncGrid {
+        SyncGrid {
+            rate: sample_rate,
+            min_confidence: hold::MIN_CONFIDENCE,
+            phase_shift: self.sync_phase_shift(),
+        }
+    }
+
     /// This instance's beat grid at the predicted playhead (ADR-0053), with the file's
     /// length and sample rate. `None` when no track is loaded or no usable grid exists.
     fn own_grid(&self, now: Instant) -> Option<(sync::Grid, u64, u32)> {
@@ -1661,7 +1676,7 @@ impl App {
             sample_rate,
             now,
         );
-        let grid = sync::grid_at(&cur.tempo, at, sample_rate)?;
+        let grid = sync::grid_at(&cur.tempo, at, self.sync_grid(sample_rate))?;
         Some((grid, frames, sample_rate))
     }
 
@@ -1684,6 +1699,7 @@ impl App {
         };
         // Stay inside the active loop when one is in effect (ADR-0053 loop handling).
         let bounds = self.active_loop();
+        let grid_params = self.sync_grid(sample_rate);
         let Some(cur) = self.current.as_mut() else {
             return;
         };
@@ -1698,14 +1714,10 @@ impl App {
             sample_rate,
             now,
         ));
-        let Some(to) = grid.map.frame_at_sync_phase(
-            target,
-            from.0,
-            sample_rate,
-            hold::MIN_CONFIDENCE,
-            frames,
-            bounds,
-        ) else {
+        let Some(to) = grid
+            .map
+            .frame_at_sync_phase(target, from.0, grid_params, frames, bounds)
+        else {
             return;
         };
         cur.pending_seek = Some(Frame(to));
@@ -1734,6 +1746,7 @@ impl App {
         };
         // Stay inside the active loop when one is in effect (ADR-0053 loop handling).
         let bounds = self.active_loop();
+        let grid_params = self.sync_grid(sample_rate);
         let Some(cur) = self.current.as_mut() else {
             return;
         };
@@ -1745,14 +1758,10 @@ impl App {
             sample_rate,
             now,
         ));
-        let Some(to) = grid.map.frame_at_sync_phase(
-            target,
-            from.0,
-            sample_rate,
-            hold::MIN_CONFIDENCE,
-            frames,
-            bounds,
-        ) else {
+        let Some(to) = grid
+            .map
+            .frame_at_sync_phase(target, from.0, grid_params, frames, bounds)
+        else {
             return;
         };
         cur.pending_seek = Some(Frame(to));
@@ -1784,22 +1793,13 @@ impl App {
         let Some((grid, frames, sample_rate)) = self.own_grid(now) else {
             return region;
         };
-        let start = grid.map.frame_at_sync_phase(
-            0.0,
-            region.start().0,
-            sample_rate,
-            hold::MIN_CONFIDENCE,
-            frames,
-            None,
-        );
-        let end = grid.map.frame_at_sync_phase(
-            0.0,
-            region.end().0,
-            sample_rate,
-            hold::MIN_CONFIDENCE,
-            frames,
-            None,
-        );
+        let grid_params = self.sync_grid(sample_rate);
+        let start = grid
+            .map
+            .frame_at_sync_phase(0.0, region.start().0, grid_params, frames, None);
+        let end = grid
+            .map
+            .frame_at_sync_phase(0.0, region.end().0, grid_params, frames, None);
         match (start, end) {
             (Some(s), Some(e)) if e > s => Region::new(Frame(s), Frame(e)).unwrap_or(region),
             _ => region,
@@ -1875,6 +1875,7 @@ impl App {
         if self.sync.next_control.is_none_or(|t| now >= t) {
             self.sync.next_control = Some(now + sync::CONTROL_EVERY);
             self.sync_control(now);
+            self.sync_resnap_loop_if_needed(now);
         }
     }
 
@@ -1951,6 +1952,49 @@ impl App {
             cur.rate = rate;
         }
         self.ports.player.set_rate(rate);
+    }
+
+    /// Re-snaps explicit loop points to the beat grid when they are not beat-aligned
+    /// (ADR-0053): covers loops set before the grid existed or before following started,
+    /// and map replacements. Whole-file loops are never snapped; holds and scrubs are
+    /// left alone.
+    fn sync_resnap_loop_if_needed(&mut self, now: Instant) {
+        if self.sync.follow.is_none()
+            || !self.settings.looping
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.holding.is_some() || c.rubber_at.is_some())
+        {
+            return;
+        }
+        let Some(cur) = self.current.as_ref() else {
+            return;
+        };
+        let Some(region) = self.loop_points.get(&cur.path).copied() else {
+            return;
+        };
+        let Some((grid, _, sample_rate)) = self.own_grid(now) else {
+            return;
+        };
+        let grid_params = self.sync_grid(sample_rate);
+        let beat_aligned = |frame: Frame| {
+            grid.map
+                .sync_phase(frame.0, grid_params)
+                .is_some_and(|(phase, _)| phase.min(1.0 - phase) < 0.002)
+        };
+        if beat_aligned(region.start()) && beat_aligned(region.end()) {
+            return;
+        }
+        let snapped = self.sync_snap_loop(region);
+        if snapped == region {
+            return;
+        }
+        if let Some(cur) = self.current.as_ref() {
+            self.loop_points.insert(cur.path.clone(), snapped);
+        }
+        self.ports.player.set_loop(Some(snapped));
+        log::debug!(target: "sync", "re-snapped loop {:?} -> {:?}", region, snapped);
     }
 
     /// The sync view snapshot (ADR-0053).

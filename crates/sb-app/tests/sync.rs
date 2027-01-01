@@ -571,3 +571,38 @@ fn resume_while_following_and_looping_stays_inside_the_loop() {
         "resume seek {to:?} inside loop {region:?}"
     );
 }
+
+#[test]
+fn offbeat_shifts_the_published_phase_by_half_a_beat() {
+    let mut h = playing_at(0);
+    // Pause so the phase is frozen at frame 0 (phase 0.0 on the unshifted grid).
+    h.act(Action::TogglePlay);
+    h.tick();
+    h.sync.take_calls();
+    h.advance_ms(100);
+    h.tick();
+    let last_publish = |h: &H| {
+        h.sync
+            .calls()
+            .into_iter()
+            .rev()
+            .find_map(|c| match c {
+                SyncPeersCall::Publish(own) => Some(own.phase),
+                _ => None,
+            })
+            .expect("a publish")
+    };
+    let plain = last_publish(&h);
+    assert!(plain.abs() < 0.01, "paused at frame 0: phase {plain}");
+
+    h.act(Action::ToggleOffbeat);
+    h.tick();
+    h.advance_ms(100);
+    h.tick();
+    let shifted = last_publish(&h);
+    let diff = (shifted - plain).rem_euclid(1.0);
+    assert!(
+        (diff - 0.5).abs() < 0.01,
+        "offbeat shifts the published phase by half a beat: {plain} -> {shifted}"
+    );
+}
