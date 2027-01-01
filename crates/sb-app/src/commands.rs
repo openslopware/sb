@@ -88,6 +88,11 @@ pub(crate) const COMMANDS: &[Command] = &[
         effect: Effect::Action(Action::ToggleAutoplay),
     },
     Command {
+        name: "output",
+        description: "choose the output device",
+        effect: Effect::Action(Action::ToggleOutputPopup),
+    },
+    Command {
         name: "cycle-hold-width",
         description: "cycle the hold loop width",
         effect: Effect::Action(Action::CycleHoldWidth),

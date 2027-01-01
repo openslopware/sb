@@ -143,6 +143,9 @@ struct OutputState {
     current_label: String,
     /// Whether the status-bar popup is open.
     popup: bool,
+    /// The highlighted popup row (ADR-0052 keyboard navigation): an index into the view
+    /// rows (the Default row is 0, targets follow). `None` when nothing is highlighted.
+    selected: Option<usize>,
     /// A domain notice from the adapter (ADR-0052).
     notice: Option<String>,
 }
@@ -154,7 +157,20 @@ impl Default for OutputState {
             current: None,
             current_label: "Default".to_owned(),
             popup: false,
+            selected: None,
             notice: None,
+        }
+    }
+}
+
+impl OutputState {
+    /// The popup row of the current selection (ADR-0052): the Default row (0), or the
+    /// target's row (1-based into `targets`). `None` when the current target is not in
+    /// the enumerated list (the list has not arrived, or the device is gone).
+    fn current_row(&self) -> Option<usize> {
+        match &self.current {
+            None => Some(0),
+            Some(id) => self.targets.iter().position(|t| &t.id == id).map(|i| i + 1),
         }
     }
 }
@@ -578,6 +594,11 @@ impl App {
             Mode::Help => return vec![Context::Help],
             Mode::Browse => {}
         }
+        if self.output.popup {
+            // The popup owns the keyboard while it is open (ADR-0052); opening it
+            // unfocuses any text input.
+            return vec![Context::OutputPopup];
+        }
         if self.command.focused {
             return vec![Context::Command];
         }
@@ -659,6 +680,9 @@ impl App {
     fn browse(&mut self, action: Action) {
         let page = self.page_size as isize;
         match action {
+            Action::CursorUp if self.output.popup => self.step_output(-1),
+            Action::CursorDown if self.output.popup => self.step_output(1),
+            Action::Activate if self.output.popup => self.confirm_output(),
             Action::CursorUp if self.command.focused => self.step_command(-1),
             Action::CursorDown if self.command.focused => self.step_command(1),
             Action::CursorUp => self.move_by(-1),
@@ -1382,22 +1406,34 @@ impl App {
     }
 
     /// Opens or closes the output target popup (ADR-0052). Opening re-enumerates, so the
-    /// list is fresh each time (devices come and go).
+    /// list is fresh each time (devices come and go), unfocuses any text input so the
+    /// popup owns the keyboard, and highlights the current target's row. Outside the
+    /// browse mode the popup does not open (modals own their input).
     fn toggle_output_popup(&mut self) {
+        if !matches!(self.mode, Mode::Browse) {
+            return;
+        }
         self.output.popup = !self.output.popup;
         if self.output.popup {
+            self.command.focused = false;
+            self.search.focused = false;
+            self.output.selected = self.output.current_row();
             self.ports.outputs.refresh();
+        } else {
+            self.output.selected = None;
         }
     }
 
     fn close_output_popup(&mut self) {
         self.output.popup = false;
+        self.output.selected = None;
     }
 
     /// Selects an output target (ADR-0052): `None` is the default routing. The selection
     /// is session-scoped and applied at once; a failure arrives later as `OutputError`.
     fn select_output(&mut self, id: Option<String>) {
         self.output.popup = false;
+        self.output.selected = None;
         self.output.notice = None;
         match id {
             None => {
@@ -1419,6 +1455,38 @@ impl App {
                 self.ports.outputs.select(Some(&id));
             }
         }
+    }
+
+    /// Moves the popup highlight by `delta`, wrapping around the rows (ADR-0052 keyboard
+    /// navigation; the Default row is 0). Without a highlight, the down key selects the
+    /// first row and the up key the last.
+    fn step_output(&mut self, delta: isize) {
+        let count = self.output.targets.len() + 1;
+        let next = match self.output.selected {
+            Some(index) => (index + count).saturating_add_signed(delta) % count,
+            None if delta >= 0 => 0,
+            None => count - 1,
+        };
+        self.output.selected = Some(next);
+    }
+
+    /// Selects the highlighted popup row (ADR-0052): Enter confirms the highlight, like a
+    /// click on the row. A stale highlight (the list changed underneath) just closes.
+    fn confirm_output(&mut self) {
+        let Some(index) = self.output.selected else {
+            return;
+        };
+        let id = match index {
+            0 => None,
+            i => match self.output.targets.get(i - 1) {
+                Some(target) => Some(target.id.clone()),
+                None => {
+                    self.close_output_popup();
+                    return;
+                }
+            },
+        };
+        self.select_output(id);
     }
 
     /// The rate the pane currently estimates (ADR-0043, ADR-0044): the tapped tempo in
@@ -2628,6 +2696,18 @@ impl App {
                     self.ports.outputs.select(None);
                 }
                 self.output.targets = targets;
+                // Re-anchor the keyboard highlight on the fresh list (ADR-0052): the
+                // current target's row when one is selected, else the highlight clamped
+                // into the new bounds.
+                if self.output.popup {
+                    self.output.selected = match self.output.current_row() {
+                        Some(row) if self.output.current.is_some() => Some(row),
+                        _ => self
+                            .output
+                            .selected
+                            .map(|i| i.min(self.output.targets.len())),
+                    };
+                }
             }
             AdapterEvent::OutputError { message } => {
                 self.output.notice = Some(message);
@@ -3019,6 +3099,7 @@ impl App {
                     rows
                 },
                 popup: self.output.popup,
+                selected: self.output.selected,
                 notice: self.output.notice.clone(),
             },
             animating,
