@@ -6,6 +6,9 @@
 
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "pipewire-output")]
+use crate::output_devices::OutputRoute;
+
 /// The sink side of the seam: what the deck pumps blocks into.
 pub(crate) trait BlockOutput {
     /// Bytes currently queued in the output; the pump tops up to the target level.
@@ -62,4 +65,12 @@ pub(crate) trait OutputEngine: Send {
     /// output message from the engine; false when the engine reports heard frames only and
     /// hearing the tail end is itself the completion.
     fn end_of_stream(&mut self) -> bool;
+
+    /// Selects the output route (ADR-0052): which output device and channel pair the
+    /// stream plays to. [`OutputRoute::default`] restores the default routing. Applied
+    /// immediately, in every worker phase, so the next start uses it too. A mid-playback
+    /// switch must keep the deck timeline continuous: heard frames stay monotonic and the
+    /// playhead does not jump. Only the PipeWire engine routes outputs.
+    #[cfg(feature = "pipewire-output")]
+    fn select_output(&mut self, route: OutputRoute) -> bool;
 }

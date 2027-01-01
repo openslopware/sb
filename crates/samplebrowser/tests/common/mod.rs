@@ -34,7 +34,7 @@ impl Driver {
         // The same shared store main constructs (ADR-0036); no frontend runs here, so only the
         // app's slices ever reach it.
         let state = Arc::new(TomlStateStore::new(&locations.state));
-        let app = compose(cli, locations, state, Box::new(player), sink.clone(), queue);
+        let app = compose(cli, locations, state, player, sink.clone(), queue);
         Self { app, capture, sink }
     }
 

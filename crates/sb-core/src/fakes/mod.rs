@@ -30,8 +30,8 @@ use crate::index::{
 };
 use crate::pcm::Pcm;
 use crate::ports::{
-    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, LiveInput, Player, ScrubFeel,
-    SettingsStore, ShelfStore, StoreError,
+    Analysis, Clock, ExportJob, ExportReport, Exporter, Library, LiveInput, OutputDevices,
+    OutputTarget, Player, ScrubFeel, SettingsStore, ShelfStore, StoreError,
 };
 use crate::search::find as find_match;
 use crate::settings::Settings;
@@ -890,6 +890,70 @@ impl LiveInput for FakeLiveInput {
 
     fn stop(&mut self) {
         lock(&self.state).calls.push(LiveInputCall::Stop);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputDevicesCall {
+    Refresh,
+    Select(Option<String>),
+}
+
+/// `OutputDevices` that records calls and answers `refresh` with a scripted target list
+/// (ADR-0052). The list is emitted synchronously inside the call, so it is queued before
+/// the call returns and shows up on the next `tick`. Tests can also emit
+/// `OutputsListed` / `OutputError` themselves through their own sink clone.
+#[derive(Clone)]
+pub struct FakeOutputDevices {
+    sink: EventSink,
+    state: Arc<Mutex<OutputDevicesState>>,
+}
+
+struct OutputDevicesState {
+    calls: Vec<OutputDevicesCall>,
+    targets: Vec<OutputTarget>,
+}
+
+impl FakeOutputDevices {
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            state: Arc::new(Mutex::new(OutputDevicesState {
+                calls: Vec::new(),
+                targets: Vec::new(),
+            })),
+        }
+    }
+
+    /// Scripts the target list `refresh` answers with.
+    pub fn set_targets(&self, targets: Vec<OutputTarget>) {
+        lock(&self.state).targets = targets;
+    }
+
+    pub fn calls(&self) -> Vec<OutputDevicesCall> {
+        lock(&self.state).calls.clone()
+    }
+
+    /// Returns and clears the recorded calls.
+    pub fn take_calls(&self) -> Vec<OutputDevicesCall> {
+        std::mem::take(&mut lock(&self.state).calls)
+    }
+}
+
+impl OutputDevices for FakeOutputDevices {
+    fn refresh(&self) {
+        let targets = {
+            let mut state = lock(&self.state);
+            state.calls.push(OutputDevicesCall::Refresh);
+            state.targets.clone()
+        };
+        self.sink.emit(AdapterEvent::OutputsListed { targets });
+    }
+
+    fn select(&mut self, target: Option<&str>) {
+        lock(&self.state)
+            .calls
+            .push(OutputDevicesCall::Select(target.map(str::to_owned)));
     }
 }
 

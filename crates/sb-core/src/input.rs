@@ -227,6 +227,15 @@ pub enum Action {
     PickerConfirm,
     /// Ctrl+1…Ctrl+9: add to shelf N (1-based) of the unfiltered picker list.
     PickerQuickPick(u8),
+    /// Opens or closes the output target popup in the status bar (ADR-0052); sent by the
+    /// output pill.
+    ToggleOutputPopup,
+    /// Closes the output target popup without selecting (ADR-0052): Esc or a click away
+    /// from the popup.
+    CloseOutputPopup,
+    /// Selects an output target (ADR-0052): the opaque id of one listed target, or `None`
+    /// for the default routing. Also closes the popup.
+    SelectOutput(Option<String>),
     Delete,
     ConfirmYes,
     ConfirmNo,

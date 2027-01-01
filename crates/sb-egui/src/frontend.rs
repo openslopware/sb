@@ -2494,6 +2494,7 @@ fn pill_tooltip(name: &str) -> &'static str {
         "files" => "File browser — show or hide the file browser (f)",
         "shelves" => "Shelves pane — show or hide the shelves pane (c)",
         "tempo" => "Tempo pane — show or hide the tempo pane (p)",
+        "output" => "Output device — click to choose where this instance plays",
         _ => "",
     }
 }
@@ -2557,6 +2558,29 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let pills = PillStyle::new(ui, theme);
+            // The output pill sits rightmost: called first in the right-to-left layout.
+            // Lit while a specific target is selected, dim on the default routing
+            // (ADR-0052). The label is bounded so a long device name cannot eat the
+            // status bar; a placeholder view with no current label shows a bare pill.
+            let output_label = if view.output.current.is_empty() {
+                "output".to_owned()
+            } else {
+                let text = format!("output: {}", view.output.current);
+                if text.chars().count() > 24 {
+                    format!("{}…", text.chars().take(23).collect::<String>())
+                } else {
+                    text
+                }
+            };
+            pill_button(
+                ui,
+                &pills,
+                "output",
+                &output_label,
+                !view.output.current.is_empty() && view.output.current != "Default",
+                Action::ToggleOutputPopup,
+                out,
+            );
             // The hold width is no toggle: it always shows enabled and cycles on click.
             pill_button(
                 ui,
@@ -2702,6 +2726,48 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                         }
                     });
             });
+    }
+
+    // The output target popup (ADR-0052): a flat list of targets above the status bar,
+    // opened by the output pill. The core owns the state, like the command hints; the
+    // rows are clickable, and a click away from the popup closes it.
+    if view.output.popup {
+        let popup = egui::Area::new(egui::Id::unique("output_popup"))
+            .order(egui::Order::Tooltip)
+            .constrain(true)
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(bar.right() - 8.0, bar.top() - 4.0),
+            )
+            .show(ui.ctx(), |ui| {
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().panel_fill)
+                    .show(ui, |ui| {
+                        for row in &view.output.targets {
+                            let response = ui.selectable_label(row.current, &row.label);
+                            if response.clicked() {
+                                out.push(Input::Action(Action::SelectOutput(row.id.clone())));
+                            }
+                        }
+                        if let Some(notice) = &view.output.notice {
+                            ui.separator();
+                            ui.label(RichText::new(notice).color(ui.visuals().warn_fg_color));
+                        }
+                    })
+            });
+        // A click outside the popup (and off the pill, which toggles it) closes it.
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            && ui.input(|i| i.pointer.any_click())
+        {
+            let inside = popup.response.rect.contains(pos);
+            let on_pill = ui
+                .ctx()
+                .read_response(status_button_id("output"))
+                .is_some_and(|r| r.rect.contains(pos));
+            if !inside && !on_pill {
+                out.push(Input::Action(Action::CloseOutputPopup));
+            }
+        }
     }
 }
 
