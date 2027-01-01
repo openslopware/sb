@@ -1,6 +1,8 @@
 # ADR-0054: Fitted phase signal — a steady per-track beat reference
 
-- Status: proposed
+- Status: proposed (spike run 2027-01-01 on the Gridlok album's real tempo
+  facets; findings amended into decisions 1 and 3 — piecewise per-section fits
+  where a single global fit does not cover the track)
 - Date: 2027-01-01
 - Builds on: ADR-0017 and ADR-0034 (tempo readings and beat grids), ADR-0053
   (player sync — consumes whatever phase reference the map provides)
@@ -46,14 +48,26 @@ musical audio" (DAFx-09) supplies four directly relevant results:
    varying tempo with bounded drift — fitted globally to the track's beat
    evidence. The fit is accepted only when the deviation of the beat evidence
    from the fitted grid stays within a bounded range (the *fit gate*); tracks
-   that fail the gate keep the per-span map and current behavior.
+   that fail the gate keep the per-span map and current behavior. **Spike
+   finding:** the fit is *piecewise* — a steady grid per section, chained across
+   section boundaries under decision 3's constraint. On the spike's 12-track
+   album the consensus grid is tight wherever it exists (inlier spread 1.5–15 ms)
+   but a single global grid covers only 37–52% of the beat evidence on sectional
+   tracks, whose consensus phase re-locks between sections (observed half-beat
+   re-locks at section boundaries); steady tracks reach 74–97% global coverage.
+   The gate therefore applies per segment (coverage and spread), not only per
+   track.
 2. **One tempo octave.** The fit searches a single tempo octave around the
    track's estimated BPM (with a tempo preference curve, as in the paper),
    collapsing double-time/half-time candidates instead of letting them compete
    per span.
 3. **Slowly-varying, continuous tempo.** Consecutive fit segments are constrained
    to be consistent (transition penalty), not independent estimates; the phase
-   function is monotonic by construction.
+   function is monotonic by construction. **Spike finding:** tempo itself is
+   stable — the fitted BPM matched the facet BPM on every spike track
+   (86.97–87.01 vs 87.00) and held across sections; what changes between
+   sections is the phase *origin* (re-locks up to half a beat). The fit's value
+   is the phase origin and the inlier gating, not tempo discovery.
 4. **Offline, global fit.** The fit optimizes over the whole track using all beat
    evidence, future frames included (the non-causal advantage).
 5. **Off-beat is a legitimate solution.** A fit whose phase origin sits half a
@@ -69,7 +83,17 @@ musical audio" (DAFx-09) supplies four directly relevant results:
 The exact fitting algorithm, evidence source and gate thresholds are validated by
 a spike before acceptance and recorded in the status line here; this ADR decides
 the direction (a fitted, gated, globally-optimized reference replaces the chained
-map as the preferred source), not the final constants.
+map as the preferred source), not the final constants. **Spike method (run,
+2027-01-01):** one vote per confident tempo-map span (its grid origin, weighted
+by confidence); coarse-to-fine period search around the facet BPM; origin chosen
+as the *mode* of the phase distribution (maximum weighted coverage within a
+0.05-beat tolerance) rather than the circular mean, so outlier spans cannot drag
+the reference; score = coverage minus a log-gaussian tempo preference around the
+facet BPM. **Evidence limitation:** the spike fitted to the analyzer's own
+span-grid votes; the production fit should use onset evidence directly during
+analysis. The spike validates that a tight consensus grid exists in the
+estimates; whether the consensus matches the *perceived* beat is verified on
+playback, not by the spike.
 
 ## Consequences
 
