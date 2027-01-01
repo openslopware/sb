@@ -267,6 +267,9 @@ pub struct OutputPane {
     pub targets: Vec<OutputTargetRow>,
     /// Whether the popup is open.
     pub popup: bool,
+    /// The highlighted popup row (ADR-0052 keyboard navigation): an index into `targets`,
+    /// moved by the cursor keys and confirmed by Enter. `None` when nothing is highlighted.
+    pub selected: Option<usize>,
     /// A domain notice, such as a selection failure (ADR-0052).
     pub notice: Option<String>,
 }
