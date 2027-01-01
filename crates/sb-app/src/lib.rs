@@ -12,6 +12,7 @@ mod rubber;
 mod search;
 mod seek;
 mod shelves;
+mod sync;
 mod tap_tempo;
 mod tree;
 

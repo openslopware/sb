@@ -9,11 +9,12 @@ use sb_core::{
     EntryKind, EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo,
     Frame, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level,
     Library, ListView, LiveInput, LivePeak, LiveTempo, LiveTempoPoint, MAX_RATE, MIN_RATE, Modal,
-    NowPlaying, OutputDevices, OutputPane, OutputTarget, OutputTargetRow, Pane, Pcm, Peaks,
-    PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel, SearchBox, Session, Settings,
-    SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, ShelvesState, StateKey,
-    StateStore, StateStoreExt, Status, StoreError, Tempo, TempoPane, TempoReading, TempoSource,
-    TreeRow, ViewModel, ViewsState, find_match as find,
+    NowPlaying, OutputDevices, OutputPane, OutputTarget, OutputTargetRow, OwnSyncState, Pane, Pcm,
+    Peaks, PeerTransport, PhaseState, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
+    SearchBox, Session, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
+    ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError, SyncPane,
+    SyncPeer, SyncPeerRow, SyncPeers, Tempo, TempoPane, TempoReading, TempoSource, TreeRow,
+    ViewModel, ViewsState, find_match as find,
 };
 
 use crate::commands;
@@ -22,6 +23,7 @@ use crate::keymap::{Context, Keymap};
 use crate::rubber::Hand;
 use crate::seek;
 use crate::shelves::{Picker, ShelfPane, ShelfRowId, next_member_after, picker_items};
+use crate::sync::{self, SyncState};
 use crate::tap_tempo;
 use crate::tree::{RevealSettle, RevealStart, Tree};
 
@@ -43,6 +45,9 @@ pub struct Ports {
     /// The output target selector (ADR-0052): enumerates the available output targets and
     /// applies the session's selection.
     pub outputs: Box<dyn OutputDevices>,
+    /// Player sync between instances (ADR-0053): discovers peers, broadcasts this
+    /// instance's heartbeat and records the follow choice.
+    pub sync: Box<dyn SyncPeers>,
     /// Whether a path exists: once per member when a shelf is expanded, for the missing marker,
     /// and once per saved expanded directory at startup. `|p| p.exists()` in production.
     pub file_exists: Box<dyn Fn(&Path) -> bool>,
@@ -449,6 +454,8 @@ pub struct App {
     tempo: TempoState,
     /// The output target selector's session state (ADR-0052).
     output: OutputState,
+    /// Player sync state (ADR-0053); session-scoped, never persisted.
+    sync: SyncState,
     /// The most recently hidden pane; `FocusNext` re-shows it when no list pane is visible
     /// (ADR-0047 decision 3).
     last_hidden: Option<Pane>,
@@ -520,6 +527,9 @@ impl App {
             session.tree.cursor,
         );
         let shelf_pane = ShelfPane::restore(&shelves, &session.shelves);
+        // The sync identity is cached before the ports move into the app (ADR-0053).
+        let sync_own_id = ports.sync.own_id();
+        let sync_own_name = ports.sync.own_name();
         let mut app = Self {
             ports,
             queue,
@@ -538,6 +548,11 @@ impl App {
             shelf_pane,
             tempo: TempoState::default(),
             output: OutputState::default(),
+            sync: SyncState {
+                own_id: sync_own_id,
+                name: sync_own_name,
+                ..SyncState::default()
+            },
             last_hidden: None,
             loop_points: HashMap::new(),
             tempos: HashMap::new(),
@@ -593,6 +608,11 @@ impl App {
             Mode::Confirm(_) => return vec![Context::Confirm],
             Mode::Help => return vec![Context::Help],
             Mode::Browse => {}
+        }
+        if self.sync.popup {
+            // The sync popup owns the keyboard while it is open (ADR-0053); opening it
+            // unfocuses any text input.
+            return vec![Context::SyncPopup];
         }
         if self.output.popup {
             // The popup owns the keyboard while it is open (ADR-0052); opening it
@@ -680,6 +700,9 @@ impl App {
     fn browse(&mut self, action: Action) {
         let page = self.page_size as isize;
         match action {
+            Action::CursorUp if self.sync.popup => self.step_sync(-1),
+            Action::CursorDown if self.sync.popup => self.step_sync(1),
+            Action::Activate if self.sync.popup => self.confirm_sync(),
             Action::CursorUp if self.output.popup => self.step_output(-1),
             Action::CursorDown if self.output.popup => self.step_output(1),
             Action::Activate if self.output.popup => self.confirm_output(),
@@ -703,6 +726,7 @@ impl App {
             Action::Stop => self.stop(),
             Action::Cancel if self.search.focused => self.leave_search(true),
             Action::Cancel if self.command.focused => self.close_command(),
+            Action::Cancel if self.sync.popup => self.close_sync_popup(),
             Action::Cancel if self.output.popup => self.close_output_popup(),
             Action::Cancel if self.focus == Pane::Tempo && self.views.tempo => self.cancel_tempo(),
             Action::Cancel => self.stop(),
@@ -775,6 +799,9 @@ impl App {
             Action::ToggleOutputPopup => self.toggle_output_popup(),
             Action::CloseOutputPopup => self.close_output_popup(),
             Action::SelectOutput(id) => self.select_output(id),
+            Action::ToggleSyncPopup => self.toggle_sync_popup(),
+            Action::CloseSyncPopup => self.close_sync_popup(),
+            Action::SelectSyncPeer(id) => self.select_sync_peer(id),
             Action::PickerConfirm
             | Action::PickerQuickPick(_)
             | Action::ConfirmYes
@@ -1214,11 +1241,15 @@ impl App {
                         self.flush_seek();
                     }
                 }
+                // Quantized start while following (ADR-0053): the silent seek happens
+                // before playback starts.
+                self.sync_quantized_start();
                 self.ports.player.play();
                 self.set_transport(Transport::Playing);
             }
             Transport::Stopped => {
                 self.flush_seek();
+                self.sync_quantized_start();
                 self.ports.player.play();
                 self.set_transport(Transport::Playing);
             }
@@ -1417,6 +1448,9 @@ impl App {
         if self.output.popup {
             self.command.focused = false;
             self.search.focused = false;
+            // The two popups are mutually exclusive (ADR-0053).
+            self.sync.popup = false;
+            self.sync.selected = None;
             self.output.selected = self.output.current_row();
             self.ports.outputs.refresh();
         } else {
@@ -1489,6 +1523,404 @@ impl App {
         self.select_output(id);
     }
 
+    /// The sync popup rows in display order (ADR-0053): peers by name, then id.
+    fn sync_rows(&self) -> Vec<&SyncPeer> {
+        let mut peers: Vec<&SyncPeer> = self.sync.peers.values().collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        peers
+    }
+
+    /// The popup row of the followed peer (ADR-0053): the None row (0), or the peer's row
+    /// (1-based into the sorted peers). `None` when the followed peer is gone.
+    fn follow_row(&self) -> Option<usize> {
+        self.sync.follow.as_ref().and_then(|id| {
+            self.sync_rows()
+                .iter()
+                .position(|p| p.id == *id)
+                .map(|i| i + 1)
+        })
+    }
+
+    /// The display name of a peer id, for notices and the pill.
+    fn peer_name(&self, id: &str) -> String {
+        self.sync
+            .peers
+            .get(id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| id.chars().take(8).collect())
+    }
+
+    /// Opens or closes the sync peer popup (ADR-0053). Opening unfocuses any text input
+    /// and closes the output popup; the two popups are mutually exclusive.
+    fn toggle_sync_popup(&mut self) {
+        if !matches!(self.mode, Mode::Browse) {
+            return;
+        }
+        self.sync.popup = !self.sync.popup;
+        if self.sync.popup {
+            self.command.focused = false;
+            self.search.focused = false;
+            self.output.popup = false;
+            self.output.selected = None;
+            self.sync.selected = self.follow_row().or(Some(0));
+        } else {
+            self.sync.selected = None;
+        }
+    }
+
+    fn close_sync_popup(&mut self) {
+        self.sync.popup = false;
+        self.sync.selected = None;
+    }
+
+    /// Follows a sync peer (ADR-0053): `None` unfollows. A follow that would close a
+    /// cycle is refused with a notice; a follow while both play jump-aligns at once.
+    fn select_sync_peer(&mut self, id: Option<String>) {
+        self.sync.popup = false;
+        self.sync.selected = None;
+        self.sync.notice = None;
+        match id {
+            None => self.unfollow_sync(),
+            Some(id) => {
+                if !self.sync.peers.contains_key(&id) {
+                    self.sync.notice = Some("that peer is gone".to_owned());
+                    return;
+                }
+                if sync::closes_cycle(&self.sync.peers, &self.sync.own_id, &id) {
+                    let name = self.peer_name(&id);
+                    self.sync.notice = Some(format!("cycle refused: {name} follows you"));
+                    return;
+                }
+                self.sync.follow = Some(id.clone());
+                self.sync.held_rate = self.current.as_ref().map_or(1.0, |c| c.rate);
+                self.sync.mode = PhaseState::Aligning;
+                self.ports.sync.follow(Some(&id));
+                self.sync_jump_align();
+            }
+        }
+    }
+
+    /// Unfollows (ADR-0053): the rate reverts to the held rate (ADR-0047 revert pattern).
+    fn unfollow_sync(&mut self) {
+        if self.sync.follow.take().is_some() {
+            self.ports.sync.follow(None);
+            let held = self.sync.held_rate;
+            self.set_rate(held);
+        }
+        self.sync.mode = PhaseState::Hidden;
+        self.sync.phase_ms = None;
+    }
+
+    /// Moves the sync popup highlight by `delta`, wrapping (ADR-0053; the None row is 0).
+    fn step_sync(&mut self, delta: isize) {
+        let count = self.sync.peers.len() + 1;
+        let next = match self.sync.selected {
+            Some(index) => (index + count).saturating_add_signed(delta) % count,
+            None if delta >= 0 => 0,
+            None => count - 1,
+        };
+        self.sync.selected = Some(next);
+    }
+
+    /// Confirms the highlighted sync popup row (ADR-0053): Enter follows, like a click.
+    fn confirm_sync(&mut self) {
+        let Some(index) = self.sync.selected else {
+            return;
+        };
+        let id = match index {
+            0 => None,
+            i => match self.sync_rows().get(i - 1) {
+                Some(peer) => Some(peer.id.clone()),
+                None => {
+                    self.close_sync_popup();
+                    return;
+                }
+            },
+        };
+        self.select_sync_peer(id);
+    }
+
+    /// This instance's beat grid at the predicted playhead (ADR-0053), with the file's
+    /// length and sample rate. `None` when no track is loaded or no usable grid exists.
+    fn own_grid(&self, now: Instant) -> Option<(sync::Grid, u64, u32)> {
+        let cur = self.current.as_ref()?;
+        let (frames, sample_rate) = cur.timeline()?;
+        let playing = cur.transport == Transport::Playing;
+        let at = sync::predicted_frame(
+            self.sync.own_pos,
+            cur.position,
+            playing,
+            cur.rate,
+            sample_rate,
+            now,
+        );
+        let grid = sync::grid_at(&cur.tempo, at, sample_rate)?;
+        Some((grid, frames, sample_rate))
+    }
+
+    /// Jump-aligns to the followed peer (ADR-0053): while both play, seeks to the nearest
+    /// frame whose phase matches the leader's now. While paused, the own play press
+    /// aligns instead (`sync_quantized_start`).
+    fn sync_jump_align(&mut self) {
+        let now = self.ports.clock.now();
+        let Some(follow) = self.sync.follow.clone() else {
+            return;
+        };
+        let Some(leader) = self.sync.peers.get(&follow).cloned() else {
+            return;
+        };
+        let Some(target) = sync::leader_phase_now(&leader, now) else {
+            return;
+        };
+        let Some((grid, frames, sample_rate)) = self.own_grid(now) else {
+            return;
+        };
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        if cur.transport != Transport::Playing {
+            return;
+        }
+        let from = Frame(sync::predicted_frame(
+            self.sync.own_pos,
+            cur.position,
+            true,
+            cur.rate,
+            sample_rate,
+            now,
+        ));
+        cur.pending_seek = Some(sync::align_frame(from, target, &grid, frames));
+        self.flush_seek();
+    }
+
+    /// Quantized start on the own play press while following (ADR-0053): a silent seek
+    /// aligns the phase with the leader before playback starts. No-ops when not
+    /// following, when the leader is not playing, or when no usable grid exists.
+    fn sync_quantized_start(&mut self) {
+        if self.sync.follow.is_none() {
+            return;
+        }
+        let now = self.ports.clock.now();
+        let Some(follow) = self.sync.follow.clone() else {
+            return;
+        };
+        let Some(leader) = self.sync.peers.get(&follow).cloned() else {
+            return;
+        };
+        let Some(target) = sync::leader_phase_now(&leader, now) else {
+            return;
+        };
+        let Some((grid, frames, sample_rate)) = self.own_grid(now) else {
+            return;
+        };
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        let from = Frame(sync::predicted_frame(
+            self.sync.own_pos,
+            cur.position,
+            false,
+            cur.rate,
+            sample_rate,
+            now,
+        ));
+        cur.pending_seek = Some(sync::align_frame(from, target, &grid, frames));
+        self.flush_seek();
+    }
+
+    /// This instance's own heartbeat state (ADR-0053). Output latency is published as
+    /// zero until the `Player::output_latency` contract request lands (see
+    /// `docs/contract-requests.md`).
+    fn own_sync_state(&self, now: Instant) -> OwnSyncState {
+        let (transport, bpm, phase) = match self.current.as_ref() {
+            None => (PeerTransport::Empty, None, 0.0),
+            Some(cur) => {
+                let transport = match cur.transport {
+                    Transport::Playing => PeerTransport::Playing,
+                    Transport::Paused | Transport::Stopped => PeerTransport::Paused,
+                    Transport::Ended => PeerTransport::Ended,
+                };
+                match self.own_grid(now) {
+                    // The heartbeat carries the effective BPM (source tempo × rate).
+                    Some((grid, _, _)) => (transport, Some(grid.bpm * cur.rate), grid.phase),
+                    None => (transport, None, 0.0),
+                }
+            }
+        };
+        OwnSyncState {
+            bpm,
+            phase,
+            at: now,
+            transport,
+            output_latency: Duration::ZERO,
+        }
+    }
+
+    /// The sync step of `tick` (ADR-0053): tracks the own position sample, publishes the
+    /// own heartbeat state at the cadence, and runs the phase control loop.
+    fn sync_tick(&mut self) {
+        let now = self.ports.clock.now();
+        // Position readings right after a seek are stale (the landing window); skip them
+        // so the phase prediction does not lurch.
+        let landing = self.current.as_ref().is_some_and(|c| c.landing.is_some());
+        if !landing && let Some(Frame(at)) = self.ports.player.position() {
+            self.sync.own_pos = Some((Frame(at), now));
+        }
+        if self.sync.next_publish.is_none_or(|t| now >= t) {
+            self.sync.next_publish = Some(now + sync::PUBLISH_EVERY);
+            let own = self.own_sync_state(now);
+            self.ports.sync.publish(own);
+        }
+        if self.sync.next_control.is_none_or(|t| now >= t) {
+            self.sync.next_control = Some(now + sync::CONTROL_EVERY);
+            self.sync_control(now);
+        }
+    }
+
+    /// The phase control loop (ADR-0053): tempo-match the leader and hold the phase with
+    /// a temporary rate offset while the leader plays. Transport is never touched.
+    fn sync_control(&mut self, now: Instant) {
+        let Some(follow) = self.sync.follow.clone() else {
+            self.sync.mode = PhaseState::Hidden;
+            self.sync.phase_ms = None;
+            return;
+        };
+        let Some(leader) = self.sync.peers.get(&follow).cloned() else {
+            self.sync.mode = PhaseState::Lost;
+            self.sync.phase_ms = None;
+            return;
+        };
+        let Some((grid, _, _)) = self.own_grid(now) else {
+            self.sync.mode = PhaseState::Hidden;
+            self.sync.phase_ms = None;
+            if self.sync.notice.is_none() {
+                self.sync.notice = Some("no beat grid for this track; sync unavailable".to_owned());
+            }
+            return;
+        };
+        let Some(leader_bpm) = leader.bpm.filter(|b| b.is_finite() && *b > 0.0) else {
+            self.sync.mode = PhaseState::Pending;
+            self.sync.phase_ms = None;
+            return;
+        };
+        // Tempo match: effective BPM = source tempo × rate.
+        let match_rate = (leader_bpm / grid.bpm).clamp(MIN_RATE, MAX_RATE);
+        let playing = self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.transport == Transport::Playing);
+        let (mode, phase_ms, rate) = if !playing {
+            (PhaseState::Paused, None, match_rate)
+        } else if leader.transport != PeerTransport::Playing {
+            // A frozen phase is not chased; the tempo match persists (ADR-0053).
+            (PhaseState::Pending, None, match_rate)
+        } else if let Some(target) = sync::leader_phase_now(&leader, now) {
+            let error_beats = sync::wrap_beats(grid.phase - target);
+            let error_ms = error_beats * 60_000.0 / leader_bpm;
+            let mode = if error_ms.abs() <= sync::LOCK_MS {
+                PhaseState::Locked
+            } else {
+                PhaseState::Drifting
+            };
+            (
+                mode,
+                Some(error_ms),
+                sync::hold_rate(match_rate, error_beats),
+            )
+        } else {
+            (PhaseState::Pending, None, match_rate)
+        };
+        self.sync.mode = mode;
+        self.sync.phase_ms = phase_ms;
+        self.sync_apply_rate(rate);
+    }
+
+    /// Applies a rate from the sync loop (ADR-0053), bypassing `set_rate` so the loop
+    /// does not break its own follow; unchanged rates are not re-sent.
+    fn sync_apply_rate(&mut self, rate: f32) {
+        let rate = rate.clamp(MIN_RATE, MAX_RATE);
+        let changed = self
+            .current
+            .as_ref()
+            .is_some_and(|c| (c.rate - rate).abs() > 1e-4);
+        if !changed {
+            return;
+        }
+        if let Some(cur) = self.playable() {
+            cur.rate = rate;
+        }
+        self.ports.player.set_rate(rate);
+    }
+
+    /// The sync view snapshot (ADR-0053).
+    fn derive_sync_pane(&self) -> SyncPane {
+        let now = self.ports.clock.now();
+        let pill = match &self.sync.follow {
+            None => "sync: off".to_owned(),
+            Some(id) => {
+                let glyph = match self.sync.mode {
+                    PhaseState::Pending => "◐",
+                    PhaseState::Lost => "?",
+                    PhaseState::Hidden => "!",
+                    _ => "▶",
+                };
+                format!("sync: {glyph} {}", self.peer_name(id))
+            }
+        };
+        let own = self.own_grid(now);
+        let own_playing = self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.transport == Transport::Playing);
+        let mut rows = vec![SyncPeerRow {
+            id: None,
+            label: "None (free rate)".to_owned(),
+            detail: String::new(),
+            following: self.sync.follow.is_none(),
+        }];
+        rows.extend(self.sync_rows().iter().map(|p| {
+            let short: String = p.id.chars().take(8).collect();
+            let mut detail = match p.bpm {
+                Some(bpm) if bpm.is_finite() && bpm > 0.0 => {
+                    format!("{bpm:.1} BPM · {}", sync::transport_label(p.transport))
+                }
+                _ => sync::transport_label(p.transport).to_owned(),
+            };
+            // The viewer's signed phase error to this peer, while both play.
+            if own_playing
+                && p.transport == PeerTransport::Playing
+                && let (Some((grid, _, _)), Some(target), Some(bpm)) =
+                    (own, sync::leader_phase_now(p, now), p.bpm)
+            {
+                let error = sync::wrap_beats(grid.phase - target) * 60_000.0 / bpm;
+                detail.push_str(&format!(" · {error:+.0} ms"));
+            }
+            SyncPeerRow {
+                id: Some(p.id.clone()),
+                label: format!("{} · {short}", p.name),
+                detail,
+                following: self.sync.follow.as_deref() == Some(p.id.as_str()),
+            }
+        }));
+        SyncPane {
+            pill,
+            rows,
+            popup: self.sync.popup,
+            selected: self.sync.selected,
+            notice: self.sync.notice.clone(),
+            phase_ms: self.sync.phase_ms,
+            phase_state: self.sync.mode,
+            self_name: self.sync.name.clone(),
+            self_id_short: self.sync.own_id.chars().take(8).collect(),
+            followed_by: self
+                .sync
+                .peers
+                .values()
+                .filter(|p| p.follows.as_deref() == Some(self.sync.own_id.as_str()))
+                .count(),
+        }
+    }
+
     /// The rate the pane currently estimates (ADR-0043, ADR-0044): the tapped tempo in
     /// the Tap source, the latest confident reading in Ext, each over the track's source
     /// tempo at the playhead. `None` when no estimate or no usable track tempo exists —
@@ -1529,6 +1961,11 @@ impl App {
     /// (ADR-0044, ADR-0047); tracking sets (flag on) leave it alone.
     fn set_rate(&mut self, rate: f32) {
         let rate = rate.clamp(MIN_RATE, MAX_RATE);
+        // A manual rate change while following breaks the follow (ADR-0053): explicit
+        // intent wins. The sync loop bypasses this wrapper and calls the port directly.
+        if self.sync.follow.is_some() {
+            self.unfollow_sync();
+        }
         let Some(cur) = self.playable() else {
             return;
         };
@@ -2712,6 +3149,24 @@ impl App {
             AdapterEvent::OutputError { message } => {
                 self.output.notice = Some(message);
             }
+            // Sync events (ADR-0053): heartbeats update the peer table; a lost peer that
+            // was followed keeps the follow relation and shows the lost state.
+            AdapterEvent::SyncPeerUpdated { peer } => {
+                if peer.id != self.sync.own_id {
+                    self.sync.peers.insert(peer.id.clone(), peer);
+                }
+            }
+            AdapterEvent::SyncPeerLost { id } => {
+                self.sync.peers.remove(&id);
+                if self.sync.follow.as_deref() == Some(id.as_str()) {
+                    let name = self.peer_name(&id);
+                    self.sync.mode = PhaseState::Lost;
+                    self.sync.notice = Some(format!("{name} is gone; still following"));
+                }
+            }
+            AdapterEvent::SyncError { message } => {
+                self.sync.notice = Some(message);
+            }
             // Live-input events are consumed only while the tempo pane shows the Ext source
             // (ADR-0044); the port's stop note lets in-flight events arrive after a switch
             // or a hide.
@@ -3102,6 +3557,7 @@ impl App {
                 selected: self.output.selected,
                 notice: self.output.notice.clone(),
             },
+            sync: self.derive_sync_pane(),
             animating,
         }
     }
@@ -3159,6 +3615,7 @@ impl AppHandle for App {
             self.read_playhead();
         }
         self.read_pcm();
+        self.sync_tick();
         self.refresh()
     }
 

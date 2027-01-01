@@ -93,6 +93,11 @@ pub(crate) const COMMANDS: &[Command] = &[
         effect: Effect::Action(Action::ToggleOutputPopup),
     },
     Command {
+        name: "sync",
+        description: "choose a player to sync with",
+        effect: Effect::Action(Action::ToggleSyncPopup),
+    },
+    Command {
         name: "cycle-hold-width",
         description: "cycle the hold loop width",
         effect: Effect::Action(Action::CycleHoldWidth),

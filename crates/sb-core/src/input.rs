@@ -236,6 +236,15 @@ pub enum Action {
     /// Selects an output target (ADR-0052): the opaque id of one listed target, or `None`
     /// for the default routing. Also closes the popup.
     SelectOutput(Option<String>),
+    /// Opens or closes the sync peer popup in the status bar (ADR-0053); sent by the sync
+    /// pill and the `sync` command.
+    ToggleSyncPopup,
+    /// Closes the sync peer popup without selecting (ADR-0053): Esc or a click away from
+    /// the popup.
+    CloseSyncPopup,
+    /// Follows a sync peer (ADR-0053): the opaque id of one listed peer, or `None` to
+    /// unfollow. Also closes the popup.
+    SelectSyncPeer(Option<String>),
     Delete,
     ConfirmYes,
     ConfirmNo,

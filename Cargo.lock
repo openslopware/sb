@@ -3394,6 +3394,7 @@ dependencies = [
  "sb-index",
  "sb-library",
  "sb-stores",
+ "sb-sync",
  "serde",
  "signal-hook",
  "tempfile",
@@ -3540,6 +3541,15 @@ dependencies = [
  "tempfile",
  "toml",
  "toml_edit",
+]
+
+[[package]]
+name = "sb-sync"
+version = "0.9.0"
+dependencies = [
+ "libc",
+ "log",
+ "sb-core",
 ]
 
 [[package]]

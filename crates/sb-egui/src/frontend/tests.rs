@@ -15,8 +15,9 @@ use sb_core::fakes::{DemoApp, FakeAnalysis, FakeOutputDevices, ManualClock, MemS
 use sb_core::{
     Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FolderTempo,
     Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo,
-    LiveTempoPoint, Mods, NowPlaying, OutputTarget, Pane, PlayState, ScanCoverage, StateKey, Tempo,
-    TempoMap, TempoPane, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel, ViewsState,
+    LiveTempoPoint, Mods, NowPlaying, OutputTarget, Pane, PhaseState, PlayState, ScanCoverage,
+    StateKey, SyncPane, SyncPeerRow, Tempo, TempoMap, TempoPane, TempoReading, TempoSource,
+    TempoSpan, TreeRow, ViewModel, ViewsState,
 };
 
 use super::*;
@@ -5859,8 +5860,8 @@ struct RealApp {
 fn real_app(files: &[&str]) -> RealApp {
     use sb_app::{App, Ports, Startup};
     use sb_core::fakes::{
-        FakeExporter, FakeLibrary, FakeLiveInput, FakeOutputDevices, FakePlayer, LoadReply,
-        MemSettingsStore, MemShelfStore, MemStateStore,
+        FakeExporter, FakeLibrary, FakeLiveInput, FakeOutputDevices, FakePlayer, FakeSyncPeers,
+        LoadReply, MemSettingsStore, MemShelfStore, MemStateStore,
     };
     use sb_core::{Settings, ShelfSet, ShelvesState, ViewsState, event_channel};
     use std::path::Path;
@@ -5889,6 +5890,7 @@ fn real_app(files: &[&str]) -> RealApp {
         clock: Box::new(clock.clone()),
         live_input: Box::new(FakeLiveInput::new()),
         outputs: Box::new(outputs.clone()),
+        sync: Box::new(FakeSyncPeers::new("0000000000000001", "test-host")),
         file_exists: Box::new(|_| true),
     };
     let startup = Startup {
@@ -8648,4 +8650,113 @@ fn the_output_popup_sizes_to_its_widest_row_without_wrapping() {
         widest.right() <= 1334.0,
         "the popup escaped the window: {widest:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The sync selector (ADR-0053): the status-bar pill's visibility rule and the
+// peer popup's painting, driven through the DemoApp harness.
+// ---------------------------------------------------------------------------
+
+fn sync_view(pill: &str, rows: Vec<SyncPeerRow>, popup: bool) -> ViewModel {
+    ViewModel {
+        now_playing: Some(long_now_playing("a.wav")),
+        sync: SyncPane {
+            pill: pill.to_owned(),
+            rows,
+            popup,
+            self_name: "test-host".to_owned(),
+            self_id_short: "00000000".to_owned(),
+            followed_by: 1,
+            notice: Some("cycle refused: studio follows you".to_owned()),
+            phase_ms: Some(4.0),
+            phase_state: PhaseState::Locked,
+            ..SyncPane::default()
+        },
+        ..ViewModel::default()
+    }
+}
+
+fn peer_row(id: &str, label: &str, following: bool) -> SyncPeerRow {
+    SyncPeerRow {
+        id: Some(id.to_owned()),
+        label: label.to_owned(),
+        detail: "120.0 BPM · playing · +4 ms".to_owned(),
+        following,
+    }
+}
+
+#[test]
+fn the_sync_pill_is_hidden_when_idle_and_shown_with_peers_or_a_follow() {
+    // Idle: no peers, not following — the pill stays out of the capacity-limited bar.
+    let mut idle = Harness::showing(ViewModel::default());
+    let shown = rendered_text(&idle.frame(vec![]));
+    assert!(
+        !shown.contains("sync:"),
+        "idle bar shows no sync pill:\n{shown}"
+    );
+
+    // Peers discovered: the pill appears, dim, with the off label.
+    let mut with_peers = Harness::showing(sync_view(
+        "sync: off",
+        vec![
+            SyncPeerRow {
+                id: None,
+                label: "None (free rate)".to_owned(),
+                detail: String::new(),
+                following: true,
+            },
+            peer_row("aaaaaaaaaaaaaaaa", "studio · aaaaaaaa", false),
+        ],
+        false,
+    ));
+    let shown = rendered_text(&with_peers.frame(vec![]));
+    assert!(shown.contains("sync: off"), "{shown}");
+
+    // Following: the pill shows the leader and the transport badge the phase error.
+    let mut following = Harness::showing(sync_view(
+        "sync: ▶ studio",
+        vec![
+            SyncPeerRow {
+                id: None,
+                label: "None (free rate)".to_owned(),
+                detail: String::new(),
+                following: false,
+            },
+            peer_row("aaaaaaaaaaaaaaaa", "studio · aaaaaaaa", true),
+        ],
+        false,
+    ));
+    let shown = rendered_text(&following.frame(vec![]));
+    assert!(shown.contains("sync: ▶ studio"), "{shown}");
+    assert!(shown.contains("sync +4 ms"), "phase badge: {shown}");
+}
+
+#[test]
+fn the_sync_popup_paints_the_self_row_peers_and_notice() {
+    let mut h = Harness::showing(sync_view(
+        "sync: ▶ studio",
+        vec![
+            SyncPeerRow {
+                id: None,
+                label: "None (free rate)".to_owned(),
+                detail: String::new(),
+                following: false,
+            },
+            peer_row("aaaaaaaaaaaaaaaa", "studio · aaaaaaaa", true),
+        ],
+        true,
+    ));
+    let shown = rendered_text(&h.frame(vec![]));
+    for expected in [
+        "you: test-host · 00000000 · followed by 1",
+        "None (free rate)",
+        "studio · aaaaaaaa",
+        "120.0 BPM · playing · +4 ms",
+        "cycle refused: studio follows you",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "missing {expected:?} in:\n{shown}"
+        );
+    }
 }

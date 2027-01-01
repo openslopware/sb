@@ -37,6 +37,10 @@ pub(crate) enum Context {
     /// selects the highlighted target, Esc closes. Opening the popup unfocuses any text
     /// input, so this context owns the keyboard while it is open.
     OutputPopup,
+    /// The sync peer popup (ADR-0053): the cursor keys move the highlight, Enter follows
+    /// the highlighted peer, Esc closes. Owns the keyboard while it is open, like the
+    /// output popup.
+    SyncPopup,
 }
 
 struct Binding {
@@ -345,6 +349,11 @@ impl Default for Keymap {
             "select the output",
         );
         bind(OutputPopup, &[plain(Key::Esc)], Cancel, "close");
+
+        bind(SyncPopup, &[plain(Key::Up)], CursorUp, "previous peer");
+        bind(SyncPopup, &[plain(Key::Down)], CursorDown, "next peer");
+        bind(SyncPopup, &[plain(Key::Enter)], Activate, "follow the peer");
+        bind(SyncPopup, &[plain(Key::Esc)], Cancel, "close");
 
         bind(
             Search,

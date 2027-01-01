@@ -31,7 +31,8 @@ use crate::index::{
 use crate::pcm::Pcm;
 use crate::ports::{
     Analysis, Clock, ExportJob, ExportReport, Exporter, Library, LiveInput, OutputDevices,
-    OutputTarget, Player, ScrubFeel, SettingsStore, ShelfStore, StoreError,
+    OutputTarget, OwnSyncState, Player, ScrubFeel, SettingsStore, ShelfStore, StoreError,
+    SyncPeers,
 };
 use crate::search::find as find_match;
 use crate::settings::Settings;
@@ -954,6 +955,65 @@ impl OutputDevices for FakeOutputDevices {
         lock(&self.state)
             .calls
             .push(OutputDevicesCall::Select(target.map(str::to_owned)));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyncPeersCall {
+    SetName(String),
+    Follow(Option<String>),
+    Publish(OwnSyncState),
+}
+
+/// `SyncPeers` that records calls (ADR-0053). The fake emits nothing on its own: tests
+/// script peers by emitting `SyncPeerUpdated` / `SyncPeerLost` themselves through their own
+/// sink clone, exactly like the output-selector tests do.
+#[derive(Clone)]
+pub struct FakeSyncPeers {
+    id: String,
+    name: String,
+    calls: Arc<Mutex<Vec<SyncPeersCall>>>,
+}
+
+impl FakeSyncPeers {
+    pub fn new(id: &str, name: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn calls(&self) -> Vec<SyncPeersCall> {
+        lock(&self.calls).clone()
+    }
+
+    /// Returns and clears the recorded calls.
+    pub fn take_calls(&self) -> Vec<SyncPeersCall> {
+        std::mem::take(&mut *lock(&self.calls))
+    }
+}
+
+impl SyncPeers for FakeSyncPeers {
+    fn own_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn own_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn set_name(&mut self, name: &str) {
+        self.name = name.to_owned();
+        lock(&self.calls).push(SyncPeersCall::SetName(name.to_owned()));
+    }
+
+    fn follow(&mut self, peer: Option<&str>) {
+        lock(&self.calls).push(SyncPeersCall::Follow(peer.map(str::to_owned)));
+    }
+
+    fn publish(&mut self, own: OwnSyncState) {
+        lock(&self.calls).push(SyncPeersCall::Publish(own));
     }
 }
 

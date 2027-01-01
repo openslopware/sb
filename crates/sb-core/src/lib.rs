@@ -68,8 +68,8 @@ pub use input::{Action, Input, Key, KeyPress, Mods, Pane, TempoSource};
 pub use pcm::Pcm;
 pub use ports::{
     Analysis, Clock, ExportFailure, ExportJob, ExportReport, Exporter, Library, LiveInput,
-    MAX_RATE, MIN_RATE, OutputDevices, OutputTarget, Player, ScrubFeel, SettingsStore, ShelfStore,
-    StoreError, SystemClock,
+    MAX_RATE, MIN_RATE, OutputDevices, OutputTarget, OwnSyncState, PeerTransport, Player,
+    ScrubFeel, SettingsStore, ShelfStore, StoreError, SyncPeer, SyncPeers, SystemClock,
 };
 pub use search::find as find_match;
 pub use session::{FolderSort, Session, ShelfCursor, ShelvesSession, TreeSession};
@@ -79,6 +79,7 @@ pub use state::{ShelvesState, StateKey, StateStore, StateStoreExt, ViewsState};
 pub use timeline::{Frame, InvalidRegion, Region};
 pub use view::{
     AppHandle, CommandBox, EntryKind, FolderTempo, HoldWidth, Level, ListView, LivePeak, LiveTempo,
-    LiveTempoPoint, Modal, NowPlaying, OutputPane, OutputTargetRow, PickerItem, PlayState,
-    SearchBox, ShelfRow, Status, TempoPane, TempoReading, TreeRow, ViewModel,
+    LiveTempoPoint, Modal, NowPlaying, OutputPane, OutputTargetRow, PhaseState, PickerItem,
+    PlayState, SearchBox, ShelfRow, Status, SyncPane, SyncPeerRow, TempoPane, TempoReading,
+    TreeRow, ViewModel,
 };

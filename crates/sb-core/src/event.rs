@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::analysis::{FacetKind, FacetValue, Priority, Provenance};
 use crate::index::{IndexSearchResults, IndexStatus};
-use crate::ports::{ExportReport, OutputTarget};
+use crate::ports::{ExportReport, OutputTarget, SyncPeer};
 use crate::shelf::ShelfName;
 use crate::view::EntryKind;
 
@@ -106,6 +106,22 @@ pub enum AdapterEvent {
     /// notice (audio server unavailable, device gone, device busy). Consumers gate the
     /// notice on their own selector state.
     OutputError {
+        message: String,
+    },
+    /// A sync peer's heartbeat (ADR-0053): its identity, tempo, beat phase at `at` (local
+    /// clock domain), transport state, output latency and follow target. Emitted at the
+    /// heartbeat cadence (adapter-throttled) while the peer is present; the core keeps the
+    /// latest per peer and extrapolates the phase forward from `at`.
+    SyncPeerUpdated {
+        peer: SyncPeer,
+    },
+    /// A sync peer missed three heartbeats (ADR-0053) and is gone.
+    SyncPeerLost {
+        id: String,
+    },
+    /// Sync could not run (ADR-0053): `message` is a domain-terms notice (no socket,
+    /// permission denied). Consumers gate the notice on their own sync state.
+    SyncError {
         message: String,
     },
     /// The host asked the app to quit, for example by a termination signal. The core quits as

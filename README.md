@@ -124,6 +124,7 @@ Press `?` in the app for the full list.
 | `Tab` | Cycle focus through the visible panes (file browser, shelves, tempo); with every list pane hidden, brings back the most recently hidden one |
 | `f` / `c` / `p` | Show / hide the file browser / shelves / tempo pane — the player always stays and takes the freed space |
 | status bar pills | The same three toggles as clickable pills (files, shelves, tempo), lit while the view is shown |
+| sync pill (status bar) | Player sync between instances: appears once peers are discovered or a follow is active; click it or run `:sync` anytime to open the peer popup, `Up`/`Down` pick a discovered player, `Enter` follows it (tempo + beat phase, jump-aligned), `Esc` closes; the transport line shows the live phase error while following |
 | `E` | Export the shelf under the cursor |
 | `a` / `A` / `L` | Toggle play on select / play next / loop |
 | `+` `-` `0` | Zoom waveform in / out / whole |

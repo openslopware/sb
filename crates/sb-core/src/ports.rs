@@ -241,6 +241,94 @@ pub trait OutputDevices {
     fn select(&mut self, target: Option<&str>);
 }
 
+/// The transport state of a sync peer (ADR-0053): what the follower's phase hold keys on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PeerTransport {
+    /// No track loaded; the peer has no tempo reading to follow.
+    Empty,
+    /// A track is loaded but not playing (paused, or never started).
+    Paused,
+    /// Playing.
+    Playing,
+    /// Playback reached the end of the track.
+    Ended,
+}
+
+/// One discovered sync peer's heartbeat state (ADR-0053), in domain vocabulary only.
+///
+/// `phase` is the peer's beat phase (`0.0..1.0` within a beat, ADR-0040's rate-independent
+/// formula) at `at`, expressed in the *local* monotonic clock domain: the adapter owns
+/// mapping the sender's clock onto this one (on one machine they are the same clock; any
+/// LAN mapping is the adapter's business). The core extrapolates the phase forward from
+/// `at` with `bpm`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncPeer {
+    /// Opaque identifier, stable while the peer exists; round-tripped to
+    /// [`SyncPeers::follow`]. The format is the adapter's own.
+    pub id: String,
+    /// Display name (hostname default, user-editable).
+    pub name: String,
+    /// The peer's effective BPM; `None` while it has no track loaded.
+    pub bpm: Option<f32>,
+    /// Beat phase at `at`, `0.0..1.0`.
+    pub phase: f32,
+    /// Local monotonic time the phase was sampled at.
+    pub at: Instant,
+    /// The peer's transport state; the phase hold runs only while this is `Playing`.
+    pub transport: PeerTransport,
+    /// The peer's output latency; differences between instances map 1:1 into phase offset.
+    pub output_latency: Duration,
+    /// The peer this peer follows, if any (cycle detection, follower count).
+    pub follows: Option<String>,
+}
+
+/// This instance's own sync state, published for broadcast (ADR-0053).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnSyncState {
+    /// Effective BPM (source tempo under the playhead × rate); `None` without a tempo reading.
+    pub bpm: Option<f32>,
+    /// Own beat phase at `at`, `0.0..1.0`.
+    pub phase: f32,
+    /// Local monotonic time the phase was sampled at.
+    pub at: Instant,
+    /// Own transport state.
+    pub transport: PeerTransport,
+    /// Own output latency.
+    pub output_latency: Duration,
+}
+
+/// Player sync between instances (ADR-0053): discovering peers and following one of them.
+///
+/// Every call returns at once; peer state arrives as events (ADR-0005):
+/// [`AdapterEvent::SyncPeerUpdated`](crate::AdapterEvent::SyncPeerUpdated) at the heartbeat
+/// cadence (adapter-throttled, at most about ten per second per peer) while the peer is
+/// present, [`AdapterEvent::SyncPeerLost`](crate::AdapterEvent::SyncPeerLost) after three
+/// missed heartbeats, and [`AdapterEvent::SyncError`](crate::AdapterEvent::SyncError) with a
+/// domain-terms message when the adapter cannot run (no socket, permission denied). No
+/// backend terms cross this port: sockets, broadcast addresses and clock mapping stay
+/// inside the adapter.
+///
+/// The follow relation is one-directional and session-scoped: [`SyncPeers::follow`] only
+/// records the choice for broadcast (so peers can detect cycles and count followers); the
+/// core owns the actual following. A leader's behavior never changes because it is
+/// followed, and the adapter never starts or stops playback — transport stays local on
+/// every instance.
+pub trait SyncPeers {
+    /// This instance's opaque peer id (ADR-0053), stable for the process lifetime; the
+    /// core uses it for cycle detection and the popup's self row.
+    fn own_id(&self) -> String;
+    /// This instance's current display name (hostname default until renamed).
+    fn own_name(&self) -> String;
+    /// Sets this instance's display name. Returns immediately.
+    fn set_name(&mut self, name: &str);
+    /// Records the follow choice for broadcast: a peer id, or `None` to unfollow.
+    /// Returns immediately.
+    fn follow(&mut self, peer: Option<&str>);
+    /// Publishes this instance's own sync state for broadcast. The core calls it at its own
+    /// cadence; the adapter re-broadcasts at the heartbeat rate. Returns immediately.
+    fn publish(&mut self, own: OwnSyncState);
+}
+
 /// Facet requests (ADR-0006/0007).
 ///
 /// For each requested kind the adapter emits one `FacetReady` per provider that produced it, each

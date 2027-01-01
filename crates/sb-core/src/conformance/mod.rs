@@ -1338,6 +1338,9 @@ fn event_path(event: &AdapterEvent) -> Option<&Path> {
         | AdapterEvent::LiveInputError { .. }
         | AdapterEvent::OutputsListed { .. }
         | AdapterEvent::OutputError { .. }
+        | AdapterEvent::SyncPeerUpdated { .. }
+        | AdapterEvent::SyncPeerLost { .. }
+        | AdapterEvent::SyncError { .. }
         | AdapterEvent::QuitRequested => None,
     }
 }

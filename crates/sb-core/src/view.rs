@@ -78,6 +78,8 @@ pub struct ViewModel {
     pub hold: HoldWidth,
     /// The status-bar output target selector (ADR-0052).
     pub output: OutputPane,
+    /// The status-bar sync selector and phase badge (ADR-0053).
+    pub sync: SyncPane,
     /// The view changes continuously (the playhead while playing), so the frontend should keep
     /// calling `tick` and redrawing at a rate of its choice.
     pub animating: bool,
@@ -114,6 +116,7 @@ impl Default for ViewModel {
             offbeat: false,
             hold: HoldWidth::default(),
             output: OutputPane::default(),
+            sync: SyncPane::default(),
             animating: false,
         }
     }
@@ -315,6 +318,89 @@ impl OutputTargetRow {
             current,
         }
     }
+}
+
+/// The status-bar sync selector and phase badge (ADR-0053): the pill's current state, the
+/// flat peer list for the popup, and the live phase error. Session-scoped; the app owns the
+/// state and derives this snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncPane {
+    /// The pill label, e.g. `sync: off`, `sync: ▶ studio`, `sync: ◐ studio`.
+    pub pill: String,
+    /// The flat popup rows, the None (free) row first; empty until peers arrive.
+    pub rows: Vec<SyncPeerRow>,
+    /// Whether the popup is open.
+    pub popup: bool,
+    /// The highlighted popup row: an index into `rows`, moved by the cursor keys and
+    /// confirmed by Enter. `None` when nothing is highlighted.
+    pub selected: Option<usize>,
+    /// A domain notice (cycle refused, peer lost, no tempo reading, sync error).
+    pub notice: Option<String>,
+    /// The phase badge: the signed phase error in milliseconds; `None` while the badge is
+    /// hidden (not following, or no phase reference).
+    pub phase_ms: Option<f32>,
+    /// The phase badge's state, for its color.
+    pub phase_state: PhaseState,
+    /// This instance's display name, shown on the popup's self row.
+    pub self_name: String,
+    /// Short form of this instance's peer id.
+    pub self_id_short: String,
+    /// How many peers follow this instance (pure information).
+    pub followed_by: usize,
+}
+
+impl Default for SyncPane {
+    /// The off state: the pill reads `sync: off` (an empty label would break the status
+    /// bar's layout).
+    fn default() -> Self {
+        Self {
+            pill: "sync: off".to_owned(),
+            rows: Vec::new(),
+            popup: false,
+            selected: None,
+            notice: None,
+            phase_ms: None,
+            phase_state: PhaseState::Hidden,
+            self_name: String::new(),
+            self_id_short: String::new(),
+            followed_by: 0,
+        }
+    }
+}
+
+/// The phase badge's state (ADR-0053), for its color.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PhaseState {
+    /// Not following, or no phase reference: the badge is hidden.
+    #[default]
+    Hidden,
+    /// Jump-aligning to the leader at the next beat.
+    Aligning,
+    /// Phase held within the lock threshold.
+    Locked,
+    /// Phase error beyond the lock threshold, being corrected.
+    Drifting,
+    /// The leader is not playing: tempo held, phase hold suspended.
+    Pending,
+    /// The leader is gone.
+    Lost,
+    /// This instance is paused locally.
+    Paused,
+}
+
+/// One row of the sync peer popup (ADR-0053).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncPeerRow {
+    /// The opaque id round-tripped to [`Action::SelectSyncPeer`](crate::Action::SelectSyncPeer);
+    /// `None` is the None (free) row.
+    pub id: Option<String>,
+    /// The display label, e.g. `None (free rate)`, `studio-max · 7b91e0`.
+    pub label: String,
+    /// The row's detail: effective BPM, transport state, and the viewer's phase error to
+    /// this peer while it plays.
+    pub detail: String,
+    /// Whether this row is the followed peer.
+    pub following: bool,
 }
 
 /// The configured hold-loop width.

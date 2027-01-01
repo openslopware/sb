@@ -9,8 +9,8 @@ use crate::ports::{Clock, SystemClock};
 use crate::timeline::Frame;
 use crate::view::{
     AppHandle, CommandBox, EntryKind, FolderTempo, HoldWidth, Level, ListView, Modal, NowPlaying,
-    OutputPane, OutputTargetRow, PickerItem, PlayState, SearchBox, ShelfRow, Status, TreeRow,
-    ViewModel,
+    OutputPane, OutputTargetRow, PickerItem, PlayState, SearchBox, ShelfRow, Status, SyncPane,
+    TreeRow, ViewModel,
 };
 
 const RATE: u32 = 44_100;
@@ -516,6 +516,7 @@ fn canned_view() -> ViewModel {
             selected: None,
             notice: None,
         },
+        sync: SyncPane::default(),
         animating: false,
     }
 }
