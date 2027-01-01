@@ -2,9 +2,9 @@
 //! little-endian, so peers on any architecture read the same bytes.
 //!
 //! Layout (128 bytes): magic `SBS1` (4), version (1), transport (1), flags (1), name
-//! length (1), peer id (16), follow target id (16, zero when absent), send time in
-//! CLOCK_MONOTONIC microseconds (8), beat phase f32 (4), effective BPM f32 (4, NaN when
-//! the peer has no tempo reading), output latency micros (8), name (32, zero-padded,
+//! length (1), peer id (16), follow target id (16, zero when absent), phase sample time
+//! in CLOCK_MONOTONIC microseconds (8), beat phase f32 (4), effective BPM f32 (4, NaN
+//! when the peer has no tempo reading), output latency micros (8), name (32, zero-padded,
 //! truncated on a char boundary), reserved zeros (32).
 
 /// The message magic; receivers ignore anything else.
@@ -47,8 +47,10 @@ pub struct Heartbeat {
     pub name: String,
     /// The peer this peer follows; `None` when the flags bit is clear.
     pub follows: Option<[u8; 16]>,
-    /// CLOCK_MONOTONIC microseconds at send time.
-    pub send_time_micros: u64,
+    /// CLOCK_MONOTONIC microseconds when the phase was sampled — not the send time: the
+    /// adapter re-broadcasts the last published state, so the timestamp must stay the
+    /// sample time or the receiver extrapolates from the wrong anchor (ADR-0053).
+    pub sample_time_micros: u64,
     /// Beat phase, `0.0..1.0`.
     pub phase: f32,
     /// Effective BPM; NaN when the peer has no tempo reading.
@@ -80,7 +82,7 @@ pub fn encode(hb: &Heartbeat) -> [u8; MESSAGE_LEN] {
     if let Some(follows) = hb.follows {
         out[24..40].copy_from_slice(&follows);
     }
-    out[40..48].copy_from_slice(&hb.send_time_micros.to_le_bytes());
+    out[40..48].copy_from_slice(&hb.sample_time_micros.to_le_bytes());
     out[48..52].copy_from_slice(&hb.phase.to_le_bytes());
     out[52..56].copy_from_slice(&hb.bpm.to_le_bytes());
     out[56..64].copy_from_slice(&hb.output_latency_micros.to_le_bytes());
@@ -110,7 +112,7 @@ pub fn decode(bytes: &[u8]) -> Option<Heartbeat> {
         id,
         name: String::from_utf8_lossy(&bytes[64..64 + name_len]).into_owned(),
         follows,
-        send_time_micros: u64::from_le_bytes(bytes[40..48].try_into().ok()?),
+        sample_time_micros: u64::from_le_bytes(bytes[40..48].try_into().ok()?),
         phase: f32::from_le_bytes(bytes[48..52].try_into().ok()?),
         bpm: f32::from_le_bytes(bytes[52..56].try_into().ok()?),
         output_latency_micros: u64::from_le_bytes(bytes[56..64].try_into().ok()?),
@@ -127,7 +129,7 @@ mod tests {
             id: [7u8; 16],
             name: "studio-max".to_owned(),
             follows: Some([9u8; 16]),
-            send_time_micros: 1_234_567_890,
+            sample_time_micros: 1_234_567_890,
             phase: 0.25,
             bpm: 128.0,
             output_latency_micros: 20_000,

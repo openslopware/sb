@@ -392,3 +392,82 @@ fn the_popup_keyboard_follows_and_closes() {
     h.tick();
     assert!(!h.view().sync.popup, "Esc closes the popup");
 }
+
+#[test]
+fn a_mutual_follow_is_broken_once_the_heartbeats_reveal_it() {
+    let mut h = playing_at(0);
+    // The leader's first heartbeats carry no follow target, so the follow is accepted.
+    let peer = leader(&h, 120.0, 0.0, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    assert_eq!(
+        follow_calls(&h).last(),
+        Some(&SyncPeersCall::Follow(Some(LEADER_ID.to_owned())))
+    );
+
+    // The leader's next heartbeat reveals it follows us: the cycle is broken.
+    let mut mutual = leader(&h, 120.0, 0.0, PeerTransport::Playing);
+    mutual.follows = Some(OWN_ID.to_owned());
+    emit_peer(&mut h, mutual);
+    assert_eq!(
+        follow_calls(&h).last(),
+        Some(&SyncPeersCall::Follow(None)),
+        "the mutual follow is broken once revealed"
+    );
+    let notice = h.view().sync.notice.clone().expect("notice");
+    assert!(notice.contains("cycle refused"), "{notice}");
+    assert_eq!(h.view().sync.pill, "sync: off");
+}
+
+#[test]
+fn confirming_the_followed_row_toggles_the_follow_off() {
+    let mut h = playing_at(0);
+    let peer = leader(&h, 120.0, 0.0, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.player.take_calls();
+
+    // Confirming the already-followed row unfollows instead of re-aligning.
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    assert_eq!(
+        follow_calls(&h).last(),
+        Some(&SyncPeersCall::Follow(None)),
+        "the second confirm toggles off"
+    );
+    assert!(
+        h.player
+            .calls()
+            .iter()
+            .all(|c| !matches!(c, PlayerCall::Seek(_))),
+        "no second jump-align seek"
+    );
+    assert_eq!(h.view().sync.pill, "sync: off");
+}
+
+#[test]
+fn the_own_phase_prediction_advances_between_position_samples() {
+    // Regression: re-stamping the same position() reading every tick froze the
+    // prediction between output-callback boundaries and jumped a whole chunk at each
+    // one. The prediction must extrapolate from the last CHANGED sample.
+    let mut h = playing_at(0);
+    h.sync.take_calls();
+    // No new position sample: the prediction advances with the clock.
+    h.advance_ms(100);
+    h.tick();
+    let publishes: Vec<_> = h
+        .sync
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            SyncPeersCall::Publish(own) => Some(own),
+            _ => None,
+        })
+        .collect();
+    let own = publishes.last().expect("a publish");
+    // 100 ms at rate 1.0 and 48 kHz from frame 0: 4800 frames = phase 0.2 at 120 BPM.
+    assert!(
+        (own.phase - 0.2).abs() < 0.02,
+        "prediction advanced between samples: phase {}",
+        own.phase
+    );
+}

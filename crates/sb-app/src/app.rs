@@ -1582,6 +1582,11 @@ impl App {
         match id {
             None => self.unfollow_sync(),
             Some(id) => {
+                if self.sync.follow.as_deref() == Some(id.as_str()) {
+                    // Confirming the followed row toggles off (ADR-0053 mockup).
+                    self.unfollow_sync();
+                    return;
+                }
                 if !self.sync.peers.contains_key(&id) {
                     self.sync.notice = Some("that peer is gone".to_owned());
                     return;
@@ -1763,7 +1768,14 @@ impl App {
         // Position readings right after a seek are stale (the landing window); skip them
         // so the phase prediction does not lurch.
         let landing = self.current.as_ref().is_some_and(|c| c.landing.is_some());
-        if !landing && let Some(Frame(at)) = self.ports.player.position() {
+        // Re-anchor only when the position value changes: position() refreshes at
+        // output-callback boundaries, so re-stamping the same reading every tick would
+        // freeze the prediction between boundaries and jump a whole boundary chunk at
+        // each one (ADR-0053 decision 4).
+        if !landing
+            && let Some(Frame(at)) = self.ports.player.position()
+            && self.sync.own_pos.is_none_or(|(Frame(prev), _)| prev != at)
+        {
             self.sync.own_pos = Some((Frame(at), now));
         }
         if self.sync.next_publish.is_none_or(|t| now >= t) {
@@ -3154,6 +3166,15 @@ impl App {
             AdapterEvent::SyncPeerUpdated { peer } => {
                 if peer.id != self.sync.own_id {
                     self.sync.peers.insert(peer.id.clone(), peer);
+                    // A follow established before the chain was known can close a cycle
+                    // once heartbeats arrive (ADR-0053): break it with a notice.
+                    if let Some(follow) = self.sync.follow.clone()
+                        && sync::closes_cycle(&self.sync.peers, &self.sync.own_id, &follow)
+                    {
+                        let name = self.peer_name(&follow);
+                        self.sync.notice = Some(format!("cycle refused: {name} follows you"));
+                        self.unfollow_sync();
+                    }
                 }
             }
             AdapterEvent::SyncPeerLost { id } => {

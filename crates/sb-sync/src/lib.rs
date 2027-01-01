@@ -45,6 +45,10 @@ struct Shared {
     name: String,
     follows: Option<[u8; 16]>,
     own: Option<OwnSyncState>,
+    /// CLOCK_MONOTONIC micros corresponding to the published state's `at` (the phase
+    /// sample time), computed at publish so the wire carries the sample time, not the
+    /// send time (ADR-0053).
+    own_sample_micros: u64,
 }
 
 /// The multicast heartbeat adapter (ADR-0053). Construct with [`UdpSyncPeers::new`]; on
@@ -71,6 +75,7 @@ impl UdpSyncPeers {
             name,
             follows: None,
             own: None,
+            own_sample_micros: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
@@ -129,7 +134,12 @@ impl SyncPeers for UdpSyncPeers {
     }
 
     fn publish(&mut self, own: OwnSyncState) {
-        lock(&self.shared).own = Some(own);
+        // Map the app's sample time onto the wire clock: both are CLOCK_MONOTONIC on
+        // one machine, so subtracting the age from now gives the sample's micros.
+        let age = Instant::now().saturating_duration_since(own.at);
+        let mut shared = lock(&self.shared);
+        shared.own_sample_micros = monotonic_micros().saturating_sub(age.as_micros() as u64);
+        shared.own = Some(own);
     }
 }
 
@@ -152,7 +162,13 @@ fn spawn_send(
                     id,
                     name: shared.name.clone(),
                     follows: shared.follows,
-                    send_time_micros: monotonic_micros(),
+                    // The phase sample time, preserved across re-broadcasts; fresh only
+                    // while nothing has been published yet (Empty transport, phase 0).
+                    sample_time_micros: if own.is_some() {
+                        shared.own_sample_micros
+                    } else {
+                        monotonic_micros()
+                    },
                     phase: own.as_ref().map_or(0.0, |o| o.phase),
                     bpm: own.as_ref().and_then(|o| o.bpm).unwrap_or(f32::NAN),
                     output_latency_micros: own
@@ -196,11 +212,11 @@ fn spawn_recv(
                     if hb.id == own_id {
                         continue;
                     }
-                    // Map the sender's monotonic timestamp onto the local Instant domain;
-                    // on one machine both are CLOCK_MONOTONIC. Cap the age so a skewed
-                    // sender cannot push the phase arbitrarily far into the past.
+                    // Map the sender's monotonic sample time onto the local Instant
+                    // domain; on one machine both are CLOCK_MONOTONIC. Cap the age so a
+                    // skewed sender cannot push the phase arbitrarily far into the past.
                     let age = monotonic_micros()
-                        .saturating_sub(hb.send_time_micros)
+                        .saturating_sub(hb.sample_time_micros)
                         .min(1_000_000);
                     let at = Instant::now() - Duration::from_micros(age);
                     let peer = SyncPeer {
@@ -484,5 +500,63 @@ mod tests {
         assert_eq!(a.own_name(), "gamma");
         a.set_name("renamed");
         assert_eq!(a.own_name(), "renamed");
+    }
+}
+
+#[cfg(test)]
+mod sample_time_tests {
+    use super::*;
+    use sb_core::event_channel;
+
+    fn free_port() -> u16 {
+        std::net::UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// Regression: the wire must carry the phase SAMPLE time, not the send time — the
+    /// adapter re-broadcasts the last published state, so stamping the send time makes
+    /// the receiver extrapolate from the wrong anchor and the phase sawtooths at the
+    /// heartbeat cadence.
+    #[test]
+    fn the_heartbeat_carries_the_phase_sample_time_not_the_send_time() {
+        let port = free_port();
+        let (sink_a, _queue_a, _wake_a) = event_channel();
+        let (sink_b, queue_b, _wake_b) = event_channel();
+        let mut a = UdpSyncPeers::with_identity(sink_a, port, [1u8; 16], "alpha".to_owned());
+        let _b = UdpSyncPeers::with_identity(sink_b, port, [2u8; 16], "beta".to_owned());
+
+        // Publish a state sampled half a second in the past.
+        let own = OwnSyncState {
+            bpm: Some(120.0),
+            phase: 0.25,
+            at: Instant::now() - Duration::from_millis(500),
+            transport: PeerTransport::Playing,
+            output_latency: Duration::ZERO,
+        };
+        a.publish(own);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(AdapterEvent::SyncPeerUpdated { peer }) =
+                queue_b.recv_timeout(Duration::from_millis(200))
+                && peer.id == hex(&[1u8; 16])
+                && peer.bpm == Some(120.0)
+            {
+                let age = Instant::now().saturating_duration_since(peer.at);
+                assert!(
+                    age >= Duration::from_millis(400),
+                    "sample time preserved (age {age:?}), not restamped at send"
+                );
+                assert!(
+                    age <= Duration::from_millis(2_000),
+                    "sample time not arbitrarily old (age {age:?})"
+                );
+                return;
+            }
+        }
+        panic!("no heartbeat with the published state arrived");
     }
 }

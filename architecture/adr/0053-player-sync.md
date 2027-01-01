@@ -1,7 +1,8 @@
 # ADR-0053: Player sync — shared tempo and beat phase between instances
 
-- Status: accepted (transport wording amended at implementation: v1 uses loopback
-  multicast — broadcast does not deliver on the Linux loopback)
+- Status: accepted (wording amended at implementation: v1 uses loopback multicast —
+  broadcast does not deliver on the Linux loopback; the heartbeat timestamp is the
+  phase sample time, not the send time)
 - Date: 2027-01-01
 - View: adr_0053 (`architecture/images/adr/adr_0053.png`)
 - Builds on: ADR-0001 (hexagonal core), ADR-0005 (sync core, asynchronous adapters),
@@ -52,8 +53,9 @@ a second adapter behind the same port.
    10 Hz over UDP — a multicast group on the loopback interface in v1 (same machine;
    broadcast does not deliver on the Linux loopback, multicast does), the group joined
    on the LAN interface later; the message format is identical, only the destination is
-   configuration. Fields: protocol version, peer id, name, follow target,
-   send time (monotonic clock, µs), beat phase, BPM, output latency, transport state
+   configuration. Fields: protocol version, peer id, name, follow target, phase sample
+   time (monotonic clock, µs — the time the phase was true, preserved across
+   re-broadcasts so the receiver extrapolates from the right anchor), beat phase, BPM, output latency, transport state
    (empty / paused / playing / ended). No connections, no acknowledgements, no
    retransmission: a lost packet self-heals on the next heartbeat; a peer is lost
    after three missed heartbeats. **Beat maps, not timestamps**: the receiver maps

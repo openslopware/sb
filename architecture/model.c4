@@ -336,7 +336,7 @@ model {
 
     peerSync = container 'sb-sync' {
       #accepted
-      description 'Player sync adapter: one UDP heartbeat message at 10 Hz (multicast group on the loopback interface in v1 — broadcast does not deliver on the Linux loopback — joined on the LAN interface later) exchanging beat maps — monotonic send time, beat phase, BPM, output latency, transport state (empty/paused/playing/ended) — plus protocol version, peer id, name and follow target; state not events, loss self-heals on the next heartbeat, peer lost after three missed heartbeats; beat maps not timestamps, so no clock synchronization is needed; implements the SyncPeer port from sb-core; backend terms stay inside this crate'
+      description 'Player sync adapter: one UDP heartbeat message at 10 Hz (multicast group on the loopback interface in v1 — broadcast does not deliver on the Linux loopback — joined on the LAN interface later) exchanging beat maps — monotonic phase sample time, beat phase, BPM, output latency, transport state (empty/paused/playing/ended) — plus protocol version, peer id, name and follow target; state not events, loss self-heals on the next heartbeat, peer lost after three missed heartbeats; beat maps not timestamps, so no clock synchronization is needed; implements the SyncPeer port from sb-core; backend terms stay inside this crate'
       technology 'Rust, UDP'
       link ./adr/0053-player-sync.md 'ADR-0053'
       metadata { adr 'ADR-0053' }
