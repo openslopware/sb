@@ -2743,6 +2743,29 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                 egui::Frame::group(ui.style())
                     .fill(ui.visuals().panel_fill)
                     .show(ui, |ui| {
+                        // Demand the natural width of the widest row up front. A wrapping
+                        // row inside an Area can collapse the area to a narrow strip whose
+                        // stored width then never recovers (seen on a real display after a
+                        // window resize): the rows wrapped at the collapsed width, which
+                        // kept the content narrow, which kept the area narrow. Sizing to
+                        // the widest label breaks that equilibrium.
+                        let body = egui::TextStyle::Body.resolve(ui.style());
+                        let widest = view
+                            .output
+                            .targets
+                            .iter()
+                            .map(|row| {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        row.label.clone(),
+                                        body.clone(),
+                                        egui::Color32::WHITE,
+                                    )
+                                    .size()
+                                    .x
+                            })
+                            .fold(0.0_f32, f32::max);
+                        ui.set_min_width(widest + 8.0);
                         for (index, row) in view.output.targets.iter().enumerate() {
                             // The keyboard highlight inverts like the command-completion
                             // rows (ADR-0051); the active target, when it is not the

@@ -8574,3 +8574,72 @@ fn the_highlighted_completion_row_inverts_like_the_file_browser_cursor() {
         "unhighlighted rows keep the default text color"
     );
 }
+
+#[test]
+fn the_output_popup_sizes_to_its_widest_row_without_wrapping() {
+    // Regression: on a real display the popup collapsed to a narrow strip whose rows
+    // wrapped mid-word (the stored area width never recovered). The popup now demands
+    // the natural width of its widest row, so every row stays on one line.
+    let (mut h, _, _, _, outputs) =
+        real_harness_full(&["a.wav"], vec2(1334.0, 908.0), MemStateStore::new());
+    let mut targets = vec![
+        OutputTarget {
+            id: "ep12".into(),
+            device: "EP-136 raw 4ch".into(),
+            channels: Some((1, 2)),
+        },
+        OutputTarget {
+            id: "ep34".into(),
+            device: "EP-136 raw 4ch".into(),
+            channels: Some((3, 4)),
+        },
+    ];
+    for n in 1..=10u32 {
+        targets.push(OutputTarget {
+            id: format!("umc{n}"),
+            device: "UMC1820 Multichannel".into(),
+            channels: Some((2 * n - 1, 2 * n)),
+        });
+    }
+    targets.push(OutputTarget {
+        id: "yeti".into(),
+        device: "Yeti Nano Analog Stereo".into(),
+        channels: None,
+    });
+    outputs.set_targets(targets);
+
+    h.click(h.rect(status_button_id("output")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    let output = h.frame(vec![]);
+
+    // Every row paints its full label on one line: a wrapped row would split the label
+    // into several narrower text shapes.
+    for label in [
+        "Default",
+        "EP-136 raw 4ch ch 1/2",
+        "EP-136 raw 4ch ch 3/4",
+        "UMC1820 Multichannel ch 19/20",
+        "Yeti Nano Analog Stereo",
+    ] {
+        let rects = text_rects(&output, label);
+        assert_eq!(rects.len(), 1, "{label} painted once: {rects:?}");
+        assert!(
+            rects[0].width() > 40.0,
+            "{label} wrapped into a narrow strip: {:?}",
+            rects[0]
+        );
+    }
+    // The widest row is the UMC1820 pair label; the popup must be at least that wide.
+    let widest = text_rects(&output, "UMC1820 Multichannel ch 19/20")[0];
+    let default_row = text_rects(&output, "Default")[0];
+    assert_eq!(
+        widest.left(),
+        default_row.left(),
+        "rows share one left edge: {widest:?} vs {default_row:?}"
+    );
+    assert!(
+        widest.right() <= 1334.0,
+        "the popup escaped the window: {widest:?}"
+    );
+}
