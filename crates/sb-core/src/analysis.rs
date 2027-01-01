@@ -324,6 +324,12 @@ pub const FIT_MIN_COVERAGE: f64 = 0.6;
 /// The largest median inlier deviation, in beats, the fit gate accepts (ADR-0054
 /// spike).
 pub const FIT_MAX_SPREAD_BEATS: f64 = 0.02;
+/// Into how many equal time segments the vote range is divided for the
+/// whole-track distribution check (ADR-0054).
+pub const FIT_QUARTERS: usize = 4;
+/// The smallest weighted inlier share each segment must reach for the fit gate to
+/// accept (ADR-0054): the consensus must span the whole track, not one section.
+pub const FIT_MIN_QUARTER_COVERAGE: f64 = 0.5;
 /// The tempo preference strength of the fit search, per squared octave of distance
 /// from the map's median span tempo (ADR-0054 spike; the DAFx-09 preference curve).
 const FIT_TEMPO_PREFERENCE: f64 = 0.05;
@@ -346,6 +352,9 @@ pub struct FittedGrid {
     pub coverage: f64,
     /// The median inlier deviation from the grid, in beats.
     pub spread_beats: f64,
+    /// The smallest weighted inlier share of any time segment (the whole-track
+    /// distribution check, ADR-0054).
+    pub min_quarter_coverage: f64,
 }
 
 impl FittedGrid {
@@ -403,13 +412,16 @@ fn phase_distance(a: f64, b: f64) -> f64 {
 }
 
 impl TempoMap {
-    /// Fits a steady phase signal to the map's span-grid votes (ADR-0054 spike): one
-    /// vote per confident span (its grid origin, weighted by tempo x grid confidence),
-    /// a coarse-to-fine tempo search around the median span tempo with a log-gaussian
+    /// Fits a steady phase signal to the map's span-grid votes (ADR-0054): one vote
+    /// per confident span (its grid origin, weighted by tempo x grid confidence), a
+    /// coarse-to-fine tempo search around the median span tempo with a log-gaussian
     /// preference, and a mode-seeking origin. Returns `None` when no confident span
-    /// votes or when the fit gate (`FIT_MIN_COVERAGE`, `FIT_MAX_SPREAD_BEATS`) rejects
-    /// the consensus. Both instances compute the same deterministic fit from the same
-    /// map, so their phases remain comparable.
+    /// votes or when the fit gate rejects the consensus: aggregate coverage
+    /// (`FIT_MIN_COVERAGE`), inlier spread (`FIT_MAX_SPREAD_BEATS`), and the
+    /// whole-track distribution check — every time segment of the vote range needs a
+    /// majority of its votes inside the tolerance (`FIT_MIN_QUARTER_COVERAGE`), so a
+    /// consensus that only covers one section is rejected. Both instances compute the
+    /// same deterministic fit from the same map, so their phases remain comparable.
     pub fn fit_phase_signal(&self, rate: u32, min_confidence: f32) -> Option<FittedGrid> {
         if rate == 0 {
             return None;
@@ -511,16 +523,48 @@ impl TempoMap {
             }
         }
         let (_, coverage, phi, spread, bpm) = best?;
-        (coverage >= FIT_MIN_COVERAGE && spread <= FIT_MAX_SPREAD_BEATS).then(|| {
-            let period = 60.0 * f64::from(rate) / bpm;
-            FittedGrid {
+        let period = 60.0 * f64::from(rate) / bpm;
+        // Whole-track distribution check (ADR-0054): the consensus must span the
+        // entire vote range, not one section — every segment needs votes and a
+        // majority of them inside the tolerance.
+        let fmin = votes.iter().map(|(f, _)| *f).fold(f64::INFINITY, f64::min);
+        let fmax = votes
+            .iter()
+            .map(|(f, _)| *f)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let range = fmax - fmin;
+        let mut quarter_total = [0.0f64; FIT_QUARTERS];
+        let mut quarter_inlier = [0.0f64; FIT_QUARTERS];
+        if range > 0.0 {
+            for (f, w) in &votes {
+                let p = (f % period) / period;
+                let q = (((f - fmin) / range * FIT_QUARTERS as f64) as usize).min(FIT_QUARTERS - 1);
+                quarter_total[q] += w;
+                if phase_distance(p, phi).abs() < FIT_TAU_BEATS {
+                    quarter_inlier[q] += w;
+                }
+            }
+        }
+        let min_quarter_coverage = (0..FIT_QUARTERS)
+            .map(|q| {
+                if quarter_total[q] > 0.0 {
+                    quarter_inlier[q] / quarter_total[q]
+                } else {
+                    0.0
+                }
+            })
+            .fold(1.0f64, f64::min);
+        (coverage >= FIT_MIN_COVERAGE
+            && spread <= FIT_MAX_SPREAD_BEATS
+            && min_quarter_coverage >= FIT_MIN_QUARTER_COVERAGE)
+            .then_some(FittedGrid {
                 period_frames: period,
                 origin_frame: phi * period,
                 bpm,
                 coverage,
                 spread_beats: spread,
-            }
-        })
+                min_quarter_coverage,
+            })
     }
 }
 
@@ -1422,6 +1466,11 @@ mod fit_tests {
         assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
         assert!(fit.coverage > 0.99, "coverage {}", fit.coverage);
         assert!(fit.spread_beats < 0.001, "spread {}", fit.spread_beats);
+        assert!(
+            fit.min_quarter_coverage > 0.99,
+            "min quarter {}",
+            fit.min_quarter_coverage
+        );
         // The fitted phase is 0 at the consensus origin and advances one beat per
         // period.
         let d = (f64::from(fit.phase_at(6000, 0.0)) + 0.5).rem_euclid(1.0) - 0.5;
@@ -1467,6 +1516,27 @@ mod fit_tests {
             "strict coverage {}",
             strict.coverage
         );
+    }
+
+    #[test]
+    fn fit_gate_rejects_a_section_only_consensus() {
+        // Six spans agree on the global grid, the last two sit 0.3 beats off:
+        // aggregate coverage 0.75 passes, but the final quarter of the track has
+        // no agreeing votes, so the whole-track distribution check rejects.
+        let mut spans: Vec<TempoSpan> = (0..6).map(|i| span(i * 24000, 120.0, 6000.0)).collect();
+        spans.push(span(144000, 120.0, 6000.0 + 0.3 * 24000.0));
+        spans.push(span(168000, 120.0, 6000.0 + 0.3 * 24000.0));
+        let map = TempoMap { spans };
+        assert!(map.fit_phase_signal(48_000, 0.1).is_none());
+    }
+
+    #[test]
+    fn fit_gate_rejects_a_single_vote() {
+        // One vote cannot demonstrate whole-track coverage (zero vote range).
+        let map = TempoMap {
+            spans: vec![span(0, 120.0, 6000.0)],
+        };
+        assert!(map.fit_phase_signal(48_000, 0.1).is_none());
     }
 
     #[test]

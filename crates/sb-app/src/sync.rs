@@ -55,14 +55,15 @@ pub(crate) struct SyncState {
     /// Deadlines for the throttled publish and control steps.
     pub next_publish: Option<Instant>,
     pub next_control: Option<Instant>,
-    /// ADR-0054 spike: use the fitted steady phase signal as the sync reference when
-    /// its gate passes (selected by `SB_SYNC_REF=fitted`; temporary A/B scaffolding,
-    /// both instances must run the same mode for their phases to be comparable).
-    pub use_fitted: bool,
-    /// The fitted phase signal cached for the current track: (path, fit); a `None`
-    /// fit means the gate rejected the track. Recomputed on load and tempo facets.
-    pub fit_cache: Option<(PathBuf, Option<FittedGrid>)>,
+    /// The fitted phase signals cached per track path (ADR-0054); a `None` fit means
+    /// the gate rejected the track and the chained map remains the reference.
+    /// Recomputed on load and tempo facets; bounded so preview scrolling cannot
+    /// grow it without limit.
+    pub fit_cache: HashMap<PathBuf, Option<FittedGrid>>,
 }
+
+/// The most track fits kept in `SyncState::fit_cache` (ADR-0054).
+pub(crate) const FIT_CACHE_CAP: usize = 32;
 
 impl Default for SyncState {
     fn default() -> Self {
@@ -80,24 +81,23 @@ impl Default for SyncState {
             own_pos: None,
             next_publish: None,
             next_control: None,
-            use_fitted: false,
-            fit_cache: None,
+            fit_cache: HashMap::new(),
         }
     }
 }
 
-/// The sync phase reference a `Grid` was computed from (ADR-0053, ADR-0054 spike):
-/// the chained per-span map, or the fitted steady phase signal when its gate passed.
+/// The sync phase reference a `Grid` was computed from (ADR-0053, ADR-0054): the
+/// chained per-span map, or the fitted steady phase signal when its gate passed.
 #[derive(Clone, Debug)]
 pub(crate) enum SyncRef {
     Chained(Arc<TempoMap>),
     Fitted(FittedGrid),
 }
 
-/// The continuous sync phase at a source frame (ADR-0053): the phase, the local tempo,
-/// and the reference for align lookups. The phase chains across tempo-map spans
-/// (sb-core `TempoMap::sync_phase`) because per-span grids jump at every boundary;
-/// the ADR-0054 spike can replace it with the fitted steady signal.
+/// The continuous sync phase at a source frame (ADR-0053, ADR-0054): the phase, the
+/// local tempo, and the reference for align lookups. The reference is the fitted
+/// steady signal when its gate passed, else the phase chains across tempo-map spans
+/// (sb-core `TempoMap::sync_phase`) because per-span grids jump at every boundary.
 #[derive(Clone, Debug)]
 pub(crate) struct Grid {
     /// Phase within the beat at the sampled frame, `0.0..1.0`.
@@ -137,9 +137,9 @@ impl Grid {
     }
 }
 
-/// The continuous sync phase at source frame `at` (ADR-0053): the confident Signal
-/// reading's map, chained across spans, or the fitted steady signal (ADR-0054 spike)
-/// when `fit` is given. `phase_shift` moves every grid by that many beats (0.5 for
+/// The continuous sync phase at source frame `at` (ADR-0053, ADR-0054): the fitted
+/// steady signal when `fit` is given, else the confident Signal reading's map chained
+/// across spans. `phase_shift` moves every grid by that many beats (0.5 for
 /// the offbeat toggle), as the displayed markers do. `None` when no usable grid
 /// covers the frame — sync is unavailable for the track then.
 pub(crate) fn grid_at(
