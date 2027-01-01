@@ -551,6 +551,9 @@ impl App {
             sync: SyncState {
                 own_id: sync_own_id,
                 name: sync_own_name,
+                // ADR-0054 spike: SB_SYNC_REF=fitted selects the fitted steady phase
+                // signal as the sync reference (temporary A/B scaffolding).
+                use_fitted: std::env::var("SB_SYNC_REF").as_deref() == Ok("fitted"),
                 ..SyncState::default()
             },
             last_hidden: None,
@@ -1676,8 +1679,45 @@ impl App {
             sample_rate,
             now,
         );
-        let grid = sync::grid_at(&cur.tempo, at, self.sync_grid(sample_rate))?;
+        let fit = self
+            .sync
+            .fit_cache
+            .as_ref()
+            .filter(|(path, _)| path == &cur.path)
+            .and_then(|(_, fit)| fit.as_ref());
+        let grid = sync::grid_at(&cur.tempo, at, self.sync_grid(sample_rate), fit)?;
         Some((grid, frames, sample_rate))
+    }
+
+    /// ADR-0054 spike: (re)computes the fitted phase signal for the current track and
+    /// caches it keyed by path. No-op unless the spike selected the fitted reference
+    /// and the track's timeline (sample rate) is known; called on load and on tempo
+    /// facets so either arrival order lands the fit.
+    fn sync_recompute_fit(&mut self) {
+        if !self.sync.use_fitted {
+            return;
+        }
+        let Some(cur) = self.current.as_ref() else {
+            return;
+        };
+        let Some((_, sample_rate)) = cur.timeline() else {
+            return;
+        };
+        let path = cur.path.clone();
+        let readings = cur.tempo.clone();
+        let fit = readings
+            .iter()
+            .find(|r| r.tempo.basis == Basis::Signal)
+            .and_then(|r| r.tempo.map.as_ref())
+            .and_then(|map| map.fit_phase_signal(sample_rate, hold::MIN_CONFIDENCE));
+        log::debug!(target: "sync", "fit {path:?}: {}", match &fit {
+            Some(f) => format!(
+                "accepted bpm={:.3} coverage={:.2} spread={:.4}",
+                f.bpm, f.coverage, f.spread_beats
+            ),
+            None => "rejected (gate or no grid)".to_owned(),
+        });
+        self.sync.fit_cache = Some((path, fit));
     }
 
     /// Jump-aligns to the followed peer (ADR-0053): while both play, seeks to the nearest
@@ -1714,10 +1754,7 @@ impl App {
             sample_rate,
             now,
         ));
-        let Some(to) = grid
-            .map
-            .frame_at_sync_phase(target, from.0, grid_params, frames, bounds)
-        else {
+        let Some(to) = grid.frame_at_phase(target, from.0, grid_params, frames, bounds) else {
             return;
         };
         cur.pending_seek = Some(Frame(to));
@@ -1758,10 +1795,7 @@ impl App {
             sample_rate,
             now,
         ));
-        let Some(to) = grid
-            .map
-            .frame_at_sync_phase(target, from.0, grid_params, frames, bounds)
-        else {
+        let Some(to) = grid.frame_at_phase(target, from.0, grid_params, frames, bounds) else {
             return;
         };
         cur.pending_seek = Some(Frame(to));
@@ -1794,12 +1828,8 @@ impl App {
             return region;
         };
         let grid_params = self.sync_grid(sample_rate);
-        let start = grid
-            .map
-            .frame_at_sync_phase(0.0, region.start().0, grid_params, frames, None);
-        let end = grid
-            .map
-            .frame_at_sync_phase(0.0, region.end().0, grid_params, frames, None);
+        let start = grid.frame_at_phase(0.0, region.start().0, grid_params, frames, None);
+        let end = grid.frame_at_phase(0.0, region.end().0, grid_params, frames, None);
         match (start, end) {
             (Some(s), Some(e)) if e > s => Region::new(Frame(s), Frame(e)).unwrap_or(region),
             _ => region,
@@ -1979,8 +2009,7 @@ impl App {
         };
         let grid_params = self.sync_grid(sample_rate);
         let beat_aligned = |frame: Frame| {
-            grid.map
-                .sync_phase(frame.0, grid_params)
+            grid.phase_at(frame.0, grid_params)
                 .is_some_and(|(phase, _)| phase.min(1.0 - phase) < 0.002)
         };
         if beat_aligned(region.start()) && beat_aligned(region.end()) {
@@ -3157,6 +3186,8 @@ impl App {
                     if looping && let Some(region) = points.or(cur.whole()) {
                         self.ports.player.set_loop(Some(region));
                     }
+                    // ADR-0054 spike: the sample rate is known now; land the fit.
+                    self.sync_recompute_fit();
                 }
             }
             AdapterEvent::PlaybackEnded { path } => {
@@ -3205,12 +3236,17 @@ impl App {
                     }
                 }
                 if let Some(cur) = current_for(&mut self.current, &path) {
+                    let is_tempo = matches!(value, FacetValue::Tempo(_));
                     match value {
                         FacetValue::Peaks(peaks) => cur.peaks = Some(peaks),
                         FacetValue::Properties(props) => cur.properties = Some(props),
                         FacetValue::Tempo(tempo) => {
                             record_tempo(&mut cur.tempo, tempo, provenance.confidence)
                         }
+                    }
+                    // ADR-0054 spike: re-fit when the current track's tempo map changes.
+                    if is_tempo {
+                        self.sync_recompute_fit();
                     }
                 }
             }

@@ -4,12 +4,13 @@
 //! is unit-testable without the app.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sb_core::{
-    Basis, Frame, MAX_RATE, MIN_RATE, PeerTransport, PhaseState, SyncGrid, SyncPeer, TempoMap,
-    TempoReading,
+    Basis, FittedGrid, Frame, MAX_RATE, MIN_RATE, PeerTransport, PhaseState, Region, SyncGrid,
+    SyncPeer, TempoMap, TempoReading,
 };
 
 /// How often the core publishes its own sync state (ADR-0053 heartbeat cadence).
@@ -54,6 +55,13 @@ pub(crate) struct SyncState {
     /// Deadlines for the throttled publish and control steps.
     pub next_publish: Option<Instant>,
     pub next_control: Option<Instant>,
+    /// ADR-0054 spike: use the fitted steady phase signal as the sync reference when
+    /// its gate passes (selected by `SB_SYNC_REF=fitted`; temporary A/B scaffolding,
+    /// both instances must run the same mode for their phases to be comparable).
+    pub use_fitted: bool,
+    /// The fitted phase signal cached for the current track: (path, fit); a `None`
+    /// fit means the gate rejected the track. Recomputed on load and tempo facets.
+    pub fit_cache: Option<(PathBuf, Option<FittedGrid>)>,
 }
 
 impl Default for SyncState {
@@ -72,38 +80,91 @@ impl Default for SyncState {
             own_pos: None,
             next_publish: None,
             next_control: None,
+            use_fitted: false,
+            fit_cache: None,
         }
     }
 }
 
+/// The sync phase reference a `Grid` was computed from (ADR-0053, ADR-0054 spike):
+/// the chained per-span map, or the fitted steady phase signal when its gate passed.
+#[derive(Clone, Debug)]
+pub(crate) enum SyncRef {
+    Chained(Arc<TempoMap>),
+    Fitted(FittedGrid),
+}
+
 /// The continuous sync phase at a source frame (ADR-0053): the phase, the local tempo,
-/// and the map for align lookups. The phase chains across tempo-map spans (sb-core
-/// `TempoMap::sync_phase`) because per-span grids jump at every boundary.
+/// and the reference for align lookups. The phase chains across tempo-map spans
+/// (sb-core `TempoMap::sync_phase`) because per-span grids jump at every boundary;
+/// the ADR-0054 spike can replace it with the fitted steady signal.
 #[derive(Clone, Debug)]
 pub(crate) struct Grid {
     /// Phase within the beat at the sampled frame, `0.0..1.0`.
     pub phase: f32,
     /// Local tempo (BPM) at the sampled frame.
     pub bpm: f32,
-    /// The tempo map the phase was computed from, for align lookups.
-    pub map: Arc<TempoMap>,
+    /// The reference the phase was computed from, for align lookups.
+    pub reference: SyncRef,
+}
+
+impl Grid {
+    /// The reference's phase and local tempo at `frame` (ADR-0053), for the loop
+    /// re-snap's beat-alignment check.
+    pub(crate) fn phase_at(&self, frame: u64, grid: SyncGrid) -> Option<(f32, f32)> {
+        match &self.reference {
+            SyncRef::Chained(map) => map.sync_phase(frame, grid),
+            SyncRef::Fitted(fit) => Some((fit.phase_at(frame, grid.phase_shift), fit.bpm as f32)),
+        }
+    }
+
+    /// The frame nearest `near` whose reference phase equals `target` (ADR-0053
+    /// jump-align), clamped to `frames` and optionally to `bounds`.
+    pub(crate) fn frame_at_phase(
+        &self,
+        target: f32,
+        near: u64,
+        grid: SyncGrid,
+        frames: u64,
+        bounds: Option<Region>,
+    ) -> Option<u64> {
+        match &self.reference {
+            SyncRef::Chained(map) => map.frame_at_sync_phase(target, near, grid, frames, bounds),
+            SyncRef::Fitted(fit) => {
+                fit.frame_at_phase(target, near, grid.phase_shift, frames, bounds)
+            }
+        }
+    }
 }
 
 /// The continuous sync phase at source frame `at` (ADR-0053): the confident Signal
-/// reading's map, chained across spans. `phase_shift` moves every grid by that many
-/// beats (0.5 for the offbeat toggle), as the displayed markers do. `None` when no
-/// usable grid covers the frame — sync is unavailable for the track then.
-pub(crate) fn grid_at(readings: &[TempoReading], at: u64, grid: SyncGrid) -> Option<Grid> {
+/// reading's map, chained across spans, or the fitted steady signal (ADR-0054 spike)
+/// when `fit` is given. `phase_shift` moves every grid by that many beats (0.5 for
+/// the offbeat toggle), as the displayed markers do. `None` when no usable grid
+/// covers the frame — sync is unavailable for the track then.
+pub(crate) fn grid_at(
+    readings: &[TempoReading],
+    at: u64,
+    grid: SyncGrid,
+    fit: Option<&FittedGrid>,
+) -> Option<Grid> {
     let signal = readings.iter().find(|r| r.tempo.basis == Basis::Signal)?;
     let map = signal.tempo.map.as_ref()?;
     if grid.rate == 0 {
         return None;
     }
+    if let Some(fit) = fit {
+        return Some(Grid {
+            phase: fit.phase_at(at, grid.phase_shift),
+            bpm: fit.bpm as f32,
+            reference: SyncRef::Fitted(*fit),
+        });
+    }
     let (phase, bpm) = map.sync_phase(at, grid)?;
     Some(Grid {
         phase,
         bpm,
-        map: map.clone(),
+        reference: SyncRef::Chained(map.clone()),
     })
 }
 
@@ -230,21 +291,70 @@ mod tests {
         }
     }
 
+    /// A steady map whose spans all sit on one global grid (period 24000 at 48 kHz,
+    /// origin 6000), so the ADR-0054 fit gate accepts it.
+    fn steady_readings() -> Vec<TempoReading> {
+        vec![TempoReading {
+            tempo: Tempo {
+                basis: Basis::Signal,
+                bpm: 120.0,
+                map: Some(Arc::new(TempoMap {
+                    spans: vec![
+                        span(0, 120.0, 6000.0),
+                        span(48000, 120.0, 6000.0),
+                        span(96000, 120.0, 6000.0),
+                        span(144000, 120.0, 6000.0),
+                    ],
+                })),
+            },
+            confidence: Some(1.0),
+        }]
+    }
+
+    #[test]
+    fn grid_at_uses_the_fitted_reference_when_given() {
+        let readings = steady_readings();
+        let map = readings[0].tempo.map.as_ref().unwrap();
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        let grid = grid_at(&readings, 6000, sgrid(0.0), Some(&fit)).unwrap();
+        // The fitted phase is 0 at the consensus origin, whatever the chained map says.
+        assert!(
+            grid.phase.abs() < 0.02,
+            "fitted origin phase {}",
+            grid.phase
+        );
+        assert!((grid.bpm - 120.0).abs() < 0.01, "fitted bpm {}", grid.bpm);
+        assert!(matches!(grid.reference, SyncRef::Fitted(_)));
+        // Without the fit the chained reference answers instead.
+        let chained = grid_at(&readings, 6000, sgrid(0.0), None).unwrap();
+        assert!(matches!(chained.reference, SyncRef::Chained(_)));
+        // The offbeat shift moves the fitted phase like the chained one.
+        let shifted = grid_at(&readings, 6000, sgrid(0.5), Some(&fit)).unwrap();
+        let diff = (shifted.phase - grid.phase).rem_euclid(1.0);
+        assert!((diff - 0.5).abs() < 0.02, "shift {diff}");
+        // Align lookups run on the fitted reference too.
+        let f = grid
+            .frame_at_phase(0.0, 40000, sgrid(0.0), 192000, None)
+            .unwrap();
+        let d = (grid.phase_at(f, sgrid(0.0)).unwrap().0 + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(d.abs() < 0.02, "fitted align round-trip {d}");
+    }
+
     #[test]
     fn grid_phase_is_rate_independent_and_wraps() {
         // 120 BPM at 48 kHz: 24000 source frames per beat, grid origin at frame 1000.
         let readings = [reading(120.0, 1000, 0.0)];
-        let grid = grid_at(&readings, 1000 + 6000, sgrid(0.0)).unwrap();
+        let grid = grid_at(&readings, 1000 + 6000, sgrid(0.0), None).unwrap();
         assert_eq!(grid.bpm, 120.0);
         assert_eq!(grid.phase, 0.25, "quarter beat in");
         // Past the beat, the phase wraps.
-        let grid = grid_at(&readings, 1000 + 24000 + 12000, sgrid(0.0)).unwrap();
+        let grid = grid_at(&readings, 1000 + 24000 + 12000, sgrid(0.0), None).unwrap();
         assert_eq!(grid.phase, 0.5);
     }
 
     #[test]
     fn grid_requires_a_confident_signal_grid() {
-        assert!(grid_at(&[], 0, sgrid(0.0)).is_none());
+        assert!(grid_at(&[], 0, sgrid(0.0), None).is_none());
         // No beat grid on the span.
         let no_grid = TempoReading {
             tempo: Tempo {
@@ -261,7 +371,7 @@ mod tests {
             },
             confidence: Some(1.0),
         };
-        assert!(grid_at(&[no_grid], 0, sgrid(0.0)).is_none());
+        assert!(grid_at(&[no_grid], 0, sgrid(0.0), None).is_none());
         // Weak span confidence.
         let weak = TempoReading {
             tempo: Tempo {
@@ -281,7 +391,7 @@ mod tests {
             },
             confidence: Some(1.0),
         };
-        assert!(grid_at(&[weak], 0, sgrid(0.0)).is_none());
+        assert!(grid_at(&[weak], 0, sgrid(0.0), None).is_none());
     }
 
     #[test]
@@ -300,9 +410,9 @@ mod tests {
             },
             confidence: Some(1.0),
         }];
-        let before = grid_at(&readings, 23999, sgrid(0.0)).unwrap();
-        let at = grid_at(&readings, 24000, sgrid(0.0)).unwrap();
-        let after = grid_at(&readings, 24001, sgrid(0.0)).unwrap();
+        let before = grid_at(&readings, 23999, sgrid(0.0), None).unwrap();
+        let at = grid_at(&readings, 24000, sgrid(0.0), None).unwrap();
+        let after = grid_at(&readings, 24001, sgrid(0.0), None).unwrap();
         assert!(before.phase > 0.99, "before: {}", before.phase);
         assert!(
             at.phase < 0.01 || at.phase > 0.99,
