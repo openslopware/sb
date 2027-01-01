@@ -1,13 +1,15 @@
 # ADR-0054: Fitted phase signal — a steady per-track beat reference
 
-- Status: proposed (spike run 2027-01-01 on the Gridlok album's real tempo
-  facets; findings amended into decisions 1 and 3 — piecewise per-section fits
-  where a single global fit does not cover the track)
+- Status: accepted (implemented 2027-01-01 as an on-demand global fit in sb-core
+  + sb-app, gated on whole-track coverage; the piecewise per-section fit and
+  analyzer-facet storage are deferred — see decisions 1 and 6; validated by
+  listening test on the Gridlok album before acceptance)
 - Date: 2027-01-01
+- View: adr_0054 (`architecture/images/adr/adr_0054.png`)
 - Builds on: ADR-0017 and ADR-0034 (tempo readings and beat grids), ADR-0053
   (player sync — consumes whatever phase reference the map provides)
-- Supersedes: nothing; amends ADR-0053 decision 4's reference *source* only if
-  accepted (the chained per-span map remains the fallback)
+- Supersedes: nothing; amends ADR-0053 decision 4's reference *source* (the
+  chained per-span map remains the fallback)
 
 ## Context
 
@@ -40,72 +42,84 @@ musical audio" (DAFx-09) supplies four directly relevant results:
    information — global optimization over the entire track, strictly more
    accurate than any causal tracker.
 
+A spike (Python, then a Rust port validated against the real index facets of a
+12-track album) confirmed the direction, and a listening test with the fitted
+reference selectable confirmed the consensus grid matches the perceived beat
+("much better" vs. the chained reference on the same follow setup).
+
 ## Decision
 
-1. **A fitted phase signal becomes the preferred sync reference.** Alongside the
-   per-span tempo map, the analyzer produces a *fitted phase signal* per track: a
-   monotonic beat-phase function `phase(frame)` — constant tempo, or slowly
-   varying tempo with bounded drift — fitted globally to the track's beat
-   evidence. The fit is accepted only when the deviation of the beat evidence
-   from the fitted grid stays within a bounded range (the *fit gate*); tracks
-   that fail the gate keep the per-span map and current behavior. **Spike
-   finding:** the fit is *piecewise* — a steady grid per section, chained across
-   section boundaries under decision 3's constraint. On the spike's 12-track
-   album the consensus grid is tight wherever it exists (inlier spread 1.5–15 ms)
-   but a single global grid covers only 37–52% of the beat evidence on sectional
-   tracks, whose consensus phase re-locks between sections (observed half-beat
-   re-locks at section boundaries); steady tracks reach 74–97% global coverage.
-   The gate therefore applies per segment (coverage and spread), not only per
-   track.
-2. **One tempo octave.** The fit searches a single tempo octave around the
-   track's estimated BPM (with a tempo preference curve, as in the paper),
+1. **A fitted phase signal is the preferred sync reference, gated on
+   whole-track coverage.** `TempoMap::fit_phase_signal` (sb-core) fits one
+   global steady grid per track to the map's span-grid votes: one vote per
+   confident span (its grid origin, weighted by tempo × grid confidence), a
+   coarse-to-fine tempo search around the median span tempo with a log-gaussian
+   preference, and a mode-seeking origin (maximum weighted coverage within a
+   0.05-beat tolerance, refined to the inliers' circular mean — outlier spans
+   cannot drag it). The fit gate accepts only when **all** of:
+   - aggregate weighted coverage ≥ 0.6 (`FIT_MIN_COVERAGE`),
+   - median inlier spread ≤ 0.02 beats (`FIT_MAX_SPREAD_BEATS`),
+   - **whole-track distribution**: the vote range divided into 4 equal time
+     segments, each with votes and ≥ 0.5 weighted inlier share
+     (`FIT_QUARTERS`, `FIT_MIN_QUARTER_COVERAGE`) — a consensus that covers only
+     one section is rejected, per the user's acceptance condition.
+   Tracks that fail the gate keep the chained per-span map (ADR-0053) — no
+   regression path. **Deferred:** the piecewise per-section fit (steady grid per
+   section, chained across section boundaries) for sectional tracks whose
+   consensus re-locks between sections (observed half-beat re-locks); the
+   distribution gate rejects those tracks in v1 rather than misrepresenting
+   them.
+2. **One tempo octave.** The fit searches a narrow band around the median span
+   tempo (±3% coarse, then ±0.05% fine) with a log-gaussian preference,
    collapsing double-time/half-time candidates instead of letting them compete
-   per span.
-3. **Slowly-varying, continuous tempo.** Consecutive fit segments are constrained
-   to be consistent (transition penalty), not independent estimates; the phase
-   function is monotonic by construction. **Spike finding:** tempo itself is
-   stable — the fitted BPM matched the facet BPM on every spike track
-   (86.97–87.01 vs 87.00) and held across sections; what changes between
-   sections is the phase *origin* (re-locks up to half a beat). The fit's value
-   is the phase origin and the inlier gating, not tempo discovery.
-4. **Offline, global fit.** The fit optimizes over the whole track using all beat
-   evidence, future frames included (the non-causal advantage).
+   per span. Spike finding: the fitted BPM matched the facet BPM on every track
+   (86.97–87.01 vs 87.00) — the fit's value is the phase origin and the gating,
+   not tempo discovery.
+3. **Monotonic phase by construction.** The fitted reference is a single
+   `origin + k · period` grid — monotonic, continuous, no boundary jumps. Tempo
+   is stable across sections on the spike album; what changes between sections
+   is the phase *origin*, which is why sectional tracks fail the distribution
+   gate instead of being chained.
+4. **Offline, global fit.** The fit optimizes over the whole track using all
+   vote evidence, future frames included (the non-causal advantage).
 5. **Off-beat is a legitimate solution.** A fit whose phase origin sits half a
    beat from the notated downbeat is accepted as-is; the offbeat setting remains
    a phase shift applied on top of the reference (ADR-0053's `phase_shift`), not
    a correction the fit must remove.
-6. **Sync consumes the fitted signal when present.** ADR-0053's `SyncGrid` reads
-   the fitted signal when the facet exists and falls back to the chained per-span
-   map otherwise; both instances compute the same deterministic function from the
-   same facet, so their phases remain comparable. Displayed beat markers are
-   unchanged in v1 (ADR-0034 territory).
+6. **Sync consumes the fitted signal by default when the gate passes.** sb-app
+   computes the fit on demand from the current track's Signal tempo map (no new
+   analyzer facet in v1 — the spike validated that span-grid votes suffice;
+   fitting to onset evidence during analysis and storing the result as a facet
+   is deferred), caches it per track path (bounded at 32 entries), and recomputes
+   on load and tempo facets so either arrival order lands it. `sync::grid_at`
+   answers from the fitted grid when cached, else chains the per-span map;
+   align seeks, loop snapping and the re-snap check run on whichever reference
+   answered. Both instances compute the same deterministic fit from the same
+   map, so their phases remain comparable — instances running different
+   versions mid-rollout compute incomparable phases and will fight. Displayed
+   beat markers are unchanged (ADR-0034 territory).
 
-The exact fitting algorithm, evidence source and gate thresholds are validated by
-a spike before acceptance and recorded in the status line here; this ADR decides
-the direction (a fitted, gated, globally-optimized reference replaces the chained
-map as the preferred source), not the final constants. **Spike method (run,
-2027-01-01):** one vote per confident tempo-map span (its grid origin, weighted
-by confidence); coarse-to-fine period search around the facet BPM; origin chosen
-as the *mode* of the phase distribution (maximum weighted coverage within a
-0.05-beat tolerance) rather than the circular mean, so outlier spans cannot drag
-the reference; score = coverage minus a log-gaussian tempo preference around the
-facet BPM. **Evidence limitation:** the spike fitted to the analyzer's own
-span-grid votes; the production fit should use onset evidence directly during
-analysis. The spike validates that a tight consensus grid exists in the
-estimates; whether the consensus matches the *perceived* beat is verified on
-playback, not by the spike.
+**Spike method (run 2027-01-01):** one vote per confident tempo-map span;
+coarse-to-fine period search; mode-seeking origin rather than the circular mean
+(the mean is dragged between modes by outliers); score = coverage minus a
+log-gaussian tempo preference. **Evidence limitation, accepted for v1:** the fit
+runs on the analyzer's own span-grid votes, not raw onset evidence; the
+listening test validated the consensus against perception on the test album.
 
 ## Consequences
 
-- The sync reference stops wandering; the ADR-0053 control loop corrects playback
-  error instead of reference error, and loop snapping / quantized start align to
-  a stable grid.
-- Tracks whose beat evidence cannot be explained by a steady signal (live drums,
-  rubato) fail the gate and keep today's behavior — no regression path.
-- New facet data means analyzer and index work (facet storage, schema) in
-  addition to sb-core/sb-app; the crate span is stated at implementation.
+- The sync reference stops wandering on tracks that pass the gate; the
+  ADR-0053 control loop corrects playback error instead of reference error, and
+  loop snapping / quantized start align to a stable grid. On the spike album
+  4 of 12 tracks pass (the steady ones); sectional tracks keep the chained
+  reference until the deferred piecewise fit lands.
+- No analyzer, index or schema changes in v1: the fit is computed on demand in
+  sb-core from the existing tempo map, cached in sb-app. Crate span:
+  sb-core + sb-app (coordinator sign-off given).
 - The per-span map is not deleted: it remains the fallback and the display
   source.
+- Fit cost is paid on track load (measured and logged at debug level); the
+  per-path cache bounds repeat cost while preview scrolling.
 
 ## Alternatives considered
 
@@ -117,5 +131,9 @@ playback, not by the spike.
 - **Correcting half-beat offsets away in the fit.** Rejected: off-beat tracking
   at the correct tempo is a legitimate metrical level (paper insight 3); the
   offbeat setting already covers the display/sync shift.
+- **Piecewise per-section fit in v1.** Deferred, not rejected: the spike showed
+  sectional tracks re-lock phase between sections, but the user's acceptance
+  condition was whole-track coverage; the distribution gate rejects sectional
+  tracks safely until the piecewise variant is designed.
 - **Ableton Link as the phase reference.** Already set aside in ADR-0053; this
   ADR changes the local reference, not the transport.

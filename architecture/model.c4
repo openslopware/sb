@@ -56,7 +56,8 @@ model {
       link ./adr/0001-hexagonal-core.md 'ADR-0001'
       link ./adr/0052-output-device-selection.md 'ADR-0052'
       link ./adr/0053-player-sync.md 'ADR-0053'
-      metadata { adr 'ADR-0001, ADR-0052, ADR-0053' }
+      link ./adr/0054-fitted-phase-signal.md 'ADR-0054'
+      metadata { adr 'ADR-0001, ADR-0052, ADR-0053, ADR-0054' }
     }
 
     app = container 'sb-app' {
@@ -105,10 +106,11 @@ model {
 
       sync = component 'Player sync' {
         #accepted
-        description 'Sync between instances, one-to-many and chained: each follower chooses one leader and any number of followers may subscribe to the same leader (no master; the leader never changes behavior because it is followed), session-scoped; wrapped phase error from beat maps corrected with temporary rate offsets through the Player port; quantized jump-align on join/re-entry; quantized phase-aligned start when the follower presses play; transport never propagates in either direction — stops never mirror (handover), no player is ever auto-started or auto-paused, follow-select never changes transport; status-bar sync pill + popup and the phase badge are core-owned ViewModel state'
+        description 'Sync between instances, one-to-many and chained: each follower chooses one leader and any number of followers may subscribe to the same leader (no master; the leader never changes behavior because it is followed), session-scoped; wrapped phase error from beat maps corrected with temporary rate offsets through the Player port; quantized jump-align on join/re-entry; quantized phase-aligned start when the follower presses play; transport never propagates in either direction — stops never mirror (handover), no player is ever auto-started or auto-paused, follow-select never changes transport; status-bar sync pill + popup and the phase badge are core-owned ViewModel state; the phase reference is the fitted steady grid of ADR-0054 when its whole-track coverage gate passes, else the chained per-span map'
         technology 'sb-app'
         link ./adr/0053-player-sync.md 'ADR-0053'
-        metadata { adr 'ADR-0053' }
+        link ./adr/0054-fitted-phase-signal.md 'ADR-0054'
+        metadata { adr 'ADR-0053, ADR-0054' }
       }
     }
 
