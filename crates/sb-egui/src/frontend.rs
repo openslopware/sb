@@ -2743,8 +2743,19 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                 egui::Frame::group(ui.style())
                     .fill(ui.visuals().panel_fill)
                     .show(ui, |ui| {
-                        for row in &view.output.targets {
-                            let response = ui.selectable_label(row.current, &row.label);
+                        for (index, row) in view.output.targets.iter().enumerate() {
+                            // The keyboard highlight inverts like the command-completion
+                            // rows (ADR-0051); the active target, when it is not the
+                            // highlighted row, shows in the accent color without a fill
+                            // (ADR-0052).
+                            let response = if view.output.selected == Some(index) {
+                                ui.selectable_label(true, &row.label)
+                            } else if row.current {
+                                let color = theme.color(ColorName::Green);
+                                ui.selectable_label(false, RichText::new(&row.label).color(color))
+                            } else {
+                                ui.selectable_label(false, &row.label)
+                            };
                             if response.clicked() {
                                 out.push(Input::Action(Action::SelectOutput(row.id.clone())));
                             }

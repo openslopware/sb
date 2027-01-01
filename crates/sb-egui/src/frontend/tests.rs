@@ -6713,6 +6713,60 @@ fn a_click_away_from_the_output_popup_closes_it_without_selecting() {
     );
 }
 
+#[test]
+fn the_output_popup_is_keyboard_drivable_through_the_real_frontend() {
+    use sb_core::fakes::OutputDevicesCall;
+
+    let (mut h, _, _, _, outputs) =
+        real_harness_full(&["a.wav"], vec2(1200.0, 800.0), MemStateStore::new());
+    outputs.set_targets(vec![
+        OutputTarget {
+            id: "yeti".into(),
+            device: "Yeti Nano".into(),
+            channels: None,
+        },
+        OutputTarget {
+            id: "ep34".into(),
+            device: "EP-136".into(),
+            channels: Some((3, 4)),
+        },
+    ]);
+
+    // Open via the pill: the current row (Default) is highlighted and painted inverted.
+    h.click(h.rect(status_button_id("output")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert_eq!(h.view().output.selected, Some(0));
+    let accent = h.ctx.global_style().visuals.selection.bg_fill;
+    let output = h.frame(vec![]);
+    let default_row = text_rects(&output, "Default")[0];
+    assert!(
+        rects_with_fill(&output, accent)
+            .iter()
+            .any(|r| r.rect.contains_rect(default_row)),
+        "the highlighted row is painted inverted"
+    );
+
+    // Arrow keys move the highlight; Enter selects the highlighted target.
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(
+        h.view().output.selected,
+        Some(2),
+        "two downs reach the EP-136 row"
+    );
+    h.frame(vec![key(egui::Key::Enter)]);
+    h.settle();
+    assert!(!h.view().output.popup, "enter selected and closed");
+    assert_eq!(h.view().output.current, "EP-136 ch 3/4");
+    assert!(
+        outputs
+            .calls()
+            .contains(&OutputDevicesCall::Select(Some("ep34".into()))),
+        "the port got the selection"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Tempo pane height layout: the pane fills the column, the legend pins to the
 // bottom and wraps between pairs, and short columns scroll (user-directed
