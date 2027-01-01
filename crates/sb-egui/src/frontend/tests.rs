@@ -13,11 +13,11 @@ use egui::{
 };
 use sb_core::fakes::{DemoApp, FakeAnalysis, FakeOutputDevices, ManualClock, MemStateStore};
 use sb_core::{
-    Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FolderTempo,
-    Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo,
-    LiveTempoPoint, Mods, NowPlaying, OutputTarget, Pane, PhaseState, PlayState, ScanCoverage,
-    StateKey, SyncPane, SyncPeerRow, Tempo, TempoMap, TempoPane, TempoReading, TempoSource,
-    TempoSpan, TreeRow, ViewModel, ViewsState,
+    Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FittedGrid,
+    FolderTempo, Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak,
+    LiveTempo, LiveTempoPoint, Mods, NowPlaying, OutputTarget, Pane, PhaseState, PlayState,
+    ScanCoverage, StateKey, SyncPane, SyncPeerRow, Tempo, TempoMap, TempoPane, TempoReading,
+    TempoSource, TempoSpan, TreeRow, ViewModel, ViewsState,
 };
 
 use super::*;
@@ -1467,6 +1467,7 @@ fn unconfident_gap_view(
             properties: None,
             peaks: None,
             tempo: vec![signal],
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -1495,46 +1496,41 @@ fn beat_markers_survive_the_playhead_entering_an_unconfident_section() {
 }
 
 #[test]
-fn grid_mode_extrapolates_markers_into_unconfident_spans() {
-    let mut h = Harness::showing(unconfident_gap_view(true, Some(1.0), false));
-    let wave = h.rect(Id::unique(WAVEFORM_ID));
-    let output = h.frame(vec![]);
-    let ticks = beat_tick_marks(&output, wave);
-    // The confident half keeps its three beats; the unconfident half inherits its 600 BPM grid,
-    // extended from frame 0: beats at 22_050, 26_460, …, 48_510, seven in view.
-    assert_eq!(
-        ticks.len(),
-        10,
-        "the gap fills from the confident grid: {ticks:?}"
-    );
-    let right_of_centre = ticks.iter().filter(|(x, _)| *x >= wave.center().x).count();
-    assert_eq!(
-        right_of_centre, 5,
-        "extrapolated ticks reach past the playhead into the unconfident half: {ticks:?}"
-    );
-}
-
-#[test]
-fn grid_mode_requires_overall_track_confidence() {
-    for confidence in [None, Some(0.05)] {
-        let mut h = Harness::showing(unconfident_gap_view(true, confidence, false));
+fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
+    // 600 BPM at 44.1 kHz is a 4410-frame beat; the fitted grid starts at frame 0.
+    let fit = FittedGrid {
+        period_frames: 4410.0,
+        origin_frame: 0.0,
+        bpm: 600.0,
+        coverage: 0.9,
+        spread_beats: 0.01,
+        min_quarter_coverage: 0.8,
+    };
+    let bottom_ticks = |grid_mode: bool, fitted: Option<FittedGrid>| {
+        let mut view = unconfident_gap_view(grid_mode, Some(1.0), false);
+        view.now_playing.as_mut().unwrap().fitted_grid = fitted;
+        let mut h = Harness::showing(view);
         let wave = h.rect(Id::unique(WAVEFORM_ID));
         let output = h.frame(vec![]);
-        assert_eq!(
-            beat_ticks(&output, wave),
-            3,
-            "overall confidence {confidence:?} does not reach the floor: no extrapolation"
-        );
-    }
-    // And the toggle itself off means no extrapolation even with full confidence.
-    let mut h = Harness::showing(unconfident_gap_view(false, Some(1.0), false));
-    let wave = h.rect(Id::unique(WAVEFORM_ID));
-    let output = h.frame(vec![]);
-    assert_eq!(
-        beat_ticks(&output, wave),
-        3,
-        "grid mode off: no extrapolation"
+        let marks = fitted_tick_marks(&output, wave);
+        (marks.len(), beat_ticks(&output, wave))
+    };
+    // Grid mode on with a fit: bottom ruler drawn, top markers unchanged (3).
+    let (bottom, top) = bottom_ticks(true, Some(fit));
+    assert!(
+        bottom > 0,
+        "the fitted ruler draws ticks along the bottom edge"
     );
+    assert_eq!(
+        top, 3,
+        "the top ruler keeps the confident spans' markers: {top}"
+    );
+    // Grid mode off: no bottom ruler even with a fit.
+    let (bottom, _) = bottom_ticks(false, Some(fit));
+    assert_eq!(bottom, 0, "grid mode off: no bottom ruler");
+    // No fit (the gate rejected the track): nothing at the bottom, however the toggle.
+    let (bottom, _) = bottom_ticks(true, None);
+    assert_eq!(bottom, 0, "no fit: the bottom stays empty");
 }
 
 /// The source frame a screen x maps to, for a whole-file view centred on `position`.
@@ -1600,6 +1596,7 @@ fn beat_markers_persist_at_whole_file_zoom_where_bars_would_crowd() {
             properties: None,
             peaks: None,
             tempo: vec![signal],
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -1644,6 +1641,7 @@ fn the_rate_fader_bpm_is_a_sky_pill() {
             properties: None,
             peaks: None,
             tempo: vec![signal],
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -1681,6 +1679,7 @@ fn the_range_switch_sits_next_to_reset_below_the_fader() {
             properties: None,
             peaks: None,
             tempo: Vec::new(),
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -1902,6 +1901,7 @@ fn two_tempo_sections_view(position_s: f64) -> ViewModel {
             properties: None,
             peaks: None,
             tempo: vec![signal],
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -2129,6 +2129,31 @@ fn beat_tick_marks(output: &FullOutput, rect: Rect) -> Vec<(f32, bool)> {
 
 fn beat_ticks(output: &FullOutput, rect: Rect) -> usize {
     beat_tick_marks(output, rect).len()
+}
+
+/// Tick marks rising from the bottom edge (the fitted grid ruler, ADR-0034 amendment
+/// 2027-01-01): vertical 1px lines whose first point sits on the rect's bottom.
+fn fitted_tick_marks(output: &FullOutput, rect: Rect) -> Vec<(f32, bool)> {
+    fn collect(shape: &Shape, rect: Rect, out: &mut Vec<(f32, bool)>) {
+        match shape {
+            Shape::LineSegment { points, stroke }
+                if stroke.width == 1.0
+                    && points[0].x == points[1].x
+                    && points[0].y == rect.bottom()
+                    && points[1].y > rect.top() =>
+            {
+                let long = points[0].y - points[1].y > rect.height() * 0.2;
+                out.push((points[0].x, long));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, rect, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, rect, &mut out);
+    }
+    out
 }
 
 #[test]
@@ -2643,7 +2668,7 @@ fn status_pills_show_tooltips_on_hover() {
     for (name, hint) in [
         ("hold", "click or b to cycle"),
         ("loop", "loop points (L)"),
-        ("grid", "extrapolate beat markers"),
+        ("grid", "fitted grid"),
         ("offbeat", "half a beat"),
         ("play next", "shift+A"),
         ("play on select", "as soon as you select it (a)"),
@@ -5685,6 +5710,7 @@ fn long_now_playing(name: &str) -> NowPlaying {
         }),
         peaks: None,
         tempo: vec![reading(120.0, Basis::Signal)],
+        fitted_grid: None,
         pcm: None,
         hold: None,
         loop_region: None,

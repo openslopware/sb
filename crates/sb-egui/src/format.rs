@@ -231,6 +231,7 @@ mod tests {
             properties: None,
             peaks: None,
             tempo: Vec::new(),
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,

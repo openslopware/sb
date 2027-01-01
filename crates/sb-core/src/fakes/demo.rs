@@ -453,6 +453,7 @@ fn canned_view() -> ViewModel {
             }),
             peaks: Some(Arc::new(synthetic_peaks())),
             tempo: Vec::new(),
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,

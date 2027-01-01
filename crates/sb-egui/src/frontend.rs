@@ -2265,16 +2265,12 @@ fn transport(
         && let Some(reading) = np.tempo.iter().find(|r| r.tempo.basis == Basis::Signal)
         && let Some(map) = reading.tempo.map.as_deref()
     {
-        // Grid mode extrapolates grids into unconfident spans, but only for tracks whose overall
-        // tempo confidence reaches the floor (ADR-0034 amendment).
-        let extrapolate = view.grid_mode
-            && reading
-                .confidence
-                .is_some_and(|c| c >= format::MIN_CONFIDENCE);
-        // The offbeat toggle shifts every grid by half a beat (ADR-0034 amendment).
+        // The offbeat toggle shifts every grid by half a beat (ADR-0034 amendment);
+        // grid mode draws the fitted global grid (ADR-0054) as the bottom ruler.
         let modes = waveform::BeatModes {
-            extrapolate,
+            grid: view.grid_mode,
             phase_shift: if view.offbeat { 0.5 } else { 0.0 },
+            fitted: np.fitted_grid,
         };
         waveform::paint_beats(ui.painter(), rect, visible, map, rate.get(), modes, &colors);
     }
@@ -2501,7 +2497,7 @@ fn pill_tooltip(name: &str) -> &'static str {
         "hold" => "Hold loop width — click or b to cycle ms, beats and bars; ctrl+up/down steps",
         "loop" => "Loop mode — repeat the file's loop points (L)",
         "grid" => {
-            "Grid mode — extrapolate beat markers into low-confidence sections (m); only for tracks with a confident overall tempo"
+            "Grid mode — show the fitted grid along the bottom (m); only for tracks whose fit gate passed"
         }
         "offbeat" => {
             "Offbeat — shift every beat grid by half a beat, for offbeat detections like Ska or Reggae (o)"

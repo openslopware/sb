@@ -113,27 +113,24 @@ impl TempoMap {
     /// the next span's start or to `range.end`, whichever comes first.
     pub fn beats(&self, range: Range<u64>, rate: u32, min_confidence: f32) -> Vec<Beat> {
         let mut beats = Vec::new();
-        self.for_each_beat(range, rate, min_confidence, false, 0.0, |_, beat| {
-            beats.push(beat)
-        });
+        self.for_each_beat(range, rate, min_confidence, 0.0, |_, beat| beats.push(beat));
         beats
     }
 
     /// Calls `f` for each grid beat inside `range` at the source `rate`, with the span whose grid
-    /// the beat follows (ADR-0034). Spans whose tempo and beat-grid confidences both reach
-    /// `min_confidence` contribute their own grid; when `extrapolate` is set (grid mode), a span
-    /// below the floor instead inherits the grid of the nearest confident span, extended into
-    /// it, and its beats are reported with that source span. `phase_shift` moves every grid by
-    /// that many beats (0.5 for the offbeat toggle), per span period. A span's grid runs to the
-    /// next span's start or to `range.end`, whichever comes first. The frontend thins each grid's
-    /// markers by that grid's own tempo, so it needs the span with each beat. Indices are
-    /// absolute grid indices and can be negative when a grid is shifted or extended backward.
+    /// the beat follows (ADR-0034). Only spans whose tempo and beat-grid confidences both reach
+    /// `min_confidence` contribute their own grid; spans below the floor contribute nothing (the
+    /// old grid-mode extrapolation into them was removed by ADR-0034's 2027-01-01 amendment — the
+    /// fitted global grid of ADR-0054 covers those regions instead). `phase_shift` moves every
+    /// grid by that many beats (0.5 for the offbeat toggle), per span period. A span's grid runs
+    /// to the next span's start or to `range.end`, whichever comes first. The frontend thins each
+    /// grid's markers by that grid's own tempo, so it needs the span with each beat. Indices are
+    /// absolute grid indices and can be negative when a grid is shifted backward.
     pub fn for_each_beat(
         &self,
         range: Range<u64>,
         rate: u32,
         min_confidence: f32,
-        extrapolate: bool,
         phase_shift: f64,
         mut f: impl FnMut(&TempoSpan, Beat),
     ) {
@@ -148,50 +145,8 @@ impl TempoMap {
             }
             if span.beat_grid(min_confidence, rate).is_some() {
                 emit_grid(span, start, end, rate, phase_shift, &mut f);
-            } else if extrapolate
-                && let Some(source) = self.nearest_grid_span(i, min_confidence, rate)
-            {
-                // Grid mode: the unconfident span inherits the nearest confident span's grid,
-                // extended into it, reported with that source span (ADR-0034 amendment).
-                emit_grid(source, start, end, rate, phase_shift, &mut f);
             }
         }
-    }
-
-    /// The frame where the span at `index` ends: the next span's start, or infinity for the last.
-    fn span_end(&self, index: usize) -> f64 {
-        self.spans
-            .get(index + 1)
-            .map_or(f64::INFINITY, |next| next.start as f64)
-    }
-
-    /// The confident span nearest to the span at `index`, by range distance; `None` when no span
-    /// has a confident grid.
-    fn nearest_grid_span(
-        &self,
-        index: usize,
-        min_confidence: f32,
-        rate: u32,
-    ) -> Option<&TempoSpan> {
-        let start = self.spans[index].start as f64;
-        let end = self.span_end(index);
-        let gap = |i: usize| {
-            let s = self.spans[i].start as f64;
-            let e = self.span_end(i);
-            if e <= start {
-                start - e
-            } else if s >= end {
-                s - end
-            } else {
-                0.0
-            }
-        };
-        self.spans
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| span.beat_grid(min_confidence, rate).is_some())
-            .min_by(|(a, _), (b, _)| gap(*a).total_cmp(&gap(*b)))
-            .map(|(_, span)| span)
     }
 
     /// The regions of the continuous sync phase reference (ADR-0053). Per-span beat grids
@@ -340,7 +295,7 @@ const FIT_TEMPO_PREFERENCE: f64 = 0.05;
 /// within `FIT_TAU_BEATS`, so outlier spans cannot drag it) and gated: `None` when
 /// the consensus is too weak or too loose, in which case the chained per-span map
 /// remains the reference.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FittedGrid {
     /// Source frames per beat.
     pub period_frames: f64,
@@ -402,6 +357,26 @@ impl FittedGrid {
             }
         }
         best.map(|(frame, _)| frame)
+    }
+
+    /// Calls `f` for each fitted grid beat inside `range` (ADR-0034 amendment
+    /// 2027-01-01: the bottom ruler of the waveform in grid mode). Beats sit at
+    /// `origin_frame + phase_shift * period + k * period`; indices are the absolute
+    /// grid indices `k` and can be negative when the shift reaches back before the
+    /// origin. Unlike the per-span grids, one fitted grid covers the whole track.
+    pub fn for_each_beat(&self, range: Range<u64>, phase_shift: f64, mut f: impl FnMut(Beat)) {
+        let origin = self.origin_frame + phase_shift * self.period_frames;
+        let k_min = ((range.start as f64 - origin) / self.period_frames).floor() as i64 - 1;
+        let k_max = ((range.end as f64 - origin) / self.period_frames).ceil() as i64 + 1;
+        for k in k_min..=k_max {
+            let frame = origin + k as f64 * self.period_frames;
+            if frame >= range.start as f64 && frame < range.end as f64 {
+                f(Beat {
+                    frame: frame.round() as u64,
+                    index: k,
+                });
+            }
+        }
     }
 }
 
@@ -1053,90 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn grid_mode_extends_the_nearest_confident_grid_into_unconfident_spans() {
-        // 120 BPM at 48 kHz is a 24_000-frame beat, 60 BPM a 48_000-frame one.
-        let mut gap = gridded(100_000, 120.0, 0.0, 0.05);
-        gap.confidence = 0.05;
-        let map = TempoMap {
-            spans: vec![
-                gridded(0, 120.0, 0.0, 1.0),
-                gap,
-                gridded(200_000, 60.0, 0.0, 1.0),
-            ],
-        };
-        let frames = |extrapolate: bool| {
-            let mut frames = Vec::new();
-            map.for_each_beat(0..300_000, 48_000, 0.1, extrapolate, 0.0, |span, beat| {
-                frames.push((span.bpm, beat.frame))
-            });
-            frames
-        };
-        let plain: Vec<u64> = frames(false).into_iter().map(|(_, f)| f).collect();
-        assert!(
-            plain.iter().all(|f| *f < 100_000 || *f >= 200_000),
-            "the gap stays empty without grid mode: {plain:?}"
-        );
-        let extended = frames(true);
-        let in_gap: Vec<u64> = extended
-            .iter()
-            .filter(|(_, f)| (100_000..200_000).contains(f))
-            .map(|(_, f)| *f)
-            .collect();
-        // Both neighbours touch the gap, so the preceding 120 BPM grid wins the tie and is
-        // extended into it.
-        assert_eq!(
-            in_gap,
-            [120_000, 144_000, 168_000, 192_000],
-            "the gap inherits the preceding grid: {in_gap:?}"
-        );
-        assert!(
-            extended
-                .iter()
-                .filter(|(_, f)| (100_000..200_000).contains(f))
-                .all(|(bpm, _)| *bpm == 120.0),
-            "extrapolated beats report the source span's tempo"
-        );
-        // Confident spans keep their own grids, before and after the gap.
-        let outside: Vec<u64> = extended
-            .into_iter()
-            .filter(|(_, f)| *f < 100_000 || *f >= 200_000)
-            .map(|(_, f)| f)
-            .collect();
-        assert_eq!(outside, plain, "confident spans are unchanged");
-    }
-
-    #[test]
-    fn grid_mode_extends_a_later_grid_backward_into_an_opening_gap() {
-        let mut gap = gridded(0, 120.0, 0.0, 0.05);
-        gap.confidence = 0.05;
-        let map = TempoMap {
-            spans: vec![gap, gridded(100_000, 60.0, 0.0, 1.0)],
-        };
-        let mut frames = Vec::new();
-        map.for_each_beat(0..200_000, 48_000, 0.1, true, 0.0, |_, beat| {
-            frames.push(beat.frame)
-        });
-        // The 60 BPM grid (48_000-frame beats from 100_000) reaches back to 4_000 and 52_000.
-        assert_eq!(
-            frames,
-            [4_000, 52_000, 100_000, 148_000, 196_000],
-            "the later grid extends backward: {frames:?}"
-        );
-    }
-
-    #[test]
-    fn grid_mode_without_any_confident_grid_extrapolates_nothing() {
-        let mut gap = gridded(0, 120.0, 0.0, 0.05);
-        gap.confidence = 0.05;
-        let map = TempoMap { spans: vec![gap] };
-        let mut frames = Vec::new();
-        map.for_each_beat(0..100_000, 48_000, 0.1, true, 0.0, |_, beat| {
-            frames.push(beat.frame)
-        });
-        assert!(frames.is_empty(), "no confident grid to extend: {frames:?}");
-    }
-
-    #[test]
     fn offbeat_shift_moves_every_grid_by_half_a_beat() {
         // 120 BPM at 48 kHz is a 24_000-frame beat.
         let map = TempoMap {
@@ -1144,7 +1035,7 @@ mod tests {
         };
         let frames = |shift: f64| {
             let mut out = Vec::new();
-            map.for_each_beat(0..100_000, 48_000, 0.1, false, shift, |_, beat| {
+            map.for_each_beat(0..100_000, 48_000, 0.1, shift, |_, beat| {
                 out.push((beat.frame, beat.index))
             });
             out
@@ -1174,7 +1065,7 @@ mod tests {
         let late = gridded(0, 120.0, 19_200.0, 1.0); // offset 0.8 of the 24_000-frame period
         let map = TempoMap { spans: vec![late] };
         let mut out = Vec::new();
-        map.for_each_beat(0..100_000, 48_000, 0.1, false, 0.5, |_, beat| {
+        map.for_each_beat(0..100_000, 48_000, 0.1, 0.5, |_, beat| {
             out.push((beat.frame, beat.index))
         });
         assert_eq!(
@@ -1546,6 +1437,42 @@ mod fit_tests {
         let shifted = fit.phase_at(12000, 0.5);
         let diff = (f64::from(shifted) - f64::from(plain)).rem_euclid(1.0);
         assert!((diff - 0.5).abs() < 0.001, "shift {plain} -> {shifted}");
+    }
+
+    #[test]
+    fn fitted_for_each_beat_emits_the_global_grid() {
+        let fit = steady_map().fit_phase_signal(48_000, 0.1).unwrap();
+        let mut out = Vec::new();
+        fit.for_each_beat(0..100_000, 0.0, |beat| out.push((beat.frame, beat.index)));
+        // The consensus origin sits at ~6000 with a ~24000-frame period.
+        assert_eq!(out.len(), 4, "beats in range: {out:?}");
+        assert!(
+            (out[0].0 as i64 - 6000).abs() < 2000,
+            "first beat near the origin: {out:?}"
+        );
+        for w in out.windows(2) {
+            let step = w[1].0 as i64 - w[0].0 as i64;
+            assert!((step - 24000).abs() < 100, "uniform period: {out:?}");
+        }
+        let indices: Vec<i64> = out.iter().map(|(_, i)| *i).collect();
+        assert_eq!(
+            indices,
+            (indices[0]..indices[0] + 4).collect::<Vec<_>>(),
+            "consecutive: {indices:?}"
+        );
+        // Range clipping: a narrow range yields only the beats inside it.
+        let mut narrow = Vec::new();
+        fit.for_each_beat(30_000..31_000, 0.0, |beat| narrow.push(beat.frame));
+        assert!(narrow.len() <= 1, "narrow range: {narrow:?}");
+        // The offbeat shift moves every beat by half a period.
+        let mut shifted = Vec::new();
+        fit.for_each_beat(0..100_000, 0.5, |beat| shifted.push(beat.frame));
+        let plain: Vec<u64> = out.iter().map(|(f, _)| *f).collect();
+        assert_eq!(shifted.len(), plain.len(), "same beat count");
+        for (a, b) in plain.iter().zip(shifted.iter()) {
+            let d = (*b as i64 - *a as i64).abs();
+            assert!((d - 12000).abs() < 2000, "half-beat shift: {a} -> {b}");
+        }
     }
 
     #[test]

@@ -3,7 +3,10 @@
 - Status: accepted (implemented 2027-01-01 as an on-demand global fit in sb-core
   + sb-app, gated on whole-track coverage; the piecewise per-section fit and
   analyzer-facet storage are deferred — see decisions 1 and 6; validated by
-  listening test on the Gridlok album before acceptance)
+  listening test on the Gridlok album before acceptance); amended 2027-01-01
+  (decision 6: displayed markers now draw the fitted grid as the waveform's
+  bottom ruler in grid mode, per ADR-0034's 2027-01-01 amendment — see the
+  amendment section below)
 - Date: 2027-01-01
 - View: adr_0054 (`architecture/images/adr/adr_0054.png`)
 - Builds on: ADR-0017 and ADR-0034 (tempo readings and beat grids), ADR-0053
@@ -137,3 +140,14 @@ listening test validated the consensus against perception on the test album.
   tracks safely until the piecewise variant is designed.
 - **Ableton Link as the phase reference.** Already set aside in ADR-0053; this
   ADR changes the local reference, not the transport.
+
+## Amendment (2027-01-01): the fitted grid also drives the waveform's bottom ruler
+
+Decision 6's "displayed beat markers are unchanged" is amended: in grid mode the
+waveform now draws the fitted global grid as a ruler along the bottom edge (ticks
+rising from the bottom, thinned by the fitted tempo, offbeat shift applied), while
+the top ruler keeps the confident spans' own grids. The old grid-mode extrapolation
+into unconfident spans was removed at the same time (ADR-0034's 2027-01-01
+amendment). When the gate rejected the track, the bottom stays empty. The fitted
+grid reaches the frontend as `NowPlaying.fitted_grid`, filled by sb-app from its
+per-track fit cache.

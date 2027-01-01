@@ -6,15 +6,15 @@ use std::time::{Duration, Instant};
 
 use sb_core::{
     Action, AdapterEvent, AddOutcome, Analysis, AppHandle, AudioProps, Basis, Clock, CommandBox,
-    EntryKind, EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo,
-    Frame, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level,
-    Library, ListView, LiveInput, LivePeak, LiveTempo, LiveTempoPoint, MAX_RATE, MIN_RATE, Modal,
-    NowPlaying, OutputDevices, OutputPane, OutputTarget, OutputTargetRow, OwnSyncState, Pane, Pcm,
-    Peaks, PeerTransport, PhaseState, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
-    SearchBox, Session, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
-    ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError, SyncGrid,
-    SyncPane, SyncPeer, SyncPeerRow, SyncPeers, Tempo, TempoPane, TempoReading, TempoSource,
-    TreeRow, ViewModel, ViewsState, find_match as find,
+    EntryKind, EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FittedGrid,
+    FolderTempo, Frame, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input,
+    Level, Library, ListView, LiveInput, LivePeak, LiveTempo, LiveTempoPoint, MAX_RATE, MIN_RATE,
+    Modal, NowPlaying, OutputDevices, OutputPane, OutputTarget, OutputTargetRow, OwnSyncState,
+    Pane, Pcm, Peaks, PeerTransport, PhaseState, PlayState, Player, Priority, Region, ScanCoverage,
+    ScrubFeel, SearchBox, Session, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow,
+    ShelfSet, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError,
+    SyncGrid, SyncPane, SyncPeer, SyncPeerRow, SyncPeers, Tempo, TempoPane, TempoReading,
+    TempoSource, TreeRow, ViewModel, ViewsState, find_match as find,
 };
 
 use crate::commands;
@@ -3714,7 +3714,7 @@ impl App {
                     .get(&cur.path)
                     .copied()
                     .filter(|_| self.settings.looping),
-                ..now_playing(cur)
+                ..now_playing(cur, self.sync.fit_cache.get(&cur.path).copied().flatten())
             }),
             modal,
             tempo,
@@ -3923,7 +3923,7 @@ fn record_tempo(readings: &mut Vec<TempoReading>, tempo: Tempo, confidence: Opti
     readings.sort_by_key(|r| r.tempo.basis != Basis::Signal);
 }
 
-fn now_playing(cur: &Current) -> NowPlaying {
+fn now_playing(cur: &Current, fitted_grid: Option<FittedGrid>) -> NowPlaying {
     let (frames, sample_rate) = match cur.media {
         Media::Ready { frames, rate } => (frames, Some(rate)),
         Media::Loading | Media::Failed => (None, None),
@@ -3943,6 +3943,7 @@ fn now_playing(cur: &Current) -> NowPlaying {
         properties: cur.properties.clone(),
         peaks: cur.peaks.clone(),
         tempo: cur.tempo.clone(),
+        fitted_grid,
         pcm: cur.pcm.clone(),
         hold: cur.holding,
         loop_region: None,
