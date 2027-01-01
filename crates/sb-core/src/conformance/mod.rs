@@ -1336,6 +1336,8 @@ fn event_path(event: &AdapterEvent) -> Option<&Path> {
         | AdapterEvent::LiveInputLevel { .. }
         | AdapterEvent::LiveInputTempo { .. }
         | AdapterEvent::LiveInputError { .. }
+        | AdapterEvent::OutputsListed { .. }
+        | AdapterEvent::OutputError { .. }
         | AdapterEvent::QuitRequested => None,
     }
 }

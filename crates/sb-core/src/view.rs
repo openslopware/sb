@@ -11,6 +11,7 @@ use crate::analysis::{AudioProps, Peaks, Tempo};
 use crate::index::IndexStatus;
 use crate::input::{Input, Pane, TempoSource};
 use crate::pcm::Pcm;
+use crate::ports::OutputTarget;
 use crate::timeline::{Frame, Region};
 
 /// The application core as seen by a frontend. Runs on the frontend's thread and never blocks
@@ -75,6 +76,8 @@ pub struct ViewModel {
     pub offbeat: bool,
     /// The width a held pointer loops (ADR-0025).
     pub hold: HoldWidth,
+    /// The status-bar output target selector (ADR-0052).
+    pub output: OutputPane,
     /// The view changes continuously (the playhead while playing), so the frontend should keep
     /// calling `tick` and redrawing at a rate of its choice.
     pub animating: bool,
@@ -110,6 +113,7 @@ impl Default for ViewModel {
             grid_mode: false,
             offbeat: false,
             hold: HoldWidth::default(),
+            output: OutputPane::default(),
             animating: false,
         }
     }
@@ -249,6 +253,65 @@ pub struct NowPlaying {
     /// The waveform is grabbed or spinning back up (ADR-0023): the position moves at a speed
     /// other than the play state suggests, so draw it as read.
     pub scrubbing: bool,
+}
+
+/// The status-bar output target selector (ADR-0052): the pill's current target, the flat
+/// target list for the popup, and whether the popup is open. Session-scoped; the app owns
+/// the state and derives this snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputPane {
+    /// The current target's display label; `Default` while the default routing is active.
+    pub current: String,
+    /// The flat popup rows, the Default row first; empty until the first enumeration
+    /// arrives.
+    pub targets: Vec<OutputTargetRow>,
+    /// Whether the popup is open.
+    pub popup: bool,
+    /// A domain notice, such as a selection failure (ADR-0052).
+    pub notice: Option<String>,
+}
+
+impl OutputPane {
+    /// The label the status-bar pill shows.
+    pub fn pill_label(&self) -> &str {
+        if self.current.is_empty() {
+            "output"
+        } else {
+            &self.current
+        }
+    }
+}
+
+/// One row of the output target popup (ADR-0052).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputTargetRow {
+    /// The opaque id round-tripped to [`Action::SelectOutput`](crate::Action::SelectOutput);
+    /// `None` is the Default row (the default routing).
+    pub id: Option<String>,
+    /// The display label, e.g. `Default`, `Yeti Nano`, `EP-136 ch 3/4`.
+    pub label: String,
+    /// Whether this row is the current selection.
+    pub current: bool,
+}
+
+impl OutputTargetRow {
+    /// The row for one enumerated target (ADR-0052); `current_id` marks the selection.
+    pub fn of(target: &OutputTarget, current_id: Option<&str>) -> Self {
+        Self {
+            id: Some(target.id.clone()),
+            label: target.label(),
+            current: current_id == Some(target.id.as_str()),
+        }
+    }
+
+    /// The Default row (ADR-0052): the default routing, listed first.
+    pub fn default_row(current: bool) -> Self {
+        Self {
+            id: None,
+            label: "Default".to_owned(),
+            current,
+        }
+    }
 }
 
 /// The configured hold-loop width.

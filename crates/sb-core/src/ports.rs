@@ -187,6 +187,60 @@ pub trait LiveInput {
     fn stop(&mut self);
 }
 
+/// One selectable output target (ADR-0052): an output device, optionally narrowed to a
+/// channel pair within it. A multi-channel device contributes one target per pair, so a
+/// musician can route an instance to specific channels without splitting the device in the
+/// audio server first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputTarget {
+    /// Opaque identifier assigned by the adapter, stable across enumerations while the
+    /// device exists. Consumers round-trip it unchanged to
+    /// [`OutputDevices::select`]; its format is the adapter's own.
+    pub id: String,
+    /// The output device's display name.
+    pub device: String,
+    /// The channel pair within the device, 1-based and inclusive; `None` when the target
+    /// is the whole device (a stereo device, or a device offered as one target).
+    pub channels: Option<(u32, u32)>,
+}
+
+impl OutputTarget {
+    /// The display label (ADR-0052): the device name, or the device with its channel
+    /// pair, e.g. `EP-136 ch 3/4`.
+    pub fn label(&self) -> String {
+        match self.channels {
+            Some((first, last)) => format!("{} ch {first}/{last}", self.device),
+            None => self.device.clone(),
+        }
+    }
+}
+
+/// Output device selection (ADR-0052), the output-side counterpart of [`LiveInput`].
+///
+/// Every call returns at once; results and failures arrive as events (ADR-0005):
+/// [`AdapterEvent::OutputsListed`](crate::AdapterEvent::OutputsListed) with the available
+/// targets, and [`AdapterEvent::OutputError`](crate::AdapterEvent::OutputError) with a
+/// domain-terms message when enumeration or a selection fails (audio server unavailable,
+/// device gone, device busy). The selection is session-scoped: the adapter applies it
+/// immediately and does not persist it; a target that disappears mid-session is simply
+/// absent from later lists. A stream that fails on the selected route — the device
+/// refuses it or never starts — falls back to the default routing and reports the
+/// failure as `OutputError`; playback continues rather than failing. (A target that no
+/// device answers to at all is ignored by the session manager itself, which links the
+/// stream to the default sink silently; adapters cannot detect that case.) No backend
+/// terms cross this port: which server, which protocol and how a target maps onto them
+/// stay inside the adapter.
+pub trait OutputDevices {
+    /// Re-enumerates the available output targets. Returns immediately; the list arrives
+    /// as [`AdapterEvent::OutputsListed`](crate::AdapterEvent::OutputsListed). An adapter
+    /// without output devices emits an empty list.
+    fn refresh(&self);
+    /// Selects a target by its opaque [`OutputTarget::id`], applied immediately; `None`
+    /// restores the default routing. Returns immediately; failures arrive as
+    /// [`AdapterEvent::OutputError`](crate::AdapterEvent::OutputError).
+    fn select(&mut self, target: Option<&str>);
+}
+
 /// Facet requests (ADR-0006/0007).
 ///
 /// For each requested kind the adapter emits one `FacetReady` per provider that produced it, each

@@ -9,7 +9,8 @@ use crate::ports::{Clock, SystemClock};
 use crate::timeline::Frame;
 use crate::view::{
     AppHandle, CommandBox, EntryKind, FolderTempo, HoldWidth, Level, ListView, Modal, NowPlaying,
-    PickerItem, PlayState, SearchBox, ShelfRow, Status, TreeRow, ViewModel,
+    OutputPane, OutputTargetRow, PickerItem, PlayState, SearchBox, ShelfRow, Status, TreeRow,
+    ViewModel,
 };
 
 const RATE: u32 = 44_100;
@@ -501,6 +502,19 @@ fn canned_view() -> ViewModel {
         grid_mode: false,
         offbeat: false,
         hold: HoldWidth::default(),
+        output: OutputPane {
+            current: "Default".into(),
+            targets: vec![
+                OutputTargetRow::default_row(true),
+                OutputTargetRow {
+                    id: Some("demo-interface".into()),
+                    label: "Demo Interface".into(),
+                    current: false,
+                },
+            ],
+            popup: false,
+            notice: None,
+        },
         animating: false,
     }
 }

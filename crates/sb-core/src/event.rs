@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::analysis::{FacetKind, FacetValue, Priority, Provenance};
 use crate::index::{IndexSearchResults, IndexStatus};
-use crate::ports::ExportReport;
+use crate::ports::{ExportReport, OutputTarget};
 use crate::shelf::ShelfName;
 use crate::view::EntryKind;
 
@@ -94,6 +94,18 @@ pub enum AdapterEvent {
     /// pane (no input device, device busy, permission denied, audio server unavailable).
     /// Consumers gate the notice on their own mode state.
     LiveInputError {
+        message: String,
+    },
+    /// The available output targets (ADR-0052), answering
+    /// [`OutputDevices::refresh`](crate::OutputDevices::refresh). A device that disappeared
+    /// mid-session is simply absent from later lists.
+    OutputsListed {
+        targets: Vec<OutputTarget>,
+    },
+    /// Output enumeration or selection failed (ADR-0052): `message` is a domain-terms
+    /// notice (audio server unavailable, device gone, device busy). Consumers gate the
+    /// notice on their own selector state.
+    OutputError {
         message: String,
     },
     /// The host asked the app to quit, for example by a termination signal. The core quits as
