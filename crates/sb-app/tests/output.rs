@@ -4,7 +4,8 @@
 mod common;
 
 use common::*;
-use sb_core::{Action, AdapterEvent, OutputTarget};
+use sb_core::fakes::OutputDevicesCall;
+use sb_core::{Action, AdapterEvent, Key, OutputTarget};
 
 const FILES: &[&str] = &["a.wav", "b.wav"];
 
@@ -46,7 +47,7 @@ fn opening_the_popup_refreshes_and_lists_the_targets() {
     assert!(h.view().output.popup);
     assert_eq!(
         h.outputs.take_calls(),
-        [sb_core::fakes::OutputDevicesCall::Refresh],
+        [OutputDevicesCall::Refresh],
         "opening the popup re-enumerates"
     );
     let labels: Vec<&str> = h
@@ -73,8 +74,8 @@ fn selecting_a_target_forwards_it_and_marks_the_row() {
     assert_eq!(
         h.outputs.take_calls(),
         [
-            sb_core::fakes::OutputDevicesCall::Refresh,
-            sb_core::fakes::OutputDevicesCall::Select(Some("ep136-34".to_owned())),
+            OutputDevicesCall::Refresh,
+            OutputDevicesCall::Select(Some("ep136-34".to_owned())),
         ]
     );
     assert!(!h.view().output.popup, "selecting closes the popup");
@@ -102,9 +103,7 @@ fn selecting_default_restores_the_default_routing() {
     h.act(Action::SelectOutput(None));
     assert_eq!(h.view().output.current, "Default");
     assert!(
-        h.outputs
-            .calls()
-            .contains(&sb_core::fakes::OutputDevicesCall::Select(None)),
+        h.outputs.calls().contains(&OutputDevicesCall::Select(None)),
         "the port got the default routing"
     );
 }
@@ -119,7 +118,7 @@ fn cancel_closes_the_popup_without_selecting() {
     assert!(!h.view().output.popup);
     assert_eq!(
         h.outputs.take_calls(),
-        [sb_core::fakes::OutputDevicesCall::Refresh],
+        [OutputDevicesCall::Refresh],
         "no selection was forwarded"
     );
 }
@@ -142,9 +141,7 @@ fn a_list_without_the_current_target_resets_to_default_with_a_notice() {
         Some("the selected output is gone; back on the default output")
     );
     assert!(
-        h.outputs
-            .calls()
-            .contains(&sb_core::fakes::OutputDevicesCall::Select(None)),
+        h.outputs.calls().contains(&OutputDevicesCall::Select(None)),
         "the engine was told to drop the stale route"
     );
 }
@@ -159,5 +156,108 @@ fn an_output_error_sets_the_notice() {
     assert_eq!(
         h.view().output.notice.as_deref(),
         Some("cannot switch output: device busy")
+    );
+}
+
+#[test]
+fn the_output_command_opens_the_popup_with_the_current_row_highlighted() {
+    let mut h = setup(FILES).build();
+    h.outputs.set_targets(scripted_targets());
+    h.ch(':');
+    h.text("output");
+    h.press(Key::Enter);
+    h.tick();
+    assert!(h.view().output.popup, ":output opened the popup");
+    assert!(
+        !h.view().command.focused,
+        "running the command closed the entry"
+    );
+    assert_eq!(
+        h.view().output.selected,
+        Some(0),
+        "the Default row is highlighted"
+    );
+    assert_eq!(
+        h.outputs.take_calls(),
+        [OutputDevicesCall::Refresh],
+        "opening re-enumerates"
+    );
+}
+
+#[test]
+fn arrow_keys_move_the_highlight_and_enter_selects() {
+    let mut h = setup(FILES).build();
+    h.outputs.set_targets(scripted_targets());
+    h.ch(':');
+    h.text("output");
+    h.press(Key::Enter);
+    h.tick();
+    h.press(Key::Down);
+    assert_eq!(
+        h.view().output.selected,
+        Some(1),
+        "down moves to the Yeti row"
+    );
+    h.press(Key::Down);
+    h.press(Key::Up);
+    assert_eq!(h.view().output.selected, Some(1), "up moves back");
+    h.press(Key::Enter);
+    assert!(!h.view().output.popup, "enter selected and closed");
+    assert_eq!(h.view().output.current, "Yeti Nano");
+    assert!(
+        h.outputs
+            .calls()
+            .contains(&OutputDevicesCall::Select(Some("yeti".to_owned()))),
+        "the port got the selection"
+    );
+}
+
+#[test]
+fn escape_closes_the_popup_from_the_keyboard() {
+    let mut h = setup(FILES).build();
+    h.outputs.set_targets(scripted_targets());
+    h.ch(':');
+    h.text("output");
+    h.press(Key::Enter);
+    h.tick();
+    h.press(Key::Down);
+    h.press(Key::Esc);
+    assert!(!h.view().output.popup);
+    assert_eq!(h.view().output.selected, None);
+    assert_eq!(h.view().output.current, "Default");
+    assert!(
+        !h.outputs
+            .calls()
+            .iter()
+            .any(|c| matches!(c, OutputDevicesCall::Select(_))),
+        "no selection was forwarded"
+    );
+}
+
+#[test]
+fn a_fresh_list_reanchors_the_highlight_on_the_current_row() {
+    let mut h = setup(FILES).build();
+    h.outputs.set_targets(scripted_targets());
+    h.act(Action::ToggleOutputPopup);
+    h.tick();
+    h.act(Action::SelectOutput(Some("ep136-34".to_owned())));
+    // Reopen: the highlight starts on the current target's row (row 3).
+    h.act(Action::ToggleOutputPopup);
+    h.tick();
+    assert_eq!(h.view().output.selected, Some(3));
+    // Arrow away, then a fresh list arrives with the current target at a new position.
+    h.press(Key::Up);
+    assert_eq!(h.view().output.selected, Some(2));
+    h.sink.emit(AdapterEvent::OutputsListed {
+        targets: vec![
+            target("ep136-34", "EP-136", Some((3, 4))),
+            target("yeti", "Yeti Nano", None),
+        ],
+    });
+    h.tick();
+    assert_eq!(
+        h.view().output.selected,
+        Some(1),
+        "the highlight follows the current target's new row"
     );
 }

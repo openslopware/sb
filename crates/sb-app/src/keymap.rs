@@ -33,6 +33,10 @@ pub(crate) enum Context {
     /// flag key and the apply key, resolved while the pane is visible whatever the focus.
     /// Text entry shadows them while typing.
     TempoGlobal,
+    /// The output target popup (ADR-0052): the cursor keys move the highlight, Enter
+    /// selects the highlighted target, Esc closes. Opening the popup unfocuses any text
+    /// input, so this context owns the keyboard while it is open.
+    OutputPopup,
 }
 
 struct Binding {
@@ -331,6 +335,16 @@ impl Default for Keymap {
                 "add to shelf N",
             );
         }
+
+        bind(OutputPopup, &[plain(Key::Up)], CursorUp, "previous output");
+        bind(OutputPopup, &[plain(Key::Down)], CursorDown, "next output");
+        bind(
+            OutputPopup,
+            &[plain(Key::Enter)],
+            Activate,
+            "select the output",
+        );
+        bind(OutputPopup, &[plain(Key::Esc)], Cancel, "close");
 
         bind(
             Search,
