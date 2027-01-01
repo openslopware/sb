@@ -54,7 +54,8 @@ model {
       description 'Contracts only: Input, Action, ViewModel, KeyPress, Frame/Region timeline, EventSink, conformance kit, port traits (Library, Player, Analysis, ShelfStore, Exporter, Clock), facet model, provider roles (Decoder, Analyzer, FileAnalyzer, SelectionPolicy), FacetStore, AppHandle trait, fakes. No I/O, no GStreamer, no UI deps.'
       technology 'Rust library'
       link ./adr/0001-hexagonal-core.md 'ADR-0001'
-      metadata { adr 'ADR-0001' }
+      link ./adr/0052-output-device-selection.md 'ADR-0052'
+      metadata { adr 'ADR-0001, ADR-0052' }
     }
 
     app = container 'sb-app' {
@@ -107,7 +108,8 @@ model {
       description 'GUI frontend: renders ViewModel (tree with available BPM, waveform, shelf panel, modals), maps keys to KeyPress, scroll/click to Actions. Depends on sb-core only.'
       technology 'Rust, egui/eframe'
       link ./adr/0002-egui-frontend.md 'ADR-0002'
-      metadata { adr 'ADR-0002' }
+      link ./adr/0052-output-device-selection.md 'ADR-0052'
+      metadata { adr 'ADR-0002, ADR-0052' }
 
       keys = component 'Hold and search key routing' {
         #accepted
@@ -172,7 +174,16 @@ model {
       link ./adr/0008-sample-frame-timeline.md 'ADR-0008'
       link ./adr/0009-player-in-memory-deck.md 'ADR-0009'
       link ./adr/0045-remove-gstreamer.md 'ADR-0045'
-      metadata { adr 'ADR-0003, ADR-0008, ADR-0009, ADR-0045' }
+      link ./adr/0052-output-device-selection.md 'ADR-0052'
+      metadata { adr 'ADR-0003, ADR-0008, ADR-0009, ADR-0045, ADR-0052' }
+
+      targets = component 'Output target selection' {
+        #accepted
+        description 'Enumerates output devices and their channel pairs through the registry on the output thread; routes a selected target with stream properties only (target.object = sink node name, position array = the pair), never a numeric id; a mid-playback switch reopens the stream slot without resetting the deck, feed cursor, heard atomics or epoch'
+        technology 'sb-audio OutputDevices port'
+        link ./adr/0052-output-device-selection.md 'ADR-0052'
+        metadata { adr 'ADR-0052' }
+      }
     }
 
     analysis = container 'sb-analysis' {
@@ -738,6 +749,35 @@ model {
     technology 'EventSink'
     link ./adr/0044-live-capture-beat-detection.md 'ADR-0044'
     metadata { adr 'ADR-0044' }
+  }
+  user -> sb.egui 'picks the output target from the status-bar popup' {
+    #accepted
+    link ./adr/0052-output-device-selection.md 'ADR-0052'
+    metadata { adr 'ADR-0052' }
+  }
+  sb.egui -> sb.app 'SelectOutput target action' {
+    #accepted
+    technology 'Input::Action'
+    link ./adr/0052-output-device-selection.md 'ADR-0052'
+    metadata { adr 'ADR-0052' }
+  }
+  sb.app -> sb.audio.targets 'refreshes and selects the output target (None = default routing)' {
+    #accepted
+    technology 'OutputDevices port'
+    link ./adr/0052-output-device-selection.md 'ADR-0052'
+    metadata { adr 'ADR-0052' }
+  }
+  sb.audio.targets -> pipewire 'stream props: target.object = sink node name, position = channel pair' {
+    #accepted
+    technology 'pipewire-rs stream properties'
+    link ./adr/0052-output-device-selection.md 'ADR-0052'
+    metadata { adr 'ADR-0052' }
+  }
+  sb.audio.targets -[async]-> sb.app 'output target lists and errors' {
+    #accepted
+    technology 'EventSink'
+    link ./adr/0052-output-device-selection.md 'ADR-0052'
+    metadata { adr 'ADR-0052' }
   }
   sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
   sb.analysis.cache -> sb.indexStore 'persists tempo facets' {

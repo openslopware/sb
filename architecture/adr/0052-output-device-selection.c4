@@ -1,0 +1,8 @@
+views {
+  view adr_0052 {
+    title 'ADR-0052: per-instance output selection with channel-pair routing'
+    include user, sb.egui, sb.app, sb.audio.targets, pipewire
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0052'
+  }
+}
