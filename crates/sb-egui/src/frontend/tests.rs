@@ -11,12 +11,12 @@ use egui::{
     PointerButton, Pos2, RawInput, Rect, Shape, TouchPhase, ViewportCommand, ViewportId,
     ViewportInfo, pos2, vec2,
 };
-use sb_core::fakes::{DemoApp, FakeAnalysis, ManualClock, MemStateStore};
+use sb_core::fakes::{DemoApp, FakeAnalysis, FakeOutputDevices, ManualClock, MemStateStore};
 use sb_core::{
     Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FolderTempo,
     Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo,
-    LiveTempoPoint, Mods, NowPlaying, Pane, PlayState, ScanCoverage, StateKey, Tempo, TempoMap,
-    TempoPane, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel, ViewsState,
+    LiveTempoPoint, Mods, NowPlaying, OutputTarget, Pane, PlayState, ScanCoverage, StateKey, Tempo,
+    TempoMap, TempoPane, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel, ViewsState,
 };
 
 use super::*;
@@ -2582,6 +2582,7 @@ fn status_bar_buttons_dispatch_their_actions_on_click() {
         ("play next", Action::TogglePlayNext),
         ("play on select", Action::ToggleAutoplay),
         ("hold", Action::CycleHoldWidth),
+        ("output", Action::ToggleOutputPopup),
     ] {
         let at = h.rect(status_button_id(name)).center();
         h.click(at);
@@ -2607,6 +2608,10 @@ fn status_buttons_are_dim_when_off_and_colored_when_on() {
         ("play next", fill(ColorName::Subtext0, BUTTON_FILL_OFF)),
         ("play on select", fill(ColorName::Green, BUTTON_FILL_ON)),
         ("hold 80 ms", fill(ColorName::Green, BUTTON_FILL_ON)),
+        (
+            "output: Default",
+            fill(ColorName::Subtext0, BUTTON_FILL_OFF),
+        ),
     ] {
         let text = text_rects(&output, label);
         assert_eq!(text.len(), 1, "{label} drawn once: {text:?}");
@@ -3621,8 +3626,11 @@ fn a_long_index_summary_truncates_without_displacing_flags_or_transient_status()
         looping: true,
         ..ViewModel::default()
     };
+    // The narrow case is the app's minimum window width (640 px, main.rs): with the
+    // output pill added to the status bar (ADR-0052), any narrower window lets the pill
+    // cluster overflow and the index summary truncates to nothing.
     let mut wide = Harness::showing_with_size(view.clone(), vec2(1200.0, 300.0));
-    let mut narrow = Harness::showing_with_size(view, vec2(600.0, 300.0));
+    let mut narrow = Harness::showing_with_size(view, vec2(640.0, 300.0));
     let wide_output = wide.frame(vec![]);
     let narrow_output = narrow.frame(vec![]);
     let (_, wide_width) = metrics(&wide_output);
@@ -3632,7 +3640,7 @@ fn a_long_index_summary_truncates_without_displacing_flags_or_transient_status()
         "galley did not shrink: wide {wide_width}, narrow {narrow_width}"
     );
     assert!(
-        bounds.left() >= 0.0 && bounds.right() <= 600.0,
+        bounds.left() >= 0.0 && bounds.right() <= 640.0,
         "index summary escaped the window: {bounds:?}"
     );
 
@@ -5843,14 +5851,16 @@ struct RealApp {
     analysis: FakeAnalysis,
     /// The app's own state store, to assert what the app persisted.
     state: MemStateStore,
+    /// The output-devices fake, to script target lists (ADR-0052).
+    outputs: FakeOutputDevices,
 }
 
 /// Builds the real App over fake adapters, as the binary composes it.
 fn real_app(files: &[&str]) -> RealApp {
     use sb_app::{App, Ports, Startup};
     use sb_core::fakes::{
-        FakeExporter, FakeLibrary, FakeLiveInput, FakePlayer, LoadReply, MemSettingsStore,
-        MemShelfStore, MemStateStore,
+        FakeExporter, FakeLibrary, FakeLiveInput, FakeOutputDevices, FakePlayer, LoadReply,
+        MemSettingsStore, MemShelfStore, MemStateStore,
     };
     use sb_core::{Settings, ShelfSet, ShelvesState, ViewsState, event_channel};
     use std::path::Path;
@@ -5867,6 +5877,7 @@ fn real_app(files: &[&str]) -> RealApp {
     let analysis = FakeAnalysis::new(sink.clone());
     let clock = ManualClock::new();
     let state = MemStateStore::new();
+    let outputs = FakeOutputDevices::new(sink.clone());
     let ports = Ports {
         library: Box::new(library),
         player: Box::new(player),
@@ -5877,6 +5888,7 @@ fn real_app(files: &[&str]) -> RealApp {
         state_store: Arc::new(state.clone()),
         clock: Box::new(clock.clone()),
         live_input: Box::new(FakeLiveInput::new()),
+        outputs: Box::new(outputs.clone()),
         file_exists: Box::new(|_| true),
     };
     let startup = Startup {
@@ -5893,6 +5905,7 @@ fn real_app(files: &[&str]) -> RealApp {
         clock,
         analysis,
         state,
+        outputs,
     }
 }
 
@@ -6071,11 +6084,29 @@ fn real_harness_with_size_and_state(
     size: Vec2,
     state: MemStateStore,
 ) -> (Harness, ManualClock, FakeAnalysis, MemStateStore) {
+    let (h, clock, analysis, app_state, _) = real_harness_full(files, size, state);
+    (h, clock, analysis, app_state)
+}
+
+/// Like [`real_harness_with_size_and_state`], also returning the output-devices fake so a
+/// test can script target lists (ADR-0052).
+fn real_harness_full(
+    files: &[&str],
+    size: Vec2,
+    state: MemStateStore,
+) -> (
+    Harness,
+    ManualClock,
+    FakeAnalysis,
+    MemStateStore,
+    FakeOutputDevices,
+) {
     let RealApp {
         app,
         clock,
         analysis,
         state: app_state,
+        outputs,
     } = real_app(files);
     let log = Rc::new(RefCell::new(Vec::new()));
     let app = RecordingApp {
@@ -6085,7 +6116,7 @@ fn real_harness_with_size_and_state(
     let mut h = Harness::run(Box::new(app), log, size, state);
     crate::install(&h.ctx, &crate::Theme::default());
     h.settle();
-    (h, clock, analysis, app_state)
+    (h, clock, analysis, app_state, outputs)
 }
 
 /// Plays the first file row through the real App and lets the load settle.
@@ -6585,6 +6616,100 @@ fn the_status_bar_view_pills_toggle_and_persist_the_views() {
             .iter()
             .any(|pill| pill.rect.contains_rect(text[0])),
         "tempo pill is lit again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The output target selector (ADR-0052): the status-bar pill, the flat target
+// popup, row selection and click-away dismissal, driven through the real App.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_output_pill_opens_the_popup_and_a_row_click_selects_the_target() {
+    use sb_core::fakes::OutputDevicesCall;
+
+    let (mut h, _, _, _, outputs) =
+        real_harness_full(&["a.wav"], vec2(1200.0, 800.0), MemStateStore::new());
+    outputs.set_targets(vec![
+        OutputTarget {
+            id: "yeti".into(),
+            device: "Yeti Nano".into(),
+            channels: None,
+        },
+        OutputTarget {
+            id: "ep34".into(),
+            device: "EP-136".into(),
+            channels: Some((3, 4)),
+        },
+    ]);
+
+    // The pill shows the default routing and no popup is open.
+    assert_eq!(h.view().output.current, "Default");
+    assert!(!h.view().output.popup);
+
+    // Clicking the pill opens the popup and re-enumerates the targets.
+    h.click(h.rect(status_button_id("output")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(h.view().output.popup, "the pill click opened the popup");
+    let labels: Vec<&str> = h
+        .view()
+        .output
+        .targets
+        .iter()
+        .map(|r| r.label.as_str())
+        .collect();
+    assert_eq!(labels, ["Default", "Yeti Nano", "EP-136 ch 3/4"]);
+
+    // The popup paints every row above the status bar.
+    let output = h.frame(vec![]);
+    for label in ["Default", "Yeti Nano", "EP-136 ch 3/4"] {
+        assert_eq!(text_rects(&output, label).len(), 1, "{label} drawn once");
+    }
+
+    // Clicking a row selects it: the app forwards the id and closes the popup.
+    let row = text_rects(&output, "EP-136 ch 3/4")[0];
+    h.click(row.center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(!h.view().output.popup, "selecting closed the popup");
+    assert_eq!(h.view().output.current, "EP-136 ch 3/4");
+    assert!(
+        outputs
+            .calls()
+            .contains(&OutputDevicesCall::Select(Some("ep34".into()))),
+        "the port got the selection"
+    );
+}
+
+#[test]
+fn a_click_away_from_the_output_popup_closes_it_without_selecting() {
+    use sb_core::fakes::OutputDevicesCall;
+
+    let (mut h, _, _, _, outputs) =
+        real_harness_full(&["a.wav"], vec2(1200.0, 800.0), MemStateStore::new());
+    outputs.set_targets(vec![OutputTarget {
+        id: "yeti".into(),
+        device: "Yeti Nano".into(),
+        channels: None,
+    }]);
+    h.click(h.rect(status_button_id("output")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(h.view().output.popup);
+
+    // A click far from the popup and the pill closes it; nothing is selected.
+    h.click(pos2(600.0, 300.0));
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert!(!h.view().output.popup, "the click away closed the popup");
+    assert_eq!(h.view().output.current, "Default");
+    assert!(
+        !outputs
+            .calls()
+            .iter()
+            .any(|c| matches!(c, OutputDevicesCall::Select(_))),
+        "no selection was forwarded"
     );
 }
 
