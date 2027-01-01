@@ -42,14 +42,7 @@ fn run(mut cli: Cli) -> Result<(), String> {
     let player =
         AudioPlayer::new(sink.clone()).map_err(|e| format!("cannot open the audio output: {e}"))?;
     quit_on_signals(sink.clone())?;
-    let app = compose(
-        cli,
-        &locations,
-        state.clone(),
-        Box::new(player),
-        sink,
-        queue,
-    );
+    let app = compose(cli, &locations, state.clone(), player, sink, queue);
 
     let mut native = sb_egui::NativeOptions::default();
     native.viewport = native

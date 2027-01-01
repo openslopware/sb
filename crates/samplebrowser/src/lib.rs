@@ -12,9 +12,9 @@ use sb_analyzer_peaks::PeaksAnalyzerFactory;
 use sb_analyzer_tempo::TempoAnalyzerFactory;
 use sb_app::{App, Ports, Startup};
 use sb_core::{
-    AdapterEvent, EventQueue, EventSink, FacetKind, FacetStore, Player, SelectionPolicy, Session,
-    Settings, SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt,
-    StoreError, SystemClock, ViewsState,
+    AdapterEvent, EventQueue, EventSink, FacetKind, FacetStore, SelectionPolicy, Session, Settings,
+    SettingsStore, ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, StoreError,
+    SystemClock, ViewsState,
 };
 use sb_decode::{Engine as DecodeEngine, SymphoniaProbe};
 use sb_egui::Theme;
@@ -146,7 +146,7 @@ pub fn compose(
     cli: Cli,
     locations: &Locations,
     state: Arc<dyn StateStore>,
-    player: Box<dyn Player>,
+    player: sb_audio::AudioPlayer,
     sink: EventSink,
     queue: EventQueue,
 ) -> App {
@@ -213,6 +213,8 @@ pub fn compose(
     let views: Result<ViewsState, StoreError> = state.load_slice(&StateKey::Views);
     log_load("views", &locations.state, &views);
 
+    // ADR-0052: the output target selector is a second handle over the same player.
+    let outputs = player.output_devices();
     App::new(
         Ports {
             library: Box::new(FsLibrary::with_options(
@@ -223,7 +225,8 @@ pub fn compose(
                     analysis: Some(Arc::new(library_analysis)),
                 },
             )),
-            player,
+            player: Box::new(player),
+            outputs: Box::new(outputs),
             analysis: Box::new(analysis),
             exporter: Box::new(FsExporter::new(sink)),
             shelf_store: Box::new(shelf_store),
