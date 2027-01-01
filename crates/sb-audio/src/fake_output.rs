@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 use crate::deck::{self, Deck};
 use crate::output::{BlockOutput, DecoderOutput, OutputEngine};
+#[cfg(feature = "pipewire-output")]
+use crate::output_devices::OutputRoute;
 use crate::worker::Msg;
 
 /// How often the render thread wakes to render due frames and top the queue up.
@@ -228,6 +230,13 @@ impl OutputEngine for FakeOutput {
     /// False: no completion message will arrive; hearing the tail end is itself the completion.
     fn end_of_stream(&mut self) -> bool {
         false
+    }
+
+    /// The fake engine renders into memory, not to a device: no selectable outputs
+    /// (ADR-0052).
+    #[cfg(feature = "pipewire-output")]
+    fn select_output(&mut self, _route: OutputRoute) -> bool {
+        true
     }
 }
 

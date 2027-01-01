@@ -35,6 +35,7 @@ use spa::pod::Pod;
 
 use crate::deck::{self, Deck};
 use crate::output::{BlockOutput, DecoderOutput, OutputEngine};
+use crate::output_devices::{OutputRoute, channel_id};
 use crate::worker::Msg;
 
 /// How often the output thread polls its command channel and refreshes the heard frames.
@@ -61,6 +62,10 @@ enum Command {
     /// Applies the deck's flush target at the next process callback, then posts
     /// `Msg::Flushed`.
     Flush,
+    /// Selects the output route (ADR-0052): reopens the stream on the new target,
+    /// preserving the deck timeline. Recorded even with no stream, so the next Start
+    /// applies it.
+    SelectOutput(OutputRoute),
     /// Tears the stream down.
     Stop,
 }
@@ -96,6 +101,17 @@ struct Shared {
     started_at: Option<Instant>,
     /// Samples of a block split at a buffer boundary, written first into the next buffer.
     pending: Vec<f32>,
+    /// The selected output route (ADR-0052); every open_stream applies it.
+    route: OutputRoute,
+    /// The stream was reopened on a new route: adopt its clock without integrating a
+    /// delta across the swap, so heard frames stay monotonic.
+    rebase: bool,
+    /// The current stream uses a non-default route (ADR-0052): when it fails, fall back
+    /// to the default routing with a notice instead of failing the track.
+    routed: bool,
+    /// A routed stream failed; the poll timer performs the fallback reopen, because
+    /// dropping a stream from inside its own callback is unsafe.
+    fallback_pending: bool,
 }
 
 /// The playhead the UI reads: the heard counter plus the wall-clock time since the last
@@ -256,6 +272,10 @@ impl OutputEngine for PipeWireOutput {
     fn end_of_stream(&mut self) -> bool {
         false
     }
+
+    fn select_output(&mut self, route: OutputRoute) -> bool {
+        self.send(Command::SelectOutput(route))
+    }
 }
 
 impl Drop for PipeWireOutput {
@@ -322,6 +342,10 @@ fn output_thread(
         streaming: false,
         started_at: None,
         pending: Vec::new(),
+        route: OutputRoute::default(),
+        rebase: false,
+        routed: false,
+        fallback_pending: false,
     }));
     let slot: Rc<RefCell<Option<StreamSlot>>> = Rc::new(RefCell::new(None));
 
@@ -356,13 +380,34 @@ fn output_thread(
                     .is_some_and(|t| t.elapsed() > Duration::from_secs(5) && !s.streaming)
             };
             if stalled && slot.borrow().is_some() {
-                *slot.borrow_mut() = None;
-                let epoch = shared.borrow().epoch;
-                shared.borrow_mut().started_at = None;
-                let _ = tx.send(Msg::OutputError {
-                    epoch,
-                    reason: "stream did not reach Streaming within 5 s; if SB_PIPEWIRE_BUFFERS is set, try SB_PIPEWIRE_BUFFERS=0".into(),
-                });
+                if shared.borrow().routed {
+                    // ADR-0052: a routed stream that never starts falls back to the
+                    // default routing instead of failing the track.
+                    let mut s = shared.borrow_mut();
+                    s.fallback_pending = true;
+                    s.started_at = None;
+                } else {
+                    *slot.borrow_mut() = None;
+                    let epoch = shared.borrow().epoch;
+                    shared.borrow_mut().started_at = None;
+                    let _ = tx.send(Msg::OutputError {
+                        epoch,
+                        reason: "stream did not reach Streaming within 5 s; if SB_PIPEWIRE_BUFFERS is set, try SB_PIPEWIRE_BUFFERS=0".into(),
+                    });
+                }
+            }
+            // ADR-0052 fallback, performed on the timer, outside any stream callback.
+            if shared.borrow().fallback_pending && slot.borrow().is_some() {
+                shared.borrow_mut().fallback_pending = false;
+                fallback_to_default(
+                    core,
+                    &shared,
+                    &slot,
+                    &deck,
+                    &tx,
+                    &published,
+                    "the selected output failed",
+                );
             }
             if let Some((_, stream)) = &*slot.borrow() {
                 refresh_heard(stream, &shared, &published);
@@ -395,7 +440,7 @@ fn handle_command(
             play,
         } => {
             *slot.borrow_mut() = None;
-            {
+            let route = {
                 let mut s = shared.borrow_mut();
                 s.epoch = epoch;
                 s.stride = 4 * usize::from(channels);
@@ -410,7 +455,11 @@ fn handle_command(
                 s.streaming = false;
                 s.started_at = Some(Instant::now());
                 s.pending.clear();
-            }
+                s.rebase = false;
+                s.routed = s.route.node_name.is_some();
+                s.fallback_pending = false;
+                s.route.clone()
+            };
             published.heard.store(0, Ordering::Relaxed);
             published.position.store(0, Ordering::Relaxed);
             log::debug!(
@@ -419,13 +468,68 @@ fn handle_command(
             match open_stream(core, rate, channels, shared, deck, tx, published) {
                 Ok(stream) => *slot.borrow_mut() = Some(stream),
                 Err(reason) => {
-                    log::warn!("PipeWire output: {reason}");
-                    let _ = tx.send(Msg::OutputError { epoch, reason });
+                    if route.node_name.is_some() {
+                        // ADR-0052: a stale or broken selected route must not fail the
+                        // load; play on the default routing and report a notice.
+                        log::warn!(
+                            "PipeWire output: {reason}; falling back to the default routing"
+                        );
+                        fallback_to_default(
+                            core,
+                            shared,
+                            slot,
+                            deck,
+                            tx,
+                            published,
+                            &format!("cannot open the selected output: {reason}"),
+                        );
+                    } else {
+                        log::warn!("PipeWire output: {reason}");
+                        let _ = tx.send(Msg::OutputError { epoch, reason });
+                    }
                 }
             }
         }
         Command::SetPlaying(play) => shared.borrow_mut().playing = play,
         Command::Flush => shared.borrow_mut().flush_pending = true,
+        Command::SelectOutput(route) => {
+            let (rate, channels, active) = {
+                let s = shared.borrow();
+                (s.rate, (s.stride / 4) as u16, slot.borrow().is_some())
+            };
+            shared.borrow_mut().route = route.clone();
+            if !active || rate == 0 {
+                // No stream running: recorded, and the next Start applies it.
+                return;
+            }
+            // Reopen on the new route, preserving the deck timeline: the epoch, heard
+            // counter, wall-clock anchor, pending block suffix, announced flag and any
+            // pending flush all stay; only the stream clock is re-based (see rebase).
+            *slot.borrow_mut() = None;
+            {
+                let mut s = shared.borrow_mut();
+                s.routed = route.node_name.is_some();
+                s.streaming = false;
+                s.started_at = Some(Instant::now());
+                s.rebase = true;
+            }
+            log::debug!("PipeWire output switch: {route:?}");
+            match open_stream(core, rate, channels, shared, deck, tx, published) {
+                Ok(stream) => *slot.borrow_mut() = Some(stream),
+                Err(reason) => {
+                    log::warn!("PipeWire output switch failed: {reason}");
+                    fallback_to_default(
+                        core,
+                        shared,
+                        slot,
+                        deck,
+                        tx,
+                        published,
+                        &format!("cannot switch output: {reason}"),
+                    );
+                }
+            }
+        }
         Command::Stop => {
             *slot.borrow_mut() = None;
             let mut s = shared.borrow_mut();
@@ -434,12 +538,56 @@ fn handle_command(
             s.streaming = false;
             s.started_at = None;
             s.pending.clear();
+            s.routed = false;
+            s.fallback_pending = false;
+        }
+    }
+}
+
+/// Reopens the stream on the default routing after a routed stream failed (ADR-0052):
+/// playback continues on the default output and the failure arrives as an
+/// `AdapterEvent::OutputError` notice, not a track failure. When even the default
+/// routing cannot open, posts `Msg::OutputError` so the worker fails the track. Runs on
+/// the output thread, outside any stream callback.
+fn fallback_to_default(
+    core: &'static pw::core::CoreRc,
+    shared: &Rc<RefCell<Shared>>,
+    slot: &Rc<RefCell<Option<StreamSlot>>>,
+    deck: &Arc<Mutex<Deck>>,
+    tx: &Sender<Msg>,
+    published: &Published,
+    reason: &str,
+) {
+    *slot.borrow_mut() = None;
+    let (rate, channels, epoch) = {
+        let mut s = shared.borrow_mut();
+        s.route = OutputRoute::default();
+        s.routed = false;
+        s.streaming = false;
+        s.started_at = Some(Instant::now());
+        s.rebase = true;
+        (s.rate, (s.stride / 4) as u16, s.epoch)
+    };
+    if rate == 0 {
+        return;
+    }
+    // The shared route was reset to the default above; open_stream reads it from there.
+    match open_stream(core, rate, channels, shared, deck, tx, published) {
+        Ok(stream) => {
+            *slot.borrow_mut() = Some(stream);
+            let _ = tx.send(Msg::OutputNotice {
+                reason: format!("{reason}; back on the default output"),
+            });
+        }
+        Err(e) => {
+            let _ = tx.send(Msg::OutputError { epoch, reason: e });
         }
     }
 }
 
 /// Creates the stream on `rate`/`channels`, registers its callbacks and connects it to
-/// the default sink. Everything created here stays on the output thread.
+/// the selected output route (ADR-0052): the default sink when the route names no node.
+/// Everything created here stays on the output thread.
 fn open_stream(
     core: &'static pw::core::CoreRc,
     rate: u32,
@@ -449,23 +597,32 @@ fn open_stream(
     tx: &Sender<Msg>,
     published: &Published,
 ) -> Result<StreamSlot, String> {
+    // The selected route lives in the shared state; every caller updates it before
+    // opening (ADR-0052).
+    let route = shared.borrow().route.clone();
     let quantum = std::env::var("SB_PIPEWIRE_QUANTUM")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_QUANTUM);
-    let stream = pw::stream::StreamBox::new(
-        core,
-        "samplebrowser",
-        properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_ROLE => "Music",
-            *pw::keys::MEDIA_CATEGORY => "Playback",
-            *pw::keys::AUDIO_CHANNELS => channels.to_string(),
-            *pw::keys::NODE_NAME => "samplebrowser",
-            *pw::keys::NODE_LATENCY => format!("{quantum}/{rate}"),
-        },
-    )
-    .map_err(|e| format!("cannot create the stream: {e}"))?;
+    let mut props = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_ROLE => "Music",
+        *pw::keys::MEDIA_CATEGORY => "Playback",
+        *pw::keys::AUDIO_CHANNELS => channels.to_string(),
+        *pw::keys::NODE_NAME => "samplebrowser",
+        *pw::keys::NODE_LATENCY => format!("{quantum}/{rate}"),
+    };
+    // ADR-0052: route by the sink's node *name* — a numeric id is ignored by the session
+    // manager (silent-probe finding, 2027-01-01). The key literal "target.object" is
+    // PW_KEY_TARGET_OBJECT; pipewire-rs gates that constant behind a version feature.
+    if let Some(node_name) = &route.node_name {
+        props.insert("target.object", node_name.as_str());
+    }
+    if let Some(positions) = &route.positions {
+        props.insert("audio.position", format!("[ {} ]", positions.join(", ")));
+    }
+    let stream = pw::stream::StreamBox::new(core, "samplebrowser", props)
+        .map_err(|e| format!("cannot create the stream: {e}"))?;
 
     let listener = {
         let state_tx = tx.clone();
@@ -479,11 +636,22 @@ fn open_stream(
                 s.borrow_mut().streaming = matches!(new, pw::stream::StreamState::Streaming);
                 match &new {
                     pw::stream::StreamState::Error(reason) => {
-                        let epoch = s.borrow().epoch;
-                        let _ = state_tx.send(Msg::OutputError {
-                            epoch,
-                            reason: reason.clone(),
-                        });
+                        let (epoch, routed) = {
+                            let s = s.borrow();
+                            (s.epoch, s.routed)
+                        };
+                        if routed {
+                            // ADR-0052: a routed stream that fails falls back to the
+                            // default routing; the poll timer reopens outside this
+                            // callback (dropping a stream inside its own callback is
+                            // unsafe).
+                            s.borrow_mut().fallback_pending = true;
+                        } else {
+                            let _ = state_tx.send(Msg::OutputError {
+                                epoch,
+                                reason: reason.clone(),
+                            });
+                        }
                     }
                     pw::stream::StreamState::Streaming => {
                         // The graph runs: announce like the first process callback.
@@ -512,6 +680,16 @@ fn open_stream(
         position[0] = spa_sys::SPA_AUDIO_CHANNEL_FL;
         if channels >= 2 {
             position[1] = spa_sys::SPA_AUDIO_CHANNEL_FR;
+        }
+    }
+    // ADR-0052: a selected channel pair overrides the leading channels' positions; a mono
+    // stream takes the pair's first channel. Channels beyond the pair keep the defaults.
+    if let Some(positions) = &route.positions {
+        for (i, name) in positions.iter().enumerate().take(usize::from(channels)) {
+            match channel_id(name) {
+                Some(id) => position[i] = id,
+                None => log::warn!("unknown channel position {name:?}; keeping the default"),
+            }
         }
     }
     audio_info.set_position(position);
@@ -711,7 +889,15 @@ fn refresh_heard(stream: &pw::stream::Stream, shared: &Rc<RefCell<Shared>>, publ
     };
     let abs = t.ticks() as i64 - t.delay();
     let mut s = shared.borrow_mut();
-    if abs != s.last_abs {
+    if s.rebase {
+        // The stream was reopened on a new output route (ADR-0052): its clock restarted,
+        // so adopt the new absolute time without integrating a delta across the swap.
+        // Heard frames stay monotonic and the playhead keeps its anchor.
+        s.rebase = false;
+        s.last_abs = abs;
+        s.anchor = Instant::now();
+        s.anchor_heard = s.heard;
+    } else if abs != s.last_abs {
         if s.playing {
             let ticks = (abs - s.last_abs).max(0) as f64;
             s.heard += ticks * frames_per_tick(s.rate, t.rate());

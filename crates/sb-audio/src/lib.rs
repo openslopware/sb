@@ -18,6 +18,7 @@ mod decoder;
 #[cfg(feature = "fake-output")]
 mod fake_output;
 mod output;
+mod output_devices;
 #[cfg(feature = "pipewire-input")]
 mod pipewire_input;
 #[cfg(feature = "pipewire-output")]
@@ -32,12 +33,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use sb_core::{EventSink, Frame, Pcm, Player, Region, ScrubFeel};
+use sb_core::{AdapterEvent, EventSink, Frame, OutputDevices, Pcm, Player, Region, ScrubFeel};
 
 use deck::{Deck, Playhead};
 #[cfg(feature = "fake-output")]
 use fake_output::FakeOutput;
 use output::OutputEngine;
+#[cfg(feature = "pipewire-output")]
+use output_devices::OutputRoute;
 #[cfg(feature = "pipewire-input")]
 pub use pipewire_input::PipeWireLiveInput;
 #[cfg(feature = "pipewire-output")]
@@ -66,6 +69,9 @@ pub struct AudioPlayer {
     /// The engine's published playhead: heard frames, interpolated with the wall clock
     /// between the engine's updates.
     heard: Arc<AtomicU64>,
+    /// Whether the engine is the PipeWire one, which alone enumerates and routes outputs
+    /// (ADR-0052).
+    selectable: bool,
     generation: u64,
     seq: u64,
     worker: Option<JoinHandle<()>>,
@@ -95,7 +101,7 @@ impl AudioPlayer {
         let gate = Arc::new(Gate::new(events));
         let output = PipeWireOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
         let heard = output.position();
-        Self::spawn(rx, tx, deck, gate, Box::new(output), heard)
+        Self::spawn(rx, tx, deck, gate, Box::new(output), heard, true)
     }
 
     #[cfg(feature = "fake-output")]
@@ -105,7 +111,7 @@ impl AudioPlayer {
         let gate = Arc::new(Gate::new(events));
         let output = FakeOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
         let heard = output.heard();
-        Self::spawn(rx, tx, deck, gate, Box::new(output), heard)
+        Self::spawn(rx, tx, deck, gate, Box::new(output), heard, false)
     }
 
     fn spawn(
@@ -115,6 +121,7 @@ impl AudioPlayer {
         gate: Arc<Gate>,
         output: Box<dyn OutputEngine>,
         heard: Arc<AtomicU64>,
+        selectable: bool,
     ) -> Result<Self, InitError> {
         let worker = Worker::new(
             rx,
@@ -134,6 +141,7 @@ impl AudioPlayer {
             deck,
             gate,
             heard,
+            selectable,
             generation: 0,
             seq: 0,
             worker: Some(worker),
@@ -155,6 +163,99 @@ impl AudioPlayer {
     fn send(&mut self, command: Command, playhead: Option<Playhead>) {
         let seq = self.next_seq(playhead);
         let _ = self.tx.send(Msg::Command { seq, command });
+    }
+
+    /// The output-device selector handle over this player (ADR-0052): a second handle
+    /// sharing the worker's message channel and the event sink, so the app can hold the
+    /// player and the selector as two ports.
+    pub fn output_devices(&self) -> AudioOutputDevices {
+        AudioOutputDevices {
+            #[cfg(feature = "pipewire-output")]
+            tx: self.tx.clone(),
+            sink: self.gate.sink(),
+            selectable: self.selectable,
+        }
+    }
+}
+
+/// The [`OutputDevices`] half of the audio adapter (ADR-0052). Enumeration runs on a
+/// spawned thread with a short-lived registry roundtrip, so the port's calls return at
+/// once; selection posts a message to the worker, which forwards it to the engine in
+/// every phase.
+pub struct AudioOutputDevices {
+    #[cfg(feature = "pipewire-output")]
+    tx: Sender<Msg>,
+    sink: EventSink,
+    /// Whether the player's engine is the PipeWire one, which alone enumerates and
+    /// routes outputs.
+    selectable: bool,
+}
+
+impl OutputDevices for AudioOutputDevices {
+    fn refresh(&self) {
+        if !self.selectable {
+            // The fake engine renders into memory: no selectable outputs (ADR-0052).
+            self.sink.emit(AdapterEvent::OutputsListed {
+                targets: Vec::new(),
+            });
+            return;
+        }
+        self.refresh_pipewire();
+    }
+
+    fn select(&mut self, target: Option<&str>) {
+        if !self.selectable {
+            return;
+        }
+        self.select_pipewire(target);
+    }
+}
+
+impl AudioOutputDevices {
+    #[cfg(feature = "pipewire-output")]
+    fn refresh_pipewire(&self) {
+        let sink = self.sink.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sb-audio-outputs".into())
+            .spawn(move || match output_devices::enumerate() {
+                Ok(targets) => sink.emit(AdapterEvent::OutputsListed { targets }),
+                Err(message) => sink.emit(AdapterEvent::OutputError { message }),
+            });
+        if let Err(e) = spawned {
+            self.sink.emit(AdapterEvent::OutputError {
+                message: format!("cannot enumerate the outputs: {e}"),
+            });
+        }
+    }
+
+    #[cfg(not(feature = "pipewire-output"))]
+    fn refresh_pipewire(&self) {
+        // Unreachable: selectable is only true when the PipeWire engine was constructed.
+        self.sink.emit(AdapterEvent::OutputsListed {
+            targets: Vec::new(),
+        });
+    }
+
+    #[cfg(feature = "pipewire-output")]
+    fn select_pipewire(&mut self, target: Option<&str>) {
+        let route = match target {
+            None => OutputRoute::default(),
+            Some(id) => match output_devices::decode_id(id) {
+                Some(route) => route,
+                None => {
+                    self.sink.emit(AdapterEvent::OutputError {
+                        message: "unknown output target".to_owned(),
+                    });
+                    return;
+                }
+            },
+        };
+        let _ = self.tx.send(Msg::SelectOutput(route));
+    }
+
+    #[cfg(not(feature = "pipewire-output"))]
+    fn select_pipewire(&mut self, _target: Option<&str>) {
+        // Unreachable: selectable is only true when the PipeWire engine was constructed.
     }
 }
 
@@ -254,7 +355,7 @@ fn fake_capture_player(events: EventSink) -> Result<(AudioPlayer, Capture), Init
     let output = FakeOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
     let capture = output.capture();
     let heard = output.heard();
-    let player = AudioPlayer::spawn(rx, tx, deck, gate, Box::new(output), heard)?;
+    let player = AudioPlayer::spawn(rx, tx, deck, gate, Box::new(output), heard, false)?;
     Ok((player, Capture::Fake(capture)))
 }
 

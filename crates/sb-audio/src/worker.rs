@@ -13,6 +13,8 @@ use sb_decode::Engine;
 use crate::deck::{self, Deck, Feed, Playhead};
 use crate::decoder::{self, DecoderHandle};
 use crate::output::OutputEngine;
+#[cfg(feature = "pipewire-output")]
+use crate::output_devices::OutputRoute;
 
 /// How often the worker checks whether the tail of the file has been heard.
 const TAIL_POLL: Duration = Duration::from_millis(5);
@@ -59,6 +61,19 @@ pub(crate) enum Msg {
         epoch: u64,
         reason: String,
     },
+    /// A non-fatal output notice (ADR-0052): a selection failed and the engine fell back
+    /// to the default routing. Reported as `AdapterEvent::OutputError` without failing
+    /// the track.
+    #[cfg(feature = "pipewire-output")]
+    OutputNotice {
+        reason: String,
+    },
+    /// Selects the output route (ADR-0052); forwarded to the engine in every phase, so
+    /// the next start applies it too. Carries no sequence number: it does not touch the
+    /// playhead. Only the PipeWire build constructs it (the fake engine has no
+    /// selectable outputs).
+    #[cfg(feature = "pipewire-output")]
+    SelectOutput(OutputRoute),
     /// The feed reached the end of the file with no loop region.
     Tail,
     Shutdown,
@@ -112,6 +127,17 @@ impl Gate {
         if *current == generation {
             self.sink.emit(event);
         }
+    }
+
+    /// Emits an event that is not scoped to a load generation (ADR-0052 output notices).
+    #[cfg(feature = "pipewire-output")]
+    pub fn emit_unscoped(&self, event: AdapterEvent) {
+        self.sink.emit(event);
+    }
+
+    /// The sink, for handles that emit through the same event path (ADR-0052).
+    pub fn sink(&self) -> EventSink {
+        self.sink.clone()
     }
 }
 
@@ -255,6 +281,15 @@ impl Worker {
                     if let Some(track) = self.current_track().cloned() {
                         self.fail(&track, &format!("audio output: {reason}"));
                     }
+                }
+                #[cfg(feature = "pipewire-output")]
+                Some(Msg::OutputNotice { reason }) => {
+                    self.gate
+                        .emit_unscoped(AdapterEvent::OutputError { message: reason });
+                }
+                #[cfg(feature = "pipewire-output")]
+                Some(Msg::SelectOutput(route)) => {
+                    self.output.select_output(route);
                 }
                 Some(_) | None => {}
             }

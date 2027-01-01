@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use sb_audio::AudioPlayer;
 use sb_core::conformance::{Content, FixtureDir, FixtureSpec, Format};
-use sb_core::{AdapterEvent, Player, event_channel};
+use sb_core::{AdapterEvent, OutputDevices, Player, event_channel};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -201,6 +201,212 @@ fn position_tracks_wall_clock_at_a_non_graph_rate() {
                 break;
             }
             Some(_) => {}
+        }
+    }
+}
+
+/// ADR-0052: the output enumeration lists the session's sinks with their channel pairs,
+/// and a selection that cannot be honored (a target id no device answers to) falls back
+/// to the default routing with an `OutputError` notice instead of failing the load.
+#[test]
+fn enumeration_lists_the_session_sinks() {
+    if std::env::var("SB_PIPEWIRE_TEST").as_deref() != Ok("1") {
+        eprintln!("skipping: SB_PIPEWIRE_TEST is not 1 (needs the live session daemon)");
+        return;
+    }
+    // SAFETY: all tests in this binary set the same value before their players spawn.
+    unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "pipewire") };
+
+    let (sink, queue, _wake) = event_channel();
+    let mut player = AudioPlayer::new(sink).expect("player on the PipeWire engine");
+    let mut outputs = player.output_devices();
+
+    outputs.refresh();
+    let started = Instant::now();
+    let targets = loop {
+        assert!(
+            started.elapsed() < TIMEOUT,
+            "no OutputsListed event arrived"
+        );
+        match queue.recv_timeout(Duration::from_millis(50)) {
+            Some(AdapterEvent::OutputsListed { targets }) => break targets,
+            Some(AdapterEvent::OutputError { message }) => {
+                panic!("enumeration failed: {message}")
+            }
+            Some(_) => {}
+            None => {}
+        }
+    };
+    assert!(
+        !targets.is_empty(),
+        "the session has at least one output sink"
+    );
+    for target in &targets {
+        assert!(!target.id.is_empty(), "every target carries an id");
+        assert!(
+            !target.device.is_empty(),
+            "every target carries a device name"
+        );
+    }
+    eprintln!(
+        "enumerated {} targets: {:?}",
+        targets.len(),
+        targets
+            .iter()
+            .map(|t| (&t.device, t.channels))
+            .collect::<Vec<_>>()
+    );
+
+    // A target no device answers to: the session manager ignores the unresolvable
+    // target.object and links the stream to the default sink anyway (verified with a
+    // silent pw-cat probe, 2027-01-01), so the load must complete with no PlayerError.
+    outputs.select(Some("alsa_output.no-such-device"));
+    let dir = FixtureDir::new().expect("fixture dir");
+    let spec = FixtureSpec {
+        format: Format::Wav16,
+        sample_rate: 48_000,
+        channels: 2,
+        frames: 48_000,
+        content: Content::Impulse { at: 48_000 - 1 },
+    };
+    let fixture = dir.write("pw-live-bad-target", spec).expect("fixture");
+    player.load(&fixture.path, true);
+
+    let started = Instant::now();
+    loop {
+        assert!(
+            started.elapsed() < TIMEOUT,
+            "the load never completed on a broken selected route"
+        );
+        match queue.recv_timeout(Duration::from_millis(50)) {
+            Some(AdapterEvent::PlayerError { .. }) => {
+                panic!("a broken selected route must not fail the load")
+            }
+            Some(AdapterEvent::Loaded { .. }) => break,
+            _ => {}
+        }
+    }
+}
+
+/// ADR-0052: switching the output mid-playback keeps the deck timeline continuous — the
+/// position never resets and keeps advancing — and switching back to the default routing
+/// works too. The fixture is digital silence (the impulse sits on the last frame), so
+/// nothing audible reaches any monitor, whichever sink the switch lands on.
+#[test]
+fn output_switch_keeps_the_timeline_continuous() {
+    if std::env::var("SB_PIPEWIRE_TEST").as_deref() != Ok("1") {
+        eprintln!("skipping: SB_PIPEWIRE_TEST is not 1 (needs the live session daemon)");
+        return;
+    }
+    // SAFETY: all tests in this binary set the same value before their players spawn.
+    unsafe { std::env::set_var("SB_AUDIO_OUTPUT", "pipewire") };
+
+    let dir = FixtureDir::new().expect("fixture dir");
+    let spec = FixtureSpec {
+        format: Format::Wav16,
+        sample_rate: 48_000,
+        channels: 2,
+        frames: 48_000 * 6,
+        content: Content::Impulse { at: 48_000 * 6 - 1 },
+    };
+    let fixture = dir.write("pw-live-switch", spec).expect("fixture");
+
+    let (sink, queue, _wake) = event_channel();
+    let mut player = AudioPlayer::new(sink).expect("player on the PipeWire engine");
+    let mut outputs = player.output_devices();
+
+    outputs.refresh();
+    let started = Instant::now();
+    let targets = loop {
+        assert!(
+            started.elapsed() < TIMEOUT,
+            "no OutputsListed event arrived"
+        );
+        if let Some(AdapterEvent::OutputsListed { targets }) =
+            queue.recv_timeout(Duration::from_millis(50))
+        {
+            break targets;
+        }
+    };
+    assert!(
+        !targets.is_empty(),
+        "the session has at least one output sink"
+    );
+    // Prefer a channel-pair target (a multi-channel device), else any target.
+    let target = targets
+        .iter()
+        .find(|t| t.channels.is_some())
+        .unwrap_or(&targets[0]);
+    eprintln!("switching to {} {:?}", target.device, target.channels);
+
+    player.load(&fixture.path, true);
+    // Wait until the position advances, then switch.
+    let started = Instant::now();
+    let before = loop {
+        assert!(started.elapsed() < TIMEOUT, "the position never advanced");
+        if let Some(e) = queue.recv_timeout(Duration::from_millis(20))
+            && matches!(e, AdapterEvent::PlayerError { .. })
+        {
+            panic!("player error before the switch: {e:?}");
+        }
+        let position = player.position().map_or(0, |f| f.0);
+        if position > 24_000 {
+            break position;
+        }
+    };
+
+    outputs.select(Some(&target.id));
+    // The switch must not fail, reset the position, or stop the advance.
+    let switched = Instant::now();
+    let after = loop {
+        assert!(switched.elapsed() < TIMEOUT, "timed out after the switch");
+        if let Some(e) = queue.recv_timeout(Duration::from_millis(20)) {
+            match e {
+                AdapterEvent::PlayerError { .. } => panic!("player error across the switch: {e:?}"),
+                AdapterEvent::OutputError { message } => {
+                    panic!("the switch was refused: {message}")
+                }
+                _ => {}
+            }
+        }
+        let position = player.position().map_or(0, |f| f.0);
+        if switched.elapsed() >= Duration::from_millis(500) {
+            break position;
+        }
+    };
+    assert!(
+        after >= before,
+        "the position went backwards across the switch: {before} -> {after}"
+    );
+    assert!(
+        after > before + 8_000,
+        "the position did not keep advancing across the switch: {before} -> {after}"
+    );
+
+    // Back to the default routing: same guarantees.
+    outputs.select(None);
+    let started = Instant::now();
+    loop {
+        assert!(
+            started.elapsed() < TIMEOUT,
+            "timed out after switching back"
+        );
+        if let Some(e) = queue.recv_timeout(Duration::from_millis(20)) {
+            match e {
+                AdapterEvent::PlayerError { .. } => {
+                    panic!("player error switching back: {e:?}")
+                }
+                AdapterEvent::OutputError { message } => {
+                    panic!("switching back was refused: {message}")
+                }
+                AdapterEvent::PlaybackEnded { .. } => break,
+                _ => {}
+            }
+        }
+        if started.elapsed() >= Duration::from_millis(500)
+            && player.position().map_or(0, |f| f.0) >= after
+        {
+            break;
         }
     }
 }
