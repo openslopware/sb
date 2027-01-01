@@ -1,6 +1,15 @@
+> **SUPERSEDED IN PART by ADR-0053** — Decision 5's sync sketch ("sync v1 =
+> tempo-match when the master's reading is unambiguous, then the user nudges the
+> absolute position") is replaced by [ADR-0053](0053-player-sync.md): follow chosen
+> per follower with no master, automatic phase hold via temporary rate offsets, and
+> quantized jump-align. The rate/phase math (effective BPM = source tempo × rate;
+> phase = (position − grid origin) mod period / period) and both nudge mechanisms
+> (temporary rate offset via `set_rate`, sample-exact `seek`) still stand and are
+> built on unchanged. Body unchanged for history.
+
 # ADR-0040: Manual playback rate (varispeed) first; pitch correction and beat sync reserved
 
-- Status: accepted
+- Status: accepted; decision 5's sync sketch superseded in part by ADR-0053 (the rate/phase math and nudge mechanisms stand)
 - Date: 2026-12-26
 - View: adr_0040 (`architecture/images/adr/adr_0040.png`)
 - Extends: ADR-0008 (sample-frame timeline), ADR-0009 (in-memory deck), ADR-0023 (vinyl scrub),

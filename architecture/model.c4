@@ -55,7 +55,8 @@ model {
       technology 'Rust library'
       link ./adr/0001-hexagonal-core.md 'ADR-0001'
       link ./adr/0052-output-device-selection.md 'ADR-0052'
-      metadata { adr 'ADR-0001, ADR-0052' }
+      link ./adr/0053-player-sync.md 'ADR-0053'
+      metadata { adr 'ADR-0001, ADR-0052, ADR-0053' }
     }
 
     app = container 'sb-app' {
@@ -103,7 +104,7 @@ model {
       }
 
       sync = component 'Player sync' {
-        #proposed
+        #accepted
         description 'Sync between instances, one-to-many and chained: each follower chooses one leader and any number of followers may subscribe to the same leader (no master; the leader never changes behavior because it is followed), session-scoped; wrapped phase error from beat maps corrected with temporary rate offsets through the Player port; quantized jump-align on join/re-entry; quantized phase-aligned start when the follower presses play; transport never propagates in either direction — stops never mirror (handover), no player is ever auto-started or auto-paused, follow-select never changes transport; status-bar sync pill + popup and the phase badge are core-owned ViewModel state'
         technology 'sb-app'
         link ./adr/0053-player-sync.md 'ADR-0053'
@@ -333,8 +334,8 @@ model {
       metadata { adr 'ADR-0004' }
     }
 
-    peerSync = container 'sb-sync (proposed)' {
-      #proposed
+    peerSync = container 'sb-sync' {
+      #accepted
       description 'Player sync adapter: one UDP heartbeat message at 10 Hz (loopback broadcast in v1, subnet broadcast/multicast later) exchanging beat maps — monotonic send time, beat phase, BPM, output latency, transport state (empty/paused/playing/ended) — plus protocol version, peer id, name and follow target; state not events, loss self-heals on the next heartbeat, peer lost after three missed heartbeats; beat maps not timestamps, so no clock synchronization is needed; implements the SyncPeer port from sb-core; backend terms stay inside this crate'
       technology 'Rust, UDP'
       link ./adr/0053-player-sync.md 'ADR-0053'
@@ -796,30 +797,30 @@ model {
     metadata { adr 'ADR-0052' }
   }
   user -> sb.egui 'picks the sync peer from the status-bar popup' {
-    #proposed
+    #accepted
     link ./adr/0053-player-sync.md 'ADR-0053'
     metadata { adr 'ADR-0053' }
   }
   sb.egui -> sb.app 'SelectSyncPeer / Unfollow actions' {
-    #proposed
+    #accepted
     technology 'Input::Action'
     link ./adr/0053-player-sync.md 'ADR-0053'
     metadata { adr 'ADR-0053' }
   }
   sb.app.sync -> sb.peerSync 'follow(peer) / unfollow; reads peer tempo, phase, transport state' {
-    #proposed
+    #accepted
     technology 'SyncPeer port'
     link ./adr/0053-player-sync.md 'ADR-0053'
     metadata { adr 'ADR-0053' }
   }
   sb.peerSync -[async]-> sb.app.sync 'peers discovered/lost, beat maps, errors' {
-    #proposed
+    #accepted
     technology 'EventSink'
     link ./adr/0053-player-sync.md 'ADR-0053'
     metadata { adr 'ADR-0053' }
   }
   sb.app.sync -> sb.audio 'set_rate offset (tempo match + phase hold) and seek (quantized jump-align) while following' {
-    #proposed
+    #accepted
     technology 'Player port'
     link ./adr/0053-player-sync.md 'ADR-0053'
     metadata { adr 'ADR-0053' }
@@ -1012,7 +1013,7 @@ model {
   }
   sb.audio -[depends]-> sb.core 'implements Player'
   sb.peerSync -[depends]-> sb.core 'implements SyncPeer' {
-    #proposed
+    #accepted
     link ./adr/0053-player-sync.md 'ADR-0053'
     metadata { adr 'ADR-0053' }
   }

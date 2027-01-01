@@ -1,6 +1,6 @@
 # ADR-0053: Player sync — shared tempo and beat phase between instances
 
-- Status: proposed
+- Status: accepted
 - Date: 2027-01-01
 - View: adr_0053 (`architecture/images/adr/adr_0053.png`)
 - Builds on: ADR-0001 (hexagonal core), ADR-0005 (sync core, asynchronous adapters),
@@ -8,9 +8,9 @@
   rate — the rate/phase math this builds on), ADR-0041 (bindings live in code),
   ADR-0047 (toggleable view panes — layout vocabulary), ADR-0052 (status-bar pill +
   popup pattern)
-- Supersedes in part, on acceptance: ADR-0040 decision 5's sync sketch (master-based
+- Supersedes in part: ADR-0040 decision 5's sync sketch (master-based
   tempo-match plus manual position nudge) and ADR-0043 decision 4's deferral of
-  beat-phase sync — status-note amendments to those ADRs land with this ADR's
+  beat-phase sync — status-note amendments to those ADRs landed with this
   acceptance, bodies unchanged
 
 ## Context
@@ -152,9 +152,10 @@ a second adapter behind the same port.
   fake output engine gives headless conformance runs; two or more real instances on
   one machine are the smoke test (one leader, several followers). `make check` green
   before handoff.
-- On acceptance: status-note amendments to ADR-0040 (decision 5) and ADR-0043
-  (decision 4) pointing here; the LikeC4 mirror moves this ADR's elements to
-  `#accepted` (and `sb-core` gains the port link/metadata, as ADR-0052 did).
+- Status-note amendments to ADR-0040 (decision 5) and ADR-0043 (decision 4) landed
+  with this acceptance (bodies unchanged); the LikeC4 mirror moved this ADR's
+  elements to `#accepted` and `sb-core` gained the port link/metadata, as ADR-0052
+  did.
 - Bindings are features here, never keys (ADR-0041): toggle-sync-popup (Global),
   popup cursor/confirm/cancel, name-edit — they land in `crates/sb-app/src/keymap.rs`
   and the README key table at implementation.
