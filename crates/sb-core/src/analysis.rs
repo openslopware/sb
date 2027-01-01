@@ -193,6 +193,118 @@ impl TempoMap {
             .min_by(|(a, _), (b, _)| gap(*a).total_cmp(&gap(*b)))
             .map(|(_, span)| span)
     }
+
+    /// The regions of the continuous sync phase reference (ADR-0053). Per-span beat grids
+    /// are estimated independently and jump at span boundaries — real maps jump at every
+    /// boundary — so the sync phase chains each confident span's grid onto the previous
+    /// one: within a region the phase is `chain + (frame - origin) / period`, and `chain`
+    /// absorbs each boundary jump so the phase stays continuous while each span keeps its
+    /// local tempo. Spans below the confidence floor extend the previous region (the grid
+    /// mode inheritance), and frames before the first confident span have no reference.
+    fn sync_regions(&self, rate: u32, min_confidence: f32) -> Vec<SyncRegion> {
+        let mut regions: Vec<SyncRegion> = Vec::new();
+        let mut chain = 0.0f64;
+        let mut open: Option<SyncRegion> = None;
+        for (index, span) in self.spans.iter().enumerate() {
+            let end = self
+                .spans
+                .get(index + 1)
+                .map_or(u64::MAX, |next| next.start);
+            match span.beat_grid(min_confidence, rate) {
+                Some(beat) => {
+                    let period = span.period_frames(rate);
+                    let origin = span.start as f64 + f64::from(beat.offset);
+                    if let Some(prev) = open.take() {
+                        // Chain the new grid onto the previous one at this boundary.
+                        let b = span.start as f64;
+                        chain += (b - prev.origin) / prev.period - (b - origin) / period;
+                        regions.push(SyncRegion {
+                            end: span.start,
+                            ..prev
+                        });
+                    }
+                    open = Some(SyncRegion {
+                        start: span.start,
+                        end,
+                        origin,
+                        period,
+                        chain,
+                        bpm: span.bpm,
+                    });
+                }
+                None => {
+                    if let Some(region) = open.as_mut() {
+                        region.end = end;
+                    }
+                }
+            }
+        }
+        if let Some(region) = open {
+            regions.push(region);
+        }
+        regions
+    }
+
+    /// The continuous sync phase at source frame `frame` (ADR-0053), `0.0..1.0`, and the
+    /// local tempo there. `None` when no confident grid covers the frame. Both instances
+    /// compute the same function from the same map, so their phases are comparable.
+    pub fn sync_phase(&self, frame: u64, rate: u32, min_confidence: f32) -> Option<(f32, f32)> {
+        let region = self
+            .sync_regions(rate, min_confidence)
+            .into_iter()
+            .find(|r| frame >= r.start && frame < r.end)?;
+        let phase = (region.chain + (frame as f64 - region.origin) / region.period).rem_euclid(1.0);
+        Some((phase as f32, region.bpm))
+    }
+
+    /// The source frame nearest `near` whose sync phase equals `target` (ADR-0053
+    /// jump-align), clamped to `frames`. `None` when no confident grid exists.
+    pub fn frame_at_sync_phase(
+        &self,
+        target: f32,
+        near: u64,
+        rate: u32,
+        min_confidence: f32,
+        frames: u64,
+    ) -> Option<u64> {
+        let target = f64::from(target).rem_euclid(1.0);
+        let mut best: Option<(u64, u64)> = None;
+        for region in self.sync_regions(rate, min_confidence) {
+            // phase(f) = (chain + (f - origin) / period) mod 1 == target
+            // <=> f = origin + (target - chain + k) * period for integer k in the region.
+            let base = region.origin + (target - region.chain).rem_euclid(1.0) * region.period;
+            let k_near = ((near as f64 - base) / region.period).round() as i64;
+            let k_min = ((region.start as f64 - base) / region.period).ceil() as i64;
+            let k_max = ((region.end.min(frames) as f64 - base) / region.period).floor() as i64;
+            let lo = (k_near - 2).max(k_min);
+            let hi = (k_near + 2).min(k_max);
+            for k in lo..=hi {
+                let f = (base + k as f64 * region.period).round() as i64;
+                if f < 0 || f as u64 >= frames {
+                    continue;
+                }
+                let f = f as u64;
+                let dist = f.abs_diff(near);
+                if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                    best = Some((f, dist));
+                }
+            }
+        }
+        best.map(|(frame, _)| frame)
+    }
+}
+
+/// One region of the continuous sync phase reference (ADR-0053): `start..end` source
+/// frames governed by `origin`/`period`, with `chain` the accumulated beat offset that
+/// keeps the phase continuous across region boundaries.
+#[derive(Copy, Clone, Debug)]
+struct SyncRegion {
+    start: u64,
+    end: u64,
+    origin: f64,
+    period: f64,
+    chain: f64,
+    bpm: f32,
 }
 
 /// Emits the beats of `span`'s grid inside `start..end` at `rate`, shifted by `phase_shift`
@@ -815,5 +927,108 @@ mod tests {
                 "bpm {bpm}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_phase_tests {
+    use super::*;
+
+    fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: 1.0,
+            }),
+        }
+    }
+
+    fn make_map(spans: Vec<TempoSpan>) -> TempoMap {
+        TempoMap { spans }
+    }
+
+    #[test]
+    fn sync_phase_is_continuous_across_a_discontinuous_boundary() {
+        // Span 0: origin 0, period 24000 (120 BPM at 48 kHz). Span 1 starts at 24000
+        // with origin 36000: the raw per-span phase jumps from ~1.0 to 0.5 there.
+        let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)]);
+        let (before, _) = map.sync_phase(23999, 48_000, 0.1).unwrap();
+        let (at, _) = map.sync_phase(24000, 48_000, 0.1).unwrap();
+        let (after, _) = map.sync_phase(24001, 48_000, 0.1).unwrap();
+        assert!(before > 0.99, "before: {before}");
+        assert!(at < 0.01 || at > 0.99, "at: {at}");
+        assert!(after < 0.01, "after: {after}");
+        // The raw per-span formula would jump to 0.5 at the boundary.
+        let raw = (24000f64 - 36000.0).rem_euclid(24000.0) / 24000.0;
+        assert!((raw - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sync_phase_tracks_the_local_tempo() {
+        // Second span at 60 BPM: the phase advances half as fast there.
+        let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 60.0, 0.0)]);
+        let (p0, b0) = map.sync_phase(12000, 48_000, 0.1).unwrap();
+        let (p1, b1) = map.sync_phase(24000 + 12000, 48_000, 0.1).unwrap();
+        assert_eq!(b0, 120.0);
+        assert_eq!(b1, 60.0);
+        // 12000 frames into the 60 BPM span (period 48000) is a quarter beat, chained
+        // continuously from the boundary phase.
+        let (boundary, _) = map.sync_phase(24000, 48_000, 0.1).unwrap();
+        let expected = (boundary + 0.25).rem_euclid(1.0);
+        assert!((p1 - expected).abs() < 1e-5, "{p1} vs {expected}");
+        assert!((p0 - 0.5).abs() < 1e-5, "{p0}");
+    }
+
+    #[test]
+    fn sync_phase_extends_confident_grids_across_unconfident_spans() {
+        let mut weak = span(24000, 120.0, 0.0);
+        weak.confidence = 0.0;
+        let map = make_map(vec![span(0, 120.0, 0.0), weak, span(48000, 120.0, 0.0)]);
+        // Inside the weak span the first grid still governs, continuously.
+        let (p, b) = map.sync_phase(36000, 48_000, 0.1).unwrap();
+        assert_eq!(b, 120.0);
+        assert!((p - 0.5).abs() < 1e-5, "{p}");
+        // Before the first confident span there is no reference.
+        let map = make_map(vec![
+            {
+                let mut s = span(0, 120.0, 0.0);
+                s.confidence = 0.0;
+                s
+            },
+            span(24000, 120.0, 0.0),
+        ]);
+        assert!(map.sync_phase(100, 48_000, 0.1).is_none());
+        assert!(map.sync_phase(24000, 48_000, 0.1).is_some());
+    }
+
+    #[test]
+    fn frame_at_sync_phase_round_trips_and_picks_the_nearest() {
+        let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)]);
+        for target in [0.0, 0.25, 0.5, 0.75, 0.9] {
+            let f = map
+                .frame_at_sync_phase(target, 30000, 48_000, 0.1, 96000)
+                .unwrap();
+            let (phase, _) = map.sync_phase(f, 48_000, 0.1).unwrap();
+            let d = (phase - target + 0.5).rem_euclid(1.0) - 0.5;
+            assert!(d.abs() < 0.001, "target {target}: frame {f} phase {phase}");
+        }
+        // Nearest to `near`, clamped to the file.
+        let f = map
+            .frame_at_sync_phase(0.25, 100, 48_000, 0.1, 30000)
+            .unwrap();
+        assert!(f <= 30000, "clamped: {f}");
+        let (phase, _) = map.sync_phase(f, 48_000, 0.1).unwrap();
+        assert!((phase - 0.25).abs() < 0.001, "{phase}");
+        // No grid at all: None.
+        let empty = make_map(vec![]);
+        assert!(
+            empty
+                .frame_at_sync_phase(0.5, 0, 48_000, 0.1, 1000)
+                .is_none()
+        );
+        assert!(empty.sync_phase(0, 48_000, 0.1).is_none());
     }
 }

@@ -2,7 +2,8 @@
 
 - Status: accepted (wording amended at implementation: v1 uses loopback multicast —
   broadcast does not deliver on the Linux loopback; the heartbeat timestamp is the
-  phase sample time, not the send time)
+  phase sample time, not the send time; decision 4's phase is chained across tempo-map
+  spans for continuity)
 - Date: 2027-01-01
 - View: adr_0053 (`architecture/images/adr/adr_0053.png`)
 - Builds on: ADR-0001 (hexagonal core), ADR-0005 (sync core, asynchronous adapters),
@@ -73,14 +74,18 @@ a second adapter behind the same port.
    commands. Cycles are refused (they would set up dueling phase controllers). The
    follower is a passive consumer.
 
-4. **Phase and tempo math.** Unchanged in kind from ADR-0040 decision 5: effective
-   BPM = source tempo under the playhead × rate; beat phase = (position − grid
-   origin) mod period / period, rate-independent. The follower computes the wrapped
-   phase error in beats, converts to time via BPM, and corrects with a **temporary
-   rate offset** through `set_rate` (proportional, clamped to a few percent around
-   the tempo-match rate) — smooth hold, no audible jumps. Join and re-entry
-   alignment use a **quantized jump** (seek to phase alignment at the next beat
-   boundary); the gradual-converge alternative is recorded below. The sender emits
+4. **Phase and tempo math.** Effective BPM = source tempo under the playhead × rate;
+   beat phase is rate-independent. Per-span beat grids are estimated independently and
+   jump at span boundaries (real maps jump at every one — the analyzer emits a span per
+   ~2 beats), so the sync phase **chains each span's grid onto the previous one**
+   (`TempoMap::sync_phase`): within a span the phase follows that span's grid and local
+   tempo, and the chain offset absorbs each boundary jump so the phase is continuous.
+   Both instances compute the same deterministic function from the same map. The
+   follower computes the wrapped phase error in beats, converts to time via BPM, and
+   corrects with a **temporary rate offset** through `set_rate` (proportional, clamped
+   to a few percent around the tempo-match rate) — smooth hold, no audible jumps. Join
+   and re-entry alignment use a **quantized jump** (seek to phase alignment at the next
+   beat boundary); the gradual-converge alternative is recorded below. The sender emits
    *predicted* phase: `position()` refreshes only at process-callback boundaries
    (~256 ms) and is latency-compensated approximately, so raw samples would
    quantize the control signal; prediction interpolates between boundaries with the

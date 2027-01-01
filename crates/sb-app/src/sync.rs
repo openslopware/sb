@@ -4,10 +4,11 @@
 //! is unit-testable without the app.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sb_core::{
-    Basis, Frame, MAX_RATE, MIN_RATE, PeerTransport, PhaseState, SyncPeer, TempoReading,
+    Basis, Frame, MAX_RATE, MIN_RATE, PeerTransport, PhaseState, SyncPeer, TempoMap, TempoReading,
 };
 
 use crate::hold;
@@ -76,43 +77,33 @@ impl Default for SyncState {
     }
 }
 
-/// A usable beat grid at a source frame (ADR-0040's rate-independent formula): the source
-/// tempo, the phase within the beat, and the grid geometry the align math needs.
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// The continuous sync phase at a source frame (ADR-0053): the phase, the local tempo,
+/// and the map for align lookups. The phase chains across tempo-map spans (sb-core
+/// `TempoMap::sync_phase`) because per-span grids jump at every boundary.
+#[derive(Clone, Debug)]
 pub(crate) struct Grid {
-    /// Source tempo (BPM) of the span at the playhead.
-    pub bpm: f32,
     /// Phase within the beat at the sampled frame, `0.0..1.0`.
     pub phase: f32,
-    /// Source frame of the grid's beat zero.
-    pub origin: f32,
-    /// Source frames per beat.
-    pub period: f32,
+    /// Local tempo (BPM) at the sampled frame.
+    pub bpm: f32,
+    /// The tempo map the phase was computed from, for align lookups.
+    pub map: Arc<TempoMap>,
 }
 
-/// The beat grid at source frame `at` (ADR-0034/0040): the confident Signal reading's map
-/// span there, with its grid. `None` when no usable grid exists — sync is unavailable for
-/// the track then (a name-only BPM reading has no grid origin to phase against).
+/// The continuous sync phase at source frame `at` (ADR-0053): the confident Signal
+/// reading's map, chained across spans. `None` when no usable grid covers the frame —
+/// sync is unavailable for the track then.
 pub(crate) fn grid_at(readings: &[TempoReading], at: u64, sample_rate: u32) -> Option<Grid> {
     let signal = readings.iter().find(|r| r.tempo.basis == Basis::Signal)?;
-    let span = signal.tempo.map.as_ref()?.at(at)?;
-    let beat = span.beat?;
-    if span.confidence < hold::MIN_CONFIDENCE
-        || beat.confidence < hold::MIN_CONFIDENCE
-        || !span.bpm.is_finite()
-        || span.bpm <= 0.0
-        || sample_rate == 0
-    {
+    let map = signal.tempo.map.as_ref()?;
+    if sample_rate == 0 {
         return None;
     }
-    let period = 60.0 / span.bpm * sample_rate as f32;
-    let origin = span.start as f32 + beat.offset;
-    let phase = (at as f32 - origin).rem_euclid(period) / period;
+    let (phase, bpm) = map.sync_phase(at, sample_rate, hold::MIN_CONFIDENCE)?;
     Some(Grid {
-        bpm: span.bpm,
         phase,
-        origin,
-        period,
+        bpm,
+        map: map.clone(),
     })
 }
 
@@ -153,21 +144,6 @@ pub(crate) fn leader_phase_now(peer: &SyncPeer, now: Instant) -> Option<f32> {
     }
     let dt = now.saturating_duration_since(peer.at).as_secs_f32();
     Some((peer.phase + dt * bpm / 60.0).rem_euclid(1.0))
-}
-
-/// The jump-align seek target (ADR-0053): the nearest frame whose phase equals `target`,
-/// clamped to the file's valid matches (never to a frame with the wrong phase). Seeking
-/// there puts both players in phase at once; at a matched tempo they then stay in phase,
-/// so the next beat boundary arrives together.
-pub(crate) fn align_frame(from: Frame, target: f32, grid: &Grid, frames: u64) -> Frame {
-    let base = grid.origin + target.rem_euclid(1.0) * grid.period;
-    let raw = (from.0 as f32 - base) / grid.period;
-    // Clamp the period index to the matches inside the file, so the result always has
-    // the target phase instead of clamping to a frame with the wrong one.
-    let k_min = ((0.0 - base) / grid.period).ceil();
-    let k_max = ((frames as f32 - base) / grid.period).floor();
-    let k = raw.round().clamp(k_min, k_max);
-    Frame((base + k * grid.period).round().clamp(0.0, frames as f32) as u64)
 }
 
 /// The rate the phase hold applies (ADR-0053): the tempo-match rate plus a proportional
@@ -232,6 +208,18 @@ mod tests {
         }
     }
 
+    fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: 1.0,
+            }),
+        }
+    }
+
     #[test]
     fn grid_phase_is_rate_independent_and_wraps() {
         // 120 BPM at 48 kHz: 24000 source frames per beat, grid origin at frame 1000.
@@ -239,8 +227,6 @@ mod tests {
         let grid = grid_at(&readings, 1000 + 6000, 48_000).unwrap();
         assert_eq!(grid.bpm, 120.0);
         assert_eq!(grid.phase, 0.25, "quarter beat in");
-        assert_eq!(grid.period, 24000.0);
-        assert_eq!(grid.origin, 1000.0);
         // Past the beat, the phase wraps.
         let grid = grid_at(&readings, 1000 + 24000 + 12000, 48_000).unwrap();
         assert_eq!(grid.phase, 0.5);
@@ -289,6 +275,40 @@ mod tests {
     }
 
     #[test]
+    fn grid_phase_is_continuous_across_span_boundaries() {
+        // Regression: per-span grids jump at boundaries (real maps jump at every one).
+        // Span 0: origin 0, period 24000. Span 1 starts at 24000 with origin 36000, so
+        // the raw per-span phase jumps from ~1.0 to 0.5 at the boundary; the chained
+        // phase must stay continuous.
+        let readings = [TempoReading {
+            tempo: Tempo {
+                basis: Basis::Signal,
+                bpm: 120.0,
+                map: Some(Arc::new(TempoMap {
+                    spans: vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)],
+                })),
+            },
+            confidence: Some(1.0),
+        }];
+        let before = grid_at(&readings, 23999, 48_000).unwrap();
+        let at = grid_at(&readings, 24000, 48_000).unwrap();
+        let after = grid_at(&readings, 24001, 48_000).unwrap();
+        assert!(before.phase > 0.99, "before: {}", before.phase);
+        assert!(
+            at.phase < 0.01 || at.phase > 0.99,
+            "at boundary: {}",
+            at.phase
+        );
+        assert!(after.phase < 0.01, "after: {}", after.phase);
+        // The raw per-span formula would have jumped to 0.5 here.
+        let raw_after = (24000f32 - 36000.0).rem_euclid(24000.0) / 24000.0;
+        assert!(
+            (raw_after - 0.5).abs() < 1e-6,
+            "raw formula jumps: {raw_after}"
+        );
+    }
+
+    #[test]
     fn wrap_beats_maps_to_the_nearest_side() {
         assert_eq!(wrap_beats(0.25), 0.25);
         assert_eq!(wrap_beats(0.75), -0.25);
@@ -317,33 +337,6 @@ mod tests {
         peer.transport = PeerTransport::Playing;
         peer.bpm = None;
         assert!(leader_phase_now(&peer, now).is_none());
-    }
-
-    #[test]
-    fn align_frame_picks_the_nearest_matching_frame() {
-        let grid = Grid {
-            bpm: 120.0,
-            phase: 0.0,
-            origin: 1000.0,
-            period: 24000.0,
-        };
-        // Target phase 0.25: matches sit at 1000 + 0.25 * 24000 + k * 24000 = 7000 + k*24000.
-        assert_eq!(align_frame(Frame(1000), 0.25, &grid, 100_000), Frame(7000));
-        // Already on a match: no jump.
-        assert_eq!(align_frame(Frame(7000), 0.25, &grid, 100_000), Frame(7000));
-        // Past it, the nearest match can be behind (half a beat back).
-        assert_eq!(align_frame(Frame(8000), 0.25, &grid, 100_000), Frame(7000));
-        assert_eq!(
-            align_frame(Frame(20_000), 0.25, &grid, 100_000),
-            Frame(31_000)
-        );
-        // Clamped to the file's valid matches, never to a wrong-phase frame.
-        assert_eq!(
-            align_frame(Frame(99_000), 0.25, &grid, 50_000),
-            Frame(31_000)
-        );
-        // Target 0.9 from frame 0: the nearest valid match is ahead, not clamped to 0.
-        assert_eq!(align_frame(Frame(0), 0.9, &grid, 100_000), Frame(22_600));
     }
 
     #[test]

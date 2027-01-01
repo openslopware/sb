@@ -1694,7 +1694,13 @@ impl App {
             sample_rate,
             now,
         ));
-        cur.pending_seek = Some(sync::align_frame(from, target, &grid, frames));
+        let Some(to) =
+            grid.map
+                .frame_at_sync_phase(target, from.0, sample_rate, hold::MIN_CONFIDENCE, frames)
+        else {
+            return;
+        };
+        cur.pending_seek = Some(Frame(to));
         self.flush_seek();
     }
 
@@ -1729,7 +1735,13 @@ impl App {
             sample_rate,
             now,
         ));
-        cur.pending_seek = Some(sync::align_frame(from, target, &grid, frames));
+        let Some(to) =
+            grid.map
+                .frame_at_sync_phase(target, from.0, sample_rate, hold::MIN_CONFIDENCE, frames)
+        else {
+            return;
+        };
+        cur.pending_seek = Some(Frame(to));
         self.flush_seek();
     }
 
@@ -1879,7 +1891,7 @@ impl App {
                 format!("sync: {glyph} {}", self.peer_name(id))
             }
         };
-        let own = self.own_grid(now);
+        let own_phase = self.own_grid(now).map(|(grid, _, _)| grid.phase);
         let own_playing = self
             .current
             .as_ref()
@@ -1901,10 +1913,10 @@ impl App {
             // The viewer's signed phase error to this peer, while both play.
             if own_playing
                 && p.transport == PeerTransport::Playing
-                && let (Some((grid, _, _)), Some(target), Some(bpm)) =
-                    (own, sync::leader_phase_now(p, now), p.bpm)
+                && let (Some(own_phase), Some(target), Some(bpm)) =
+                    (own_phase, sync::leader_phase_now(p, now), p.bpm)
             {
-                let error = sync::wrap_beats(grid.phase - target) * 60_000.0 / bpm;
+                let error = sync::wrap_beats(own_phase - target) * 60_000.0 / bpm;
                 detail.push_str(&format!(" · {error:+.0} ms"));
             }
             SyncPeerRow {
