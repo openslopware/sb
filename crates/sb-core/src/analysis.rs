@@ -258,7 +258,9 @@ impl TempoMap {
     }
 
     /// The source frame nearest `near` whose sync phase equals `target` (ADR-0053
-    /// jump-align), clamped to `frames`. `None` when no confident grid exists.
+    /// jump-align), clamped to `frames` and optionally to `bounds` (the active loop
+    /// region, so a resume while looping stays inside the loop). `None` when no
+    /// confident grid covers a matching frame.
     pub fn frame_at_sync_phase(
         &self,
         target: f32,
@@ -266,21 +268,29 @@ impl TempoMap {
         rate: u32,
         min_confidence: f32,
         frames: u64,
+        bounds: Option<Region>,
     ) -> Option<u64> {
         let target = f64::from(target).rem_euclid(1.0);
+        let (lo_bound, hi_bound) =
+            bounds.map_or((0, frames), |r| (r.start().0, r.end().0.min(frames)));
         let mut best: Option<(u64, u64)> = None;
         for region in self.sync_regions(rate, min_confidence) {
             // phase(f) = (chain + (f - origin) / period) mod 1 == target
             // <=> f = origin + (target - chain + k) * period for integer k in the region.
+            let start = region.start.max(lo_bound);
+            let end = region.end.min(hi_bound);
+            if start >= end {
+                continue;
+            }
             let base = region.origin + (target - region.chain).rem_euclid(1.0) * region.period;
             let k_near = ((near as f64 - base) / region.period).round() as i64;
-            let k_min = ((region.start as f64 - base) / region.period).ceil() as i64;
-            let k_max = ((region.end.min(frames) as f64 - base) / region.period).floor() as i64;
+            let k_min = ((start as f64 - base) / region.period).ceil() as i64;
+            let k_max = ((end as f64 - base) / region.period).floor() as i64;
             let lo = (k_near - 2).max(k_min);
             let hi = (k_near + 2).min(k_max);
             for k in lo..=hi {
                 let f = (base + k as f64 * region.period).round() as i64;
-                if f < 0 || f as u64 >= frames {
+                if f < start as i64 || f >= end as i64 {
                     continue;
                 }
                 let f = f as u64;
@@ -1009,7 +1019,7 @@ mod sync_phase_tests {
         let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)]);
         for target in [0.0, 0.25, 0.5, 0.75, 0.9] {
             let f = map
-                .frame_at_sync_phase(target, 30000, 48_000, 0.1, 96000)
+                .frame_at_sync_phase(target, 30000, 48_000, 0.1, 96000, None)
                 .unwrap();
             let (phase, _) = map.sync_phase(f, 48_000, 0.1).unwrap();
             let d = (phase - target + 0.5).rem_euclid(1.0) - 0.5;
@@ -1017,7 +1027,7 @@ mod sync_phase_tests {
         }
         // Nearest to `near`, clamped to the file.
         let f = map
-            .frame_at_sync_phase(0.25, 100, 48_000, 0.1, 30000)
+            .frame_at_sync_phase(0.25, 100, 48_000, 0.1, 30000, None)
             .unwrap();
         assert!(f <= 30000, "clamped: {f}");
         let (phase, _) = map.sync_phase(f, 48_000, 0.1).unwrap();
@@ -1026,9 +1036,63 @@ mod sync_phase_tests {
         let empty = make_map(vec![]);
         assert!(
             empty
-                .frame_at_sync_phase(0.5, 0, 48_000, 0.1, 1000)
+                .frame_at_sync_phase(0.5, 0, 48_000, 0.1, 1000, None)
                 .is_none()
         );
         assert!(empty.sync_phase(0, 48_000, 0.1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod sync_bounds_tests {
+    use super::*;
+    use crate::timeline::Frame;
+
+    fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: 1.0,
+            }),
+        }
+    }
+
+    /// Regression: a resume while looping must not seek outside the loop region — the
+    /// old unbounded search escaped the loop and playback ran to the file end.
+    #[test]
+    fn frame_at_sync_phase_stays_inside_bounds() {
+        // One continuous grid: origin 0, period 24000 (120 BPM at 48 kHz).
+        let map = TempoMap {
+            spans: vec![span(0, 120.0, 0.0)],
+        };
+        let bounds = Region::new(Frame(24000), Frame(48000)).unwrap();
+        // Target phase 0.5 has matches at 12000, 36000, 60000…; near 47000 the nearest
+        // in-bounds match is 36000 (60000 lies outside the bounds).
+        let f = map
+            .frame_at_sync_phase(0.5, 47000, 48_000, 0.1, 96000, Some(bounds))
+            .unwrap();
+        assert!((24000..48000).contains(&f), "inside bounds: {f}");
+        let (phase, _) = map.sync_phase(f, 48_000, 0.1).unwrap();
+        assert!((phase - 0.5).abs() < 0.001, "phase {phase}");
+        // A target whose only nearby matches lie outside the bounds yields none inside.
+        let narrow = Region::new(Frame(1000), Frame(2000)).unwrap();
+        assert!(
+            map.frame_at_sync_phase(0.5, 1500, 48_000, 0.1, 96000, Some(narrow))
+                .is_none(),
+            "no phase-0.5 frame inside a 1000-frame window"
+        );
+        // Unbounded, the nearest match to 55000 is 60000 (outside the loop); bounded,
+        // the search must stay inside and pick 36000.
+        let f = map
+            .frame_at_sync_phase(0.5, 55000, 48_000, 0.1, 96000, None)
+            .unwrap();
+        assert_eq!(f, 60000, "unbounded nearest to 55000");
+        let f = map
+            .frame_at_sync_phase(0.5, 55000, 48_000, 0.1, 96000, Some(bounds))
+            .unwrap();
+        assert_eq!(f, 36000, "bounded nearest to 55000 stays inside");
     }
 }

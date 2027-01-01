@@ -1600,6 +1600,8 @@ impl App {
                 self.sync.held_rate = self.current.as_ref().map_or(1.0, |c| c.rate);
                 self.sync.mode = PhaseState::Aligning;
                 self.ports.sync.follow(Some(&id));
+                // Snap an active loop to the beat grid so its wraps preserve phase.
+                self.sync_snap_active_loop();
                 self.sync_jump_align();
             }
         }
@@ -1680,6 +1682,8 @@ impl App {
         let Some((grid, frames, sample_rate)) = self.own_grid(now) else {
             return;
         };
+        // Stay inside the active loop when one is in effect (ADR-0053 loop handling).
+        let bounds = self.active_loop();
         let Some(cur) = self.current.as_mut() else {
             return;
         };
@@ -1694,10 +1698,14 @@ impl App {
             sample_rate,
             now,
         ));
-        let Some(to) =
-            grid.map
-                .frame_at_sync_phase(target, from.0, sample_rate, hold::MIN_CONFIDENCE, frames)
-        else {
+        let Some(to) = grid.map.frame_at_sync_phase(
+            target,
+            from.0,
+            sample_rate,
+            hold::MIN_CONFIDENCE,
+            frames,
+            bounds,
+        ) else {
             return;
         };
         cur.pending_seek = Some(Frame(to));
@@ -1724,6 +1732,8 @@ impl App {
         let Some((grid, frames, sample_rate)) = self.own_grid(now) else {
             return;
         };
+        // Stay inside the active loop when one is in effect (ADR-0053 loop handling).
+        let bounds = self.active_loop();
         let Some(cur) = self.current.as_mut() else {
             return;
         };
@@ -1735,14 +1745,81 @@ impl App {
             sample_rate,
             now,
         ));
-        let Some(to) =
-            grid.map
-                .frame_at_sync_phase(target, from.0, sample_rate, hold::MIN_CONFIDENCE, frames)
-        else {
+        let Some(to) = grid.map.frame_at_sync_phase(
+            target,
+            from.0,
+            sample_rate,
+            hold::MIN_CONFIDENCE,
+            frames,
+            bounds,
+        ) else {
             return;
         };
         cur.pending_seek = Some(Frame(to));
         self.flush_seek();
+    }
+
+    /// The loop region currently in effect (ADR-0026), when loop mode is on: the file's
+    /// loop points, else the whole file.
+    fn active_loop(&self) -> Option<Region> {
+        if !self.settings.looping {
+            return None;
+        }
+        let cur = self.current.as_ref()?;
+        self.loop_points
+            .get(&cur.path)
+            .copied()
+            .or_else(|| cur.whole())
+    }
+
+    /// Snaps a loop region to the chained beat grid while following (ADR-0053 loop
+    /// snapping): a wrap of a non-beat-aligned loop re-injects phase error every wrap,
+    /// which the rate hold cannot close before the next wrap. Unchanged when not
+    /// following or when no grid is available.
+    fn sync_snap_loop(&self, region: Region) -> Region {
+        if self.sync.follow.is_none() {
+            return region;
+        }
+        let now = self.ports.clock.now();
+        let Some((grid, frames, sample_rate)) = self.own_grid(now) else {
+            return region;
+        };
+        let start = grid.map.frame_at_sync_phase(
+            0.0,
+            region.start().0,
+            sample_rate,
+            hold::MIN_CONFIDENCE,
+            frames,
+            None,
+        );
+        let end = grid.map.frame_at_sync_phase(
+            0.0,
+            region.end().0,
+            sample_rate,
+            hold::MIN_CONFIDENCE,
+            frames,
+            None,
+        );
+        match (start, end) {
+            (Some(s), Some(e)) if e > s => Region::new(Frame(s), Frame(e)).unwrap_or(region),
+            _ => region,
+        }
+    }
+
+    /// Snaps the active loop to the beat grid when a follow starts (ADR-0053), so its
+    /// wraps preserve phase.
+    fn sync_snap_active_loop(&mut self) {
+        let Some(region) = self.active_loop() else {
+            return;
+        };
+        let snapped = self.sync_snap_loop(region);
+        if snapped == region {
+            return;
+        }
+        if let Some(cur) = self.current.as_ref() {
+            self.loop_points.insert(cur.path.clone(), snapped);
+        }
+        self.ports.player.set_loop(Some(snapped));
     }
 
     /// This instance's own heartbeat state (ADR-0053). Output latency is published as
@@ -2033,7 +2110,10 @@ impl App {
         let Some(region) = cur.holding else {
             return;
         };
-        self.loop_points.insert(cur.path.clone(), region);
+        let path = cur.path.clone();
+        // Snap the new loop points to the beat grid while following (ADR-0053).
+        let region = self.sync_snap_loop(region);
+        self.loop_points.insert(path, region);
         self.ports.player.set_loop(Some(region));
         self.scrub_release();
         if !self.settings.looping {
@@ -3022,6 +3102,8 @@ impl App {
             } => {
                 let looping = self.settings.looping;
                 let points = self.loop_points.get(&path).copied();
+                // Snap stored loop points to the beat grid while following (ADR-0053).
+                let points = points.map(|region| self.sync_snap_loop(region));
                 if let Some(cur) = current_for(&mut self.current, &path) {
                     cur.media = Media::Ready {
                         frames,

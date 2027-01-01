@@ -3,7 +3,8 @@
 - Status: accepted (wording amended at implementation: v1 uses loopback multicast —
   broadcast does not deliver on the Linux loopback; the heartbeat timestamp is the
   phase sample time, not the send time; decision 4's phase is chained across tempo-map
-  spans for continuity)
+  spans for continuity; loop handling amended — align seeks are loop-bounded and loop
+  regions snap to the chained grid while following)
 - Date: 2027-01-01
 - View: adr_0053 (`architecture/images/adr/adr_0053.png`)
 - Builds on: ADR-0001 (hexagonal core), ADR-0005 (sync core, asynchronous adapters),
@@ -146,8 +147,10 @@ a second adapter behind the same port.
   exist).
 - Varispeed consequence (ADR-0040): following a tempo shifts pitch; key-lock remains
   reserved. Rate resets per load, like every rate change.
-- Loop wraps jump `position()` and therefore phase: the badge flashes "re-align";
-  loop snapping pulls in as the follow-up.
+- Loop wraps jump `position()` and therefore phase. While following, loop regions snap
+  to the chained beat grid (loop snapping, the ADR-0040 follow-up, now landed) so wraps
+  preserve phase, and jump-align / quantized-start seeks are bounded to the active loop
+  region so a pause/resume cannot escape the loop. Whole-file loops are not snapped.
 - Timing constants must be measured on the deployment filesystem and against the
   callback boundary period (repo playbook); the control loop's time constant stays
   well above the ~256 ms observation quantization.

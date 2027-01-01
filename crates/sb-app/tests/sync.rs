@@ -471,3 +471,103 @@ fn the_own_phase_prediction_advances_between_position_samples() {
         own.phase
     );
 }
+
+/// A playing setup with custom settings (the shared playing_at uses defaults).
+fn playing_with(settings: sb_core::Settings, frame: u64) -> H {
+    let mut h = setup(FILES).settings(settings).build();
+    h.play("a.wav");
+    h.sink.emit(AdapterEvent::Loaded {
+        path: path("a.wav"),
+        frames: Some(FRAMES),
+        sample_rate: RATE,
+    });
+    h.tick();
+    emit_grid(&mut h, "a.wav", 120.0);
+    h.player.set_position(Some(Frame(frame)));
+    h.tick();
+    h
+}
+
+/// A held loop kept as loop points via LoopHeld, with a 3-beat hold width.
+fn keep_hold_loop(h: &mut H, fraction: f64) {
+    h.act(Action::ScrubHold(fraction));
+    h.tick();
+    h.act(Action::LoopHeld);
+    h.tick();
+}
+
+#[test]
+fn loop_points_snap_to_the_beat_grid_while_following() {
+    let settings = sb_core::Settings {
+        scrub_loop_unit: sb_core::LoopUnit::Beats,
+        scrub_loop_beats: 3.0,
+        ..sb_core::Settings::default()
+    };
+    let mut h = playing_with(settings, 0);
+    let peer = leader(&h, 120.0, 0.0, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+
+    // A hold loop at a non-beat-aligned pointer, kept as the file's loop points.
+    keep_hold_loop(&mut h, 0.53);
+    let region = h
+        .view()
+        .now_playing
+        .as_ref()
+        .and_then(|np| np.loop_region)
+        .expect("loop region in effect");
+    // 120 BPM at 48 kHz: beats every 24000 frames from origin 0.
+    assert_eq!(
+        region.start().0 % 24000,
+        0,
+        "start snapped to a beat: {region:?}"
+    );
+    assert_eq!(
+        region.end().0 % 24000,
+        0,
+        "end snapped to a beat: {region:?}"
+    );
+    assert!(region.end() > region.start(), "{region:?}");
+}
+
+#[test]
+fn resume_while_following_and_looping_stays_inside_the_loop() {
+    let settings = sb_core::Settings {
+        scrub_loop_unit: sb_core::LoopUnit::Beats,
+        scrub_loop_beats: 3.0,
+        ..sb_core::Settings::default()
+    };
+    let mut h = playing_with(settings, 0);
+    let peer = leader(&h, 120.0, 0.0, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    keep_hold_loop(&mut h, 0.53);
+    let region = h
+        .view()
+        .now_playing
+        .as_ref()
+        .and_then(|np| np.loop_region)
+        .expect("loop region in effect");
+
+    // Pause, let the leader advance, then resume: the quantized start seek must land
+    // inside the loop region, not escape it.
+    h.act(Action::TogglePlay);
+    h.tick();
+    h.advance_ms(500);
+    h.player.take_calls();
+    h.act(Action::TogglePlay);
+    let seeks: Vec<Frame> = h
+        .player
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::Seek(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    let to = *seeks.last().expect("a resume seek");
+    assert!(
+        to >= region.start() && to < region.end(),
+        "resume seek {to:?} inside loop {region:?}"
+    );
+}
