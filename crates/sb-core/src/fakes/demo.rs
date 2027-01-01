@@ -513,6 +513,7 @@ fn canned_view() -> ViewModel {
                 },
             ],
             popup: false,
+            selected: None,
             notice: None,
         },
         animating: false,

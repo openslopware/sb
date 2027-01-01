@@ -69,8 +69,8 @@ Spike findings, 2027-01-01 (silent `pw-cat` probes on a live 4-channel rig, obse
 - A device disappearing mid-session surfaces as `OutputError`; the selection itself is not
   persisted, so the next launch is back on the default routing.
 - Headless/fake builds get a stub port (the `NoLiveInput` pattern): an empty target list.
-- Keyboard-only selection (e.g. through the command entry, ADR-0048) is deliberately out of
-  this increment; the pill and popup are pointer-driven, Esc dismisses.
+- Keyboard-only selection originally waited for a follow-up increment; it landed as
+  described in the status note below (`:output` plus cursor/Enter/Esc navigation).
 
 ## Alternatives considered
 
@@ -83,3 +83,17 @@ Spike findings, 2027-01-01 (silent `pw-cat` probes on a live 4-channel rig, obse
 - **Popup grouped by device** — rejected by the coordinator: flat list of targets.
 - **Extending the `Player` port with output selection** — rejected: playback-of-one-file
   guarantees (ADR-0008) stay undiluted; a separate port mirrors `LiveInput`.
+
+## Status note — keyboard selection landed (2027-01-01)
+
+Recorded after the follow-up increment; the decision text above is unchanged.
+
+- **Keyboard path — landed.** The command entry (ADR-0048) gained an `output` command:
+  `:output` opens the same popup the pill opens, with the current target's row highlighted.
+  While the popup is open a dedicated keymap context owns the keyboard (opening it
+  unfocuses any text input): the cursor keys move the highlight — painted inverted like
+  the command-completion rows (ADR-0051) — Enter selects the highlighted target, Esc
+  closes. A fresh target list re-anchors the highlight on the current target's row. The
+  popup is now fully keyboard-drivable; the consequence above is updated accordingly.
+- **Still out of scope:** `:output <name>` arguments (the command registry has no argument
+  concept) and mouse-hover highlighting.

@@ -6713,6 +6713,60 @@ fn a_click_away_from_the_output_popup_closes_it_without_selecting() {
     );
 }
 
+#[test]
+fn the_output_popup_is_keyboard_drivable_through_the_real_frontend() {
+    use sb_core::fakes::OutputDevicesCall;
+
+    let (mut h, _, _, _, outputs) =
+        real_harness_full(&["a.wav"], vec2(1200.0, 800.0), MemStateStore::new());
+    outputs.set_targets(vec![
+        OutputTarget {
+            id: "yeti".into(),
+            device: "Yeti Nano".into(),
+            channels: None,
+        },
+        OutputTarget {
+            id: "ep34".into(),
+            device: "EP-136".into(),
+            channels: Some((3, 4)),
+        },
+    ]);
+
+    // Open via the pill: the current row (Default) is highlighted and painted inverted.
+    h.click(h.rect(status_button_id("output")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    assert_eq!(h.view().output.selected, Some(0));
+    let accent = h.ctx.global_style().visuals.selection.bg_fill;
+    let output = h.frame(vec![]);
+    let default_row = text_rects(&output, "Default")[0];
+    assert!(
+        rects_with_fill(&output, accent)
+            .iter()
+            .any(|r| r.rect.contains_rect(default_row)),
+        "the highlighted row is painted inverted"
+    );
+
+    // Arrow keys move the highlight; Enter selects the highlighted target.
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    h.frame(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(
+        h.view().output.selected,
+        Some(2),
+        "two downs reach the EP-136 row"
+    );
+    h.frame(vec![key(egui::Key::Enter)]);
+    h.settle();
+    assert!(!h.view().output.popup, "enter selected and closed");
+    assert_eq!(h.view().output.current, "EP-136 ch 3/4");
+    assert!(
+        outputs
+            .calls()
+            .contains(&OutputDevicesCall::Select(Some("ep34".into()))),
+        "the port got the selection"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Tempo pane height layout: the pane fills the column, the legend pins to the
 // bottom and wraps between pairs, and short columns scroll (user-directed
@@ -8518,5 +8572,80 @@ fn the_highlighted_completion_row_inverts_like_the_file_browser_cursor() {
         section_colors(&output, "sort-folders-by-mtime"),
         vec![visuals.text_color()],
         "unhighlighted rows keep the default text color"
+    );
+}
+
+#[test]
+fn the_output_popup_sizes_to_its_widest_row_without_wrapping() {
+    use sb_core::OutputDevices;
+    // Regression: on a real display the popup collapsed to a narrow strip with rows
+    // wrapped mid-word. The trigger is the async enumeration: the popup opens while
+    // the target list is still empty, the area stores the tiny Default-row width, and
+    // the arrived rows wrap at it forever. Rows are now painted from no-wrap galleys,
+    // which demand their natural width at any offered width.
+    let (mut h, _, _, _, outputs) =
+        real_harness_full(&["a.wav"], vec2(1334.0, 908.0), MemStateStore::new());
+    // Open the popup before any list has arrived, as the real app does.
+    h.click(h.rect(status_button_id("output")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    // The enumeration answer arrives late.
+    let mut targets = vec![
+        OutputTarget {
+            id: "ep12".into(),
+            device: "EP-136 raw 4ch".into(),
+            channels: Some((1, 2)),
+        },
+        OutputTarget {
+            id: "ep34".into(),
+            device: "EP-136 raw 4ch".into(),
+            channels: Some((3, 4)),
+        },
+    ];
+    for n in 1..=10u32 {
+        targets.push(OutputTarget {
+            id: format!("umc{n}"),
+            device: "UMC1820 Multichannel".into(),
+            channels: Some((2 * n - 1, 2 * n)),
+        });
+    }
+    targets.push(OutputTarget {
+        id: "yeti".into(),
+        device: "Yeti Nano Analog Stereo".into(),
+        channels: None,
+    });
+    outputs.set_targets(targets);
+    outputs.refresh();
+    h.settle();
+    let output = h.frame(vec![]);
+
+    // Every row paints its full label on one line: a wrapped row would split the label
+    // into several narrower text shapes.
+    for label in [
+        "Default",
+        "EP-136 raw 4ch ch 1/2",
+        "EP-136 raw 4ch ch 3/4",
+        "UMC1820 Multichannel ch 19/20",
+        "Yeti Nano Analog Stereo",
+    ] {
+        let rects = text_rects(&output, label);
+        assert_eq!(rects.len(), 1, "{label} painted once: {rects:?}");
+        assert!(
+            rects[0].width() > 40.0 && rects[0].height() < 20.0,
+            "{label} wrapped into a narrow strip: {:?}",
+            rects[0]
+        );
+    }
+    // Rows share one left edge and the popup stays inside the window.
+    let widest = text_rects(&output, "UMC1820 Multichannel ch 19/20")[0];
+    let default_row = text_rects(&output, "Default")[0];
+    assert_eq!(
+        widest.left(),
+        default_row.left(),
+        "rows share one left edge: {widest:?} vs {default_row:?}"
+    );
+    assert!(
+        widest.right() <= 1334.0,
+        "the popup escaped the window: {widest:?}"
     );
 }
