@@ -8577,11 +8577,19 @@ fn the_highlighted_completion_row_inverts_like_the_file_browser_cursor() {
 
 #[test]
 fn the_output_popup_sizes_to_its_widest_row_without_wrapping() {
-    // Regression: on a real display the popup collapsed to a narrow strip whose rows
-    // wrapped mid-word (the stored area width never recovered). The popup now demands
-    // the natural width of its widest row, so every row stays on one line.
+    use sb_core::OutputDevices;
+    // Regression: on a real display the popup collapsed to a narrow strip with rows
+    // wrapped mid-word. The trigger is the async enumeration: the popup opens while
+    // the target list is still empty, the area stores the tiny Default-row width, and
+    // the arrived rows wrap at it forever. Rows are now painted from no-wrap galleys,
+    // which demand their natural width at any offered width.
     let (mut h, _, _, _, outputs) =
         real_harness_full(&["a.wav"], vec2(1334.0, 908.0), MemStateStore::new());
+    // Open the popup before any list has arrived, as the real app does.
+    h.click(h.rect(status_button_id("output")).center());
+    h.move_to(pos2(5.0, 5.0));
+    h.settle();
+    // The enumeration answer arrives late.
     let mut targets = vec![
         OutputTarget {
             id: "ep12".into(),
@@ -8607,9 +8615,7 @@ fn the_output_popup_sizes_to_its_widest_row_without_wrapping() {
         channels: None,
     });
     outputs.set_targets(targets);
-
-    h.click(h.rect(status_button_id("output")).center());
-    h.move_to(pos2(5.0, 5.0));
+    outputs.refresh();
     h.settle();
     let output = h.frame(vec![]);
 
@@ -8625,12 +8631,12 @@ fn the_output_popup_sizes_to_its_widest_row_without_wrapping() {
         let rects = text_rects(&output, label);
         assert_eq!(rects.len(), 1, "{label} painted once: {rects:?}");
         assert!(
-            rects[0].width() > 40.0,
+            rects[0].width() > 40.0 && rects[0].height() < 20.0,
             "{label} wrapped into a narrow strip: {:?}",
             rects[0]
         );
     }
-    // The widest row is the UMC1820 pair label; the popup must be at least that wide.
+    // Rows share one left edge and the popup stays inside the window.
     let widest = text_rects(&output, "UMC1820 Multichannel ch 19/20")[0];
     let default_row = text_rects(&output, "Default")[0];
     assert_eq!(

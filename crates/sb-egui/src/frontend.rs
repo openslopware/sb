@@ -2735,57 +2735,100 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
         let popup = egui::Area::new(egui::Id::unique("output_popup"))
             .order(egui::Order::Tooltip)
             .constrain(true)
-            .anchor(
-                egui::Align2::RIGHT_BOTTOM,
-                egui::vec2(bar.right() - 8.0, bar.top() - 4.0),
-            )
+            // The offset is a delta from the content rect's right-bottom corner (just
+            // above the status bar), not an absolute position.
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -4.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::group(ui.style())
                     .fill(ui.visuals().panel_fill)
                     .show(ui, |ui| {
-                        // Demand the natural width of the widest row up front. A wrapping
-                        // row inside an Area can collapse the area to a narrow strip whose
-                        // stored width then never recovers (seen on a real display after a
-                        // window resize): the rows wrapped at the collapsed width, which
-                        // kept the content narrow, which kept the area narrow. Sizing to
-                        // the widest label breaks that equilibrium.
+                        // Rows are painted from no-wrap galleys with explicit rects. A
+                        // wrapping row inside an Area can lock the stored area width into
+                        // a narrow equilibrium that never recovers: the popup opens
+                        // before the async enumeration answers, so the first frames hold
+                        // only the Default row, the area stores that tiny width, and the
+                        // arrived rows then wrap at it forever. No-wrap galleys demand
+                        // their natural width at any offered width, so the area always
+                        // grows to the widest row.
                         let body = egui::TextStyle::Body.resolve(ui.style());
-                        let widest = view
-                            .output
-                            .targets
-                            .iter()
-                            .map(|row| {
-                                ui.painter()
-                                    .layout_no_wrap(
-                                        row.label.clone(),
-                                        body.clone(),
-                                        egui::Color32::WHITE,
-                                    )
-                                    .size()
-                                    .x
-                            })
-                            .fold(0.0_f32, f32::max);
-                        ui.set_min_width(widest + 8.0);
+                        let visuals = ui.visuals().clone();
+                        let pad_x = 8.0_f32;
+                        let pad_y = 3.0_f32;
+                        let mut galleys = Vec::with_capacity(view.output.targets.len());
+                        let mut width: f32 = 0.0;
                         for (index, row) in view.output.targets.iter().enumerate() {
                             // The keyboard highlight inverts like the command-completion
                             // rows (ADR-0051); the active target, when it is not the
                             // highlighted row, shows in the accent color without a fill
                             // (ADR-0052).
-                            let response = if view.output.selected == Some(index) {
-                                ui.selectable_label(true, &row.label)
+                            let color = if view.output.selected == Some(index) {
+                                visuals.selection.stroke.color
                             } else if row.current {
-                                let color = theme.color(ColorName::Green);
-                                ui.selectable_label(false, RichText::new(&row.label).color(color))
+                                theme.color(ColorName::Green)
                             } else {
-                                ui.selectable_label(false, &row.label)
+                                visuals.text_color()
                             };
+                            let galley =
+                                ui.painter()
+                                    .layout_no_wrap(row.label.clone(), body.clone(), color);
+                            width = width.max(galley.size().x);
+                            galleys.push((galley, color));
+                        }
+                        width += 2.0 * pad_x;
+                        for (index, (row, (galley, color))) in
+                            view.output.targets.iter().zip(galleys.iter()).enumerate()
+                        {
+                            let height = galley.size().y + 2.0 * pad_y;
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(width, height),
+                                egui::Sense::hover(),
+                            );
+                            let response = ui.interact(
+                                rect,
+                                egui::Id::unique(("output_row", index)),
+                                egui::Sense::click(),
+                            );
+                            if response.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if view.output.selected == Some(index) {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::ZERO,
+                                    visuals.selection.bg_fill,
+                                );
+                            }
+                            ui.painter().galley(
+                                egui::pos2(
+                                    rect.left() + pad_x,
+                                    rect.center().y - galley.size().y / 2.0,
+                                ),
+                                galley.clone(),
+                                *color,
+                            );
                             if response.clicked() {
                                 out.push(Input::Action(Action::SelectOutput(row.id.clone())));
                             }
                         }
                         if let Some(notice) = &view.output.notice {
                             ui.separator();
-                            ui.label(RichText::new(notice).color(ui.visuals().warn_fg_color));
+                            let galley = ui.painter().layout_no_wrap(
+                                notice.clone(),
+                                body.clone(),
+                                visuals.warn_fg_color,
+                            );
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(
+                                    width.max(galley.size().x + 2.0 * pad_x),
+                                    galley.size().y + 2.0 * pad_y,
+                                ),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().galley(
+                                egui::pos2(rect.left() + pad_x, rect.top() + pad_y),
+                                galley,
+                                visuals.warn_fg_color,
+                            );
                         }
                     })
             });
