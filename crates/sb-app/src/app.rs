@@ -9,10 +9,11 @@ use sb_core::{
     EntryKind, EventQueue, ExportJob, ExportReport, Exporter, FacetKind, FacetValue, FolderTempo,
     Frame, IndexSearchHit, IndexSearchQuery, IndexSearchResults, IndexStatus, Input, Level,
     Library, ListView, LiveInput, LivePeak, LiveTempo, LiveTempoPoint, MAX_RATE, MIN_RATE, Modal,
-    NowPlaying, Pane, Pcm, Peaks, PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel,
-    SearchBox, Session, Settings, SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet,
-    ShelfStore, ShelvesState, StateKey, StateStore, StateStoreExt, Status, StoreError, Tempo,
-    TempoPane, TempoReading, TempoSource, TreeRow, ViewModel, ViewsState, find_match as find,
+    NowPlaying, OutputDevices, OutputPane, OutputTarget, OutputTargetRow, Pane, Pcm, Peaks,
+    PlayState, Player, Priority, Region, ScanCoverage, ScrubFeel, SearchBox, Session, Settings,
+    SettingsStore, ShelfItem, ShelfName, ShelfRow, ShelfSet, ShelfStore, ShelvesState, StateKey,
+    StateStore, StateStoreExt, Status, StoreError, Tempo, TempoPane, TempoReading, TempoSource,
+    TreeRow, ViewModel, ViewsState, find_match as find,
 };
 
 use crate::commands;
@@ -39,6 +40,9 @@ pub struct Ports {
     /// The default input device as a live beat source (ADR-0044); started and stopped as the
     /// tempo pane enters and leaves its live sources.
     pub live_input: Box<dyn LiveInput>,
+    /// The output target selector (ADR-0052): enumerates the available output targets and
+    /// applies the session's selection.
+    pub outputs: Box<dyn OutputDevices>,
     /// Whether a path exists: once per member when a shelf is expanded, for the missing marker,
     /// and once per saved expanded directory at startup. `|p| p.exists()` in production.
     pub file_exists: Box<dyn Fn(&Path) -> bool>,
@@ -125,6 +129,34 @@ enum Mode {
     /// Deleting this shelf awaits confirmation.
     Confirm(ShelfName),
     Help,
+}
+
+/// The output target selector's session state (ADR-0052). Session-scoped like
+/// `loop_points`: never persisted, so the next launch returns to the default routing.
+struct OutputState {
+    /// The enumerated targets; empty until the first list arrives.
+    targets: Vec<OutputTarget>,
+    /// The selected target's opaque id; `None` is the default routing.
+    current: Option<String>,
+    /// The selected target's display label, captured at selection time so the pill can
+    /// show it before any list arrives.
+    current_label: String,
+    /// Whether the status-bar popup is open.
+    popup: bool,
+    /// A domain notice from the adapter (ADR-0052).
+    notice: Option<String>,
+}
+
+impl Default for OutputState {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            current: None,
+            current_label: "Default".to_owned(),
+            popup: false,
+            notice: None,
+        }
+    }
 }
 
 /// The tempo pane's state machine (ADR-0043, extended by ADR-0044; presented as a pane
@@ -399,6 +431,8 @@ pub struct App {
     shelf_pane: ShelfPane,
     /// The tempo pane's state machine (ADR-0043, ADR-0044); survives hide/show (ADR-0047).
     tempo: TempoState,
+    /// The output target selector's session state (ADR-0052).
+    output: OutputState,
     /// The most recently hidden pane; `FocusNext` re-shows it when no list pane is visible
     /// (ADR-0047 decision 3).
     last_hidden: Option<Pane>,
@@ -487,6 +521,7 @@ impl App {
             tree,
             shelf_pane,
             tempo: TempoState::default(),
+            output: OutputState::default(),
             last_hidden: None,
             loop_points: HashMap::new(),
             tempos: HashMap::new(),
@@ -644,6 +679,7 @@ impl App {
             Action::Stop => self.stop(),
             Action::Cancel if self.search.focused => self.leave_search(true),
             Action::Cancel if self.command.focused => self.close_command(),
+            Action::Cancel if self.output.popup => self.close_output_popup(),
             Action::Cancel if self.focus == Pane::Tempo && self.views.tempo => self.cancel_tempo(),
             Action::Cancel => self.stop(),
             Action::OpenTapTempo => self.open_tempo_pane(),
@@ -712,6 +748,9 @@ impl App {
             Action::ToggleAutoApply => self.toggle_auto_apply(),
             Action::SelectTempoSource(source) => self.select_tempo_source(source),
             Action::ApplyTapTempo => self.apply_tempo(),
+            Action::ToggleOutputPopup => self.toggle_output_popup(),
+            Action::CloseOutputPopup => self.close_output_popup(),
+            Action::SelectOutput(id) => self.select_output(id),
             Action::PickerConfirm
             | Action::PickerQuickPick(_)
             | Action::ConfirmYes
@@ -1339,6 +1378,46 @@ impl App {
             self.tempo.reading = None;
             self.tempo.notice = None;
             self.ports.live_input.start();
+        }
+    }
+
+    /// Opens or closes the output target popup (ADR-0052). Opening re-enumerates, so the
+    /// list is fresh each time (devices come and go).
+    fn toggle_output_popup(&mut self) {
+        self.output.popup = !self.output.popup;
+        if self.output.popup {
+            self.ports.outputs.refresh();
+        }
+    }
+
+    fn close_output_popup(&mut self) {
+        self.output.popup = false;
+    }
+
+    /// Selects an output target (ADR-0052): `None` is the default routing. The selection
+    /// is session-scoped and applied at once; a failure arrives later as `OutputError`.
+    fn select_output(&mut self, id: Option<String>) {
+        self.output.popup = false;
+        self.output.notice = None;
+        match id {
+            None => {
+                self.output.current = None;
+                self.output.current_label = "Default".to_owned();
+                self.ports.outputs.select(None);
+            }
+            Some(id) => {
+                let label = self
+                    .output
+                    .targets
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(OutputTarget::label);
+                self.output.current = Some(id.clone());
+                if let Some(label) = label {
+                    self.output.current_label = label;
+                }
+                self.ports.outputs.select(Some(&id));
+            }
         }
     }
 
@@ -2535,6 +2614,24 @@ impl App {
                 self.sync_library_search();
             }
             AdapterEvent::QuitRequested => self.apply(Action::Quit),
+            // Output-selector events (ADR-0052): the list answers a refresh; a selected
+            // target absent from a fresh list is gone, so the selection returns to the
+            // default routing with a notice.
+            AdapterEvent::OutputsListed { targets } => {
+                if let Some(current) = self.output.current.clone()
+                    && !targets.iter().any(|t| t.id == current)
+                {
+                    self.output.current = None;
+                    self.output.current_label = "Default".to_owned();
+                    self.output.notice =
+                        Some("the selected output is gone; back on the default output".to_owned());
+                    self.ports.outputs.select(None);
+                }
+                self.output.targets = targets;
+            }
+            AdapterEvent::OutputError { message } => {
+                self.output.notice = Some(message);
+            }
             // Live-input events are consumed only while the tempo pane shows the Ext source
             // (ADR-0044); the port's stop note lets in-flight events arrive after a switch
             // or a hide.
@@ -2908,6 +3005,22 @@ impl App {
                 self.current.as_ref().map_or(&[], |c| &c.tempo),
                 self.current.as_ref().map_or(0, |c| c.position.0),
             ),
+            output: OutputPane {
+                current: self.output.current_label.clone(),
+                targets: {
+                    let mut rows =
+                        vec![OutputTargetRow::default_row(self.output.current.is_none())];
+                    rows.extend(
+                        self.output
+                            .targets
+                            .iter()
+                            .map(|t| OutputTargetRow::of(t, self.output.current.as_deref())),
+                    );
+                    rows
+                },
+                popup: self.output.popup,
+                notice: self.output.notice.clone(),
+            },
             animating,
         }
     }
