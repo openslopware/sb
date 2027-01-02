@@ -10,7 +10,11 @@
 
 # ADR-0028: Make the metadata index portable with the library
 
-- Status: superseded in part by ADR-0049 (single-writer lock lifetime); rest accepted
+- Status: superseded in part by ADR-0049 (single-writer lock lifetime); rest accepted;
+  amended 2027-01-02: persisted facets also match when size and whole-second mtime agree and
+  either mtime has no sub-second part. Copy tools and some filesystems truncate mtimes, which
+  otherwise forces a full re-analysis of a copied library. Two precise mtimes must still match
+  exactly; a same-size edit within the same second can go unnoticed when one is truncated.
 - Date: 2026-12-23
 - View: adr_0028 (`architecture/images/adr/adr_0028.png`)
 - Narrows: ADR-0006's index location and keying; extends its closed facet model later for tags/artwork. The analyzer SPI, lanes, and provider versioning remain unchanged.

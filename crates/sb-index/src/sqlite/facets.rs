@@ -35,6 +35,17 @@ fn facet_stamp(file: &FacetFile) -> Result<Option<(i64, i64, i64)>, IndexStoreEr
     }
 }
 
+/// Whether a stored `(size, seconds, nanos)` stamp still describes the file. Copy tools and some
+/// filesystems drop the sub-second part of modification times, so a time without one matches any
+/// time within the same second; two precise times must match exactly (ADR-0028).
+fn stamps_match(stored: (i64, i64, i64), current: (i64, i64, i64)) -> bool {
+    let (size, seconds, nanos) = stored;
+    let (current_size, current_seconds, current_nanos) = current;
+    size == current_size
+        && seconds == current_seconds
+        && (nanos == current_nanos || nanos == 0 || current_nanos == 0)
+}
+
 fn validate_bpm(bpm: f32) -> Result<(), IndexStoreError> {
     if !bpm.is_finite() || bpm <= 0.0 {
         return Err(IndexStoreError::Corrupt(format!("invalid BPM {bpm}")));
@@ -226,7 +237,7 @@ impl FacetStore for SqliteIndexStore {
             let Some((size, seconds, nanos, bpm, basis, confidence, map)) = row else {
                 return Ok(None);
             };
-            if (size, seconds, nanos) != expected {
+            if !stamps_match((size, seconds, nanos), expected) {
                 return Ok(None);
             }
             let decoded = (|| -> Result<Facet, IndexStoreError> {

@@ -1613,6 +1613,52 @@ fn tempo_facets_round_trip_and_invalidate_by_stamp_version_and_retention() {
     assert_eq!(store.get(&file, &key).unwrap(), None);
 }
 
+/// Copy tools and some filesystems truncate modification times to whole seconds. A copied library
+/// must still reuse its facets, in either direction, without loosening any other comparison.
+#[test]
+fn tempo_facets_survive_truncated_modification_times() {
+    const SECONDS: u64 = 1_700_000_000;
+    let at = |seconds: u64, nanos: u32| {
+        let mut file = facet_file();
+        file.stamp.modified = Some(UNIX_EPOCH + Duration::new(seconds, nanos));
+        file
+    };
+    let precise = at(SECONDS, 123_456_789);
+    let truncated = at(SECONDS, 0);
+    let key = tempo_key("3");
+    let facet = tempo_facet();
+
+    for (stored, copied) in [(&precise, &truncated), (&truncated, &precise)] {
+        let (_dir, root) = temp_root();
+        let store = open_root(&root);
+        store.put(stored, key.clone(), facet.clone()).unwrap();
+        assert_eq!(store.get(copied, &key).unwrap(), Some(facet.clone()));
+        assert_eq!(
+            store.get(stored, &key).unwrap(),
+            Some(facet.clone()),
+            "a lookup from the copy leaves the original reusable"
+        );
+
+        let mut resized = copied.clone();
+        resized.stamp.size += 1;
+        assert_eq!(store.get(&resized, &key).unwrap(), None, "size differs");
+        assert_eq!(
+            store.get(&at(SECONDS + 1, 0), &key).unwrap(),
+            None,
+            "whole seconds differ"
+        );
+    }
+
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    store.put(&precise, key.clone(), facet).unwrap();
+    assert_eq!(
+        store.get(&at(SECONDS, 987_654_321), &key).unwrap(),
+        None,
+        "two precise times must match exactly"
+    );
+}
+
 #[test]
 fn invalid_tempo_dto_does_not_disable_the_store() {
     let (_dir, root) = temp_root();
