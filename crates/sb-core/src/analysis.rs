@@ -566,13 +566,42 @@ fn phase_distance(a: f64, b: f64) -> f64 {
     if d > 0.5 { d - 1.0 } else { d }
 }
 
-/// One span-grid vote for the fit (ADR-0054): the grid-origin frame, the
-/// confidence weight, and the span's rated tempo.
+/// One span-grid vote for the fit (ADR-0054, amended 2027-01-02 with the O7
+/// gate semantics): the grid-origin frame, the vote weight, and the span's
+/// rated tempo, plus the span-level evidence the span-level gate statistics
+/// reason about.
+///
+/// O7 bounded weights: a span's candidate votes are normalized to sum to the
+/// span's bounded total `span_weight` — the raw pass weight of its best voting
+/// candidate (`span.confidence * candidate.confidence`, times the ADR-0057
+/// sub-floor down-weight when that candidate is sub-floor) — instead of each
+/// candidate carrying its full weight, which inflated the gate denominator and
+/// split the numerator between near-tied rivals. `weight` is the normalized
+/// vote weight (mode-seeking and the tempo search stay vote-level over all
+/// candidates); `span_weight` and `rel_conf` drive the span-level gate
+/// statistics: a span is an inlier when ANY of its candidates lies within
+/// `FIT_TAU_BEATS` of the fitted phase and then contributes
+/// `span_weight * rel_conf` of its best-matching candidate, so near-tied rivals
+/// count almost fully and weak rivals count less.
 #[derive(Copy, Clone, Debug)]
 struct FitVote {
     frame: f64,
     weight: f64,
     bpm: f64,
+    /// Index of the span this vote belongs to (`TempoMap.spans` order).
+    span: usize,
+    /// The span's bounded total weight in this pass (the sum of its
+    /// candidates' normalized vote weights).
+    span_weight: f64,
+    /// This candidate's raw pass weight relative to the span's best voting
+    /// candidate (1.0 for the best voting candidate itself); the match-strength
+    /// factor of the span-level gate. Includes the ADR-0057 sub-floor
+    /// down-weight, so a sub-floor candidate's evidence never exceeds its
+    /// down-weighted weight.
+    rel_conf: f64,
+    /// Whether this vote is the span's best voting candidate (its primary
+    /// evidence; used by the piecewise best-candidate share).
+    best: bool,
 }
 
 /// A raw fit result at some search center, before beat-level derivation.
@@ -611,10 +640,12 @@ pub const FIT_LEVEL_RATIOS: [f64; 12] = [
 /// (ADR-0054 amendment 2027-01-01). Order matters — first pass wins.
 pub const FIT_TRIMS: [f64; 5] = [0.05, 0.10, 0.15, 0.20, 0.25];
 
-/// The most votes the fit uses (ADR-0054 amendment 2027-01-02): larger maps are
-/// deterministically subsampled (every stride-th vote, spread across the whole
-/// range) to bound the fit cost — retries multiply it. Both instances compute
-/// the same subset, so phases remain comparable.
+/// The most votes the fit uses (ADR-0054 amendment 2027-01-02, span-aware since
+/// the O7 gate semantics): larger maps are deterministically subsampled to bound
+/// the fit cost — retries multiply it — by striding over spans (every stride-th
+/// span keeps all of its candidates' votes; see `subsample_spans`), spread
+/// across the whole range. Both instances compute the same subset, so phases
+/// remain comparable.
 pub const FIT_VOTE_CAP: usize = 1024;
 
 /// The open inlier window (phi - TAU, phi + TAU), normalized onto the doubled
@@ -733,23 +764,6 @@ impl SortedPhases {
         }
         (best_phi, phi, inlier_weight)
     }
-
-    /// Median absolute deviation of the inliers around `phi` (1.0 when none).
-    fn spread_around(&self, phi: f64) -> f64 {
-        let inlier = self.inlier_mask(phi);
-        let mut devs: Vec<f64> = Vec::new();
-        for i in 0..self.phase.len() {
-            if inlier[i] {
-                devs.push(phase_distance(self.phase[i], phi).abs());
-            }
-        }
-        devs.sort_by(f64::total_cmp);
-        if devs.is_empty() {
-            1.0
-        } else {
-            devs[devs.len() / 2]
-        }
-    }
 }
 
 /// A median inlier deviation in beats, converted to milliseconds at the given
@@ -760,6 +774,142 @@ fn spread_ms(spread_beats: f64, period_frames: f64, rate: u32) -> f64 {
     spread_beats * period_frames / f64::from(rate) * 1000.0
 }
 
+/// Per-span gate evidence (O7 gate semantics): one entry per span present in
+/// the votes, in first-seen order.
+struct SpanEvidence {
+    /// The time quarter of the span's first vote (distribution check).
+    quarter: usize,
+    /// The span's bounded total weight.
+    weight: f64,
+    /// The smallest deviation of any of the span's candidates from the fitted
+    /// phase (the span is an inlier when this lies within `FIT_TAU_BEATS`).
+    min_dev: f64,
+    /// The period of the min-deviation vote (millisecond spread conversion).
+    min_dev_period: f64,
+    /// The largest `rel_conf` among the span's inlier candidates (0 when none
+    /// is inlier): the match strength — near-tied rivals count almost fully,
+    /// weak rivals count less.
+    strength: f64,
+    /// The deviation of the span's best voting candidate (best-candidate share).
+    best_dev: f64,
+}
+
+/// Groups votes into per-span evidence (O7). `dev` holds each vote's deviation
+/// from the fitted phase; `period_of` maps a vote to the period its deviation
+/// is expressed against (for the millisecond spread); `quarter_of` maps a frame
+/// to its time quarter.
+fn group_spans(
+    votes: &[FitVote],
+    dev: &[f64],
+    period_of: &impl Fn(&FitVote) -> f64,
+    quarter_of: &impl Fn(f64) -> usize,
+) -> Vec<SpanEvidence> {
+    let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut out: Vec<SpanEvidence> = Vec::new();
+    for (v, &d) in votes.iter().zip(dev.iter()) {
+        let i = *index.entry(v.span).or_insert_with(|| {
+            out.push(SpanEvidence {
+                quarter: quarter_of(v.frame),
+                weight: v.span_weight,
+                min_dev: f64::INFINITY,
+                min_dev_period: 0.0,
+                strength: 0.0,
+                best_dev: f64::INFINITY,
+            });
+            out.len() - 1
+        });
+        let e = &mut out[i];
+        e.weight = v.span_weight;
+        if d < e.min_dev {
+            e.min_dev = d;
+            e.min_dev_period = period_of(v);
+        }
+        if d < FIT_TAU_BEATS && v.rel_conf > e.strength {
+            e.strength = v.rel_conf;
+        }
+        if v.best {
+            e.best_dev = d;
+        }
+    }
+    out
+}
+
+/// The O7 span-level gate statistics over grouped span evidence: (coverage,
+/// spread in beats, min-quarter coverage). A span is an inlier when ANY of its
+/// candidates lies within `FIT_TAU_BEATS` of the fitted phase and then
+/// contributes its bounded weight times its best-matching candidate's relative
+/// confidence; coverage is the inlier share of the total bounded span weight.
+/// Spread is the median best-candidate deviation of the inlier spans (1.0 when
+/// none). The distribution check assigns each span to the quarter of its first
+/// vote and applies the same weighted coverage per quarter.
+fn span_gate_stats(evidence: &[SpanEvidence]) -> (f64, f64, f64) {
+    let total: f64 = evidence.iter().map(|e| e.weight).sum();
+    if total <= 0.0 {
+        return (0.0, 1.0, 0.0);
+    }
+    let mut inlier_weight = 0.0f64;
+    let mut devs: Vec<f64> = Vec::new();
+    let mut quarter_total = [0.0f64; FIT_QUARTERS];
+    let mut quarter_inlier = [0.0f64; FIT_QUARTERS];
+    for e in evidence {
+        quarter_total[e.quarter] += e.weight;
+        if e.min_dev < FIT_TAU_BEATS {
+            let w = e.weight * e.strength;
+            inlier_weight += w;
+            quarter_inlier[e.quarter] += w;
+            devs.push(e.min_dev);
+        }
+    }
+    devs.sort_by(f64::total_cmp);
+    let spread = if devs.is_empty() {
+        1.0
+    } else {
+        devs[devs.len() / 2]
+    };
+    let coverage = inlier_weight / total;
+    let min_quarter = (0..FIT_QUARTERS)
+        .map(|q| {
+            if quarter_total[q] > 0.0 {
+                quarter_inlier[q] / quarter_total[q]
+            } else {
+                0.0
+            }
+        })
+        .fold(1.0f64, f64::min);
+    (coverage, spread, min_quarter)
+}
+
+/// The share of the bounded span weight whose BEST voting candidate lies within
+/// `FIT_TAU_BEATS` of the fitted phase (O7): how well the grid explains the
+/// spans' primary estimates, as opposed to any rival candidate. A segment can
+/// pass the span-level gate on rival candidates while its best candidates
+/// disagree regionally — the share separates the two.
+fn best_candidate_share(evidence: &[SpanEvidence]) -> f64 {
+    let total: f64 = evidence.iter().map(|e| e.weight).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let inlier: f64 = evidence
+        .iter()
+        .filter(|e| e.best_dev < FIT_TAU_BEATS)
+        .map(|e| e.weight)
+        .sum();
+    inlier / total
+}
+
+/// The segment's best-candidate share at a passing whole-segment fit (O7): the
+/// share of the bounded span weight whose best voting candidate lies within the
+/// tolerance of the fitted grid.
+fn segment_best_share(votes: &[FitVote], raw: &RawFit) -> f64 {
+    let phi = raw.origin_frame / raw.period_frames;
+    let dev: Vec<f64> = votes
+        .iter()
+        .map(|v| phase_distance((v.frame % raw.period_frames) / raw.period_frames, phi).abs())
+        .collect();
+    let evidence = group_spans(votes, &dev, &|_| raw.period_frames, &|_| 0);
+    best_candidate_share(&evidence)
+}
+
 /// One fit attempt at `center`: the coarse-to-fine tempo search, mode-seeking
 /// origin, and gate over the given votes. With `distribution_check` the
 /// whole-track quarter check applies (global fits); piecewise segment fits skip
@@ -767,22 +917,24 @@ fn spread_ms(spread_beats: f64, period_frames: f64, rate: u32) -> f64 {
 /// statistics, or None when the gate rejects.
 fn fit_at(votes: &[FitVote], center: f64, rate: u32, distribution_check: bool) -> Option<RawFit> {
     let total: f64 = votes.iter().map(|v| v.weight).sum();
-    // One candidate period: (score, coverage, origin phase, spread, bpm).
-    let eval = |period: f64| -> (f64, f64, f64, f64, f64) {
+    // One candidate period: (score, origin phase, bpm). The tempo-search score
+    // stays vote-level over all candidates (O7): the weighted share of votes
+    // inside the tolerance at the mode-sought origin, with the log-gaussian
+    // tempo preference. The gate statistics below are span-level.
+    let eval = |period: f64| -> (f64, f64, f64) {
         let sp = SortedPhases::new(votes, period);
         let (_, phi, inlier_weight) = sp.mode_origin();
         let coverage = inlier_weight / total;
-        let spread = sp.spread_around(phi);
         let bpm = 60.0 * f64::from(rate) / period;
         let octaves = (bpm / center).log2();
         let score = coverage - FIT_TEMPO_PREFERENCE * octaves * octaves;
-        (score, coverage, phi, spread, bpm)
+        (score, phi, bpm)
     };
 
     // Coarse-to-fine multiplicative search around the given center.
-    let mut best: Option<(f64, f64, f64, f64, f64)> = None;
+    let mut best: Option<(f64, f64, f64)> = None;
     for (step, span) in [(1.0005f64, 0.03f64), (1.00005, 0.0005)] {
-        let c = best.map_or(center, |b| b.4);
+        let c = best.map_or(center, |b| b.2);
         let mut b = c * (1.0 - span);
         while b <= c * (1.0 + span) {
             let period = 60.0 * f64::from(rate) / b;
@@ -793,8 +945,31 @@ fn fit_at(votes: &[FitVote], center: f64, rate: u32, distribution_check: bool) -
             b *= step;
         }
     }
-    let (_, coverage, phi, spread, bpm) = best?;
+    let (_, phi, bpm) = best?;
     let period = 60.0 * f64::from(rate) / bpm;
+    // O7 gate statistics, span-level: a span is an inlier when ANY of its
+    // candidates lies within the tolerance of the fitted phase, contributing
+    // its bounded weight times the best-matching candidate's relative
+    // confidence. Mode-seeking and the tempo search above stay vote-level.
+    let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
+    let fmax = votes
+        .iter()
+        .map(|v| v.frame)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let range = fmax - fmin;
+    let quarter_of = |frame: f64| -> usize {
+        if range > 0.0 {
+            (((frame - fmin) / range * FIT_QUARTERS as f64) as usize).min(FIT_QUARTERS - 1)
+        } else {
+            0
+        }
+    };
+    let dev: Vec<f64> = votes
+        .iter()
+        .map(|v| phase_distance((v.frame % period) / period, phi).abs())
+        .collect();
+    let evidence = group_spans(votes, &dev, &|_| period, &quarter_of);
+    let (coverage, spread, min_quarter_coverage) = span_gate_stats(&evidence);
     if !distribution_check {
         return (coverage >= FIT_MIN_COVERAGE && spread <= spread_bound_beats(bpm)).then_some(
             RawFit {
@@ -807,37 +982,10 @@ fn fit_at(votes: &[FitVote], center: f64, rate: u32, distribution_check: bool) -
             },
         );
     }
-    // Whole-track distribution check (ADR-0054): the consensus must span the
-    // entire vote range, not one section — every segment needs votes and a
-    // majority of them inside the tolerance.
-    let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
-    let fmax = votes
-        .iter()
-        .map(|v| v.frame)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let range = fmax - fmin;
-    let mut quarter_total = [0.0f64; FIT_QUARTERS];
-    let mut quarter_inlier = [0.0f64; FIT_QUARTERS];
-    if range > 0.0 {
-        for v in votes {
-            let p = (v.frame % period) / period;
-            let q =
-                (((v.frame - fmin) / range * FIT_QUARTERS as f64) as usize).min(FIT_QUARTERS - 1);
-            quarter_total[q] += v.weight;
-            if phase_distance(p, phi).abs() < FIT_TAU_BEATS {
-                quarter_inlier[q] += v.weight;
-            }
-        }
-    }
-    let min_quarter_coverage = (0..FIT_QUARTERS)
-        .map(|q| {
-            if quarter_total[q] > 0.0 {
-                quarter_inlier[q] / quarter_total[q]
-            } else {
-                0.0
-            }
-        })
-        .fold(1.0f64, f64::min);
+    // Whole-track distribution check (ADR-0054, span-level since O7): the
+    // consensus must span the entire vote range, not one section — every
+    // quarter needs spans and a majority of their bounded weight inside the
+    // tolerance.
     (coverage >= FIT_MIN_COVERAGE
         && spread <= spread_bound_beats(bpm)
         && min_quarter_coverage >= FIT_MIN_QUARTER_COVERAGE)
@@ -870,12 +1018,23 @@ fn median_bpm(votes: &[FitVote]) -> f64 {
     bpms[bpms.len() / 2]
 }
 
-/// Piecewise fit constants (ADR-0054 amendment 2027-01-02), spike-validated.
+/// Piecewise fit constants (ADR-0054 amendment 2027-01-02, spike-validated).
 pub const FIT_PIECE_MAX_DEPTH: usize = 4;
 pub const FIT_PIECE_SPLIT_BUDGET: usize = 24;
 pub const FIT_PIECE_RATIO_BUDGET: usize = 24;
 const FIT_PIECE_MIN_SPLIT_VOTES: usize = 12;
 const FIT_PIECE_MIN_LEAF_VOTES: usize = 6;
+/// The smallest best-candidate share (O7) at which the piecewise segmentation's
+/// whole-segment short-circuit still applies. The short-circuit returns a single
+/// leaf, which retires the piecewise path (a piecewise verdict needs at least
+/// two segments); under span-level gates a regionally multimodal segment can
+/// pass on rival candidates while its best candidates disagree, and
+/// short-circuiting there self-disables the piecewise rescue. Below this share
+/// of the segment's bounded span weight on the fitted grid's best-candidate
+/// mode, the segmentation splits instead. Single-candidate maps are unaffected:
+/// their best-candidate share equals the span-level coverage, which the passing
+/// fit already bounds below by `FIT_MIN_COVERAGE` > this floor.
+pub const FIT_PIECE_BEST_SHARE_FLOOR: f64 = 0.5;
 
 /// One leaf of the piecewise segmentation: its reference grid when it passes.
 struct PieceLeaf {
@@ -961,7 +1120,16 @@ fn piecewise_segment(
     *budget -= 1;
     let center = median_bpm(votes);
     if let Some(raw) = fit_at(votes, center, rate, false) {
-        return vec![piece_leaf_from_raw(raw, 1.0, votes.len(), votes[0].frame)];
+        // O7 piecewise protection: the whole-segment short-circuit returns a
+        // single leaf, which retires the piecewise path (a verdict needs at
+        // least two segments). Under span-level gates a regionally multimodal
+        // segment can pass on rival candidates while its best candidates
+        // disagree regionally; short-circuiting there self-disables the
+        // piecewise rescue, so split instead when the segment's best-candidate
+        // share is below the floor.
+        if segment_best_share(votes, &raw) >= FIT_PIECE_BEST_SHARE_FLOOR {
+            return vec![piece_leaf_from_raw(raw, 1.0, votes.len(), votes[0].frame)];
+        }
     }
     // Split guidance: mode origin at the center period (one cheap pass).
     let period0 = 60.0 * f64::from(rate) / center;
@@ -993,62 +1161,57 @@ fn piecewise_segment(
 /// spread converts each vote's deviation at its own segment's period, so the
 /// gate compares like with like across segments of different tempi.
 fn piecewise_stats(segs: &[GridSegment], votes: &[FitVote], rate: u32) -> (f64, f64, f64, f64) {
-    let total: f64 = votes.iter().map(|v| v.weight).sum();
     let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
     let fmax = votes
         .iter()
         .map(|v| v.frame)
         .fold(f64::NEG_INFINITY, f64::max);
     let range = fmax - fmin;
-    let mut devs: Vec<f64> = Vec::new();
-    let mut devs_ms: Vec<f64> = Vec::new();
-    let mut inlier_weight = 0.0f64;
-    let mut quarter_total = [0.0f64; FIT_QUARTERS];
-    let mut quarter_inlier = [0.0f64; FIT_QUARTERS];
-    for v in votes {
-        // Deviation from the vote's own segment grid (the chained phase of an
-        // inlier vote is chain + integer, so measure against the segment grid).
-        let seg = segs
-            .iter()
-            .rev()
-            .find(|s| v.frame >= s.start_frame)
-            .unwrap_or(&segs[0]);
-        let d = phase_distance((v.frame - seg.origin_frame) / seg.period_frames, 0.0).abs();
-        let q = if range > 0.0 {
-            (((v.frame - fmin) / range * FIT_QUARTERS as f64) as usize).min(FIT_QUARTERS - 1)
+    let quarter_of = |frame: f64| -> usize {
+        if range > 0.0 {
+            (((frame - fmin) / range * FIT_QUARTERS as f64) as usize).min(FIT_QUARTERS - 1)
         } else {
             0
-        };
-        quarter_total[q] += v.weight;
-        if d < FIT_TAU_BEATS {
-            devs.push(d);
-            devs_ms.push(spread_ms(d, seg.period_frames, rate));
-            inlier_weight += v.weight;
-            quarter_inlier[q] += v.weight;
         }
-    }
-    devs.sort_by(f64::total_cmp);
-    devs_ms.sort_by(f64::total_cmp);
-    let coverage = inlier_weight / total;
-    let spread = if devs.is_empty() {
-        1.0
-    } else {
-        devs[devs.len() / 2]
     };
+    // Deviation from the vote's own segment grid (the chained phase of an
+    // inlier vote is chain + integer, so measure against the segment grid).
+    let seg_of = |frame: f64| -> &GridSegment {
+        segs.iter()
+            .rev()
+            .find(|s| frame >= s.start_frame)
+            .unwrap_or(&segs[0])
+    };
+    let dev: Vec<f64> = votes
+        .iter()
+        .map(|v| {
+            let seg = seg_of(v.frame);
+            phase_distance((v.frame - seg.origin_frame) / seg.period_frames, 0.0).abs()
+        })
+        .collect();
+    // O7 span-level statistics: a span is an inlier when ANY of its candidates
+    // lies within the tolerance of its segment grid.
+    let evidence = group_spans(
+        votes,
+        &dev,
+        &|v: &FitVote| seg_of(v.frame).period_frames,
+        &quarter_of,
+    );
+    let (coverage, spread, minq) = span_gate_stats(&evidence);
+    // The millisecond spread converts each inlier span's best-candidate
+    // deviation at its own segment's period, so the gate compares like with
+    // like across segments of different tempi.
+    let mut devs_ms: Vec<f64> = evidence
+        .iter()
+        .filter(|e| e.min_dev < FIT_TAU_BEATS)
+        .map(|e| spread_ms(e.min_dev, e.min_dev_period, rate))
+        .collect();
+    devs_ms.sort_by(f64::total_cmp);
     let ms_spread = if devs_ms.is_empty() {
         f64::INFINITY
     } else {
         devs_ms[devs_ms.len() / 2]
     };
-    let minq = (0..FIT_QUARTERS)
-        .map(|q| {
-            if quarter_total[q] > 0.0 {
-                quarter_inlier[q] / quarter_total[q]
-            } else {
-                0.0
-            }
-        })
-        .fold(1.0f64, f64::min);
     (coverage, spread, ms_spread, minq)
 }
 
@@ -1132,9 +1295,9 @@ fn fit_piecewise(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
 impl TempoMap {
     /// Fits a steady phase signal to the map's span-grid votes (ADR-0054,
     /// amended 2027-01-01 with the corpus-validated retry mechanisms,
-    /// 2027-01-02 by ADR-0057 with the sub-floor rescue pass, and by ADR-0056
-    /// with per-candidate votes): one vote per confident candidate grid (its
-    /// grid origin, weighted by tempo x grid confidence), a coarse-to-fine
+    /// 2027-01-02 by ADR-0057 with the sub-floor rescue pass, by ADR-0056
+    /// with per-candidate votes, and 2027-01-02 with the O7 gate semantics):
+    /// one vote per confident candidate grid (its grid origin), a coarse-to-fine
     /// tempo search with a log-gaussian preference, and a mode-seeking origin.
     /// The vote collection runs in two passes (ADR-0057), each per candidate
     /// (ADR-0056): the confident-vote pass first — candidates at or above
@@ -1147,33 +1310,49 @@ impl TempoMap {
     /// evidence. On gate failure the fit retries,
     /// in order: metrical levels (`FIT_LEVEL_RATIOS`, the search center scaled
     /// by the ratio — for tracks whose spans are rated at a different metrical
-    /// level than the pulse the votes explain), then intro/outro trims
-    /// (`FIT_TRIMS`, the first and last fraction of the vote range excluded —
-    /// for tracks whose ends carry weak or misidentified beat reference). The
-    /// gate (`FIT_MIN_COVERAGE`, the spread bound `spread_bound_beats` — the
-    /// analyzer-noise-floor calibration of `FIT_MAX_SPREAD_MS` clamped by
-    /// `FIT_MAX_SPREAD_BEATS`/`FIT_MIN_SPREAD_BEATS` — and the whole-track
-    /// distribution check `FIT_MIN_QUARTER_COVERAGE` over the fitted vote
-    /// range) is unchanged by the retries. The returned grid's primary fields are the
+    /// level than the pulse the votes explain), then the piecewise fit, then
+    /// intro/outro trims (`FIT_TRIMS`, the first and last fraction of the vote
+    /// range excluded — for tracks whose ends carry weak or misidentified beat
+    /// reference). The gate (`FIT_MIN_COVERAGE`, the spread bound
+    /// `spread_bound_beats` — the analyzer-noise-floor calibration of
+    /// `FIT_MAX_SPREAD_MS` clamped by `FIT_MAX_SPREAD_BEATS`/
+    /// `FIT_MIN_SPREAD_BEATS` — and the whole-track distribution check
+    /// `FIT_MIN_QUARTER_COVERAGE` over the fitted vote range) is unchanged by
+    /// the retries. The returned grid's primary fields are the
     /// reference at the track's beat level: direct and trim fits keep their own
     /// grid; level rescues derive the beat-level grid from the fit (user-
     /// confirmed recommendation) so the reference and the bottom ruler stay at
     /// musical density — and per the confirmed option A the grid applies to the
-    /// whole track. If every global retry fails, a piecewise fit segments the
-    /// votes and chains per-segment grids (ADR-0054 amendment 2027-01-02),
-    /// itself gated on the chained reference's global statistics with the same
-    /// thresholds (issue-1 fit-side fix).
+    /// whole track. The piecewise fit segments the votes and chains per-segment
+    /// grids (ADR-0054 amendment 2027-01-02), itself gated on the chained
+    /// reference's global statistics with the same thresholds (issue-1 fit-side
+    /// fix); since O7 it runs before the trim retries and its whole-segment
+    /// short-circuit is disabled on regionally multimodal segments (below
+    /// `FIT_PIECE_BEST_SHARE_FLOOR` best-candidate share), which the span-level
+    /// gates would otherwise let self-disable the piecewise path.
     /// `fit_ratio`/`fit_trim`/`fit_bpm` record how the grid was found; the gate
     /// statistics are those of the fit that produced it. Both instances compute
     /// the same deterministic fit from the same map, so their phases remain
     /// comparable. Since ADR-0056 a span votes with every candidate grid it
-    /// carries (weighted by each candidate's confidence), so the consensus
-    /// chooses the metrical level and the consistent mode at track scale
-    /// instead of following one carried per-span argmax; a span that carries
-    /// only its primary grid votes exactly as before. The vote floor applies
-    /// per candidate (ADR-0056 x ADR-0057): a sub-floor candidate of an
-    /// otherwise confident span does not vote in the confident pass — it is
-    /// rescue-pass evidence only, at down-weighted weight.
+    /// carries, so the consensus chooses the metrical level and the consistent
+    /// mode at track scale instead of following one carried per-span argmax; a
+    /// span that carries only its primary grid votes exactly as before. The vote
+    /// floor applies per candidate (ADR-0056 x ADR-0057): a sub-floor candidate
+    /// of an otherwise confident span does not vote in the confident pass — it
+    /// is rescue-pass evidence only, at down-weighted weight.
+    ///
+    /// O7 gate semantics (2027-01-02): a span's candidate votes are bounded —
+    /// normalized to sum to its best voting candidate's raw pass weight — and
+    /// the GATE statistics are span-level: a span is an inlier when ANY of its
+    /// candidates lies within `FIT_TAU_BEATS` of the fitted phase, contributing
+    /// its bounded weight times the best-matching candidate's relative
+    /// confidence (near-tied rivals count almost fully, weak rivals and
+    /// no-match spans count less). Mode-seeking and the tempo search stay
+    /// vote-level over all candidates. This repairs the ADR-0056 regressions
+    /// where one full-weight vote per candidate inflated the coverage
+    /// denominator and split the numerator between near-tied rival modes.
+    /// Maps whose spans carry only their primary grid fit bit-identically to
+    /// before O7.
     pub fn fit_phase_signal(&self, rate: u32, min_confidence: f32) -> Option<FittedGrid> {
         if rate == 0 {
             return None;
@@ -1199,20 +1378,33 @@ impl TempoMap {
     }
 
     /// The fit's vote collection (ADR-0054, amended by ADR-0056 with
-    /// per-candidate votes and by ADR-0057 with the sub-floor rescue pass).
-    /// Each candidate grid of each span is one vote evidence and the floor
-    /// applies per candidate. With `admit_sub_floor` false, only candidates
-    /// whose grid confidence and whose span's tempo confidence both reach
-    /// `min_confidence` vote, at full weight
+    /// per-candidate votes, by ADR-0057 with the sub-floor rescue pass, and by
+    /// the O7 gate semantics with bounded per-span weights). Each candidate
+    /// grid of each span is one vote evidence and the floor applies per
+    /// candidate. With `admit_sub_floor` false, only candidates whose grid
+    /// confidence and whose span's tempo confidence both reach
+    /// `min_confidence` vote, at full raw weight
     /// (`span.confidence * grid.confidence`) — the ADR-0054 collection
     /// generalized per candidate, which markers, hold and sync keep as their
     /// admission gate on the primary grid. With it true, sub-floor candidates
     /// also vote when their grid confidence is strictly above hard zero, at
-    /// down-weighted weight: the full weight scaled by
+    /// down-weighted raw weight: the full weight scaled by
     /// `grid.confidence / min_confidence` — linear in the grid confidence
     /// below the floor, continuous at the floor, vanishing at hard zero.
     /// Hard-zero grids (phase-score contrast at or below the analyzer's
     /// floor, ADR-0034) carry no phase evidence and never vote, at any floor.
+    ///
+    /// O7 bounding, per pass: the span's voting candidates are normalized to
+    /// sum to the raw pass weight of the best (first) voting candidate — the
+    /// span's bounded total — instead of each carrying its full raw weight.
+    /// The bounded total carries the ADR-0057 down-weighting (a span whose best
+    /// voting candidate is sub-floor bounds at that candidate's down-weighted
+    /// weight), and each candidate's `rel_conf` is its raw pass weight relative
+    /// to the best voting candidate's, so the rescue curve composes
+    /// multiplicatively with the match-strength weighting: a sub-floor
+    /// candidate's gate contribution never exceeds its down-weighted raw
+    /// weight. A single voting candidate keeps its exact raw weight, so maps
+    /// without candidate sets vote bit-identically to before.
     ///
     /// Open observation (ADR-0057, recorded, not fixed): the full weight
     /// double-counts salience — a candidate's confidence is
@@ -1224,22 +1416,23 @@ impl TempoMap {
     /// decision.
     fn fit_votes(&self, rate: u32, min_confidence: f32, admit_sub_floor: bool) -> Vec<FitVote> {
         let mut votes: Vec<FitVote> = Vec::new();
-        for span in &self.spans {
+        for (span_index, span) in self.spans.iter().enumerate() {
+            let period = span.period_frames(rate);
+            let usable =
+                span.bpm.is_finite() && span.bpm > 0.0 && period.is_finite() && period > 0.0;
+            if !usable {
+                continue;
+            }
+            // The voting candidates' raw pass weights, in candidate order
+            // (frame, raw weight).
+            let mut raw: Vec<(f64, f64)> = Vec::new();
             for grid in span.candidate_grids() {
+                let frame = span.start as f64 + f64::from(grid.offset);
                 // Confident vote (the ADR-0054 gate, applied per candidate
                 // since ADR-0056): the span's tempo confidence and this
-                // candidate grid's confidence both reach the floor and the
-                // period is usable.
-                let period = span.period_frames(rate);
-                let usable =
-                    span.bpm.is_finite() && span.bpm > 0.0 && period.is_finite() && period > 0.0;
-                if span.confidence >= min_confidence && grid.confidence >= min_confidence && usable
-                {
-                    votes.push(FitVote {
-                        frame: span.start as f64 + f64::from(grid.offset),
-                        weight: f64::from(span.confidence * grid.confidence),
-                        bpm: f64::from(span.bpm),
-                    });
+                // candidate grid's confidence both reach the floor.
+                if span.confidence >= min_confidence && grid.confidence >= min_confidence {
+                    raw.push((frame, f64::from(span.confidence * grid.confidence)));
                     continue;
                 }
                 if !admit_sub_floor {
@@ -1253,14 +1446,45 @@ impl TempoMap {
                 if !(grid.confidence > 0.0 && grid.confidence < min_confidence) {
                     continue;
                 }
-                if !(span.confidence > 0.0 && usable) {
+                // NaN tempo confidence fails the comparison, as before.
+                if span.confidence <= 0.0 || span.confidence.is_nan() {
                     continue;
                 }
                 let down_weight = f64::from(grid.confidence) / f64::from(min_confidence);
+                raw.push((
+                    frame,
+                    f64::from(span.confidence * grid.confidence) * down_weight,
+                ));
+            }
+            // O7 bounded weights: the span's candidate votes are normalized to
+            // sum to the raw pass weight of its best (first) voting candidate
+            // instead of each carrying its full weight, which inflated the gate
+            // denominator and split the numerator between near-tied rivals.
+            // Candidate confidence is monotonic in the phase score
+            // (sb-analyzer-tempo), so the first voting candidate carries the
+            // largest raw weight and every rel_conf lies in (0, 1]. A span
+            // whose voting candidates carry no positive evidence (hard-zero
+            // grids at a zero floor) never votes.
+            let Some(&(_, best_raw)) = raw.first() else {
+                continue;
+            };
+            let total_raw: f64 = raw.iter().map(|(_, w)| w).sum();
+            if !(best_raw > 0.0 && total_raw > 0.0) {
+                continue;
+            }
+            // A single voting candidate keeps its exact raw weight
+            // (best_raw / total_raw == 1.0 exactly), so maps without candidate
+            // sets vote bit-identically to before.
+            let scale = best_raw / total_raw;
+            for (i, (frame, w)) in raw.into_iter().enumerate() {
                 votes.push(FitVote {
-                    frame: span.start as f64 + f64::from(grid.offset),
-                    weight: f64::from(span.confidence * grid.confidence) * down_weight,
+                    frame,
+                    weight: w * scale,
                     bpm: f64::from(span.bpm),
+                    span: span_index,
+                    span_weight: best_raw,
+                    rel_conf: w / best_raw,
+                    best: i == 0,
                 });
             }
         }
@@ -1276,12 +1500,7 @@ fn fit_with_votes(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
     if votes.is_empty() {
         return None;
     }
-    let votes = if votes.len() > FIT_VOTE_CAP {
-        let stride = votes.len().div_ceil(FIT_VOTE_CAP);
-        votes.iter().step_by(stride).copied().collect::<Vec<_>>()
-    } else {
-        votes.to_vec()
-    };
+    let votes = subsample_spans(votes);
     let bpm_beat = median_bpm(&votes);
 
     // 1. Direct fit at the track's own tempo.
@@ -1306,7 +1525,16 @@ fn fit_with_votes(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
             });
         }
     }
-    // 3. Intro/outro trims.
+    // 3. Piecewise: steady grid per segment, chained phase across boundaries.
+    // O7 piecewise protection: the piecewise attempt runs BEFORE the trim
+    // retries — under span-level gates the trims preempted the piecewise path
+    // (a global trim fit passes on the surviving middle region while the
+    // piecewise segmentation, which can follow regional phase structure, never
+    // ran).
+    if let Some(grid) = fit_piecewise(&votes, rate) {
+        return Some(grid);
+    }
+    // 4. Intro/outro trims.
     let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
     let fmax = votes
         .iter()
@@ -1332,8 +1560,46 @@ fn fit_with_votes(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
             return Some(FittedGrid::from_raw(raw, 1.0, trim));
         }
     }
-    // 4. Piecewise: steady grid per segment, chained phase across boundaries.
-    fit_piecewise(&votes, rate)
+    None
+}
+
+/// The fit's vote cap, span-aware (O7): larger maps are deterministically
+/// subsampled by striding over SPANS — every stride-th span keeps all of its
+/// candidates' votes — instead of over individual votes, because the span-level
+/// gate statistics reason about whole spans (dropping some candidates of a span
+/// would corrupt its bounded weight and match strength). The stride starts at
+/// the vote-level stride and grows until the kept votes fit `FIT_VOTE_CAP`; the
+/// kept votes keep their original order. Maps under the cap, and single-
+/// candidate maps (one vote per span, where span-striding is vote-striding),
+/// are unaffected.
+fn subsample_spans(votes: &[FitVote]) -> Vec<FitVote> {
+    if votes.len() <= FIT_VOTE_CAP {
+        return votes.to_vec();
+    }
+    // Group vote indices by span, in first-seen order.
+    let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, v) in votes.iter().enumerate() {
+        let g = *index.entry(v.span).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+    }
+    let mut stride = votes.len().div_ceil(FIT_VOTE_CAP).max(1);
+    loop {
+        let mut kept: Vec<usize> = Vec::new();
+        for (g, group) in groups.iter().enumerate() {
+            if g % stride == 0 {
+                kept.extend(group.iter().copied());
+            }
+        }
+        if kept.len() <= FIT_VOTE_CAP || stride >= groups.len() {
+            kept.sort_unstable();
+            return kept.into_iter().map(|i| votes[i]).collect();
+        }
+        stride += 1;
+    }
 }
 
 /// One region of the continuous sync phase reference (ADR-0053): `start..end` source
@@ -2377,9 +2643,19 @@ mod fit_tests {
             fit.segments
         );
         assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
-        // On-beat weight 1.95 per span pair against off-beat 1.2: coverage ~0.62.
-        assert!(fit.coverage > 0.6, "coverage {}", fit.coverage);
-        assert!(fit.coverage < 0.7, "coverage {}", fit.coverage);
+        // O7 span-level coverage: every span carries a candidate on the on-beat
+        // grid, so every span is an inlier — the even spans contribute their
+        // full bounded weight (primary on-beat, relative confidence 1.0) and
+        // the odd spans contribute their on-beat rival's relative confidence
+        // (0.95): (4 + 4*0.95)/8 ~ 0.975. The pre-O7 vote-level gate read the
+        // on-beat share of the vote weight instead (~0.66) and nearly failed
+        // here; the span-level gate measures that every span is explained.
+        let expected = (4.0 + 4.0 * f64::from(0.95f32)) / 8.0;
+        assert!(
+            (fit.coverage - expected).abs() < 1e-6,
+            "coverage {} vs span-level expectation {expected}",
+            fit.coverage
+        );
         // The consensus origin is the on-beat grid even though half the primaries are
         // off-beat.
         let d = (f64::from(fit.phase_at(6000, 0.0)) + 0.5).rem_euclid(1.0) - 0.5;
@@ -2408,10 +2684,18 @@ mod fit_tests {
     fn fit_level_retry_finds_the_steady_grid_among_tatum_candidates() {
         // Finding 1b (ADR-0056): onset energy at the tatum makes each window's own best land
         // on a different sixth of a beat. With all six positions emitted as candidates, the
-        // votes fold onto one steady grid at the subdivision level and the M=6 retry finds it,
-        // derived back at the beat level. 120 BPM at 48 kHz: beat period 24000, tatum 4000;
-        // spans every 48000 (two beats), aligned to the tatum lattice, each carrying all six
-        // positions with a rotating primary.
+        // fit returns one steady beat-level grid. 120 BPM at 48 kHz: beat period 24000,
+        // tatum 4000; spans every 48000 (two beats), aligned to the tatum lattice, each
+        // carrying all six positions with a rotating primary.
+        //
+        // O7 semantics: under the span-level gate every span is an inlier at the beat
+        // level directly (each carries a candidate on any beat-aligned grid), so the
+        // direct fit passes and no metrical-level retry is needed — pre-O7 the
+        // vote-level gate failed here (the six tatum clusters split the vote weight)
+        // and the M=6 retry found the grid at the subdivision level, derived back at
+        // the beat level. The returned grid is steady either way; the metrical-level
+        // choice now falls to the mode-seeking scan (first strict maximum), which
+        // puts the origin on tatum position 0.
         let map = TempoMap {
             spans: (0..6u64)
                 .map(|i| {
@@ -2434,23 +2718,34 @@ mod fit_tests {
                 .collect(),
         };
         let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
-        assert_eq!(fit.fit_ratio, 6.0, "rescued at the 1/6-beat subdivision");
+        assert_eq!(fit.fit_ratio, 1.0, "a direct fit at the beat level");
         assert!(
             fit.segments.is_none(),
             "one global grid: {:?}",
             fit.segments
         );
-        assert!((fit.bpm - 120.0).abs() < 1e-9, "reference bpm {}", fit.bpm);
+        assert!((fit.bpm - 120.0).abs() < 0.01, "reference bpm {}", fit.bpm);
         assert!(
-            (fit.period_frames - 24000.0).abs() < 1e-6,
+            (fit.period_frames - 24000.0).abs() < 1.0,
             "reference period {}",
             fit.period_frames
         );
-        assert!(fit.coverage > 0.99, "fit-level coverage {}", fit.coverage);
+        // Span-level coverage: every span is an inlier through its position-0
+        // candidate; the span whose primary sits there contributes its full
+        // bounded weight (relative confidence 1.0), the other five contribute
+        // their position-0 rival's relative confidence (0.9):
+        // (1 + 5*0.9)/6 ~ 0.9167.
+        let expected = (1.0 + 5.0 * f64::from(0.9f32)) / 6.0;
+        assert!(
+            (fit.coverage - expected).abs() < 1e-6,
+            "coverage {} vs span-level expectation {expected}",
+            fit.coverage
+        );
         assert!(fit.spread_beats < 0.001, "spread {}", fit.spread_beats);
-        // The derived beat-level reference is deterministic: the mode scan's first strict
-        // maximum puts the origin on tatum position 0.
-        assert!(fit.origin_frame.abs() < 1e-6, "origin {}", fit.origin_frame);
+        // The mode scan's first strict maximum puts the origin on tatum
+        // position 0 (modulo the period).
+        let phi = fit.origin_frame / fit.period_frames;
+        assert!(phase_distance(phi, 0.0).abs() < 0.01, "origin phase {phi}");
     }
 
     /// Two regions at the same tempo but phases 0.45 beats apart: every global
@@ -3059,5 +3354,309 @@ mod fit_tests {
         };
         assert!(map.fit_votes(rate, 0.1, true).is_empty());
         assert!(map.fit_phase_signal(rate, 0.1).is_none());
+    }
+
+    #[test]
+    fn fit_votes_bounds_a_spans_candidates_to_their_best_weight() {
+        // O7 bounded weights: a span's candidate votes are normalized to sum to
+        // its best voting candidate's raw weight (span.confidence x best
+        // candidate confidence) instead of each carrying its full weight —
+        // which inflated the gate denominator and split the numerator between
+        // near-tied rivals.
+        let rate = 48_000;
+        let map = TempoMap {
+            spans: vec![TempoSpan {
+                start: 0,
+                bpm: 120.0,
+                confidence: 1.0,
+                beat: Some(BeatPhase {
+                    offset: 0.0,
+                    confidence: 1.0,
+                }),
+                candidates: vec![
+                    BeatPhase {
+                        offset: 0.0,
+                        confidence: 1.0,
+                    },
+                    BeatPhase {
+                        offset: 12000.0,
+                        confidence: 0.5,
+                    },
+                    BeatPhase {
+                        offset: 6000.0,
+                        confidence: 0.25,
+                    },
+                ],
+            }],
+        };
+        let votes = map.fit_votes(rate, 0.1, false);
+        assert_eq!(votes.len(), 3);
+        // The bounded total is the best candidate's raw weight (1.0 x 1.0),
+        // not the sum of the raw weights (1.75).
+        let total: f64 = votes.iter().map(|v| v.weight).sum();
+        assert!(
+            (total - 1.0).abs() < 1e-12,
+            "bounded total {total} != best raw weight 1.0"
+        );
+        let scale = 1.0f64 / 1.75;
+        for (v, raw) in votes.iter().zip([1.0f64, 0.5, 0.25]) {
+            assert!(
+                (v.weight - raw * scale).abs() < 1e-12,
+                "weight {}",
+                v.weight
+            );
+            assert_eq!(v.span_weight, 1.0, "bounded span weight");
+        }
+        assert_eq!(votes[0].rel_conf, 1.0, "best candidate relative confidence");
+        assert!((votes[1].rel_conf - 0.5).abs() < 1e-12);
+        assert!((votes[2].rel_conf - 0.25).abs() < 1e-12);
+        assert!(votes[0].best && !votes[1].best && !votes[2].best);
+        assert!(votes.iter().all(|v| v.span == 0));
+    }
+
+    #[test]
+    fn fit_gate_counts_near_tied_rivals_almost_fully_and_weak_rivals_less() {
+        // O7 match-strength weighting: a span is an inlier when ANY candidate
+        // lies within the tolerance of the fitted phase and contributes its
+        // bounded weight times the best-matching candidate's relative
+        // confidence — near-tied rivals count almost fully, weak rivals count
+        // less, no-match spans count nothing.
+        let rate = 48_000;
+        let map = TempoMap {
+            spans: vec![
+                // Best candidate half a beat off the grid; a near-tied rival
+                // (0.97) sits on it.
+                rival_span(0, 120.0, (12000.0, 1.0), (0.0, 0.97)),
+                // Weak rival (0.2) on the grid.
+                rival_span(24000, 120.0, (12000.0, 1.0), (0.0, 0.2)),
+                // No candidate on the grid (phases 0.5 and 0.25).
+                rival_span(48000, 120.0, (12000.0, 1.0), (6000.0, 0.9)),
+            ],
+        };
+        let votes = map.fit_votes(rate, 0.1, false);
+        assert_eq!(votes.len(), 6);
+        // Gate statistics at the on-grid phase (phi = 0, period 24000).
+        let period = 24000.0f64;
+        let dev: Vec<f64> = votes
+            .iter()
+            .map(|v| phase_distance((v.frame % period) / period, 0.0).abs())
+            .collect();
+        let evidence = group_spans(&votes, &dev, &|_| period, &|_| 0);
+        assert_eq!(evidence.len(), 3);
+        // Near-tied rival: inlier, strength 0.97 — counts almost fully.
+        assert!(evidence[0].min_dev < FIT_TAU_BEATS);
+        assert!(
+            (evidence[0].strength - f64::from(0.97f32)).abs() < 1e-6,
+            "strength {}",
+            evidence[0].strength
+        );
+        // Weak rival: inlier, strength 0.2 — bounded.
+        assert!(
+            (evidence[1].strength - f64::from(0.2f32)).abs() < 1e-6,
+            "strength {}",
+            evidence[1].strength
+        );
+        // No match: not an inlier, contributes nothing.
+        assert!(evidence[2].min_dev >= FIT_TAU_BEATS);
+        let (coverage, _, _) = span_gate_stats(&evidence);
+        let expected = (f64::from(0.97f32) + f64::from(0.2f32)) / 3.0;
+        assert!(
+            (coverage - expected).abs() < 1e-6,
+            "coverage {coverage} vs {expected}"
+        );
+        // Every best candidate is off the grid: the best-candidate share is 0 —
+        // the grid explains these spans only through rivals.
+        assert_eq!(best_candidate_share(&evidence), 0.0);
+    }
+
+    #[test]
+    fn fit_rescue_pass_bounded_total_carries_the_down_weight_curve() {
+        // O7 x ADR-0057 composition: the span's bounded total is its best voting
+        // candidate's raw PASS weight, so a span whose best candidate is
+        // sub-floor bounds at that candidate's down-weighted weight, and each
+        // candidate's rel_conf is its raw pass weight relative to the best's —
+        // the rescue curve composes multiplicatively with the match-strength
+        // weighting (a sub-floor match never contributes more than its
+        // down-weighted raw weight).
+        let rate = 48_000;
+        let map = TempoMap {
+            spans: vec![TempoSpan {
+                start: 0,
+                bpm: 120.0,
+                confidence: 0.5,
+                beat: Some(BeatPhase {
+                    offset: 0.0,
+                    confidence: 0.05,
+                }),
+                candidates: vec![
+                    BeatPhase {
+                        offset: 0.0,
+                        confidence: 0.05,
+                    },
+                    BeatPhase {
+                        offset: 12000.0,
+                        confidence: 0.04,
+                    },
+                ],
+            }],
+        };
+        // Both candidates are sub-floor: the confident pass collects nothing.
+        assert!(map.fit_votes(rate, 0.1, false).is_empty());
+        let votes = map.fit_votes(rate, 0.1, true);
+        assert_eq!(votes.len(), 2);
+        // Raw pass weights with the down-weight curve (grid.confidence / floor).
+        let raw0 = f64::from(0.5f32 * 0.05f32) * (f64::from(0.05f32) / f64::from(0.1f32));
+        let raw1 = f64::from(0.5f32 * 0.04f32) * (f64::from(0.04f32) / f64::from(0.1f32));
+        // The bounded total is the best candidate's DOWN-WEIGHTED raw weight.
+        assert_eq!(votes[0].span_weight, raw0);
+        assert_eq!(votes[1].span_weight, raw0);
+        let total: f64 = votes.iter().map(|v| v.weight).sum();
+        assert!((total - raw0).abs() < 1e-15, "bounded total {total}");
+        // rel_conf carries the down-weight too: 0.64 = (0.04*0.4)/(0.05*0.5),
+        // not the bare confidence ratio 0.8.
+        assert_eq!(votes[0].rel_conf, 1.0);
+        assert!(
+            (votes[1].rel_conf - raw1 / raw0).abs() < 1e-12,
+            "rel_conf {}",
+            votes[1].rel_conf
+        );
+    }
+
+    #[test]
+    fn fit_piecewise_runs_before_the_trim_retries() {
+        // O7 piecewise protection: the piecewise attempt runs before the trim
+        // retries. Three steady regions — A (7 spans), B (10 spans, +0.3
+        // beats), A (7 spans) — fail the direct fit and every metrical level;
+        // a 0.25 trim band lands mostly inside the B region and would pass as
+        // a global grid, but the piecewise fit (which runs first) segments all
+        // three regions and chains them, so the returned reference follows the
+        // regional phase structure instead of the trimmed majority.
+        let map = TempoMap {
+            spans: (0..24)
+                .map(|i| {
+                    let offset = if (7..17).contains(&i) {
+                        13200.0
+                    } else {
+                        6000.0
+                    };
+                    span(i * 24000, 120.0, offset)
+                })
+                .collect(),
+        };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        let segs = fit.segments.as_ref().expect("piecewise reference");
+        assert_eq!(segs.len(), 3, "three regions -> three segments");
+        assert_eq!(fit.fit_trim, 0.0, "not a trim grid");
+        assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
+    }
+
+    #[test]
+    fn fit_piecewise_splits_a_segment_that_passes_only_on_rival_candidates() {
+        // O7 short-circuit protection: the whole-segment short-circuit returns
+        // a single leaf, which retires the piecewise path (a verdict needs at
+        // least two segments). A segment whose spans pass the span-level gate
+        // only through rival candidates — best candidates flipping half a beat
+        // off the grid, near-tied rivals on it (the Dance And Play mechanism) —
+        // has a best-candidate share below the floor, so the segmentation
+        // splits instead of short-circuiting. Without the protection the
+        // piecewise path self-disables here and returns None.
+        let rate = 48_000;
+        let map = TempoMap {
+            spans: (0..12)
+                .map(|i| {
+                    if i < 5 {
+                        // Best (only) candidate on the grid.
+                        span(i * 24000, 120.0, 0.0)
+                    } else {
+                        // Best candidate half a beat off; near-tied rival on it.
+                        rival_span(i * 24000, 120.0, (12000.0, 1.0), (0.0, 0.9))
+                    }
+                })
+                .collect(),
+        };
+        let votes = map.fit_votes(rate, 0.1, false);
+        assert_eq!(votes.len(), 5 + 7 * 2);
+        // The whole segment passes the span-level gate (every span has a
+        // candidate on the grid) with a best-candidate share below the floor.
+        let raw = fit_at(&votes, 120.0, rate, false).expect("segment fit passes");
+        let share = segment_best_share(&votes, &raw);
+        assert!(
+            share < FIT_PIECE_BEST_SHARE_FLOOR,
+            "best-candidate share {share} below the floor"
+        );
+        // The segmentation splits instead of short-circuiting, and the
+        // piecewise verdict passes.
+        let grid = fit_piecewise(&votes, rate).expect("piecewise verdict");
+        let segs = grid.segments.as_ref().expect("segments");
+        assert!(
+            segs.len() >= 2,
+            "split into {} segments instead of self-disabling",
+            segs.len()
+        );
+    }
+
+    #[test]
+    fn fit_vote_cap_subsamples_whole_spans() {
+        // O7 span-aware cap: subsampling strides over spans — every stride-th
+        // span keeps ALL of its candidates' votes — because the span-level gate
+        // statistics reason about whole spans. Single-candidate maps keep the
+        // old vote-stride behavior exactly.
+        let rate = 48_000;
+        // 300 spans x 6 candidates = 1800 votes > FIT_VOTE_CAP.
+        let map = TempoMap {
+            spans: (0..300u64)
+                .map(|i| TempoSpan {
+                    start: i * 24000,
+                    bpm: 120.0,
+                    confidence: 1.0,
+                    beat: Some(BeatPhase {
+                        offset: 0.0,
+                        confidence: 1.0,
+                    }),
+                    candidates: (0..6)
+                        .map(|j| BeatPhase {
+                            offset: (j * 4000) as f32,
+                            confidence: 1.0 - 0.1 * j as f32,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        let votes = map.fit_votes(rate, 0.1, false);
+        assert_eq!(votes.len(), 1800);
+        let kept = subsample_spans(&votes);
+        assert!(kept.len() <= FIT_VOTE_CAP, "kept {}", kept.len());
+        // Whole spans only: each kept span contributes all 6 of its votes.
+        let mut per_span: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        for v in &kept {
+            *per_span.entry(v.span).or_insert(0) += 1;
+        }
+        assert!(
+            per_span.values().all(|&n| n == 6),
+            "partial span in the kept set: {per_span:?}"
+        );
+        // Deterministic: the same subset on every call.
+        let again = subsample_spans(&votes);
+        assert_eq!(kept.len(), again.len());
+        assert!(kept.iter().zip(&again).all(|(a, b)| a.frame == b.frame));
+        // Single-candidate maps: span-striding is vote-striding, matching the
+        // pre-O7 cap exactly (stride 2 over 2000 votes keeps indices 0,2,...).
+        let singles = TempoMap {
+            spans: (0..2000u64)
+                .map(|i| span(i * 24000, 120.0, 6000.0))
+                .collect(),
+        };
+        let single_votes = singles.fit_votes(rate, 0.1, false);
+        assert_eq!(single_votes.len(), 2000);
+        let kept_singles = subsample_spans(&single_votes);
+        let stride = 2000usize.div_ceil(FIT_VOTE_CAP);
+        let expected: Vec<f64> = single_votes
+            .iter()
+            .step_by(stride)
+            .map(|v| v.frame)
+            .collect();
+        let got: Vec<f64> = kept_singles.iter().map(|v| v.frame).collect();
+        assert_eq!(got, expected, "single-candidate cap unchanged");
     }
 }
