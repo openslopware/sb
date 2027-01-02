@@ -320,3 +320,16 @@ after vs 0.891 before). An inner-window spread variant (median over a ±τ/2
 window) was evaluated and rejected: it catches only empty-window bimodal
 folds, not tight ones. Listening validation of newly accepted tracks remains
 pending, as does the analyzer-side work deferred by the user.
+
+## Amendment 2027-01-02 (late) — two-pass vote collection (ADR-0057, PR #31)
+
+Decision 1's "one vote per confident span" now has a rescue pass: when the
+confident pass fails its gate, the same retry chain re-runs admitting sub-0.1
+votes at down-weighted weight (ADR-0057, accepted 2027-01-02, PR #31). The gate
+constants and the confident pass are unchanged; corpus validation showed all
+11,986 previously-FIT tracks bit-identical and 603 tracks gaining fits (user
+judgment: precision good enough, edge cases flagged for listening). Listening
+round 1 (14 of 27 checklist tracks) was reviewed 2027-01-02; its findings —
+gate stats not predicting musical correctness, level-rescue and trim-rescue
+semantics — are tracked in ADR-0058 (proposed). The analyzer-side work remains
+deferred by the user.
