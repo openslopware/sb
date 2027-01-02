@@ -333,3 +333,14 @@ round 1 (14 of 27 checklist tracks) was reviewed 2027-01-02; its findings —
 gate stats not predicting musical correctness, level-rescue and trim-rescue
 semantics — are tracked in ADR-0058 (proposed). The analyzer-side work remains
 deferred by the user.
+
+## Amendment 2027-01-02 (latest) — ADR-0056 accepted; analyzer-side work landed
+
+ADR-0056 (per-span candidate grids + global consensus) is accepted and
+implemented (PR #29, breaking: provider VERSION 6, `TempoSpan.candidates`,
+carry removed, one vote per candidate), with follow-ups PR #34 (O7 gate
+semantics: bounded per-span weights, span-level winning-mode coverage,
+piecewise-path protection) and PR #33 (consumption rule: fit-derived top
+ruler when the gate passes, mockup B + C overlay). Both regressions measured
+in PR #29 are fixed by PR #34; full 16k corpus validation and the re-index
+remain post-merge user actions. Bodies unchanged.
