@@ -282,6 +282,7 @@ mod tests {
                     bpm,
                     confidence,
                     beat: None,
+                    candidates: Vec::new(),
                 })
                 .collect(),
         }));

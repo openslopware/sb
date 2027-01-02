@@ -1567,12 +1567,24 @@ fn tempo_facet() -> Facet {
                             offset: 120.5,
                             confidence: 0.85,
                         }),
+                        // A candidate set (ADR-0056): the primary grid plus a rival.
+                        candidates: vec![
+                            BeatPhase {
+                                offset: 120.5,
+                                confidence: 0.85,
+                            },
+                            BeatPhase {
+                                offset: 12020.5,
+                                confidence: 0.4,
+                            },
+                        ],
                     },
                     TempoSpan {
                         start: 44_100,
                         bpm: 128.0,
                         confidence: 0.8,
                         beat: None,
+                        candidates: Vec::new(),
                     },
                 ],
             })),
@@ -1675,6 +1687,7 @@ fn invalid_tempo_dto_does_not_disable_the_store() {
             bpm: 120.0,
             confidence: 0.9,
             beat: None,
+            candidates: Vec::new(),
         }],
     }));
     assert!(matches!(
@@ -1682,6 +1695,81 @@ fn invalid_tempo_dto_does_not_disable_the_store() {
         Err(IndexStoreError::Corrupt(_))
     ));
     assert_eq!(store.persistence(), IndexPersistence::RootLocal);
+    store.put(&file, key.clone(), tempo_facet()).unwrap();
+    assert_eq!(store.get(&file, &key).unwrap(), Some(tempo_facet()));
+}
+
+#[test]
+fn tempo_span_beat_must_agree_with_its_first_candidate() {
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    let file = facet_file();
+    let key = tempo_key("3");
+    let mut invalid = tempo_facet();
+    let FacetValue::Tempo(tempo) = &mut invalid.value else {
+        unreachable!()
+    };
+    let map = Arc::make_mut(tempo.map.as_mut().unwrap());
+    // The primary grid disagrees with the first candidate (ADR-0056 invariant).
+    map.spans[0].beat = Some(BeatPhase {
+        offset: 999.0,
+        confidence: 0.85,
+    });
+    assert!(matches!(
+        store.put(&file, key.clone(), invalid),
+        Err(IndexStoreError::Corrupt(_))
+    ));
+    assert_eq!(store.persistence(), IndexPersistence::RootLocal);
+}
+
+#[test]
+fn tempo_span_candidates_need_a_primary_grid() {
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    let file = facet_file();
+    let key = tempo_key("3");
+    let mut invalid = tempo_facet();
+    let FacetValue::Tempo(tempo) = &mut invalid.value else {
+        unreachable!()
+    };
+    let map = Arc::make_mut(tempo.map.as_mut().unwrap());
+    map.spans[0].beat = None;
+    assert!(matches!(
+        store.put(&file, key.clone(), invalid),
+        Err(IndexStoreError::Corrupt(_))
+    ));
+    assert_eq!(store.persistence(), IndexPersistence::RootLocal);
+}
+
+#[test]
+fn an_old_format_tempo_map_blob_is_rejected_loudly() {
+    // A pre-ADR-0056 fixed-record blob (no format tag) under the current provider key must
+    // not be misparsed: the read fails, the row is dropped, and the store stays usable.
+    let (_dir, root) = temp_root();
+    let store = open_root(&root);
+    let file = facet_file();
+    let key = tempo_key("6");
+    store.put(&file, key.clone(), tempo_facet()).unwrap();
+    let conn = Connection::open(db_path(&root)).unwrap();
+    // The old layout: count u32, then 25-byte records (start, bpm, confidence, tag, offset,
+    // confidence) with no format byte.
+    let mut old_blob = Vec::new();
+    old_blob.extend_from_slice(&1u32.to_le_bytes());
+    old_blob.extend_from_slice(&0u64.to_le_bytes());
+    old_blob.extend_from_slice(&120.0f32.to_le_bytes());
+    old_blob.extend_from_slice(&0.9f32.to_le_bytes());
+    old_blob.push(1u8);
+    old_blob.extend_from_slice(&120.5f32.to_le_bytes());
+    old_blob.extend_from_slice(&0.85f32.to_le_bytes());
+    conn.execute(
+        "UPDATE facets SET tempo_map = ?1 WHERE path = ?2 AND provider = 'tempo'",
+        params![old_blob, os_str_bytes(file.path.as_os_str()).as_ref()],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(store.get(&file, &key).unwrap(), None);
+    assert_eq!(store.persistence(), IndexPersistence::RootLocal);
+    // The store still serves a fresh write.
     store.put(&file, key.clone(), tempo_facet()).unwrap();
     assert_eq!(store.get(&file, &key).unwrap(), Some(tempo_facet()));
 }

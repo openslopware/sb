@@ -5,9 +5,18 @@ use super::*;
 const FACET_TEMPO: i64 = 2;
 const BASIS_SIGNAL: i64 = 0;
 const BASIS_NAME: i64 = 1;
-const TEMPO_MAP_HEADER: usize = 4;
-/// start (8) + bpm (4) + confidence (4) + beat tag (1) + beat offset (4) + beat confidence (4).
-const TEMPO_SPAN_BYTES: usize = 25;
+/// The tempo map blob format (ADR-0056): a format tag, then a span count, then variable-length
+/// span records. Format 1 was the pre-ADR-0056 fixed 25-byte record layout, which carried no
+/// tag; readers reject anything but the current format loudly instead of misparsing it. Facet
+/// rows are keyed by provider version, so the analyzer's version bump already makes old-format
+/// rows unreachable — the tag guards foreign or hand-written rows.
+const TEMPO_MAP_FORMAT: u8 = 2;
+/// format (1) + span count (4).
+const TEMPO_MAP_HEADER: usize = 5;
+/// start (8) + bpm (4) + confidence (4) + grid tag (1): the shortest span record.
+const TEMPO_SPAN_MIN_BYTES: usize = 17;
+/// offset (4) + confidence (4) per stored grid.
+const TEMPO_GRID_BYTES: usize = 8;
 
 fn validate_key(key: &FacetKey) -> Result<(), IndexStoreError> {
     if key.provider.is_empty() || key.version.is_empty() {
@@ -94,7 +103,8 @@ fn encode_tempo_map(map: Option<&TempoMap>) -> Result<Option<Vec<u8>>, IndexStor
     };
     let count = u32::try_from(map.spans.len())
         .map_err(|_| IndexStoreError::Corrupt("too many tempo spans".into()))?;
-    let mut bytes = Vec::with_capacity(TEMPO_MAP_HEADER + map.spans.len() * TEMPO_SPAN_BYTES);
+    let mut bytes = Vec::with_capacity(TEMPO_MAP_HEADER + map.spans.len() * 26);
+    bytes.push(TEMPO_MAP_FORMAT);
     bytes.extend_from_slice(&count.to_le_bytes());
     let mut previous = None;
     for (index, span) in map.spans.iter().enumerate() {
@@ -108,18 +118,37 @@ fn encode_tempo_map(map: Option<&TempoMap>) -> Result<Option<Vec<u8>>, IndexStor
         bytes.extend_from_slice(&span.start.to_le_bytes());
         bytes.extend_from_slice(&span.bpm.to_le_bytes());
         bytes.extend_from_slice(&span.confidence.to_le_bytes());
-        match span.beat {
-            Some(beat) => {
+        match (span.beat, span.candidates.is_empty()) {
+            (None, true) => bytes.push(0),
+            (Some(beat), true) => {
                 validate_beat_offset(beat.offset)?;
                 validate_confidence(Some(beat.confidence))?;
                 bytes.push(1);
                 bytes.extend_from_slice(&beat.offset.to_le_bytes());
                 bytes.extend_from_slice(&beat.confidence.to_le_bytes());
             }
-            None => {
-                bytes.push(0);
-                bytes.extend_from_slice(&0f32.to_le_bytes());
-                bytes.extend_from_slice(&0f32.to_le_bytes());
+            (Some(beat), false) => {
+                // The contract invariant (ADR-0056): the primary grid is the first candidate.
+                if span.candidates[0] != beat {
+                    return Err(IndexStoreError::Corrupt(
+                        "tempo span beat disagrees with its first candidate".into(),
+                    ));
+                }
+                let n = u8::try_from(span.candidates.len())
+                    .map_err(|_| IndexStoreError::Corrupt("too many beat candidates".into()))?;
+                bytes.push(2);
+                bytes.push(n);
+                for candidate in &span.candidates {
+                    validate_beat_offset(candidate.offset)?;
+                    validate_confidence(Some(candidate.confidence))?;
+                    bytes.extend_from_slice(&candidate.offset.to_le_bytes());
+                    bytes.extend_from_slice(&candidate.confidence.to_le_bytes());
+                }
+            }
+            (None, false) => {
+                return Err(IndexStoreError::Corrupt(
+                    "tempo span candidates without a primary grid".into(),
+                ));
             }
         }
         previous = Some(span.start);
@@ -127,38 +156,83 @@ fn encode_tempo_map(map: Option<&TempoMap>) -> Result<Option<Vec<u8>>, IndexStor
     Ok(Some(bytes))
 }
 
+/// Reads `n` bytes at the cursor, advancing it; `None` when the blob ends early.
+fn take<'a>(bytes: &'a [u8], cursor: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let end = cursor.checked_add(n)?;
+    let slice = bytes.get(*cursor..end)?;
+    *cursor = end;
+    Some(slice)
+}
+
 fn decode_tempo_map(bytes: Option<Vec<u8>>) -> Result<Option<Arc<TempoMap>>, IndexStoreError> {
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    if bytes.len() < TEMPO_MAP_HEADER
-        || !(bytes.len() - TEMPO_MAP_HEADER).is_multiple_of(TEMPO_SPAN_BYTES)
-    {
-        return Err(IndexStoreError::Corrupt(
-            "invalid tempo map byte length".into(),
-        ));
+    if bytes.len() < TEMPO_MAP_HEADER || bytes[0] != TEMPO_MAP_FORMAT {
+        return Err(IndexStoreError::Corrupt(format!(
+            "unsupported tempo map format {}",
+            bytes.first().copied().unwrap_or(u8::MAX)
+        )));
     }
-    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-    if count != (bytes.len() - TEMPO_MAP_HEADER) / TEMPO_SPAN_BYTES {
+    let count = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    if count > (bytes.len() - TEMPO_MAP_HEADER) / TEMPO_SPAN_MIN_BYTES {
         return Err(IndexStoreError::Corrupt(
             "tempo map span count does not match its byte length".into(),
         ));
     }
     let mut spans = Vec::with_capacity(count);
     let mut previous = None;
-    let (chunks, _) = bytes[TEMPO_MAP_HEADER..].as_chunks::<TEMPO_SPAN_BYTES>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let start = u64::from_le_bytes(chunk[..8].try_into().unwrap());
-        let bpm = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
-        let confidence = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
-        let beat = match chunk[16] {
-            0 => None,
+    let mut cursor = TEMPO_MAP_HEADER;
+    for index in 0..count {
+        let Some(head) = take(&bytes, &mut cursor, TEMPO_SPAN_MIN_BYTES) else {
+            return Err(IndexStoreError::Corrupt(
+                "invalid tempo map byte length".into(),
+            ));
+        };
+        let start = u64::from_le_bytes(head[..8].try_into().unwrap());
+        let bpm = f32::from_le_bytes(head[8..12].try_into().unwrap());
+        let confidence = f32::from_le_bytes(head[12..16].try_into().unwrap());
+        let (beat, candidates) = match head[16] {
+            0 => (None, Vec::new()),
             1 => {
-                let offset = f32::from_le_bytes(chunk[17..21].try_into().unwrap());
-                let confidence = f32::from_le_bytes(chunk[21..25].try_into().unwrap());
+                let Some(grid) = take(&bytes, &mut cursor, TEMPO_GRID_BYTES) else {
+                    return Err(IndexStoreError::Corrupt(
+                        "invalid tempo map byte length".into(),
+                    ));
+                };
+                let offset = f32::from_le_bytes(grid[..4].try_into().unwrap());
+                let confidence = f32::from_le_bytes(grid[4..8].try_into().unwrap());
                 validate_beat_offset(offset)?;
                 validate_confidence(Some(confidence))?;
-                Some(BeatPhase { offset, confidence })
+                (Some(BeatPhase { offset, confidence }), Vec::new())
+            }
+            2 => {
+                let Some(&n) = take(&bytes, &mut cursor, 1).and_then(|b| b.first()) else {
+                    return Err(IndexStoreError::Corrupt(
+                        "invalid tempo map byte length".into(),
+                    ));
+                };
+                if n == 0 {
+                    return Err(IndexStoreError::Corrupt(
+                        "tempo map candidate set is empty".into(),
+                    ));
+                }
+                let Some(grids) = take(&bytes, &mut cursor, usize::from(n) * TEMPO_GRID_BYTES)
+                else {
+                    return Err(IndexStoreError::Corrupt(
+                        "invalid tempo map byte length".into(),
+                    ));
+                };
+                let mut candidates = Vec::with_capacity(usize::from(n));
+                for chunk in grids.as_chunks::<TEMPO_GRID_BYTES>().0 {
+                    let offset = f32::from_le_bytes(chunk[..4].try_into().unwrap());
+                    let confidence = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                    validate_beat_offset(offset)?;
+                    validate_confidence(Some(confidence))?;
+                    candidates.push(BeatPhase { offset, confidence });
+                }
+                // The primary grid is the first candidate (ADR-0056).
+                (candidates.first().copied(), candidates)
             }
             other => {
                 return Err(IndexStoreError::Corrupt(format!(
@@ -178,8 +252,14 @@ fn decode_tempo_map(bytes: Option<Vec<u8>>) -> Result<Option<Arc<TempoMap>>, Ind
             bpm,
             confidence,
             beat,
+            candidates,
         });
         previous = Some(start);
+    }
+    if cursor != bytes.len() {
+        return Err(IndexStoreError::Corrupt(
+            "tempo map has trailing bytes".into(),
+        ));
     }
     Ok(Some(Arc::new(TempoMap { spans })))
 }

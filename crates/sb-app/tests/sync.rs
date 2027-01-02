@@ -36,6 +36,7 @@ fn emit_grid(h: &mut H, file: &str, bpm: f32) {
                         offset: 0.0,
                         confidence: 1.0,
                     }),
+                    candidates: Vec::new(),
                 }],
             })),
         }),

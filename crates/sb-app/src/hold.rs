@@ -23,7 +23,7 @@ pub(crate) fn bpm_at(readings: &[TempoReading], at: u64) -> Option<f32> {
     let usable = |bpm: f32| (bpm.is_finite() && bpm > 0.0).then_some(bpm);
     let signal = readings.iter().find(|r| r.tempo.basis == Basis::Signal);
     let live = signal
-        .and_then(|r| r.tempo.map.as_ref()?.at(at).copied())
+        .and_then(|r| r.tempo.map.as_ref()?.at(at).cloned())
         .filter(|s| s.confidence >= MIN_CONFIDENCE)
         .and_then(|s| usable(s.bpm));
     live.or_else(|| {
@@ -282,12 +282,14 @@ mod tests {
                     bpm: 120.0,
                     confidence: 0.5,
                     beat: None,
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 240_000,
                     bpm: 60.0,
                     confidence: 0.5,
                     beat: None,
+                    candidates: Vec::new(),
                 },
             ],
         };

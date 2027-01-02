@@ -1,28 +1,38 @@
-//! Beat phases (ADR-0034): where each tempo span's beats fall, from the detection function the
-//! analyzer already keeps.
+//! Beat phases (ADR-0034, amended by ADR-0056): where each tempo span's beats fall, from the
+//! detection function the analyzer already keeps.
 //!
-//! A window's phase is the offset in `[0, period)` whose beat grid sums the most thresholded
-//! onset energy, searched coarsely, then finely, then parabolically. Windows are decoded in order
-//! with a continuity pass: a window keeps the previous window's phase (wrapped into its own
-//! period) when that scores within [`HYSTERESIS`] of its own best, so grids stay continuous
-//! across span boundaries instead of flipping between near-equal phases — off-beat onsets rival
-//! on-beat ones in much real music. A genuine section change still re-anchors the grid, which is
-//! the grid following the music.
+//! A window's phase-score landscape — the summed thresholded onset energy at the grid points of
+//! a candidate phase — is multimodal in real music: off-beat onsets rival on-beat ones, and when
+//! onset energy lives at the tatum the landscape holds one near-equal maximum per tatum position.
+//! No window-local argmax can identify the beat phase there, so instead of one carried argmax
+//! each window emits its top-N candidate grids (ADR-0056): the local maxima of the landscape
+//! within [`SCORE_BAND`] of the window's best, each refined and scored. The greedy continuity
+//! carry is dropped — it wrapped the previous window's phase into the new period and injected
+//! the period-refinement error into the votes — and continuity comes from the global fit's
+//! consensus (ADR-0054), which votes with every candidate and chooses the metrical level and the
+//! consistent mode at track scale. The best-scoring candidate is the span's primary grid, the
+//! consumption rule for the top ruler and the chained sync fallback; a genuine section change
+//! still re-anchors it, which is the grid following the music.
 
 use std::ops::Range;
 
-/// A window keeps the previous window's grid when its own best beats it by less than this share.
-const HYSTERESIS: f64 = 0.10;
+/// A rival local maximum is emitted as a candidate when its refined score reaches this share of
+/// the window's best. The band subsumes the old continuity carry's hysteresis (also 0.10): the
+/// rivals it used to hold are now emitted as candidates instead.
+const SCORE_BAND: f64 = 0.10;
+/// The most candidate grids one span emits. Six covers the rival set of a tatum-level landscape
+/// (one maximum per sixth of a beat) with room for half-beat rivals.
+const MAX_CANDIDATES: usize = 6;
 /// Coarse phase candidates per period.
 const COARSE: usize = 32;
-/// Fine search step around the coarse best, in detection-function samples.
+/// Fine search step around a coarse maximum, in detection-function samples.
 const FINE: f64 = 1.0 / 64.0;
 /// A phase contrast at or below this maps to zero confidence: the score landscape is then flat
 /// and the argmax is noise (steady tones and drones score about 1.6 to 2.2, beat-driven
 /// material 4 and up).
 const CONTRAST_FLOOR: f64 = 2.0;
 
-/// One span's beat grid, in detection-function samples.
+/// One candidate beat grid, in detection-function samples.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Grid {
     /// From the span's start to its first beat at or after it, in `0..period`.
@@ -31,46 +41,37 @@ pub(crate) struct Grid {
     pub confidence: f64,
 }
 
-/// The grid of each span. `windows` holds the analysis window each span was read from and
-/// `spans` each span's start and period, all in detection-function samples; the two lists are
-/// equally long, one entry per window.
+/// The candidate grids of each span, best-scoring first. `windows` holds the analysis window
+/// each span was read from and `spans` each span's start and period, all in detection-function
+/// samples; the two lists are equally long, one entry per window.
 pub(crate) fn extract(
     onsets: &[f32],
     windows: &[Range<usize>],
     spans: &[(usize, f64)],
-) -> Vec<Grid> {
+) -> Vec<Vec<Grid>> {
     debug_assert_eq!(windows.len(), spans.len());
-    let mut carry: Option<f64> = None;
     windows
         .iter()
         .zip(spans)
         .map(|(window, &(start, period))| {
             let score = phase_score(onsets, window, period);
-            let (own_phase, own_score, mean) = best_phase(&score, period);
-            let phase = match carry {
-                Some(previous) => {
-                    let candidate = previous.rem_euclid(period);
-                    if score(candidate) >= own_score * (1.0 - HYSTERESIS) {
-                        candidate
+            candidate_phases(&score, period)
+                .into_iter()
+                .map(|(phase, s, mean)| {
+                    let contrast = if mean > 0.0 { s / mean } else { 0.0 };
+                    let confidence = if contrast > CONTRAST_FLOOR {
+                        (contrast - CONTRAST_FLOOR) / contrast
                     } else {
-                        own_phase
+                        0.0
+                    };
+                    // The first grid beat at or after the span's start.
+                    let k = ((start as f64 - phase) / period).ceil().max(0.0);
+                    Grid {
+                        offset: phase + k * period - start as f64,
+                        confidence,
                     }
-                }
-                None => own_phase,
-            };
-            carry = Some(phase);
-            let contrast = if mean > 0.0 { score(phase) / mean } else { 0.0 };
-            let confidence = if contrast > CONTRAST_FLOOR {
-                (contrast - CONTRAST_FLOOR) / contrast
-            } else {
-                0.0
-            };
-            // The first grid beat at or after the span's start.
-            let k = ((start as f64 - phase) / period).ceil().max(0.0);
-            Grid {
-                offset: phase + k * period - start as f64,
-                confidence,
-            }
+                })
+                .collect()
         })
         .collect()
 }
@@ -99,25 +100,72 @@ fn phase_score<'a>(
     }
 }
 
-/// The best phase in `[0, period)` with its score and the coarse mean score.
-fn best_phase(score: &impl Fn(f64) -> f64, period: f64) -> (f64, f64, f64) {
-    let mut best = (0.0f64, f64::NEG_INFINITY);
+/// The window's candidate phases, best-scoring first, as (phase, score, coarse mean) triples:
+/// the local maxima of the coarse score landscape within [`SCORE_BAND`] of the best, each
+/// refined, deduplicated, and capped at [`MAX_CANDIDATES`].
+fn candidate_phases(score: &impl Fn(f64) -> f64, period: f64) -> Vec<(f64, f64, f64)> {
+    let mut coarse = [0.0; COARSE];
     let mut sum = 0.0;
-    for i in 0..COARSE {
-        let phase = i as f64 * period / COARSE as f64;
-        let s = score(phase);
-        sum += s;
-        if s > best.1 {
-            best = (phase, s);
-        }
+    for (i, c) in coarse.iter_mut().enumerate() {
+        *c = score(i as f64 * period / COARSE as f64);
+        sum += *c;
     }
     let mean = sum / COARSE as f64;
-    let mut refined = best;
+    // Circular local maxima of the coarse landscape.
+    let mut refined: Vec<(f64, f64)> = Vec::new();
+    for i in 0..COARSE {
+        if coarse[i] >= coarse[(i + COARSE - 1) % COARSE] && coarse[i] >= coarse[(i + 1) % COARSE] {
+            refined.push(refine(score, i as f64 * period / COARSE as f64, period));
+        }
+    }
+    let best = refined
+        .iter()
+        .map(|r| r.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    refined.retain(|r| r.1 >= best * (1.0 - SCORE_BAND));
+    // Merge refined maxima that converged on the same peak (closer than one coarse step,
+    // circularly), keeping the higher score.
+    refined.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let step = period / COARSE as f64;
+    let mut deduped: Vec<(f64, f64)> = Vec::new();
+    for r in refined {
+        if let Some(last) = deduped.last_mut()
+            && r.0 - last.0 < step
+        {
+            if r.1 > last.1 {
+                *last = r;
+            }
+            continue;
+        }
+        deduped.push(r);
+    }
+    if deduped.len() > 1 {
+        let wrap = deduped[0].0 + period - deduped[deduped.len() - 1].0;
+        if wrap < step {
+            if deduped[0].1 >= deduped[deduped.len() - 1].1 {
+                deduped.pop();
+            } else {
+                deduped.remove(0);
+            }
+        }
+    }
+    deduped.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)));
+    deduped.truncate(MAX_CANDIDATES);
+    deduped
+        .into_iter()
+        .map(|(phase, s)| (phase, s, mean))
+        .collect()
+}
+
+/// Refine a coarse phase to its local best: a fine search within one coarse step, then a
+/// parabolic interpolation. Returns the phase and its (pre-parabolic) score.
+fn refine(score: &impl Fn(f64) -> f64, coarse: f64, period: f64) -> (f64, f64) {
+    let mut refined = (coarse, score(coarse));
     let mut offset = -period / COARSE as f64;
     while offset <= period / COARSE as f64 {
-        let s = score(best.0 + offset);
+        let s = score(coarse + offset);
         if s > refined.1 {
-            refined = (best.0 + offset, s);
+            refined = (coarse + offset, s);
         }
         offset += FINE;
     }
@@ -126,9 +174,9 @@ fn best_phase(score: &impl Fn(f64) -> f64, period: f64) -> (f64, f64, f64) {
     let phase = if denom < 0.0 {
         (p0 + 0.5 * (score(p0 - FINE) - score(p0 + FINE)) / denom * FINE).rem_euclid(period)
     } else {
-        p0
+        p0.rem_euclid(period)
     };
-    (phase, s0, mean)
+    (phase, s0)
 }
 
 /// Linear interpolation of `values` at fractional index `at`.
@@ -160,19 +208,49 @@ mod tests {
         x
     }
 
+    /// A click train every `step` samples, each click a small triangle so the coarse phase
+    /// landscape samples it cleanly.
+    fn clicks(step: usize, len: usize, amp: impl Fn(usize) -> f32) -> Vec<f32> {
+        let mut x = vec![0.0f32; len];
+        for p in (0..len).step_by(step) {
+            let a = amp(p);
+            x[p] = x[p].max(a);
+            for (d, w) in [(1usize, 0.5f32), (2, 0.25)] {
+                if p + d < len {
+                    x[p + d] = x[p + d].max(a * w);
+                }
+                if p >= d {
+                    x[p - d] = x[p - d].max(a * w);
+                }
+            }
+        }
+        x
+    }
+
+    /// The absolute phase (mod `period`) of a grid's first beat: `start + offset` is the first
+    /// beat at or after the span start, and beats repeat every `period`.
+    fn phase_of(start: usize, grid: &Grid, period: f64) -> f64 {
+        (start as f64 + grid.offset).rem_euclid(period)
+    }
+
     #[test]
     fn a_pulse_train_recovers_its_phase() {
         let onsets = pulses(40.0, 13.0, 512);
         let grids = extract(&onsets, &[0..512], &[(0, 40.0)]);
-        assert!((grids[0].offset - 13.0).abs() < 0.25, "{:?}", grids[0]);
-        assert!(grids[0].confidence > 0.9, "{:?}", grids[0]);
+        assert_eq!(grids[0].len(), 1, "{:?}", grids[0]);
+        assert!((grids[0][0].offset - 13.0).abs() < 0.25, "{:?}", grids[0]);
+        assert!(grids[0][0].confidence > 0.9, "{:?}", grids[0]);
     }
 
     #[test]
     fn a_flat_stream_has_no_confident_grid() {
         let onsets = vec![0.0; 512];
         let grids = extract(&onsets, &[0..512], &[(0, 40.0)]);
-        assert_eq!(grids[0].confidence, 0.0);
+        assert!(
+            grids[0].iter().all(|g| g.confidence == 0.0),
+            "{:?}",
+            grids[0]
+        );
     }
 
     #[test]
@@ -180,14 +258,15 @@ mod tests {
         let onsets = pulses(40.0, 13.0, 512);
         // A span starting at sample 30: beats at 53, 93, ... so the offset is 23.
         let grids = extract(&onsets, &[0..512], &[(30, 40.0)]);
-        assert!((grids[0].offset - 23.0).abs() < 0.25, "{:?}", grids[0]);
+        assert!((grids[0][0].offset - 23.0).abs() < 0.25, "{:?}", grids[0]);
     }
 
     #[test]
-    fn continuity_keeps_the_grid_when_phases_rival() {
+    fn rivals_within_the_band_are_emitted_alongside_the_best() {
         // On-beat pulses throughout; in the second window, off-beat pulses a little stronger
-        // each but one fewer, so the independent argmax flips to the off-beat phase while the
-        // continuity pass holds the first grid (13.0 against 13.2, within the hysteresis).
+        // each but one fewer, so the window's own best is the off-beat phase while the on-beat
+        // phase stays within the band. Both are emitted; the primary is the window's own best
+        // (the old continuity carry held the previous grid here — ADR-0056 drops it).
         let mut onsets = pulses(40.0, 10.0, 1024);
         for (i, v) in onsets.iter_mut().enumerate().skip(512) {
             if (i + 10) % 40 == 0 {
@@ -196,8 +275,81 @@ mod tests {
         }
         let windows = vec![0..512, 512..1024];
         let grids = extract(&onsets, &windows, &[(0, 40.0), (512, 40.0)]);
-        assert!((grids[0].offset - 10.0).abs() < 0.25, "{:?}", grids[0]);
-        // The second span starts at 512; its first held-grid beat is at 530.
-        assert!((grids[1].offset - 18.0).abs() < 0.25, "{:?}", grids[1]);
+        assert_eq!(grids[0].len(), 1, "{:?}", grids[0]);
+        assert!((grids[0][0].offset - 10.0).abs() < 0.25, "{:?}", grids[0]);
+        assert_eq!(grids[1].len(), 2, "{:?}", grids[1]);
+        // The second span starts at 512; its own best (off-beat) grid's first beat is at 550.
+        assert!((grids[1][0].offset - 38.0).abs() < 0.25, "{:?}", grids[1]);
+        // The on-beat rival's first beat is at 530.
+        assert!((grids[1][1].offset - 18.0).abs() < 0.25, "{:?}", grids[1]);
+    }
+
+    #[test]
+    fn rivals_outside_the_band_are_not_emitted() {
+        // The same rivalry with the off-beat pulses far stronger: the on-beat phase falls
+        // outside the band and only the best grid is emitted.
+        let mut onsets = pulses(40.0, 10.0, 1024);
+        for (i, v) in onsets.iter_mut().enumerate().skip(512) {
+            if (i + 10) % 40 == 0 {
+                *v = 2.0;
+            }
+        }
+        let windows = vec![0..512, 512..1024];
+        let grids = extract(&onsets, &windows, &[(0, 40.0), (512, 40.0)]);
+        assert_eq!(grids[1].len(), 1, "{:?}", grids[1]);
+        assert!((grids[1][0].offset - 38.0).abs() < 0.25, "{:?}", grids[1]);
+    }
+
+    #[test]
+    fn the_candidate_set_is_capped() {
+        // Eight equally strong rivals (a click every fifth of a period): all within the band,
+        // capped at six, best-scoring first with ties broken by phase.
+        let onsets = clicks(5, 512, |_| 1.0);
+        let grids = extract(&onsets, &[0..512], &[(0, 40.0)]);
+        assert_eq!(grids[0].len(), MAX_CANDIDATES, "{:?}", grids[0]);
+    }
+
+    #[test]
+    fn a_tatum_layer_with_rotating_accents_emits_every_tatum_position() {
+        // Finding 1b (ADR-0056): onset energy at the tatum (a sixth of a beat) makes the
+        // landscape hold one near-equal maximum per tatum position, and the fixed window
+        // lattice lets a different position win each window. Every window must emit all six
+        // positions as candidates — the ambiguity explicit — while the primary rotates.
+        const PERIOD: f64 = 60.0;
+        const TATUM: usize = 10;
+        /// A whole number of periods, so every candidate phase scores the same number of
+        /// grid points per window.
+        const WINDOW: usize = 480;
+        const WINDOWS: usize = 6;
+        // Within window w, the clicks at tatum position w are accented.
+        let onsets = clicks(TATUM, WINDOW * WINDOWS, |p| {
+            if (p / TATUM) % 6 == p / WINDOW {
+                1.0
+            } else {
+                0.95
+            }
+        });
+        let windows: Vec<Range<usize>> =
+            (0..WINDOWS).map(|w| w * WINDOW..(w + 1) * WINDOW).collect();
+        let spans: Vec<(usize, f64)> = (0..WINDOWS).map(|w| (w * WINDOW, PERIOD)).collect();
+        let grids = extract(&onsets, &windows, &spans);
+        for (w, span_grids) in grids.iter().enumerate() {
+            assert_eq!(span_grids.len(), 6, "window {w}: {:?}", span_grids);
+            let mut positions: Vec<i64> = span_grids
+                .iter()
+                .map(|g| (phase_of(spans[w].0, g, PERIOD) / TATUM as f64).round() as i64)
+                .collect();
+            positions.sort_unstable();
+            assert_eq!(
+                positions,
+                vec![0, 1, 2, 3, 4, 5],
+                "window {w}: {:?}",
+                span_grids
+            );
+            // The primary is the window's accented position.
+            let primary =
+                (phase_of(spans[w].0, &span_grids[0], PERIOD) / TATUM as f64).round() as i64;
+            assert_eq!(primary, (w % 6) as i64, "window {w}: {:?}", span_grids);
+        }
     }
 }

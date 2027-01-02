@@ -73,14 +73,24 @@ pub struct TempoMap {
 }
 
 /// A span runs from `start` (a source frame) to the next span's start, or to the end of the file.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TempoSpan {
     pub start: u64,
     pub bpm: f32,
     /// In `0.0..=1.0`.
     pub confidence: f32,
-    /// The span's beat grid (ADR-0034); `None` for maps without one.
+    /// The span's primary beat grid (ADR-0034); `None` for maps without one. This is the
+    /// consumption rule for the top ruler and the chained sync fallback (ADR-0056): the
+    /// best-scoring candidate grid.
     pub beat: Option<BeatPhase>,
+    /// The span's top-N candidate grids (ADR-0056), best-scoring first. A window's phase-score
+    /// landscape is multimodal in real music — beat against offbeat, or rival tatum positions —
+    /// and no window-local argmax can identify the beat phase, so the provider emits the rivals
+    /// within a score band of the best instead of one carried argmax. The fitted phase signal
+    /// (ADR-0054) votes with every candidate, so its global consensus chooses the metrical level
+    /// and the consistent mode at track scale. When non-empty, `beat` is `Some(candidates[0])`;
+    /// a span may carry `beat` alone, which reads as a single-candidate set.
+    pub candidates: Vec<BeatPhase>,
 }
 
 /// Where a span's beats fall (ADR-0034): the grid is `start + offset + k * period_frames`.
@@ -1120,17 +1130,20 @@ fn fit_piecewise(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
 
 impl TempoMap {
     /// Fits a steady phase signal to the map's span-grid votes (ADR-0054,
-    /// amended 2027-01-01 with the corpus-validated retry mechanisms, and
-    /// 2027-01-02 by ADR-0057 with the sub-floor rescue pass): one vote per
-    /// confident span (its grid origin, weighted by tempo x grid confidence),
-    /// a coarse-to-fine tempo search with a log-gaussian preference, and a
-    /// mode-seeking origin. The vote collection runs in two passes (ADR-0057):
-    /// the confident-vote pass first — spans at or above `min_confidence`, the
-    /// ADR-0054 collection, so every previously accepted fit is unchanged —
-    /// and, only when that pass fails, a rescue pass that also admits
-    /// sub-floor votes at down-weighted weight (see `fit_votes`). Markers,
-    /// hold and sync keep `min_confidence` as their admission gate; only the
-    /// fit reasons about down-weighted evidence. On gate failure the fit retries,
+    /// amended 2027-01-01 with the corpus-validated retry mechanisms,
+    /// 2027-01-02 by ADR-0057 with the sub-floor rescue pass, and by ADR-0056
+    /// with per-candidate votes): one vote per confident candidate grid (its
+    /// grid origin, weighted by tempo x grid confidence), a coarse-to-fine
+    /// tempo search with a log-gaussian preference, and a mode-seeking origin.
+    /// The vote collection runs in two passes (ADR-0057), each per candidate
+    /// (ADR-0056): the confident-vote pass first — candidates at or above
+    /// `min_confidence`, the ADR-0054 collection generalized per candidate,
+    /// so a map whose spans carry only their primary grid fits bit-identically
+    /// to before — and, only when that pass fails, a rescue pass that also
+    /// admits sub-floor candidates at down-weighted weight (see `fit_votes`).
+    /// Markers, hold and sync keep `min_confidence` as their admission gate
+    /// on the primary grid; only the fit reasons about down-weighted
+    /// evidence. On gate failure the fit retries,
     /// in order: metrical levels (`FIT_LEVEL_RATIOS`, the search center scaled
     /// by the ratio — for tracks whose spans are rated at a different metrical
     /// level than the pulse the votes explain), then intro/outro trims
@@ -1152,22 +1165,31 @@ impl TempoMap {
     /// `fit_ratio`/`fit_trim`/`fit_bpm` record how the grid was found; the gate
     /// statistics are those of the fit that produced it. Both instances compute
     /// the same deterministic fit from the same map, so their phases remain
-    /// comparable.
+    /// comparable. Since ADR-0056 a span votes with every candidate grid it
+    /// carries (weighted by each candidate's confidence), so the consensus
+    /// chooses the metrical level and the consistent mode at track scale
+    /// instead of following one carried per-span argmax; a span that carries
+    /// only its primary grid votes exactly as before. The vote floor applies
+    /// per candidate (ADR-0056 x ADR-0057): a sub-floor candidate of an
+    /// otherwise confident span does not vote in the confident pass — it is
+    /// rescue-pass evidence only, at down-weighted weight.
     pub fn fit_phase_signal(&self, rate: u32, min_confidence: f32) -> Option<FittedGrid> {
         if rate == 0 {
             return None;
         }
-        // ADR-0057: the confident-vote pass first — the ADR-0054 collection,
-        // unchanged, so every previously accepted fit is bit-identical.
+        // ADR-0057: the confident-vote pass first — the ADR-0054 collection
+        // generalized per candidate (ADR-0056), so a map without candidates
+        // fits bit-identically to before.
         let confident = self.fit_votes(rate, min_confidence, false);
         if let Some(fit) = fit_with_votes(&confident, rate) {
             return Some(fit);
         }
         // Rescue pass (ADR-0057): only when the confident votes fail, the same
-        // retry chain runs again on the expanded vote set — confident votes at
-        // full weight plus sub-floor votes at down-weighted weight, so the
-        // weighted gates still let the confident votes dominate the consensus.
-        // A map without sub-floor votes is unaffected (the sets are identical).
+        // retry chain runs again on the expanded vote set — confident
+        // candidates at full weight plus sub-floor candidates at down-weighted
+        // weight (per candidate, ADR-0056), so the weighted gates still let
+        // the confident votes dominate the consensus. A map without sub-floor
+        // candidates is unaffected (the sets are identical).
         let expanded = self.fit_votes(rate, min_confidence, true);
         if expanded.len() == confident.len() {
             return None;
@@ -1175,62 +1197,71 @@ impl TempoMap {
         fit_with_votes(&expanded, rate)
     }
 
-    /// The fit's vote collection (ADR-0054, amended by ADR-0057). With
-    /// `admit_sub_floor` false, only spans whose tempo and beat-grid
-    /// confidences both reach `min_confidence` vote, at full weight
-    /// (`span.confidence * beat.confidence`) — the ADR-0054 collection, which
-    /// markers, hold and sync keep as their admission gate. With it true,
-    /// spans below the floor also vote when their beat-grid confidence is
-    /// strictly above hard zero, at down-weighted weight: the full weight
-    /// scaled by `beat.confidence / min_confidence` — linear in the grid
-    /// confidence below the floor, continuous at the floor, vanishing at hard
-    /// zero. Hard-zero grids (phase-score contrast at or below the analyzer's
+    /// The fit's vote collection (ADR-0054, amended by ADR-0056 with
+    /// per-candidate votes and by ADR-0057 with the sub-floor rescue pass).
+    /// Each candidate grid of each span is one vote evidence and the floor
+    /// applies per candidate. With `admit_sub_floor` false, only candidates
+    /// whose grid confidence and whose span's tempo confidence both reach
+    /// `min_confidence` vote, at full weight
+    /// (`span.confidence * grid.confidence`) — the ADR-0054 collection
+    /// generalized per candidate, which markers, hold and sync keep as their
+    /// admission gate on the primary grid. With it true, sub-floor candidates
+    /// also vote when their grid confidence is strictly above hard zero, at
+    /// down-weighted weight: the full weight scaled by
+    /// `grid.confidence / min_confidence` — linear in the grid confidence
+    /// below the floor, continuous at the floor, vanishing at hard zero.
+    /// Hard-zero grids (phase-score contrast at or below the analyzer's
     /// floor, ADR-0034) carry no phase evidence and never vote, at any floor.
     ///
     /// Open observation (ADR-0057, recorded, not fixed): the full weight
-    /// double-counts salience — `beat.confidence = span.confidence *
-    /// grid.confidence` (sb-analyzer-tempo) and `span.confidence` is the window
-    /// salience, so the weight is salience^2 * grid confidence. The sub-floor
-    /// curve multiplies by `beat.confidence / min_confidence`, compounding the
-    /// square for sub-floor votes; whether the square is intended deserves its
-    /// own decision.
+    /// double-counts salience — a candidate's confidence is
+    /// `span.confidence * grid confidence` (sb-analyzer-tempo) and
+    /// `span.confidence` is the window salience, so the weight is
+    /// salience^2 * grid confidence. The sub-floor curve multiplies by
+    /// `grid.confidence / min_confidence`, compounding the square for
+    /// sub-floor votes; whether the square is intended deserves its own
+    /// decision.
     fn fit_votes(&self, rate: u32, min_confidence: f32, admit_sub_floor: bool) -> Vec<FitVote> {
         let mut votes: Vec<FitVote> = Vec::new();
         for span in &self.spans {
-            if let Some(beat) = span.beat_grid(min_confidence, rate) {
+            for grid in span.candidate_grids() {
+                // Confident vote (the ADR-0054 gate, applied per candidate
+                // since ADR-0056): the span's tempo confidence and this
+                // candidate grid's confidence both reach the floor and the
+                // period is usable.
+                let period = span.period_frames(rate);
+                let usable =
+                    span.bpm.is_finite() && span.bpm > 0.0 && period.is_finite() && period > 0.0;
+                if span.confidence >= min_confidence && grid.confidence >= min_confidence && usable
+                {
+                    votes.push(FitVote {
+                        frame: span.start as f64 + f64::from(grid.offset),
+                        weight: f64::from(span.confidence * grid.confidence),
+                        bpm: f64::from(span.bpm),
+                    });
+                    continue;
+                }
+                if !admit_sub_floor {
+                    continue;
+                }
+                // Rescue vote (ADR-0057, per candidate): the grid confidence
+                // strictly positive (hard-zero grids never vote) and strictly
+                // below the floor; NaN confidences fail both comparisons, and
+                // a floor at or below zero leaves no sub-floor band (no
+                // division by zero).
+                if !(grid.confidence > 0.0 && grid.confidence < min_confidence) {
+                    continue;
+                }
+                if !(span.confidence > 0.0 && usable) {
+                    continue;
+                }
+                let down_weight = f64::from(grid.confidence) / f64::from(min_confidence);
                 votes.push(FitVote {
-                    frame: span.start as f64 + f64::from(beat.offset),
-                    weight: f64::from(span.confidence * beat.confidence),
+                    frame: span.start as f64 + f64::from(grid.offset),
+                    weight: f64::from(span.confidence * grid.confidence) * down_weight,
                     bpm: f64::from(span.bpm),
                 });
-                continue;
             }
-            if !admit_sub_floor {
-                continue;
-            }
-            let Some(beat) = span.beat else {
-                continue;
-            };
-            let grid_confidence = beat.confidence;
-            // Strictly positive (hard-zero grids never vote) and strictly below
-            // the floor; NaN confidences fail both comparisons, and a floor at
-            // or below zero leaves no sub-floor band (no division by zero).
-            if !(grid_confidence > 0.0 && grid_confidence < min_confidence) {
-                continue;
-            }
-            if !(span.confidence > 0.0 && span.bpm.is_finite() && span.bpm > 0.0) {
-                continue;
-            }
-            let period = span.period_frames(rate);
-            if !(period.is_finite() && period > 0.0) {
-                continue;
-            }
-            let down_weight = f64::from(grid_confidence) / f64::from(min_confidence);
-            votes.push(FitVote {
-                frame: span.start as f64 + f64::from(beat.offset),
-                weight: f64::from(span.confidence * grid_confidence) * down_weight,
-                bpm: f64::from(span.bpm),
-            });
         }
         votes
     }
@@ -1357,9 +1388,20 @@ impl TempoSpan {
         60.0 * f64::from(rate) / f64::from(self.bpm)
     }
 
+    /// The grids this span votes with in the fitted phase signal (ADR-0056): the candidate set
+    /// when the provider emitted one, otherwise the primary grid alone.
+    pub fn candidate_grids(&self) -> &[BeatPhase] {
+        if self.candidates.is_empty() {
+            self.beat.as_slice()
+        } else {
+            &self.candidates
+        }
+    }
+
     /// The span's beat grid when it contributes markers at `min_confidence`: tempo and grid
     /// confidences both reach the floor and the period is usable. This is the filter
-    /// `TempoMap::beats` applies, shared with the frontend's marker spacing (ADR-0034).
+    /// `TempoMap::beats` applies, shared with the frontend's marker spacing (ADR-0034). The grid
+    /// is the primary one — the best-scoring candidate (ADR-0056).
     pub fn beat_grid(&self, min_confidence: f32, rate: u32) -> Option<BeatPhase> {
         let beat = self.beat?;
         (self.confidence >= min_confidence
@@ -1700,6 +1742,7 @@ mod tests {
             bpm,
             confidence: 1.0,
             beat: None,
+            candidates: Vec::new(),
         }
     }
 
@@ -1876,6 +1919,7 @@ mod sync_phase_tests {
                 offset,
                 confidence: 1.0,
             }),
+            candidates: Vec::new(),
         }
     }
 
@@ -1987,6 +2031,7 @@ mod sync_bounds_tests {
                 offset,
                 confidence: 1.0,
             }),
+            candidates: Vec::new(),
         }
     }
 
@@ -2047,6 +2092,7 @@ mod sync_shift_tests {
                 offset,
                 confidence: 1.0,
             }),
+            candidates: Vec::new(),
         }
     }
 
@@ -2095,6 +2141,7 @@ mod fit_tests {
                 offset,
                 confidence: 1.0,
             }),
+            candidates: Vec::new(),
         }
     }
 
@@ -2162,6 +2209,7 @@ mod fit_tests {
                 offset: 12000.0,
                 confidence: 0.05,
             }),
+            candidates: Vec::new(),
         });
         let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
         assert!(fit.coverage > 0.99, "coverage {}", fit.coverage);
@@ -2278,6 +2326,132 @@ mod fit_tests {
         assert!(fit.coverage > 0.99, "fit-level coverage {}", fit.coverage);
     }
 
+    /// A span carrying two rival grids (ADR-0056): the primary (the window's own best) and a
+    /// rival, as (offset, confidence) pairs.
+    fn rival_span(start: u64, bpm: f32, primary: (f32, f32), rival: (f32, f32)) -> TempoSpan {
+        let candidates = vec![
+            BeatPhase {
+                offset: primary.0,
+                confidence: primary.1,
+            },
+            BeatPhase {
+                offset: rival.0,
+                confidence: rival.1,
+            },
+        ];
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: candidates.first().copied(),
+            candidates,
+        }
+    }
+
+    #[test]
+    fn fit_consensus_chooses_the_dominant_mode_among_flipping_rivals() {
+        // The Dance And Play mechanism (ADR-0056): each window's own best flips between the
+        // on-beat and the off-beat phase, but the on-beat mode is globally dominant. Voting
+        // with one carried argmax per span splits the votes 50/50 and no direct fit passes;
+        // voting with both candidates lets the consensus choose the on-beat mode at track
+        // scale. 120 BPM at 48 kHz: period 24000, on-beat origin 6000, off-beat 18000.
+        let map = TempoMap {
+            spans: (0..8)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        // This window's own best is on-beat; the off-beat rival is weak here.
+                        rival_span(i * 48000, 120.0, (6000.0, 1.0), (18000.0, 0.2))
+                    } else {
+                        // This window's own best flipped off-beat; the on-beat rival is strong.
+                        rival_span(i * 48000, 120.0, (18000.0, 1.0), (6000.0, 0.95))
+                    }
+                })
+                .collect(),
+        };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        assert_eq!(fit.fit_ratio, 1.0, "a direct fit at the track's own tempo");
+        assert!(
+            fit.segments.is_none(),
+            "one global grid: {:?}",
+            fit.segments
+        );
+        assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
+        // On-beat weight 1.95 per span pair against off-beat 1.2: coverage ~0.62.
+        assert!(fit.coverage > 0.6, "coverage {}", fit.coverage);
+        assert!(fit.coverage < 0.7, "coverage {}", fit.coverage);
+        // The consensus origin is the on-beat grid even though half the primaries are
+        // off-beat.
+        let d = (f64::from(fit.phase_at(6000, 0.0)) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(d.abs() < 0.02, "origin phase {d}");
+        let off = fit.phase_at(18000, 0.0);
+        assert!((off - 0.5).abs() < 0.02, "off-beat phase {off}");
+        // The same map with only the primaries (the old single carried argmax) splits the
+        // votes 50/50: no direct fit passes, and the level retry can only fold the two modes
+        // together at the half-period level, leaving the beat-level mode an arbitrary
+        // tie-break instead of a measured majority.
+        let primaries_only = TempoMap {
+            spans: map
+                .spans
+                .iter()
+                .map(|s| TempoSpan {
+                    candidates: Vec::new(),
+                    ..s.clone()
+                })
+                .collect(),
+        };
+        let old = primaries_only.fit_phase_signal(48_000, 0.1).unwrap();
+        assert_ne!(old.fit_ratio, 1.0, "no direct fit on primaries alone");
+    }
+
+    #[test]
+    fn fit_level_retry_finds_the_steady_grid_among_tatum_candidates() {
+        // Finding 1b (ADR-0056): onset energy at the tatum makes each window's own best land
+        // on a different sixth of a beat. With all six positions emitted as candidates, the
+        // votes fold onto one steady grid at the subdivision level and the M=6 retry finds it,
+        // derived back at the beat level. 120 BPM at 48 kHz: beat period 24000, tatum 4000;
+        // spans every 48000 (two beats), aligned to the tatum lattice, each carrying all six
+        // positions with a rotating primary.
+        let map = TempoMap {
+            spans: (0..6u64)
+                .map(|i| {
+                    let mut candidates: Vec<BeatPhase> = (0..6)
+                        .map(|j| BeatPhase {
+                            offset: (j * 4000) as f32,
+                            confidence: 0.9,
+                        })
+                        .collect();
+                    candidates[i as usize].confidence = 1.0;
+                    candidates.swap(0, i as usize);
+                    TempoSpan {
+                        start: i * 48000,
+                        bpm: 120.0,
+                        confidence: 1.0,
+                        beat: candidates.first().copied(),
+                        candidates,
+                    }
+                })
+                .collect(),
+        };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        assert_eq!(fit.fit_ratio, 6.0, "rescued at the 1/6-beat subdivision");
+        assert!(
+            fit.segments.is_none(),
+            "one global grid: {:?}",
+            fit.segments
+        );
+        assert!((fit.bpm - 120.0).abs() < 1e-9, "reference bpm {}", fit.bpm);
+        assert!(
+            (fit.period_frames - 24000.0).abs() < 1e-6,
+            "reference period {}",
+            fit.period_frames
+        );
+        assert!(fit.coverage > 0.99, "fit-level coverage {}", fit.coverage);
+        assert!(fit.spread_beats < 0.001, "spread {}", fit.spread_beats);
+        // The derived beat-level reference is deterministic: the mode scan's first strict
+        // maximum puts the origin on tatum position 0.
+        assert!(fit.origin_frame.abs() < 1e-6, "origin {}", fit.origin_frame);
+    }
+
     /// Two regions at the same tempo but phases 0.45 beats apart: every global
     /// retry fails (no ratio merges 0.45 within tolerance — at level M the
     /// offset appears as 0.45*M mod 1, never within the inlier window — and
@@ -2359,6 +2533,7 @@ mod fit_tests {
                         offset: 12036.0,
                         confidence: 0.5423,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 163840,
@@ -2368,6 +2543,7 @@ mod fit_tests {
                         offset: 15873.0,
                         confidence: 0.3981,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 229376,
@@ -2377,6 +2553,7 @@ mod fit_tests {
                         offset: 17406.0,
                         confidence: 0.2519,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 491520,
@@ -2386,6 +2563,7 @@ mod fit_tests {
                         offset: 29183.0,
                         confidence: 0.1065,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 688128,
@@ -2395,6 +2573,7 @@ mod fit_tests {
                         offset: 8194.0,
                         confidence: 0.1136,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 1081344,
@@ -2404,6 +2583,7 @@ mod fit_tests {
                         offset: 22530.0,
                         confidence: 0.1027,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 1540096,
@@ -2413,6 +2593,7 @@ mod fit_tests {
                         offset: 17408.0,
                         confidence: 0.1071,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 1933312,
@@ -2422,6 +2603,7 @@ mod fit_tests {
                         offset: 28660.0,
                         confidence: 0.1144,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 2064384,
@@ -2431,6 +2613,7 @@ mod fit_tests {
                         offset: 13313.0,
                         confidence: 0.1235,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 2195456,
@@ -2440,6 +2623,7 @@ mod fit_tests {
                         offset: 3242.0,
                         confidence: 0.1157,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 2850816,
@@ -2449,6 +2633,7 @@ mod fit_tests {
                         offset: 3074.0,
                         confidence: 0.1157,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 3047424,
@@ -2458,6 +2643,7 @@ mod fit_tests {
                         offset: 6823.0,
                         confidence: 0.1231,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 3178496,
@@ -2467,6 +2653,7 @@ mod fit_tests {
                         offset: 12799.0,
                         confidence: 0.1126,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 3309568,
@@ -2476,6 +2663,7 @@ mod fit_tests {
                         offset: 16893.0,
                         confidence: 0.1132,
                     }),
+                    candidates: Vec::new(),
                 },
                 TempoSpan {
                     start: 3375104,
@@ -2485,6 +2673,7 @@ mod fit_tests {
                         offset: 21678.0,
                         confidence: 0.1295,
                     }),
+                    candidates: Vec::new(),
                 },
             ],
         };
@@ -2629,7 +2818,9 @@ mod fit_tests {
         );
     }
 
-    /// A span with explicit tempo and grid confidences (ADR-0057 tests).
+    /// A span with explicit tempo and grid confidences (ADR-0057 tests). It
+    /// carries no candidate set, so it votes with its primary grid alone
+    /// (ADR-0056 `candidate_grids` fallback).
     fn conf_span(
         start: u64,
         bpm: f32,
@@ -2645,6 +2836,7 @@ mod fit_tests {
                 offset,
                 confidence: grid_confidence,
             }),
+            candidates: Vec::new(),
         }
     }
 
@@ -2684,6 +2876,7 @@ mod fit_tests {
                     bpm: 120.0,
                     confidence: 0.5,
                     beat: None,
+                    candidates: Vec::new(),
                 },
                 conf_span(7000, 120.0, 6000.0, 0.5, f32::NAN),
                 conf_span(8000, 0.0, 6000.0, 0.5, 0.05),
