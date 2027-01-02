@@ -9,7 +9,9 @@
 //! thread publishes the heard output frames through two atomics: the raw counter (read by
 //! the worker's tail watch) and the wall-clock-interpolated playhead (read by
 //! `position()`, smooth between the negotiated ~256 ms process-callback boundaries) —
-//! and posts `Msg::Flushed` and `Msg::OutputError` back. Heard frames integrate
+//! and the measured playhead-to-speaker latency through a third (read by
+//! `Player::output_latency`, ADR-0053) — and posts `Msg::Flushed` and `Msg::OutputError`
+//! back. Heard frames integrate
 //! `pw_time` ticks scaled by `pw_time.rate`: ticks run at the graph clock rate, which
 //! differs from the stream rate whenever the graph resamples (see `frames_per_tick`).
 //!
@@ -44,6 +46,14 @@ const POLL: Duration = Duration::from_millis(5);
 /// The requested node latency quantum; `SB_PIPEWIRE_QUANTUM` overrides it. The negotiated
 /// buffering is a multiple of this quantum (ADR-0039 spike findings).
 const DEFAULT_QUANTUM: u32 = 256;
+
+/// The requested node latency quantum (`SB_PIPEWIRE_QUANTUM`, else [`DEFAULT_QUANTUM`]).
+fn requested_quantum() -> u32 {
+    std::env::var("SB_PIPEWIRE_QUANTUM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_QUANTUM)
+}
 
 /// Commands from the worker to the output thread. Nothing pipewire touches crosses
 /// threads; the worker reaches the engine only through this channel and the `heard`
@@ -145,6 +155,16 @@ fn frames_per_tick(stream_rate: u32, tick_rate: spa::utils::Fraction) -> f64 {
     f64::from(stream_rate) * f64::from(tick_rate.num) / f64::from(tick_rate.denom)
 }
 
+/// The measured playhead-to-speaker latency in microseconds (ADR-0053): the stream clock's
+/// delay to the device in ticks, converted with the tick rate (`delay * rate.num /
+/// rate.denom` seconds). Negative delays and unusable tick rates read as zero.
+fn latency_micros(delay_ticks: i64, tick_rate: spa::utils::Fraction) -> u64 {
+    if delay_ticks <= 0 || tick_rate.num == 0 || tick_rate.denom == 0 {
+        return 0;
+    }
+    (delay_ticks as f64 * f64::from(tick_rate.num) / f64::from(tick_rate.denom) * 1e6) as u64
+}
+
 /// The stream and its listener, dropped listener-first so no callback outlives the
 /// stream it is registered on.
 type StreamSlot = (
@@ -152,14 +172,17 @@ type StreamSlot = (
     pw::stream::StreamBox<'static>,
 );
 
-/// The two atomics the output thread publishes the playhead through, always passed
-/// together: the raw heard counter (read by the worker's tail watch) and the
-/// wall-clock-interpolated playhead (read by `position()`).
+/// The three atomics the output thread publishes through, always passed together: the raw
+/// heard counter (read by the worker's tail watch), the wall-clock-interpolated playhead
+/// (read by `position()`), and the measured playhead-to-speaker latency in microseconds
+/// (read by `Player::output_latency`, ADR-0053).
 #[derive(Clone)]
 struct Published {
     heard: Arc<AtomicU64>,
     /// The smoothed playhead; `heard` stays raw for the tail watch.
     position: Arc<AtomicU64>,
+    /// The measured latency to the device, in microseconds.
+    latency: Arc<AtomicU64>,
 }
 
 /// The worker-side handle. Every operation just posts a command; the output thread does
@@ -169,6 +192,8 @@ pub(crate) struct PipeWireOutput {
     heard: Arc<AtomicU64>,
     /// The smoothed playhead `position()` reads; `heard` stays raw for the tail watch.
     position: Arc<AtomicU64>,
+    /// The measured playhead-to-speaker latency in microseconds (ADR-0053).
+    latency: Arc<AtomicU64>,
     epoch: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
@@ -181,11 +206,13 @@ impl PipeWireOutput {
         let (init_tx, init_rx) = std::sync::mpsc::channel();
         let heard = Arc::new(AtomicU64::new(0));
         let position = Arc::new(AtomicU64::new(0));
+        let latency = Arc::new(AtomicU64::new(0));
         let epoch = Arc::new(AtomicU64::new(0));
         let thread = {
             let published = Published {
                 heard: heard.clone(),
                 position: position.clone(),
+                latency: latency.clone(),
             };
             std::thread::Builder::new()
                 .name("sb-audio-pipewire".into())
@@ -197,6 +224,7 @@ impl PipeWireOutput {
                 tx: Some(cmd_tx),
                 heard,
                 position,
+                latency,
                 epoch,
                 thread: Some(thread),
             }),
@@ -215,6 +243,12 @@ impl PipeWireOutput {
     /// counter interpolated with the wall clock between process-callback boundaries.
     pub fn position(&self) -> Arc<AtomicU64> {
         self.position.clone()
+    }
+
+    /// The measured playhead-to-speaker latency in microseconds, as published by the
+    /// output thread (ADR-0053).
+    pub fn latency(&self) -> Arc<AtomicU64> {
+        self.latency.clone()
     }
 
     fn send(&self, command: Command) -> bool {
@@ -462,6 +496,16 @@ fn handle_command(
             };
             published.heard.store(0, Ordering::Relaxed);
             published.position.store(0, Ordering::Relaxed);
+            // Until the stream reports its clock, publish the estimate from the buffer
+            // configuration: the requested quantum at the stream rate (an estimate, as
+            // `Player::output_latency` documents; the measured delay replaces it at the
+            // first clock report).
+            if rate > 0 {
+                published.latency.store(
+                    u64::from(requested_quantum()) * 1_000_000 / u64::from(rate),
+                    Ordering::Relaxed,
+                );
+            }
             log::debug!(
                 "PipeWire start: {rate} Hz, {channels} ch, lead {lead_bytes} B, play={play}"
             );
@@ -600,10 +644,7 @@ fn open_stream(
     // The selected route lives in the shared state; every caller updates it before
     // opening (ADR-0052).
     let route = shared.borrow().route.clone();
-    let quantum = std::env::var("SB_PIPEWIRE_QUANTUM")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_QUANTUM);
+    let quantum = requested_quantum();
     let mut props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_ROLE => "Music",
@@ -887,6 +928,13 @@ fn refresh_heard(stream: &pw::stream::Stream, shared: &Rc<RefCell<Shared>>, publ
     let Ok(t) = stream.time() else {
         return;
     };
+    // The measured playhead-to-speaker latency (ADR-0053): the stream clock's delay to
+    // the device — the time until the audio at the stream's current position is presented
+    // — converted with the tick rate. It excludes the queued buffers, which the heard
+    // counter's own compensation already accounts for.
+    published
+        .latency
+        .store(latency_micros(t.delay(), t.rate()), Ordering::Relaxed);
     let abs = t.ticks() as i64 - t.delay();
     let mut s = shared.borrow_mut();
     if s.rebase {
@@ -992,5 +1040,21 @@ mod tests {
     fn an_unusable_tick_rate_falls_back_to_counting_ticks_as_frames() {
         assert_eq!(frames_per_tick(96_000, tick_rate(0, 48_000)), 1.0);
         assert_eq!(frames_per_tick(96_000, tick_rate(1, 0)), 1.0);
+    }
+
+    #[test]
+    fn the_measured_latency_converts_delay_ticks_with_the_tick_rate() {
+        // 256 ticks at 1/48000 is 5.33 ms; at 1/96000 (a 96 kHz graph) half that.
+        assert_eq!(latency_micros(256, tick_rate(1, 48_000)), 5333);
+        assert_eq!(latency_micros(256, tick_rate(1, 96_000)), 2666);
+        assert_eq!(latency_micros(48_000, tick_rate(1, 48_000)), 1_000_000);
+    }
+
+    #[test]
+    fn an_unusable_delay_reads_as_zero_latency() {
+        assert_eq!(latency_micros(0, tick_rate(1, 48_000)), 0);
+        assert_eq!(latency_micros(-256, tick_rate(1, 48_000)), 0);
+        assert_eq!(latency_micros(256, tick_rate(0, 48_000)), 0);
+        assert_eq!(latency_micros(256, tick_rate(1, 0)), 0);
     }
 }

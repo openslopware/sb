@@ -467,6 +467,13 @@ fn fake_player_records_calls_scripts_replies_and_tracks_position() {
             },
         ]
     );
+    assert_eq!(
+        player.output_latency(),
+        Duration::ZERO,
+        "zero until scripted"
+    );
+    handle.set_output_latency(Duration::from_millis(20));
+    assert_eq!(player.output_latency(), Duration::from_millis(20));
 }
 
 #[test]

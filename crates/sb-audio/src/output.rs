@@ -4,10 +4,19 @@
 //! worker machinery stay unchanged when the output engine changes, and lets a build compile
 //! any subset of the engines.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "pipewire-output")]
 use crate::output_devices::OutputRoute;
+
+/// The atomics an output engine publishes through, handed to the player together: the
+/// heard playhead `position()` reads, and the measured playhead-to-speaker latency in
+/// microseconds (ADR-0053) `Player::output_latency` reads.
+pub(crate) struct Publications {
+    pub heard: Arc<AtomicU64>,
+    pub output_latency: Arc<AtomicU64>,
+}
 
 /// The sink side of the seam: what the deck pumps blocks into.
 pub(crate) trait BlockOutput {

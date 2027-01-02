@@ -236,6 +236,8 @@ enum Fault {
     ScrubIgnoresSpeedLimit,
     ScrubNeverJumps,
     ScrubAlwaysJumps,
+    /// `output_latency` blocks instead of returning at once.
+    LatencyBlocks,
 }
 
 struct Loaded {
@@ -439,6 +441,16 @@ impl Player for RefPlayer {
         s.file.as_ref().map(|_| Frame(s.position))
     }
 
+    /// The reference player renders synchronously into the capture: there is no output
+    /// chain, so the playhead-to-speaker latency is zero.
+    fn output_latency(&self) -> Duration {
+        let s = self.0.lock().unwrap();
+        if s.fault == Fault::LatencyBlocks {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Duration::ZERO
+    }
+
     fn pcm(&self) -> Option<Pcm> {
         let s = self.0.lock().unwrap();
         let file = s.file.as_ref()?;
@@ -584,6 +596,10 @@ fn check_player_catches_each_broken_guarantee() {
         (Fault::ScrubIgnoresSpeedLimit, "scrub speed limit"),
         (Fault::ScrubNeverJumps, "scrub jumps to a far target"),
         (Fault::ScrubAlwaysJumps, "scrub moves forward"),
+        (
+            Fault::LatencyBlocks,
+            "output latency is cheap and non-blocking",
+        ),
     ] {
         let err = check_player(&RefPlayer::make(fault)).expect_err(property);
         assert_eq!(err.property, property, "{err}");
