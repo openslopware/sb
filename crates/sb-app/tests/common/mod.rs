@@ -8,7 +8,8 @@ use std::time::Duration;
 use sb_app::{App, Ports, Startup};
 use sb_core::fakes::{
     FakeAnalysis, FakeExporter, FakeLibrary, FakeLiveInput, FakeOutputDevices, FakePlayer,
-    LoadReply, ManualClock, MemSettingsStore, MemShelfStore, MemStateStore, PlayerCall,
+    FakeSyncPeers, LoadReply, ManualClock, MemSettingsStore, MemShelfStore, MemStateStore,
+    PlayerCall,
 };
 use sb_core::{
     Action, AdapterEvent, AppHandle, Basis, EventSink, FacetValue, IndexPersistence,
@@ -396,6 +397,7 @@ impl Setup {
         let clock = ManualClock::new();
         let live_input = FakeLiveInput::new();
         let outputs = FakeOutputDevices::new(sink.clone());
+        let sync = FakeSyncPeers::new("0000000000000001", "test-host");
         let missing: Arc<Mutex<HashSet<PathBuf>>> =
             Arc::new(Mutex::new(self.missing.into_iter().collect()));
         let probe = missing.clone();
@@ -440,6 +442,7 @@ impl Setup {
             clock: Box::new(clock.clone()),
             live_input: Box::new(live_input.clone()),
             outputs: Box::new(outputs.clone()),
+            sync: Box::new(sync.clone()),
             file_exists: Box::new(move |p: &Path| !probe.lock().unwrap().contains(p)),
         };
         let startup = Startup {
@@ -466,6 +469,7 @@ impl Setup {
             clock,
             live_input,
             outputs,
+            sync,
             missing,
         };
         h.tick();
@@ -487,6 +491,7 @@ pub struct H {
     pub clock: ManualClock,
     pub live_input: FakeLiveInput,
     pub outputs: FakeOutputDevices,
+    pub sync: FakeSyncPeers,
     pub missing: Arc<Mutex<HashSet<PathBuf>>>,
 }
 

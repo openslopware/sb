@@ -23,6 +23,7 @@ sb-analyzer-tempo = { path = "crates/sb-analyzer-tempo" }
 sb-extract-filename = { path = "crates/sb-extract-filename" }
 sb-stores = { path = "crates/sb-stores" }
 sb-export = { path = "crates/sb-export" }
+sb-sync = { path = "crates/sb-sync" }
 
 crossbeam-channel = "0.5.17"
 log = "0.4.35"

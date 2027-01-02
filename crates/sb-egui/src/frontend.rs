@@ -9,8 +9,9 @@ use egui::{
 };
 use sb_core::{
     Action, AppHandle, Basis, EntryKind, IndexPersistence, IndexStatus, Input, Level, ListView,
-    LivePeak, Modal, NowPlaying, Pane, Peaks, PickerItem, PlayState, Region, ScanCoverage,
-    ShelfRow, StateKey, StateStore, StateStoreExt, TempoPane, TempoSource, TreeRow, ViewModel,
+    LivePeak, Modal, NowPlaying, Pane, Peaks, PhaseState, PickerItem, PlayState, Region,
+    ScanCoverage, ShelfRow, StateKey, StateStore, StateStoreExt, SyncPane, TempoPane, TempoSource,
+    TreeRow, ViewModel,
 };
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -1736,7 +1737,7 @@ fn view_without_grab(
 
 /// The transport line's badge texts: one per audio property (sample rate, bit depth,
 /// channels, codec), then the tempo, matching the file rows' BPM badge.
-fn transport_badge_texts(np: &NowPlaying, at: u64) -> Vec<(String, ColorName)> {
+fn transport_badge_texts(np: &NowPlaying, at: u64, sync: &SyncPane) -> Vec<(String, ColorName)> {
     let mut badges: Vec<(String, ColorName)> = np
         .properties
         .as_ref()
@@ -1750,15 +1751,31 @@ fn transport_badge_texts(np: &NowPlaying, at: u64) -> Vec<(String, ColorName)> {
     if let Some(tempo) = format::tempo(&np.tempo, at) {
         badges.push((tempo, ColorName::Sky));
     }
+    // The sync phase badge (ADR-0053): the signed phase error while following, colored by
+    // the hold state — green locked, peach while correcting or pending, dim when lost.
+    if let Some(ms) = sync.phase_ms {
+        let tint = match sync.phase_state {
+            PhaseState::Locked => ColorName::Green,
+            PhaseState::Drifting | PhaseState::Aligning | PhaseState::Pending => ColorName::Peach,
+            _ => ColorName::Subtext0,
+        };
+        badges.push((format!("sync {ms:+.0} ms"), tint));
+    }
     badges
 }
 
 /// The width the transport badges occupy, so the title can be elided before them. Matches
 /// transport_badges' layout: each pill is its ink plus padding, with PILL_GAP plus the
 /// layout's item spacing between pills.
-fn measure_transport_badges(ui: &Ui, theme: &Theme, np: &NowPlaying, at: u64) -> f32 {
+fn measure_transport_badges(
+    ui: &Ui,
+    theme: &Theme,
+    np: &NowPlaying,
+    at: u64,
+    sync: &SyncPane,
+) -> f32 {
     let pills = PillStyle::new(ui, theme);
-    let badges = transport_badge_texts(np, at);
+    let badges = transport_badge_texts(np, at, sync);
     let gap = PILL_GAP + ui.spacing().item_spacing.x;
     let gaps = gap * badges.len().saturating_sub(1) as f32;
     badges
@@ -1774,8 +1791,8 @@ fn measure_transport_badges(ui: &Ui, theme: &Theme, np: &NowPlaying, at: u64) ->
 }
 
 /// The transport line's right-aligned badges, painted from [`transport_badge_texts`].
-fn transport_badges(ui: &mut Ui, theme: &Theme, np: &NowPlaying, at: u64) {
-    let badges = transport_badge_texts(np, at);
+fn transport_badges(ui: &mut Ui, theme: &Theme, np: &NowPlaying, at: u64, sync: &SyncPane) {
+    let badges = transport_badge_texts(np, at, sync);
     if badges.is_empty() {
         return;
     }
@@ -1844,7 +1861,7 @@ fn transport(
                 .layout_no_wrap(state_glyph.to_owned(), body.clone(), text_color)
                 .size()
                 .x;
-            let badges_w = measure_transport_badges(ui, theme, np, at);
+            let badges_w = measure_transport_badges(ui, theme, np, at, &view.sync);
             let spacing = ui.spacing().item_spacing.x;
             // Two flow gaps (title→position, position→glyph) plus slack for the badges'
             // right alignment inside the panel margin and the glyph→badges gap.
@@ -1875,7 +1892,7 @@ fn transport(
             }
             ui.monospace(position_text);
             ui.label(state_glyph);
-            transport_badges(ui, theme, np, at);
+            transport_badges(ui, theme, np, at, &view.sync);
         }
         None => {
             ui.weak("nothing loaded");
@@ -2248,16 +2265,12 @@ fn transport(
         && let Some(reading) = np.tempo.iter().find(|r| r.tempo.basis == Basis::Signal)
         && let Some(map) = reading.tempo.map.as_deref()
     {
-        // Grid mode extrapolates grids into unconfident spans, but only for tracks whose overall
-        // tempo confidence reaches the floor (ADR-0034 amendment).
-        let extrapolate = view.grid_mode
-            && reading
-                .confidence
-                .is_some_and(|c| c >= format::MIN_CONFIDENCE);
-        // The offbeat toggle shifts every grid by half a beat (ADR-0034 amendment).
+        // The offbeat toggle shifts every grid by half a beat (ADR-0034 amendment);
+        // grid mode draws the fitted global grid (ADR-0054) as the bottom ruler.
         let modes = waveform::BeatModes {
-            extrapolate,
+            grid: view.grid_mode,
             phase_shift: if view.offbeat { 0.5 } else { 0.0 },
+            fitted: np.fitted_grid.clone(),
         };
         waveform::paint_beats(ui.painter(), rect, visible, map, rate.get(), modes, &colors);
     }
@@ -2484,7 +2497,7 @@ fn pill_tooltip(name: &str) -> &'static str {
         "hold" => "Hold loop width — click or b to cycle ms, beats and bars; ctrl+up/down steps",
         "loop" => "Loop mode — repeat the file's loop points (L)",
         "grid" => {
-            "Grid mode — extrapolate beat markers into low-confidence sections (m); only for tracks with a confident overall tempo"
+            "Grid mode — show the fitted grid along the bottom (m); only for tracks whose fit gate passed"
         }
         "offbeat" => {
             "Offbeat — shift every beat grid by half a beat, for offbeat detections like Ska or Reggae (o)"
@@ -2581,6 +2594,36 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                 Action::ToggleOutputPopup,
                 out,
             );
+            // The sync pill (ADR-0053): lit while following a peer, dim when off; opens
+            // the peer popup. It is shown only when it carries information — peers
+            // discovered, a follow active, or the popup open — because the status bar is
+            // at capacity at the minimum window width; `:sync` opens the popup anytime.
+            // The label is bounded like the output pill's, with a placeholder for views
+            // that carry no pill text.
+            let sync_visible = view.sync.popup
+                || view.sync.rows.len() > 1
+                || (!view.sync.pill.is_empty() && view.sync.pill != "sync: off");
+            if sync_visible {
+                let sync_label = if view.sync.pill.is_empty() {
+                    "sync".to_owned()
+                } else {
+                    let text = view.sync.pill.clone();
+                    if text.chars().count() > 24 {
+                        format!("{}…", text.chars().take(23).collect::<String>())
+                    } else {
+                        text
+                    }
+                };
+                pill_button(
+                    ui,
+                    &pills,
+                    "sync",
+                    &sync_label,
+                    !view.sync.pill.is_empty() && view.sync.pill != "sync: off",
+                    Action::ToggleSyncPopup,
+                    out,
+                );
+            }
             // The hold width is no toggle: it always shows enabled and cycles on click.
             pill_button(
                 ui,
@@ -2843,6 +2886,153 @@ fn status_bar(ui: &mut Ui, theme: &Theme, view: &ViewModel, out: &mut Vec<Input>
                 .is_some_and(|r| r.rect.contains(pos));
             if !inside && !on_pill {
                 out.push(Input::Action(Action::CloseOutputPopup));
+            }
+        }
+    }
+
+    if view.sync.popup {
+        let popup = egui::Area::new(egui::Id::unique("sync_popup"))
+            .order(egui::Order::Tooltip)
+            .constrain(true)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().panel_fill)
+                    .show(ui, |ui| {
+                        // No-wrap galleys with explicit rects, as the output popup: the
+                        // area always grows to the widest row (ADR-0052's locking note).
+                        let body = egui::TextStyle::Body.resolve(ui.style());
+                        let visuals = ui.visuals().clone();
+                        let pad_x = 8.0_f32;
+                        let pad_y = 3.0_f32;
+                        // The self row (ADR-0053): identity and follower count, painted
+                        // first, not clickable.
+                        let self_text = format!(
+                            "you: {} · {}{}",
+                            view.sync.self_name,
+                            view.sync.self_id_short,
+                            if view.sync.followed_by > 0 {
+                                format!(" · followed by {}", view.sync.followed_by)
+                            } else {
+                                String::new()
+                            }
+                        );
+                        let self_galley = ui.painter().layout_no_wrap(
+                            self_text,
+                            body.clone(),
+                            visuals.weak_text_color(),
+                        );
+                        let mut galleys = Vec::with_capacity(view.sync.rows.len());
+                        let mut width: f32 = self_galley.mesh_bounds.width();
+                        for row in view.sync.rows.iter() {
+                            // The keyboard highlight inverts; the followed peer shows in
+                            // the accent green without a fill (ADR-0053).
+                            let color = if view.sync.selected == Some(galleys.len()) {
+                                visuals.selection.stroke.color
+                            } else if row.following {
+                                theme.color(ColorName::Green)
+                            } else {
+                                visuals.text_color()
+                            };
+                            let label =
+                                ui.painter()
+                                    .layout_no_wrap(row.label.clone(), body.clone(), color);
+                            let detail = ui.painter().layout_no_wrap(
+                                row.detail.clone(),
+                                body.clone(),
+                                visuals.weak_text_color(),
+                            );
+                            width = width
+                                .max(label.mesh_bounds.width() + 12.0 + detail.mesh_bounds.width());
+                            galleys.push((label, detail, color));
+                        }
+                        width += 2.0 * pad_x;
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(width, self_galley.size().y + 2.0 * pad_y),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().galley(
+                            egui::pos2(rect.left() + pad_x, rect.top() + pad_y),
+                            self_galley,
+                            visuals.weak_text_color(),
+                        );
+                        ui.separator();
+                        for (index, (row, (label, detail, color))) in
+                            view.sync.rows.iter().zip(galleys.iter()).enumerate()
+                        {
+                            let height = label.size().y.max(detail.size().y) + 2.0 * pad_y;
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(width, height),
+                                egui::Sense::hover(),
+                            );
+                            let response = ui.interact(
+                                rect,
+                                egui::Id::unique(("sync_row", index)),
+                                egui::Sense::click(),
+                            );
+                            if response.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if view.sync.selected == Some(index) {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::ZERO,
+                                    visuals.selection.bg_fill,
+                                );
+                            }
+                            ui.painter().galley(
+                                egui::pos2(
+                                    rect.left() + pad_x,
+                                    rect.center().y - label.size().y / 2.0,
+                                ),
+                                label.clone(),
+                                *color,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(
+                                    rect.right() - pad_x - detail.size().x,
+                                    rect.center().y - detail.size().y / 2.0,
+                                ),
+                                detail.clone(),
+                                visuals.weak_text_color(),
+                            );
+                            if response.clicked() {
+                                out.push(Input::Action(Action::SelectSyncPeer(row.id.clone())));
+                            }
+                        }
+                        if let Some(notice) = &view.sync.notice {
+                            ui.separator();
+                            let galley = ui.painter().layout_no_wrap(
+                                notice.clone(),
+                                body.clone(),
+                                visuals.warn_fg_color,
+                            );
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(
+                                    width.max(galley.size().x + 2.0 * pad_x),
+                                    galley.size().y + 2.0 * pad_y,
+                                ),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().galley(
+                                egui::pos2(rect.left() + pad_x, rect.top() + pad_y),
+                                galley,
+                                visuals.warn_fg_color,
+                            );
+                        }
+                    })
+            });
+        // A click outside the popup (and off the pill, which toggles it) closes it.
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            && ui.input(|i| i.pointer.any_click())
+        {
+            let inside = popup.response.rect.contains(pos);
+            let on_pill = ui
+                .ctx()
+                .read_response(status_button_id("sync"))
+                .is_some_and(|r| r.rect.contains(pos));
+            if !inside && !on_pill {
+                out.push(Input::Action(Action::CloseSyncPopup));
             }
         }
     }

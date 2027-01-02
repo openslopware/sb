@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rangef, Rect, Stroke, StrokeKind, pos2};
 
-use sb_core::{Frame, PeakBucket, Region, TempoMap};
+use sb_core::{FittedGrid, Frame, PeakBucket, Region, TempoMap};
 
 use crate::detail::Picture;
 use crate::format;
@@ -299,22 +299,29 @@ fn beat_stride(px_per_beat: f64) -> u32 {
     stride
 }
 
-/// Beat marker modes (ADR-0034 amendments): grid mode extrapolates grids into spans below the
-/// confidence floor; offbeat shifts every grid by half a beat.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Beat marker modes (ADR-0034 amendments): grid mode draws the fitted global grid
+/// (ADR-0054) as a ruler along the bottom edge; offbeat shifts every grid by half a
+/// beat. The old grid-mode extrapolation into below-floor spans was removed by
+/// ADR-0034's 2027-01-01 amendment.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BeatModes {
-    pub extrapolate: bool,
+    /// Draw the fitted global grid as the bottom ruler (the grid-mode toggle).
+    pub grid: bool,
     /// In beats; 0.5 for the offbeat toggle.
     pub phase_shift: f64,
+    /// The fitted global grid (ADR-0054) when its gate passed; drawn as the bottom
+    /// ruler while `grid` is set.
+    pub fitted: Option<FittedGrid>,
 }
 
 /// Beat markers (ADR-0034) with per-section level of detail: each confident span is thinned by
 /// its own tempo — a ruler tick at every grid beat when they fit, then every fourth beat (bars),
 /// every 4 bars, 16 bars and so on, by powers of four — so one section's crowding never hides or
 /// over-densifies another's markers, and a section's markers stay the same as the playhead moves
-/// through other sections. Spans below the confidence floor contribute no markers unless
-/// `modes.extrapolate` is set (grid mode), in which case they inherit the nearest confident
-/// span's grid. `modes.phase_shift` moves every grid by that many beats (the offbeat toggle).
+/// through other sections. Spans below the confidence floor contribute no markers. When
+/// `modes.grid` is set and `modes.fitted` is given, the fitted global grid (ADR-0054) is drawn
+/// as a second ruler along the bottom edge (ADR-0034 amendment 2027-01-01). `modes.phase_shift`
+/// moves every grid by that many beats (the offbeat toggle).
 pub(crate) fn paint_beats(
     painter: &Painter,
     rect: Rect,
@@ -329,7 +336,6 @@ pub(crate) fn paint_beats(
         range,
         rate,
         format::MIN_CONFIDENCE,
-        modes.extrapolate,
         modes.phase_shift,
         |span, beat| {
             // Each span is thinned by its own tempo (ADR-0034, amendment 2026-12-26).
@@ -353,6 +359,46 @@ pub(crate) fn paint_beats(
             );
         },
     );
+    if modes.grid
+        && let Some(fit) = modes.fitted
+    {
+        paint_fitted_ruler(painter, rect, visible, &fit, modes.phase_shift, colors);
+    }
+}
+
+/// The fitted global grid as a ruler along the bottom edge (ADR-0034 amendment
+/// 2027-01-01, ADR-0054): one tempo for the whole track, thinned by the same
+/// powers-of-four stride as the top ruler, ticks rising from the bottom edge.
+/// Drawn only in grid mode and only when the fit gate passed for the track.
+fn paint_fitted_ruler(
+    painter: &Painter,
+    rect: Rect,
+    visible: Visible,
+    fit: &FittedGrid,
+    phase_shift: f64,
+    colors: &Colors,
+) {
+    let range = (visible.start.max(0.0) as u64)..(visible.end().max(0.0) as u64);
+    fit.for_each_beat(range, phase_shift, |period, beat| {
+        // Thin per segment: each segment's own tempo sets the tick spacing.
+        let px_per_beat = f64::from(rect.width()) * period / visible.frames;
+        let stride = beat_stride(px_per_beat);
+        if stride == 0 || beat.index % i64::from(stride) != 0 {
+            return;
+        }
+        let x = visible.x_of(beat.frame as f64, rect.left(), rect.width());
+        if !rect.x_range().contains(x) {
+            return;
+        }
+        let depth = if stride == 1 { 0.12 } else { 0.3 };
+        painter.line_segment(
+            [
+                pos2(x, rect.bottom()),
+                pos2(x, rect.bottom() - rect.height() * depth),
+            ],
+            Stroke::new(1.0, colors.beat),
+        );
+    });
 }
 
 /// Shades `region` lightly, with a line at each end in view.

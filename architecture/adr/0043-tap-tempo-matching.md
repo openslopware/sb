@@ -1,3 +1,9 @@
+> **SUPERSEDED IN PART by ADR-0053** — Decision 4's statement that beat-phase sync
+> remains a future iteration is replaced by [ADR-0053](0053-player-sync.md), which
+> designs beat-phase sync between instances (the live-capture detector part of
+> Decision 4 was already landed by ADR-0044). The tap-matching mechanism stands.
+> Body unchanged for history.
+>
 > **SUPERSEDED IN PART by ADR-0047** — the tempo dialog's modal presentation is replaced:
 > Decision 3's `Modal::TapTempo` contract (modal context takes all keyboard input, framed
 > modal presentation) and Decision 1's modal opening now describe a toggleable pane inside
@@ -7,7 +13,7 @@
 
 # ADR-0043: Tap tempo matches the loaded track's rate to an external beat
 
-- Status: superseded in part by ADR-0047 (modal presentation only; the tap-matching mechanism stands)
+- Status: superseded in part by ADR-0047 (modal presentation) and ADR-0053 (decision 4's beat-phase-sync deferral); the tap-matching mechanism stands
 - Date: 2026-12-26
 - View: adr_0043 (`architecture/images/adr/adr_0043.png`)
 - Builds on: ADR-0040 (manual playback rate — this lands its reserved tempo-match),

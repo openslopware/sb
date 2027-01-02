@@ -55,7 +55,9 @@ model {
       technology 'Rust library'
       link ./adr/0001-hexagonal-core.md 'ADR-0001'
       link ./adr/0052-output-device-selection.md 'ADR-0052'
-      metadata { adr 'ADR-0001, ADR-0052' }
+      link ./adr/0053-player-sync.md 'ADR-0053'
+      link ./adr/0054-fitted-phase-signal.md 'ADR-0054'
+      metadata { adr 'ADR-0001, ADR-0052, ADR-0053, ADR-0054' }
     }
 
     app = container 'sb-app' {
@@ -100,6 +102,15 @@ model {
         technology 'sb-app'
         link ./adr/0047-toggleable-view-panes.md 'ADR-0047'
         metadata { adr 'ADR-0047' }
+      }
+
+      sync = component 'Player sync' {
+        #accepted
+        description 'Sync between instances, one-to-many and chained: each follower chooses one leader and any number of followers may subscribe to the same leader (no master; the leader never changes behavior because it is followed), session-scoped; wrapped phase error from beat maps corrected with temporary rate offsets through the Player port; quantized jump-align on join/re-entry; quantized phase-aligned start when the follower presses play; transport never propagates in either direction — stops never mirror (handover), no player is ever auto-started or auto-paused, follow-select never changes transport; status-bar sync pill + popup and the phase badge are core-owned ViewModel state; the phase reference is the fitted steady grid of ADR-0054 when its whole-track coverage gate passes, else the chained per-span map'
+        technology 'sb-app'
+        link ./adr/0053-player-sync.md 'ADR-0053'
+        link ./adr/0054-fitted-phase-signal.md 'ADR-0054'
+        metadata { adr 'ADR-0053, ADR-0054' }
       }
     }
 
@@ -323,6 +334,14 @@ model {
       technology 'Rust, std::fs'
       link ./adr/0004-shelves-flat-export.md 'ADR-0004'
       metadata { adr 'ADR-0004' }
+    }
+
+    peerSync = container 'sb-sync' {
+      #accepted
+      description 'Player sync adapter: one UDP heartbeat message at 10 Hz (multicast group on the loopback interface in v1 — broadcast does not deliver on the Linux loopback — joined on the LAN interface later) exchanging beat maps — monotonic phase sample time, beat phase, BPM, output latency, transport state (empty/paused/playing/ended) — plus protocol version, peer id, name and follow target; state not events, loss self-heals on the next heartbeat, peer lost after three missed heartbeats; beat maps not timestamps, so no clock synchronization is needed; implements the SyncPeer port from sb-core; backend terms stay inside this crate'
+      technology 'Rust, UDP'
+      link ./adr/0053-player-sync.md 'ADR-0053'
+      metadata { adr 'ADR-0053' }
     }
 
     shelfDb = database 'Shelf store' {
@@ -779,6 +798,35 @@ model {
     link ./adr/0052-output-device-selection.md 'ADR-0052'
     metadata { adr 'ADR-0052' }
   }
+  user -> sb.egui 'picks the sync peer from the status-bar popup' {
+    #accepted
+    link ./adr/0053-player-sync.md 'ADR-0053'
+    metadata { adr 'ADR-0053' }
+  }
+  sb.egui -> sb.app 'SelectSyncPeer / Unfollow actions' {
+    #accepted
+    technology 'Input::Action'
+    link ./adr/0053-player-sync.md 'ADR-0053'
+    metadata { adr 'ADR-0053' }
+  }
+  sb.app.sync -> sb.peerSync 'follow(peer) / unfollow; reads peer tempo, phase, transport state' {
+    #accepted
+    technology 'SyncPeer port'
+    link ./adr/0053-player-sync.md 'ADR-0053'
+    metadata { adr 'ADR-0053' }
+  }
+  sb.peerSync -[async]-> sb.app.sync 'peers discovered/lost, beat maps, errors' {
+    #accepted
+    technology 'EventSink'
+    link ./adr/0053-player-sync.md 'ADR-0053'
+    metadata { adr 'ADR-0053' }
+  }
+  sb.app.sync -> sb.audio 'set_rate offset (tempo match + phase hold) and seek (quantized jump-align) while following' {
+    #accepted
+    technology 'Player port'
+    link ./adr/0053-player-sync.md 'ADR-0053'
+    metadata { adr 'ADR-0053' }
+  }
   sb.analysis.engine -> sb.analysis.cache 'looks up / stores facets'
   sb.analysis.cache -> sb.indexStore 'persists tempo facets' {
     #proposed
@@ -966,6 +1014,11 @@ model {
     metadata { adr 'ADR-0028' }
   }
   sb.audio -[depends]-> sb.core 'implements Player'
+  sb.peerSync -[depends]-> sb.core 'implements SyncPeer' {
+    #accepted
+    link ./adr/0053-player-sync.md 'ADR-0053'
+    metadata { adr 'ADR-0053' }
+  }
   sb.analysis -[depends]-> sb.core 'implements Analysis'
   sb.decodeSym -[depends]-> sb.core 'implements Decoder'
   sb.decode -[depends]-> sb.core 'implements Decoder, support crate' {

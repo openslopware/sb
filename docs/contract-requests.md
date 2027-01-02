@@ -5,6 +5,15 @@ batches them into an `sb-core` change and marks each entry resolved.
 
 Format: `- [ ] <crate>: <what> — <why>`
 
+## Open
+
+- [ ] ADR-0053 (2027-01-01), sb-core: `Player::output_latency() -> Duration` — player sync
+  publishes each instance's output latency in its heartbeat so followers can compensate
+  systematic phase offset (latency differences map 1:1 into phase error). The `Player`
+  port exposes no latency today (`position()` is compensated internally). ADR-0053 v1
+  publishes zero as a workaround; all `Player` implementors and the conformance kit would
+  need the new method.
+
 ## Resolved
 
 - [x] ADR-0044 (landed 2026-12-26), sb-core: the `LiveInput` port, `AdapterEvent::LiveInputLevel`

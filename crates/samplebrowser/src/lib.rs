@@ -215,6 +215,9 @@ pub fn compose(
 
     // ADR-0052: the output target selector is a second handle over the same player.
     let outputs = player.output_devices();
+    // ADR-0053: the sync heartbeat adapter; degraded (one SyncError) when the socket
+    // cannot be opened, so the app always has a port.
+    let sync = sb_sync::UdpSyncPeers::new(sink.clone(), sb_sync::DEFAULT_PORT);
     App::new(
         Ports {
             library: Box::new(FsLibrary::with_options(
@@ -227,6 +230,7 @@ pub fn compose(
             )),
             player: Box::new(player),
             outputs: Box::new(outputs),
+            sync: Box::new(sync),
             analysis: Box::new(analysis),
             exporter: Box::new(FsExporter::new(sink)),
             shelf_store: Box::new(shelf_store),

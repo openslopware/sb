@@ -59,7 +59,7 @@ fn colon_opens_the_entry_typing_goes_to_it_and_esc_cancels() {
     assert_eq!(h.view().command.text, "");
     assert_eq!(
         h.view().command_hints.len(),
-        16,
+        17,
         "an empty text offers every command: {:?}",
         h.view().command_hints
     );

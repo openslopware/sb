@@ -113,27 +113,24 @@ impl TempoMap {
     /// the next span's start or to `range.end`, whichever comes first.
     pub fn beats(&self, range: Range<u64>, rate: u32, min_confidence: f32) -> Vec<Beat> {
         let mut beats = Vec::new();
-        self.for_each_beat(range, rate, min_confidence, false, 0.0, |_, beat| {
-            beats.push(beat)
-        });
+        self.for_each_beat(range, rate, min_confidence, 0.0, |_, beat| beats.push(beat));
         beats
     }
 
     /// Calls `f` for each grid beat inside `range` at the source `rate`, with the span whose grid
-    /// the beat follows (ADR-0034). Spans whose tempo and beat-grid confidences both reach
-    /// `min_confidence` contribute their own grid; when `extrapolate` is set (grid mode), a span
-    /// below the floor instead inherits the grid of the nearest confident span, extended into
-    /// it, and its beats are reported with that source span. `phase_shift` moves every grid by
-    /// that many beats (0.5 for the offbeat toggle), per span period. A span's grid runs to the
-    /// next span's start or to `range.end`, whichever comes first. The frontend thins each grid's
-    /// markers by that grid's own tempo, so it needs the span with each beat. Indices are
-    /// absolute grid indices and can be negative when a grid is shifted or extended backward.
+    /// the beat follows (ADR-0034). Only spans whose tempo and beat-grid confidences both reach
+    /// `min_confidence` contribute their own grid; spans below the floor contribute nothing (the
+    /// old grid-mode extrapolation into them was removed by ADR-0034's 2027-01-01 amendment — the
+    /// fitted global grid of ADR-0054 covers those regions instead). `phase_shift` moves every
+    /// grid by that many beats (0.5 for the offbeat toggle), per span period. A span's grid runs
+    /// to the next span's start or to `range.end`, whichever comes first. The frontend thins each
+    /// grid's markers by that grid's own tempo, so it needs the span with each beat. Indices are
+    /// absolute grid indices and can be negative when a grid is shifted backward.
     pub fn for_each_beat(
         &self,
         range: Range<u64>,
         rate: u32,
         min_confidence: f32,
-        extrapolate: bool,
         phase_shift: f64,
         mut f: impl FnMut(&TempoSpan, Beat),
     ) {
@@ -148,51 +145,1017 @@ impl TempoMap {
             }
             if span.beat_grid(min_confidence, rate).is_some() {
                 emit_grid(span, start, end, rate, phase_shift, &mut f);
-            } else if extrapolate
-                && let Some(source) = self.nearest_grid_span(i, min_confidence, rate)
-            {
-                // Grid mode: the unconfident span inherits the nearest confident span's grid,
-                // extended into it, reported with that source span (ADR-0034 amendment).
-                emit_grid(source, start, end, rate, phase_shift, &mut f);
             }
         }
     }
 
-    /// The frame where the span at `index` ends: the next span's start, or infinity for the last.
-    fn span_end(&self, index: usize) -> f64 {
-        self.spans
-            .get(index + 1)
-            .map_or(f64::INFINITY, |next| next.start as f64)
+    /// The regions of the continuous sync phase reference (ADR-0053). Per-span beat grids
+    /// are estimated independently and jump at span boundaries — real maps jump at every
+    /// boundary — so the sync phase chains each confident span's grid onto the previous
+    /// one: within a region the phase is `chain + (frame - origin) / period`, and `chain`
+    /// absorbs each boundary jump so the phase stays continuous while each span keeps its
+    /// local tempo. Spans below the confidence floor extend the previous region (the grid
+    /// mode inheritance), and frames before the first confident span have no reference.
+    fn sync_regions(&self, grid: SyncGrid) -> Vec<SyncRegion> {
+        let mut regions: Vec<SyncRegion> = Vec::new();
+        let mut chain = 0.0f64;
+        let mut open: Option<SyncRegion> = None;
+        for (index, span) in self.spans.iter().enumerate() {
+            let end = self
+                .spans
+                .get(index + 1)
+                .map_or(u64::MAX, |next| next.start);
+            match span.beat_grid(grid.min_confidence, grid.rate) {
+                Some(beat) => {
+                    let period = span.period_frames(grid.rate);
+                    let origin =
+                        span.start as f64 + f64::from(beat.offset) + grid.phase_shift * period;
+                    if let Some(prev) = open.take() {
+                        // Chain the new grid onto the previous one at this boundary.
+                        let b = span.start as f64;
+                        chain += (b - prev.origin) / prev.period - (b - origin) / period;
+                        regions.push(SyncRegion {
+                            end: span.start,
+                            ..prev
+                        });
+                    }
+                    open = Some(SyncRegion {
+                        start: span.start,
+                        end,
+                        origin,
+                        period,
+                        chain,
+                        bpm: span.bpm,
+                    });
+                }
+                None => {
+                    if let Some(region) = open.as_mut() {
+                        region.end = end;
+                    }
+                }
+            }
+        }
+        if let Some(region) = open {
+            regions.push(region);
+        }
+        regions
     }
 
-    /// The confident span nearest to the span at `index`, by range distance; `None` when no span
-    /// has a confident grid.
-    fn nearest_grid_span(
+    /// The continuous sync phase at source frame `frame` (ADR-0053), `0.0..1.0`, and the
+    /// local tempo there. `phase_shift` moves every grid by that many beats (0.5 for
+    /// the offbeat toggle), as `for_each_beat` does for the displayed markers. `None` when no confident grid covers the frame. Both instances
+    /// compute the same function from the same map, so their phases are comparable.
+    pub fn sync_phase(&self, frame: u64, grid: SyncGrid) -> Option<(f32, f32)> {
+        let region = self
+            .sync_regions(grid)
+            .into_iter()
+            .find(|r| frame >= r.start && frame < r.end)?;
+        let phase = (region.chain + (frame as f64 - region.origin) / region.period).rem_euclid(1.0);
+        Some((phase as f32, region.bpm))
+    }
+
+    /// The source frame nearest `near` whose sync phase equals `target` (ADR-0053
+    /// jump-align), clamped to `frames` and optionally to `bounds` (the active loop
+    /// region, so a resume while looping stays inside the loop). `None` when no
+    /// confident grid covers a matching frame.
+    pub fn frame_at_sync_phase(
         &self,
-        index: usize,
-        min_confidence: f32,
-        rate: u32,
-    ) -> Option<&TempoSpan> {
-        let start = self.spans[index].start as f64;
-        let end = self.span_end(index);
-        let gap = |i: usize| {
-            let s = self.spans[i].start as f64;
-            let e = self.span_end(i);
-            if e <= start {
-                start - e
-            } else if s >= end {
-                s - end
+        target: f32,
+        near: u64,
+        grid: SyncGrid,
+        frames: u64,
+        bounds: Option<Region>,
+    ) -> Option<u64> {
+        let target = f64::from(target).rem_euclid(1.0);
+        let (lo_bound, hi_bound) =
+            bounds.map_or((0, frames), |r| (r.start().0, r.end().0.min(frames)));
+        let mut best: Option<(u64, u64)> = None;
+        for region in self.sync_regions(grid) {
+            // phase(f) = (chain + (f - origin) / period) mod 1 == target
+            // <=> f = origin + (target - chain + k) * period for integer k in the region.
+            let start = region.start.max(lo_bound);
+            let end = region.end.min(hi_bound);
+            if start >= end {
+                continue;
+            }
+            let base = region.origin + (target - region.chain).rem_euclid(1.0) * region.period;
+            let k_near = ((near as f64 - base) / region.period).round() as i64;
+            let k_min = ((start as f64 - base) / region.period).ceil() as i64;
+            let k_max = ((end as f64 - base) / region.period).floor() as i64;
+            let lo = (k_near - 2).max(k_min);
+            let hi = (k_near + 2).min(k_max);
+            for k in lo..=hi {
+                let f = (base + k as f64 * region.period).round() as i64;
+                if f < start as i64 || f >= end as i64 {
+                    continue;
+                }
+                let f = f as u64;
+                let dist = f.abs_diff(near);
+                if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                    best = Some((f, dist));
+                }
+            }
+        }
+        best.map(|(frame, _)| frame)
+    }
+}
+
+/// The grid parameters for the continuous sync phase (ADR-0053): the source sample
+/// rate, the confidence floor, and the offbeat phase shift in beats.
+#[derive(Copy, Clone, Debug)]
+pub struct SyncGrid {
+    pub rate: u32,
+    pub min_confidence: f32,
+    pub phase_shift: f64,
+}
+
+/// The inlier tolerance of the fitted phase signal, in beats (ADR-0054 spike): a
+/// span-grid vote counts toward the consensus grid when its phase lies within this
+/// distance of the fitted origin.
+pub const FIT_TAU_BEATS: f64 = 0.05;
+/// The smallest consensus coverage (weighted share of votes inside the tolerance)
+/// the fit gate accepts (ADR-0054 spike).
+pub const FIT_MIN_COVERAGE: f64 = 0.6;
+/// The largest median inlier deviation, in beats, the fit gate accepts (ADR-0054
+/// spike).
+pub const FIT_MAX_SPREAD_BEATS: f64 = 0.02;
+/// Into how many equal time segments the vote range is divided for the
+/// whole-track distribution check (ADR-0054).
+pub const FIT_QUARTERS: usize = 4;
+/// The smallest weighted inlier share each segment must reach for the fit gate to
+/// accept (ADR-0054): the consensus must span the whole track, not one section.
+pub const FIT_MIN_QUARTER_COVERAGE: f64 = 0.5;
+/// The tempo preference strength of the fit search, per squared octave of distance
+/// from the map's median span tempo (ADR-0054 spike; the DAFx-09 preference curve).
+const FIT_TEMPO_PREFERENCE: f64 = 0.05;
+
+/// A steady phase signal fitted to a tempo map's span-grid votes (ADR-0054,
+/// amended 2027-01-01 with the retry mechanisms): one global grid —
+/// `origin_frame + k * period_frames` — that the confident spans consensus on.
+/// The fit is mode-seeking (the origin maximizes weighted coverage within
+/// `FIT_TAU_BEATS`, so outlier spans cannot drag it) and gated; `None` when no
+/// retry produces a consensus, in which case the chained per-span map remains
+/// the reference. The primary fields are the reference grid at the track's beat
+/// level (direct and trim fits keep their own grid; metrical-level rescues
+/// derive it — see `fit_phase_signal`); per the confirmed option A the grid
+/// applies to the whole track.
+/// One segment of a piecewise reference grid (ADR-0054 amendment 2027-01-02):
+/// a steady grid fitted to the segment's votes, chained so the reference phase
+/// stays continuous and monotonic across segment boundaries. The segment
+/// applies from `start_frame` up to the next segment's start; the last segment
+/// extends indefinitely (option A extrapolation), and frames before the first
+/// segment's start extrapolate the first segment backward.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridSegment {
+    /// First source frame this segment's grid applies to (0.0 for the first).
+    pub start_frame: f64,
+    /// Source frames per beat within the segment.
+    pub period_frames: f64,
+    /// A source frame whose unchained phase is 0 within the segment.
+    pub origin_frame: f64,
+    /// Accumulated phase offset in beats chaining this segment onto the
+    /// previous ones (0.0 for the first).
+    pub chain: f64,
+    /// The segment's reference tempo (beat level).
+    pub bpm: f64,
+    /// Metrical ratio of the fit that produced this segment (1.0 = direct).
+    pub ratio: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FittedGrid {
+    /// Source frames per beat of the reference grid.
+    pub period_frames: f64,
+    /// A source frame whose phase is 0 (before the offbeat shift).
+    pub origin_frame: f64,
+    /// The reference tempo (beat level).
+    pub bpm: f64,
+    /// The weighted share of votes inside the inlier tolerance, at the fit level.
+    pub coverage: f64,
+    /// The median inlier deviation from the grid, in beats, at the fit level.
+    pub spread_beats: f64,
+    /// The smallest weighted inlier share of any time segment (the whole-track
+    /// distribution check, ADR-0054), at the fit level.
+    pub min_quarter_coverage: f64,
+    /// The metrical ratio of the fit that produced this grid (1.0 for direct
+    /// and trim fits; diagnostics, ADR-0054 amendment 2027-01-01).
+    pub fit_ratio: f64,
+    /// The trim fraction per end of the vote range (0.0 when untrimmed;
+    /// diagnostics, ADR-0054 amendment 2027-01-01).
+    pub fit_trim: f64,
+    /// The tempo of the fit level (diagnostics, ADR-0054 amendment 2027-01-01).
+    pub fit_bpm: f64,
+    /// Piecewise reference segments (ADR-0054 amendment 2027-01-02): `None`
+    /// for a single global grid (direct, level, or trim fits); `Some` for a
+    /// piecewise fit — time-ordered, phase-chained segments. The scalar fields
+    /// then describe the dominant (most votes) segment, for display.
+    pub segments: Option<Vec<GridSegment>>,
+}
+
+impl FittedGrid {
+    /// The reference grid of a direct or trim-rescued fit (the fit level is the
+    /// beat level), with diagnostics.
+    fn from_raw(raw: RawFit, fit_ratio: f64, fit_trim: f64) -> Self {
+        FittedGrid {
+            period_frames: raw.period_frames,
+            origin_frame: raw.origin_frame,
+            bpm: raw.bpm,
+            coverage: raw.coverage,
+            spread_beats: raw.spread_beats,
+            min_quarter_coverage: raw.min_quarter_coverage,
+            fit_ratio,
+            fit_trim,
+            fit_bpm: raw.bpm,
+            segments: None,
+        }
+    }
+}
+
+impl FittedGrid {
+    /// The fitted phase at source frame `frame`, `0.0..1.0`, shifted by `phase_shift`
+    /// beats (0.5 for the offbeat toggle), as the chained reference is.
+    pub fn phase_at(&self, frame: u64, phase_shift: f64) -> f32 {
+        if let Some(segs) = &self.segments {
+            let seg = segs
+                .iter()
+                .rev()
+                .find(|s| frame as f64 >= s.start_frame)
+                .unwrap_or(&segs[0]);
+            return (seg.chain + (frame as f64 - seg.origin_frame) / seg.period_frames + phase_shift)
+                .rem_euclid(1.0) as f32;
+        }
+        ((frame as f64 - self.origin_frame) / self.period_frames + phase_shift).rem_euclid(1.0)
+            as f32
+    }
+
+    /// The source frame nearest `near` whose fitted phase equals `target` (ADR-0053
+    /// jump-align on the fitted reference), clamped to `frames` and optionally to
+    /// `bounds`. `None` when no matching frame lies inside the bounds.
+    pub fn frame_at_phase(
+        &self,
+        target: f32,
+        near: u64,
+        phase_shift: f64,
+        frames: u64,
+        bounds: Option<Region>,
+    ) -> Option<u64> {
+        let target = (f64::from(target) - phase_shift).rem_euclid(1.0);
+        let (lo_bound, hi_bound) =
+            bounds.map_or((0, frames), |r| (r.start().0, r.end().0.min(frames)));
+        if lo_bound >= hi_bound {
+            return None;
+        }
+        if let Some(segs) = &self.segments {
+            // chained phase(f) == target <=> f = origin + (target - chain + k) * period
+            let mut best: Option<(u64, u64)> = None;
+            for (i, seg) in segs.iter().enumerate() {
+                let seg_start = seg.start_frame.max(lo_bound as f64);
+                let seg_end = segs
+                    .get(i + 1)
+                    .map_or(hi_bound as f64, |n| n.start_frame.min(hi_bound as f64));
+                if seg_start >= seg_end {
+                    continue;
+                }
+                let base =
+                    seg.origin_frame + (target - seg.chain).rem_euclid(1.0) * seg.period_frames;
+                let k_near = ((near as f64 - base) / seg.period_frames).round() as i64;
+                let k_min = ((seg_start - base) / seg.period_frames).ceil() as i64;
+                let k_max = ((seg_end - base) / seg.period_frames).floor() as i64;
+                let lo = (k_near - 2).max(k_min);
+                let hi = (k_near + 2).min(k_max);
+                for k in lo..=hi {
+                    let f = (base + k as f64 * seg.period_frames).round() as i64;
+                    if f < seg_start as i64 || f >= seg_end as i64 {
+                        continue;
+                    }
+                    let f = f as u64;
+                    let dist = f.abs_diff(near);
+                    if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                        best = Some((f, dist));
+                    }
+                }
+            }
+            return best.map(|(frame, _)| frame);
+        }
+        // phase(f) == target <=> f = origin + (target + k) * period for integer k.
+        let base = self.origin_frame + target * self.period_frames;
+        let k_near = ((near as f64 - base) / self.period_frames).round() as i64;
+        let k_min = ((lo_bound as f64 - base) / self.period_frames).ceil() as i64;
+        let k_max = ((hi_bound as f64 - base) / self.period_frames).floor() as i64;
+        let lo = (k_near - 2).max(k_min);
+        let hi = (k_near + 2).min(k_max);
+        let mut best: Option<(u64, u64)> = None;
+        for k in lo..=hi {
+            let f = (base + k as f64 * self.period_frames).round() as i64;
+            if f < lo_bound as i64 || f >= hi_bound as i64 {
+                continue;
+            }
+            let f = f as u64;
+            let dist = f.abs_diff(near);
+            if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best = Some((f, dist));
+            }
+        }
+        best.map(|(frame, _)| frame)
+    }
+
+    /// Calls `f` for each fitted grid beat inside `range` (ADR-0034 amendment
+    /// 2027-01-01: the bottom ruler of the waveform in grid mode), passing the
+    /// segment's period so the caller can thin per segment. Beats sit at
+    /// `origin_frame + phase_shift * period + k * period`; indices are the absolute
+    /// grid indices `k` and can be negative when the shift reaches back before the
+    /// origin. For piecewise references the index is the chained (global) beat
+    /// index, monotonic across segments. One fitted grid covers the whole track.
+    pub fn for_each_beat(&self, range: Range<u64>, phase_shift: f64, mut f: impl FnMut(f64, Beat)) {
+        if let Some(segs) = &self.segments {
+            // Each segment's own grid beats: f = origin + (k + shift) * period.
+            // The index is the chained phase at the beat (rounded), monotonic
+            // across segments for stable thinning.
+            for (i, seg) in segs.iter().enumerate() {
+                let seg_end = segs.get(i + 1).map_or(f64::INFINITY, |n| n.start_frame);
+                let start = (range.start as f64).max(seg.start_frame);
+                let end = (range.end as f64).min(seg_end);
+                if start >= end {
+                    continue;
+                }
+                let origin = seg.origin_frame + phase_shift * seg.period_frames;
+                let k_min = ((start - origin) / seg.period_frames).floor() as i64 - 1;
+                let k_max = ((end - origin) / seg.period_frames).ceil() as i64 + 1;
+                for k in k_min..=k_max {
+                    let frame = origin + k as f64 * seg.period_frames;
+                    if frame >= start && frame < end {
+                        let index = (seg.chain + k as f64 + phase_shift).round() as i64;
+                        f(
+                            seg.period_frames,
+                            Beat {
+                                frame: frame.round() as u64,
+                                index,
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        let origin = self.origin_frame + phase_shift * self.period_frames;
+        let k_min = ((range.start as f64 - origin) / self.period_frames).floor() as i64 - 1;
+        let k_max = ((range.end as f64 - origin) / self.period_frames).ceil() as i64 + 1;
+        for k in k_min..=k_max {
+            let frame = origin + k as f64 * self.period_frames;
+            if frame >= range.start as f64 && frame < range.end as f64 {
+                f(
+                    self.period_frames,
+                    Beat {
+                        frame: frame.round() as u64,
+                        index: k,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// The signed circular distance between two phases, in `(-0.5, 0.5]` beats.
+fn phase_distance(a: f64, b: f64) -> f64 {
+    let d = (a - b).rem_euclid(1.0);
+    if d > 0.5 { d - 1.0 } else { d }
+}
+
+/// One span-grid vote for the fit (ADR-0054): the grid-origin frame, the
+/// confidence weight, and the span's rated tempo.
+#[derive(Copy, Clone, Debug)]
+struct FitVote {
+    frame: f64,
+    weight: f64,
+    bpm: f64,
+}
+
+/// A raw fit result at some search center, before beat-level derivation.
+#[derive(Copy, Clone, Debug)]
+struct RawFit {
+    period_frames: f64,
+    origin_frame: f64,
+    bpm: f64,
+    coverage: f64,
+    spread_beats: f64,
+    min_quarter_coverage: f64,
+}
+
+/// Metrical ratios for the level retry (ADR-0054 amendments 2027-01-01 and
+/// 2027-01-02): the search center scaled by the ratio fits at that metrical
+/// level — beat-level ratios first (double/half time, 4:3 modulations), then
+/// subdivision ratios (5, 6, 8, 12 — for tracks whose per-span phase estimates
+/// snap to beat subdivisions, e.g. 1/6-beat grids). Order matters — first pass
+/// wins; existing ratios keep their positions so prior rescues are unchanged.
+pub const FIT_LEVEL_RATIOS: [f64; 12] = [
+    2.0,
+    0.5,
+    1.5,
+    2.0 / 3.0,
+    4.0 / 3.0,
+    0.75,
+    3.0,
+    4.0,
+    5.0,
+    6.0,
+    8.0,
+    12.0,
+];
+
+/// Trim fractions (per end of the vote range) for the intro/outro retry
+/// (ADR-0054 amendment 2027-01-01). Order matters — first pass wins.
+pub const FIT_TRIMS: [f64; 5] = [0.05, 0.10, 0.15, 0.20, 0.25];
+
+/// The most votes the fit uses (ADR-0054 amendment 2027-01-02): larger maps are
+/// deterministically subsampled (every stride-th vote, spread across the whole
+/// range) to bound the fit cost — retries multiply it. Both instances compute
+/// the same subset, so phases remain comparable.
+pub const FIT_VOTE_CAP: usize = 1024;
+
+/// The open inlier window (phi - TAU, phi + TAU), normalized onto the doubled
+/// sorted array (both ends shifted by +1 when the window wraps past phase 0;
+/// windows past phase 1 need no shift — the doubled array covers them).
+fn window_bounds(phi: f64) -> (f64, f64) {
+    let mut lo = phi - FIT_TAU_BEATS;
+    let mut hi = phi + FIT_TAU_BEATS;
+    if lo < 0.0 {
+        lo += 1.0;
+        hi += 1.0;
+    }
+    (lo, hi)
+}
+
+/// Vote phases folded mod one candidate period, sorted with prefix sums so the
+/// mode-seeking origin scan runs as window queries instead of a full pass per
+/// grid point (same semantics, much faster; ADR-0054 amendment 2027-01-01).
+/// Inlier iterations run in original vote order so float summation order is
+/// preserved.
+struct SortedPhases {
+    /// Phase per original vote index.
+    phase: Vec<f64>,
+    /// Weight per original vote index.
+    weight: Vec<f64>,
+    /// Doubled sorted phases (second copy + 1.0) for wraparound windows.
+    sorted: Vec<f64>,
+    /// Original vote index per doubled entry.
+    index: Vec<usize>,
+    /// Prefix sums of weights over the doubled array.
+    prefix: Vec<f64>,
+}
+
+impl SortedPhases {
+    fn new(votes: &[FitVote], period: f64) -> Self {
+        let n = votes.len();
+        let phase: Vec<f64> = votes.iter().map(|v| (v.frame % period) / period).collect();
+        let weight: Vec<f64> = votes.iter().map(|v| v.weight).collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| phase[a].total_cmp(&phase[b]));
+        let mut sorted = Vec::with_capacity(2 * n);
+        let mut index = Vec::with_capacity(2 * n);
+        let mut prefix = Vec::with_capacity(2 * n + 1);
+        prefix.push(0.0);
+        for copy in 0..2u32 {
+            for &i in &order {
+                sorted.push(phase[i] + f64::from(copy));
+                index.push(i);
+                prefix.push(prefix.last().copied().unwrap() + weight[i]);
+            }
+        }
+        SortedPhases {
+            phase,
+            weight,
+            sorted,
+            index,
+            prefix,
+        }
+    }
+
+    /// Index range and weight of votes strictly inside the open window
+    /// (lo, hi) on the doubled array.
+    fn window(&self, lo: f64, hi: f64) -> (usize, usize, f64) {
+        let start = self.sorted.partition_point(|&p| p <= lo);
+        let end = self.sorted.partition_point(|&p| p < hi);
+        (start, end, self.prefix[end] - self.prefix[start])
+    }
+
+    /// Inlier mask (per original vote index) for the open window around `phi`.
+    fn inlier_mask(&self, phi: f64) -> Vec<bool> {
+        let (lo, hi) = window_bounds(phi);
+        let (start, end, _) = self.window(lo, hi);
+        let mut mask = vec![false; self.phase.len()];
+        for k in start..end {
+            mask[self.index[k]] = true;
+        }
+        mask
+    }
+
+    /// The mode-seeking origin scan: the 1/360 phase grid point with the most
+    /// weighted coverage within FIT_TAU_BEATS (first strict maximum wins),
+    /// refined to the inliers' weighted circular mean. Returns (grid phi,
+    /// refined phi, inlier weight at the refined phi). Inlier sums run in
+    /// original vote order, matching the direct pass.
+    fn mode_origin(&self) -> (f64, f64, f64) {
+        let mut best_cov = 0.0f64;
+        let mut best_phi = 0.0f64;
+        for i in 0..360 {
+            let phi = i as f64 / 360.0;
+            let (lo, hi) = window_bounds(phi);
+            let (_, _, cov) = self.window(lo, hi);
+            if cov > best_cov {
+                best_cov = cov;
+                best_phi = phi;
+            }
+        }
+        let inlier = self.inlier_mask(best_phi);
+        let (mut sin, mut cos) = (0.0f64, 0.0f64);
+        for i in 0..self.phase.len() {
+            if inlier[i] {
+                sin += self.weight[i] * (2.0 * std::f64::consts::PI * self.phase[i]).sin();
+                cos += self.weight[i] * (2.0 * std::f64::consts::PI * self.phase[i]).cos();
+            }
+        }
+        let phi = if sin != 0.0 || cos != 0.0 {
+            (sin.atan2(cos) / (2.0 * std::f64::consts::PI)).rem_euclid(1.0)
+        } else {
+            best_phi
+        };
+        let inlier = self.inlier_mask(phi);
+        let mut inlier_weight = 0.0f64;
+        for i in 0..self.phase.len() {
+            if inlier[i] {
+                inlier_weight += self.weight[i];
+            }
+        }
+        (best_phi, phi, inlier_weight)
+    }
+
+    /// Median absolute deviation of the inliers around `phi` (1.0 when none).
+    fn spread_around(&self, phi: f64) -> f64 {
+        let inlier = self.inlier_mask(phi);
+        let mut devs: Vec<f64> = Vec::new();
+        for i in 0..self.phase.len() {
+            if inlier[i] {
+                devs.push(phase_distance(self.phase[i], phi).abs());
+            }
+        }
+        devs.sort_by(f64::total_cmp);
+        if devs.is_empty() {
+            1.0
+        } else {
+            devs[devs.len() / 2]
+        }
+    }
+}
+
+/// One fit attempt at `center`: the coarse-to-fine tempo search, mode-seeking
+/// origin, and gate over the given votes. With `distribution_check` the
+/// whole-track quarter check applies (global fits); piecewise segment fits skip
+/// it (meaningless inside small segments). Returns the raw grid and gate
+/// statistics, or None when the gate rejects.
+fn fit_at(votes: &[FitVote], center: f64, rate: u32, distribution_check: bool) -> Option<RawFit> {
+    let total: f64 = votes.iter().map(|v| v.weight).sum();
+    // One candidate period: (score, coverage, origin phase, spread, bpm).
+    let eval = |period: f64| -> (f64, f64, f64, f64, f64) {
+        let sp = SortedPhases::new(votes, period);
+        let (_, phi, inlier_weight) = sp.mode_origin();
+        let coverage = inlier_weight / total;
+        let spread = sp.spread_around(phi);
+        let bpm = 60.0 * f64::from(rate) / period;
+        let octaves = (bpm / center).log2();
+        let score = coverage - FIT_TEMPO_PREFERENCE * octaves * octaves;
+        (score, coverage, phi, spread, bpm)
+    };
+
+    // Coarse-to-fine multiplicative search around the given center.
+    let mut best: Option<(f64, f64, f64, f64, f64)> = None;
+    for (step, span) in [(1.0005f64, 0.03f64), (1.00005, 0.0005)] {
+        let c = best.map_or(center, |b| b.4);
+        let mut b = c * (1.0 - span);
+        while b <= c * (1.0 + span) {
+            let period = 60.0 * f64::from(rate) / b;
+            let r = eval(period);
+            if best.is_none_or(|x| r.0 > x.0) {
+                best = Some(r);
+            }
+            b *= step;
+        }
+    }
+    let (_, coverage, phi, spread, bpm) = best?;
+    let period = 60.0 * f64::from(rate) / bpm;
+    if !distribution_check {
+        return (coverage >= FIT_MIN_COVERAGE && spread <= FIT_MAX_SPREAD_BEATS).then_some(
+            RawFit {
+                period_frames: period,
+                origin_frame: phi * period,
+                bpm,
+                coverage,
+                spread_beats: spread,
+                min_quarter_coverage: 1.0,
+            },
+        );
+    }
+    // Whole-track distribution check (ADR-0054): the consensus must span the
+    // entire vote range, not one section — every segment needs votes and a
+    // majority of them inside the tolerance.
+    let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
+    let fmax = votes
+        .iter()
+        .map(|v| v.frame)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let range = fmax - fmin;
+    let mut quarter_total = [0.0f64; FIT_QUARTERS];
+    let mut quarter_inlier = [0.0f64; FIT_QUARTERS];
+    if range > 0.0 {
+        for v in votes {
+            let p = (v.frame % period) / period;
+            let q =
+                (((v.frame - fmin) / range * FIT_QUARTERS as f64) as usize).min(FIT_QUARTERS - 1);
+            quarter_total[q] += v.weight;
+            if phase_distance(p, phi).abs() < FIT_TAU_BEATS {
+                quarter_inlier[q] += v.weight;
+            }
+        }
+    }
+    let min_quarter_coverage = (0..FIT_QUARTERS)
+        .map(|q| {
+            if quarter_total[q] > 0.0 {
+                quarter_inlier[q] / quarter_total[q]
             } else {
                 0.0
             }
-        };
-        self.spans
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| span.beat_grid(min_confidence, rate).is_some())
-            .min_by(|(a, _), (b, _)| gap(*a).total_cmp(&gap(*b)))
-            .map(|(_, span)| span)
+        })
+        .fold(1.0f64, f64::min);
+    (coverage >= FIT_MIN_COVERAGE
+        && spread <= FIT_MAX_SPREAD_BEATS
+        && min_quarter_coverage >= FIT_MIN_QUARTER_COVERAGE)
+        .then_some(RawFit {
+            period_frames: period,
+            origin_frame: phi * period,
+            bpm,
+            coverage,
+            spread_beats: spread,
+            min_quarter_coverage,
+        })
+}
+
+/// The reference grid at the track's beat level, derived from a metrical-level
+/// rescue (ADR-0054 amendment 2027-01-01, user-confirmed): the period comes
+/// from the median span tempo, the origin is mode-sought from the votes folded
+/// at that period (the majority section's phase). Returns
+/// (period_frames, origin_frame, bpm).
+fn beat_level_reference(bpm_beat: f64, votes: &[FitVote], rate: u32) -> (f64, f64, f64) {
+    let period = 60.0 * f64::from(rate) / bpm_beat;
+    let sp = SortedPhases::new(votes, period);
+    let (_, phi, _) = sp.mode_origin();
+    (period, phi * period, bpm_beat)
+}
+
+/// Median rated tempo of the votes (the track's beat-level tempo proxy).
+fn median_bpm(votes: &[FitVote]) -> f64 {
+    let mut bpms: Vec<f64> = votes.iter().map(|v| v.bpm).collect();
+    bpms.sort_by(f64::total_cmp);
+    bpms[bpms.len() / 2]
+}
+
+/// Piecewise fit constants (ADR-0054 amendment 2027-01-02), spike-validated.
+pub const FIT_PIECE_MAX_DEPTH: usize = 4;
+pub const FIT_PIECE_SPLIT_BUDGET: usize = 24;
+pub const FIT_PIECE_RATIO_BUDGET: usize = 24;
+const FIT_PIECE_MIN_SPLIT_VOTES: usize = 12;
+const FIT_PIECE_MIN_LEAF_VOTES: usize = 6;
+
+/// One leaf of the piecewise segmentation: its reference grid when it passes.
+struct PieceLeaf {
+    pass: bool,
+    ratio: f64,
+    period_frames: f64,
+    origin_frame: f64,
+    bpm: f64,
+    fit_bpm: f64,
+    n_votes: usize,
+    start_frame: f64,
+}
+
+fn piece_leaf_from_raw(raw: RawFit, ratio: f64, n_votes: usize, start_frame: f64) -> PieceLeaf {
+    PieceLeaf {
+        pass: true,
+        ratio,
+        period_frames: raw.period_frames,
+        origin_frame: raw.origin_frame,
+        bpm: raw.bpm,
+        fit_bpm: raw.bpm,
+        n_votes,
+        start_frame,
     }
+}
+
+/// Fit one segment leaf: direct at the segment's median tempo, then the
+/// metrical ratios (deriving the reference at the segment's beat level).
+fn piece_leaf(votes: &[FitVote], rate: u32, ratio_budget: &mut usize) -> PieceLeaf {
+    let start_frame = votes.first().map_or(0.0, |v| v.frame);
+    let n_votes = votes.len();
+    let center = median_bpm(votes);
+    let fail = || PieceLeaf {
+        pass: false,
+        ratio: 0.0,
+        period_frames: 0.0,
+        origin_frame: 0.0,
+        bpm: center,
+        fit_bpm: center,
+        n_votes,
+        start_frame,
+    };
+    if n_votes < FIT_PIECE_MIN_LEAF_VOTES {
+        return fail();
+    }
+    if let Some(raw) = fit_at(votes, center, rate, false) {
+        return piece_leaf_from_raw(raw, 1.0, n_votes, start_frame);
+    }
+    for m in FIT_LEVEL_RATIOS {
+        if *ratio_budget == 0 {
+            break;
+        }
+        *ratio_budget -= 1;
+        if let Some(raw) = fit_at(votes, center * m, rate, false) {
+            let (period, origin, bpm) = beat_level_reference(center, votes, rate);
+            return PieceLeaf {
+                pass: true,
+                ratio: m,
+                period_frames: period,
+                origin_frame: origin,
+                bpm,
+                fit_bpm: raw.bpm,
+                n_votes,
+                start_frame,
+            };
+        }
+    }
+    fail()
+}
+
+/// Recursive binary segmentation: split a failing segment at its max-residual
+/// vote (midpoint fallback), keeping FIT_PIECE_MIN_LEAF_VOTES per side.
+fn piecewise_segment(
+    votes: &[FitVote],
+    rate: u32,
+    depth: usize,
+    budget: &mut usize,
+    ratio_budget: &mut usize,
+) -> Vec<PieceLeaf> {
+    if votes.len() < FIT_PIECE_MIN_SPLIT_VOTES || depth >= FIT_PIECE_MAX_DEPTH || *budget == 0 {
+        return vec![piece_leaf(votes, rate, ratio_budget)];
+    }
+    *budget -= 1;
+    let center = median_bpm(votes);
+    if let Some(raw) = fit_at(votes, center, rate, false) {
+        return vec![piece_leaf_from_raw(raw, 1.0, votes.len(), votes[0].frame)];
+    }
+    // Split guidance: mode origin at the center period (one cheap pass).
+    let period0 = 60.0 * f64::from(rate) / center;
+    let sp = SortedPhases::new(votes, period0);
+    let (_, phi, _) = sp.mode_origin();
+    let mut worst_i = votes.len() / 2;
+    let mut worst_d = -1.0f64;
+    for (i, &p) in sp.phase.iter().enumerate() {
+        let d = phase_distance(p, phi).abs();
+        if d > worst_d {
+            worst_d = d;
+            worst_i = i;
+        }
+    }
+    let mid = worst_i.clamp(
+        FIT_PIECE_MIN_LEAF_VOTES,
+        votes.len() - FIT_PIECE_MIN_LEAF_VOTES,
+    );
+    let mut left = piecewise_segment(&votes[..mid], rate, depth + 1, budget, ratio_budget);
+    let mut right = piecewise_segment(&votes[mid..], rate, depth + 1, budget, ratio_budget);
+    left.append(&mut right);
+    left
+}
+
+/// Post-hoc gate statistics of a piecewise reference over all votes:
+/// (coverage, spread, min-quarter) of the chained grid.
+fn piecewise_stats(segs: &[GridSegment], votes: &[FitVote]) -> (f64, f64, f64) {
+    let total: f64 = votes.iter().map(|v| v.weight).sum();
+    let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
+    let fmax = votes
+        .iter()
+        .map(|v| v.frame)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let range = fmax - fmin;
+    let mut devs: Vec<f64> = Vec::new();
+    let mut inlier_weight = 0.0f64;
+    let mut quarter_total = [0.0f64; FIT_QUARTERS];
+    let mut quarter_inlier = [0.0f64; FIT_QUARTERS];
+    for v in votes {
+        // Deviation from the vote's own segment grid (the chained phase of an
+        // inlier vote is chain + integer, so measure against the segment grid).
+        let seg = segs
+            .iter()
+            .rev()
+            .find(|s| v.frame >= s.start_frame)
+            .unwrap_or(&segs[0]);
+        let d = phase_distance((v.frame - seg.origin_frame) / seg.period_frames, 0.0).abs();
+        let q = if range > 0.0 {
+            (((v.frame - fmin) / range * FIT_QUARTERS as f64) as usize).min(FIT_QUARTERS - 1)
+        } else {
+            0
+        };
+        quarter_total[q] += v.weight;
+        if d < FIT_TAU_BEATS {
+            devs.push(d);
+            inlier_weight += v.weight;
+            quarter_inlier[q] += v.weight;
+        }
+    }
+    devs.sort_by(f64::total_cmp);
+    let coverage = inlier_weight / total;
+    let spread = if devs.is_empty() {
+        1.0
+    } else {
+        devs[devs.len() / 2]
+    };
+    let minq = (0..FIT_QUARTERS)
+        .map(|q| {
+            if quarter_total[q] > 0.0 {
+                quarter_inlier[q] / quarter_total[q]
+            } else {
+                0.0
+            }
+        })
+        .fold(1.0f64, f64::min);
+    (coverage, spread, minq)
+}
+
+/// Piecewise fit (ADR-0054 amendment 2027-01-02): recursive binary segmentation
+/// at the max-residual vote, a steady grid per segment (with metrical-ratio
+/// retry), chained phase across boundaries. Returns None unless there are at
+/// least two segments and every segment passes — a single passing segment would
+/// bypass the whole-track distribution gate, and partial fits keep the chained
+/// per-span fallback.
+fn fit_piecewise(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
+    let mut votes = votes.to_vec();
+    votes.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+    let mut budget = FIT_PIECE_SPLIT_BUDGET;
+    let mut ratio_budget = FIT_PIECE_RATIO_BUDGET;
+    let leaves = piecewise_segment(&votes, rate, 0, &mut budget, &mut ratio_budget);
+    if leaves.len() < 2 || leaves.iter().any(|l| !l.pass) {
+        return None;
+    }
+    // Chain the segment grids so the reference phase is continuous.
+    let mut segs: Vec<GridSegment> = Vec::with_capacity(leaves.len());
+    let mut chain = 0.0f64;
+    let mut prev: Option<&PieceLeaf> = None;
+    let mut dom_idx = 0usize;
+    for (i, leaf) in leaves.iter().enumerate() {
+        let start = if i == 0 { 0.0 } else { leaf.start_frame };
+        if let Some(p) = prev {
+            let prev_phase = chain + (start - p.origin_frame) / p.period_frames;
+            chain = prev_phase - (start - leaf.origin_frame) / leaf.period_frames;
+        }
+        if leaf.n_votes > leaves[dom_idx].n_votes {
+            dom_idx = i;
+        }
+        segs.push(GridSegment {
+            start_frame: start,
+            period_frames: leaf.period_frames,
+            origin_frame: leaf.origin_frame,
+            chain,
+            bpm: leaf.bpm,
+            ratio: leaf.ratio,
+        });
+        prev = Some(leaf);
+    }
+    let (coverage, spread, minq) = piecewise_stats(&segs, &votes);
+    let dom = &segs[dom_idx];
+    Some(FittedGrid {
+        period_frames: dom.period_frames,
+        origin_frame: dom.origin_frame,
+        bpm: dom.bpm,
+        coverage,
+        spread_beats: spread,
+        min_quarter_coverage: minq,
+        fit_ratio: dom.ratio,
+        fit_trim: 0.0,
+        fit_bpm: leaves[dom_idx].fit_bpm,
+        segments: Some(segs),
+    })
+}
+
+impl TempoMap {
+    /// Fits a steady phase signal to the map's span-grid votes (ADR-0054,
+    /// amended 2027-01-01 with the corpus-validated retry mechanisms): one vote
+    /// per confident span (its grid origin, weighted by tempo x grid
+    /// confidence), a coarse-to-fine tempo search with a log-gaussian
+    /// preference, and a mode-seeking origin. On gate failure the fit retries,
+    /// in order: metrical levels (`FIT_LEVEL_RATIOS`, the search center scaled
+    /// by the ratio — for tracks whose spans are rated at a different metrical
+    /// level than the pulse the votes explain), then intro/outro trims
+    /// (`FIT_TRIMS`, the first and last fraction of the vote range excluded —
+    /// for tracks whose ends carry weak or misidentified beat reference). The
+    /// gate (`FIT_MIN_COVERAGE`, `FIT_MAX_SPREAD_BEATS`, and the whole-track
+    /// distribution check `FIT_MIN_QUARTER_COVERAGE` over the fitted vote
+    /// range) is unchanged. The returned grid's primary fields are the
+    /// reference at the track's beat level: direct and trim fits keep their own
+    /// grid; level rescues derive the beat-level grid from the fit (user-
+    /// confirmed recommendation) so the reference and the bottom ruler stay at
+    /// musical density — and per the confirmed option A the grid applies to the
+    /// whole track. If every global retry fails, a piecewise fit segments the
+    /// votes and chains per-segment grids (ADR-0054 amendment 2027-01-02).
+    /// `fit_ratio`/`fit_trim`/`fit_bpm` record how the grid was found; the gate
+    /// statistics are those of the fit that produced it. Both instances compute
+    /// the same deterministic fit from the same map, so their phases remain
+    /// comparable.
+    pub fn fit_phase_signal(&self, rate: u32, min_confidence: f32) -> Option<FittedGrid> {
+        if rate == 0 {
+            return None;
+        }
+        let mut votes: Vec<FitVote> = Vec::new();
+        for span in &self.spans {
+            let Some(beat) = span.beat_grid(min_confidence, rate) else {
+                continue;
+            };
+            votes.push(FitVote {
+                frame: span.start as f64 + f64::from(beat.offset),
+                weight: f64::from(span.confidence * beat.confidence),
+                bpm: f64::from(span.bpm),
+            });
+        }
+        if votes.is_empty() {
+            return None;
+        }
+        let votes = if votes.len() > FIT_VOTE_CAP {
+            let stride = votes.len().div_ceil(FIT_VOTE_CAP);
+            votes.iter().step_by(stride).copied().collect::<Vec<_>>()
+        } else {
+            votes
+        };
+        let bpm_beat = median_bpm(&votes);
+
+        // 1. Direct fit at the track's own tempo.
+        if let Some(raw) = fit_at(&votes, bpm_beat, rate, true) {
+            return Some(FittedGrid::from_raw(raw, 1.0, 0.0));
+        }
+        // 2. Metrical levels.
+        for ratio in FIT_LEVEL_RATIOS {
+            if let Some(raw) = fit_at(&votes, bpm_beat * ratio, rate, true) {
+                let (period, origin, bpm) = beat_level_reference(bpm_beat, &votes, rate);
+                return Some(FittedGrid {
+                    period_frames: period,
+                    origin_frame: origin,
+                    bpm,
+                    coverage: raw.coverage,
+                    spread_beats: raw.spread_beats,
+                    min_quarter_coverage: raw.min_quarter_coverage,
+                    fit_ratio: ratio,
+                    fit_trim: 0.0,
+                    fit_bpm: raw.bpm,
+                    segments: None,
+                });
+            }
+        }
+        // 3. Intro/outro trims.
+        let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
+        let fmax = votes
+            .iter()
+            .map(|v| v.frame)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let range = fmax - fmin;
+        for trim in FIT_TRIMS {
+            let lo = fmin + trim * range;
+            let hi = fmax - trim * range;
+            if hi <= lo {
+                break;
+            }
+            let sub: Vec<FitVote> = votes
+                .iter()
+                .filter(|v| v.frame >= lo && v.frame <= hi)
+                .copied()
+                .collect();
+            if sub.is_empty() {
+                continue;
+            }
+            let center = median_bpm(&sub);
+            if let Some(raw) = fit_at(&sub, center, rate, true) {
+                return Some(FittedGrid::from_raw(raw, 1.0, trim));
+            }
+        }
+        // 4. Piecewise: steady grid per segment, chained phase across boundaries.
+        fit_piecewise(&votes, rate)
+    }
+}
+
+/// One region of the continuous sync phase reference (ADR-0053): `start..end` source
+/// frames governed by `origin`/`period`, with `chain` the accumulated beat offset that
+/// keeps the phase continuous across region boundaries.
+#[derive(Copy, Clone, Debug)]
+struct SyncRegion {
+    start: u64,
+    end: u64,
+    origin: f64,
+    period: f64,
+    chain: f64,
+    bpm: f32,
 }
 
 /// Emits the beats of `span`'s grid inside `start..end` at `rate`, shifted by `phase_shift`
@@ -667,90 +1630,6 @@ mod tests {
     }
 
     #[test]
-    fn grid_mode_extends_the_nearest_confident_grid_into_unconfident_spans() {
-        // 120 BPM at 48 kHz is a 24_000-frame beat, 60 BPM a 48_000-frame one.
-        let mut gap = gridded(100_000, 120.0, 0.0, 0.05);
-        gap.confidence = 0.05;
-        let map = TempoMap {
-            spans: vec![
-                gridded(0, 120.0, 0.0, 1.0),
-                gap,
-                gridded(200_000, 60.0, 0.0, 1.0),
-            ],
-        };
-        let frames = |extrapolate: bool| {
-            let mut frames = Vec::new();
-            map.for_each_beat(0..300_000, 48_000, 0.1, extrapolate, 0.0, |span, beat| {
-                frames.push((span.bpm, beat.frame))
-            });
-            frames
-        };
-        let plain: Vec<u64> = frames(false).into_iter().map(|(_, f)| f).collect();
-        assert!(
-            plain.iter().all(|f| *f < 100_000 || *f >= 200_000),
-            "the gap stays empty without grid mode: {plain:?}"
-        );
-        let extended = frames(true);
-        let in_gap: Vec<u64> = extended
-            .iter()
-            .filter(|(_, f)| (100_000..200_000).contains(f))
-            .map(|(_, f)| *f)
-            .collect();
-        // Both neighbours touch the gap, so the preceding 120 BPM grid wins the tie and is
-        // extended into it.
-        assert_eq!(
-            in_gap,
-            [120_000, 144_000, 168_000, 192_000],
-            "the gap inherits the preceding grid: {in_gap:?}"
-        );
-        assert!(
-            extended
-                .iter()
-                .filter(|(_, f)| (100_000..200_000).contains(f))
-                .all(|(bpm, _)| *bpm == 120.0),
-            "extrapolated beats report the source span's tempo"
-        );
-        // Confident spans keep their own grids, before and after the gap.
-        let outside: Vec<u64> = extended
-            .into_iter()
-            .filter(|(_, f)| *f < 100_000 || *f >= 200_000)
-            .map(|(_, f)| f)
-            .collect();
-        assert_eq!(outside, plain, "confident spans are unchanged");
-    }
-
-    #[test]
-    fn grid_mode_extends_a_later_grid_backward_into_an_opening_gap() {
-        let mut gap = gridded(0, 120.0, 0.0, 0.05);
-        gap.confidence = 0.05;
-        let map = TempoMap {
-            spans: vec![gap, gridded(100_000, 60.0, 0.0, 1.0)],
-        };
-        let mut frames = Vec::new();
-        map.for_each_beat(0..200_000, 48_000, 0.1, true, 0.0, |_, beat| {
-            frames.push(beat.frame)
-        });
-        // The 60 BPM grid (48_000-frame beats from 100_000) reaches back to 4_000 and 52_000.
-        assert_eq!(
-            frames,
-            [4_000, 52_000, 100_000, 148_000, 196_000],
-            "the later grid extends backward: {frames:?}"
-        );
-    }
-
-    #[test]
-    fn grid_mode_without_any_confident_grid_extrapolates_nothing() {
-        let mut gap = gridded(0, 120.0, 0.0, 0.05);
-        gap.confidence = 0.05;
-        let map = TempoMap { spans: vec![gap] };
-        let mut frames = Vec::new();
-        map.for_each_beat(0..100_000, 48_000, 0.1, true, 0.0, |_, beat| {
-            frames.push(beat.frame)
-        });
-        assert!(frames.is_empty(), "no confident grid to extend: {frames:?}");
-    }
-
-    #[test]
     fn offbeat_shift_moves_every_grid_by_half_a_beat() {
         // 120 BPM at 48 kHz is a 24_000-frame beat.
         let map = TempoMap {
@@ -758,7 +1637,7 @@ mod tests {
         };
         let frames = |shift: f64| {
             let mut out = Vec::new();
-            map.for_each_beat(0..100_000, 48_000, 0.1, false, shift, |_, beat| {
+            map.for_each_beat(0..100_000, 48_000, 0.1, shift, |_, beat| {
                 out.push((beat.frame, beat.index))
             });
             out
@@ -788,7 +1667,7 @@ mod tests {
         let late = gridded(0, 120.0, 19_200.0, 1.0); // offset 0.8 of the 24_000-frame period
         let map = TempoMap { spans: vec![late] };
         let mut out = Vec::new();
-        map.for_each_beat(0..100_000, 48_000, 0.1, false, 0.5, |_, beat| {
+        map.for_each_beat(0..100_000, 48_000, 0.1, 0.5, |_, beat| {
             out.push((beat.frame, beat.index))
         });
         assert_eq!(
@@ -815,5 +1694,548 @@ mod tests {
                 "bpm {bpm}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_phase_tests {
+    use super::*;
+    fn grid(shift: f64) -> SyncGrid {
+        SyncGrid {
+            rate: 48_000,
+            min_confidence: 0.1,
+            phase_shift: shift,
+        }
+    }
+
+    fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: 1.0,
+            }),
+        }
+    }
+
+    fn make_map(spans: Vec<TempoSpan>) -> TempoMap {
+        TempoMap { spans }
+    }
+
+    #[test]
+    fn sync_phase_is_continuous_across_a_discontinuous_boundary() {
+        // Span 0: origin 0, period 24000 (120 BPM at 48 kHz). Span 1 starts at 24000
+        // with origin 36000: the raw per-span phase jumps from ~1.0 to 0.5 there.
+        let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)]);
+        let (before, _) = map.sync_phase(23999, grid(0.0)).unwrap();
+        let (at, _) = map.sync_phase(24000, grid(0.0)).unwrap();
+        let (after, _) = map.sync_phase(24001, grid(0.0)).unwrap();
+        assert!(before > 0.99, "before: {before}");
+        assert!(at < 0.01 || at > 0.99, "at: {at}");
+        assert!(after < 0.01, "after: {after}");
+        // The raw per-span formula would jump to 0.5 at the boundary.
+        let raw = (24000f64 - 36000.0).rem_euclid(24000.0) / 24000.0;
+        assert!((raw - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sync_phase_tracks_the_local_tempo() {
+        // Second span at 60 BPM: the phase advances half as fast there.
+        let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 60.0, 0.0)]);
+        let (p0, b0) = map.sync_phase(12000, grid(0.0)).unwrap();
+        let (p1, b1) = map.sync_phase(24000 + 12000, grid(0.0)).unwrap();
+        assert_eq!(b0, 120.0);
+        assert_eq!(b1, 60.0);
+        // 12000 frames into the 60 BPM span (period 48000) is a quarter beat, chained
+        // continuously from the boundary phase.
+        let (boundary, _) = map.sync_phase(24000, grid(0.0)).unwrap();
+        let expected = (boundary + 0.25).rem_euclid(1.0);
+        assert!((p1 - expected).abs() < 1e-5, "{p1} vs {expected}");
+        assert!((p0 - 0.5).abs() < 1e-5, "{p0}");
+    }
+
+    #[test]
+    fn sync_phase_extends_confident_grids_across_unconfident_spans() {
+        let mut weak = span(24000, 120.0, 0.0);
+        weak.confidence = 0.0;
+        let map = make_map(vec![span(0, 120.0, 0.0), weak, span(48000, 120.0, 0.0)]);
+        // Inside the weak span the first grid still governs, continuously.
+        let (p, b) = map.sync_phase(36000, grid(0.0)).unwrap();
+        assert_eq!(b, 120.0);
+        assert!((p - 0.5).abs() < 1e-5, "{p}");
+        // Before the first confident span there is no reference.
+        let map = make_map(vec![
+            {
+                let mut s = span(0, 120.0, 0.0);
+                s.confidence = 0.0;
+                s
+            },
+            span(24000, 120.0, 0.0),
+        ]);
+        assert!(map.sync_phase(100, grid(0.0)).is_none());
+        assert!(map.sync_phase(24000, grid(0.0)).is_some());
+    }
+
+    #[test]
+    fn frame_at_sync_phase_round_trips_and_picks_the_nearest() {
+        let map = make_map(vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)]);
+        for target in [0.0, 0.25, 0.5, 0.75, 0.9] {
+            let f = map
+                .frame_at_sync_phase(target, 30000, grid(0.0), 96000, None)
+                .unwrap();
+            let (phase, _) = map.sync_phase(f, grid(0.0)).unwrap();
+            let d = (phase - target + 0.5).rem_euclid(1.0) - 0.5;
+            assert!(d.abs() < 0.001, "target {target}: frame {f} phase {phase}");
+        }
+        // Nearest to `near`, clamped to the file.
+        let f = map
+            .frame_at_sync_phase(0.25, 100, grid(0.0), 30000, None)
+            .unwrap();
+        assert!(f <= 30000, "clamped: {f}");
+        let (phase, _) = map.sync_phase(f, grid(0.0)).unwrap();
+        assert!((phase - 0.25).abs() < 0.001, "{phase}");
+        // No grid at all: None.
+        let empty = make_map(vec![]);
+        assert!(
+            empty
+                .frame_at_sync_phase(0.5, 0, grid(0.0), 1000, None)
+                .is_none()
+        );
+        assert!(empty.sync_phase(0, grid(0.0)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod sync_bounds_tests {
+    use super::*;
+    use crate::timeline::Frame;
+    fn grid(shift: f64) -> SyncGrid {
+        SyncGrid {
+            rate: 48_000,
+            min_confidence: 0.1,
+            phase_shift: shift,
+        }
+    }
+
+    fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: 1.0,
+            }),
+        }
+    }
+
+    /// Regression: a resume while looping must not seek outside the loop region — the
+    /// old unbounded search escaped the loop and playback ran to the file end.
+    #[test]
+    fn frame_at_sync_phase_stays_inside_bounds() {
+        // One continuous grid: origin 0, period 24000 (120 BPM at 48 kHz).
+        let map = TempoMap {
+            spans: vec![span(0, 120.0, 0.0)],
+        };
+        let bounds = Region::new(Frame(24000), Frame(48000)).unwrap();
+        // Target phase 0.5 has matches at 12000, 36000, 60000…; near 47000 the nearest
+        // in-bounds match is 36000 (60000 lies outside the bounds).
+        let f = map
+            .frame_at_sync_phase(0.5, 47000, grid(0.0), 96000, Some(bounds))
+            .unwrap();
+        assert!((24000..48000).contains(&f), "inside bounds: {f}");
+        let (phase, _) = map.sync_phase(f, grid(0.0)).unwrap();
+        assert!((phase - 0.5).abs() < 0.001, "phase {phase}");
+        // A target whose only nearby matches lie outside the bounds yields none inside.
+        let narrow = Region::new(Frame(1000), Frame(2000)).unwrap();
+        assert!(
+            map.frame_at_sync_phase(0.5, 1500, grid(0.0), 96000, Some(narrow))
+                .is_none(),
+            "no phase-0.5 frame inside a 1000-frame window"
+        );
+        // Unbounded, the nearest match to 55000 is 60000 (outside the loop); bounded,
+        // the search must stay inside and pick 36000.
+        let f = map
+            .frame_at_sync_phase(0.5, 55000, grid(0.0), 96000, None)
+            .unwrap();
+        assert_eq!(f, 60000, "unbounded nearest to 55000");
+        let f = map
+            .frame_at_sync_phase(0.5, 55000, grid(0.0), 96000, Some(bounds))
+            .unwrap();
+        assert_eq!(f, 36000, "bounded nearest to 55000 stays inside");
+    }
+}
+
+#[cfg(test)]
+mod sync_shift_tests {
+    use super::*;
+    fn grid(shift: f64) -> SyncGrid {
+        SyncGrid {
+            rate: 48_000,
+            min_confidence: 0.1,
+            phase_shift: shift,
+        }
+    }
+
+    fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: 1.0,
+            }),
+        }
+    }
+
+    /// The offbeat toggle must shift the sync phase like it shifts the displayed
+    /// markers, without breaking continuity or the align round-trip.
+    #[test]
+    fn sync_phase_respects_the_offbeat_shift() {
+        let map = TempoMap {
+            spans: vec![span(0, 120.0, 0.0), span(24000, 120.0, 12000.0)],
+        };
+        let (plain, _) = map.sync_phase(6000, grid(0.0)).unwrap();
+        let (shifted, _) = map.sync_phase(6000, grid(0.5)).unwrap();
+        let diff = (shifted - plain).rem_euclid(1.0);
+        assert!(
+            (diff - 0.5).abs() < 1e-5,
+            "shift moves phase by half a beat: {plain} -> {shifted}"
+        );
+
+        // Continuity across the discontinuous boundary is preserved with the shift.
+        let (before, _) = map.sync_phase(23999, grid(0.5)).unwrap();
+        let (at, _) = map.sync_phase(24000, grid(0.5)).unwrap();
+        let step = (at - before + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(step.abs() < 0.001, "shifted boundary step {step}");
+
+        // Align round-trip on the shifted reference.
+        let f = map
+            .frame_at_sync_phase(0.25, 30000, grid(0.5), 96000, None)
+            .unwrap();
+        let (phase, _) = map.sync_phase(f, grid(0.5)).unwrap();
+        assert!((phase - 0.25).abs() < 0.001, "shifted align phase {phase}");
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+    use crate::timeline::Frame;
+
+    /// A span whose grid's first beat lies `offset` frames after its start.
+    fn span(start: u64, bpm: f32, offset: f32) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence: 1.0,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: 1.0,
+            }),
+        }
+    }
+
+    /// A steady map: every span's grid sits on one global grid of period 24000
+    /// (120 BPM at 48 kHz) with origin 6000, so each span's first beat is at
+    /// start + 6000.
+    fn steady_map() -> TempoMap {
+        TempoMap {
+            spans: vec![
+                span(0, 120.0, 6000.0),
+                span(48000, 120.0, 6000.0),
+                span(96000, 120.0, 6000.0),
+                span(144000, 120.0, 6000.0),
+            ],
+        }
+    }
+
+    #[test]
+    fn fit_finds_the_consensus_grid_on_a_steady_map() {
+        let fit = steady_map().fit_phase_signal(48_000, 0.1).unwrap();
+        assert!(fit.segments.is_none(), "direct fit stays a single grid");
+        assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
+        assert!(fit.coverage > 0.99, "coverage {}", fit.coverage);
+        assert!(fit.spread_beats < 0.001, "spread {}", fit.spread_beats);
+        assert!(
+            fit.min_quarter_coverage > 0.99,
+            "min quarter {}",
+            fit.min_quarter_coverage
+        );
+        // The fitted phase is 0 at the consensus origin and advances one beat per
+        // period.
+        let d = (f64::from(fit.phase_at(6000, 0.0)) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(d.abs() < 0.02, "origin phase {d}");
+        let half = fit.phase_at(6000 + 12000, 0.0);
+        assert!((half - 0.5).abs() < 0.02, "half-beat phase {half}");
+    }
+
+    #[test]
+    fn fit_gate_rejects_a_split_consensus() {
+        // Half the spans sit 0.3 beats off the other half's grid: no single grid
+        // covers 60% of the votes, so the gate rejects the fit.
+        let map = TempoMap {
+            spans: vec![
+                span(0, 120.0, 6000.0),
+                span(48000, 120.0, 6000.0 + 0.3 * 24000.0),
+                span(96000, 120.0, 6000.0),
+                span(144000, 120.0, 6000.0 + 0.3 * 24000.0),
+            ],
+        };
+        assert!(map.fit_phase_signal(48_000, 0.1).is_none());
+    }
+
+    #[test]
+    fn fit_ignores_spans_below_the_confidence_floor() {
+        let mut map = steady_map();
+        // A wild outlier span below the floor must not drag the consensus.
+        map.spans.push(TempoSpan {
+            start: 192000,
+            bpm: 120.0,
+            confidence: 0.05,
+            beat: Some(BeatPhase {
+                offset: 12000.0,
+                confidence: 0.05,
+            }),
+        });
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        assert!(fit.coverage > 0.99, "coverage {}", fit.coverage);
+        // A higher floor still admits the steady spans and excludes the outlier.
+        let strict = map.fit_phase_signal(48_000, 0.5).unwrap();
+        assert!(
+            strict.coverage > 0.99,
+            "strict coverage {}",
+            strict.coverage
+        );
+    }
+
+    #[test]
+    fn fit_trim_retry_rescues_an_outro_disagreement() {
+        // Six spans agree on the global grid, the last two sit 0.3 beats off:
+        // the direct fit fails the distribution check (the final quarter has no
+        // agreeing votes), and no metrical level merges a 0.3-beat offset — but
+        // trimming 5% at each end drops one inlier and one outlier, leaving a
+        // passing consensus. The retry rescues the track (ADR-0054 amendment).
+        let mut spans: Vec<TempoSpan> = (0..6).map(|i| span(i * 24000, 120.0, 6000.0)).collect();
+        spans.push(span(144000, 120.0, 6000.0 + 0.3 * 24000.0));
+        spans.push(span(168000, 120.0, 6000.0 + 0.3 * 24000.0));
+        let map = TempoMap { spans };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        assert_eq!(fit.fit_ratio, 1.0, "rescued by trim, not a level");
+        assert_eq!(fit.fit_trim, 0.05, "first passing trim");
+        assert!(
+            (fit.period_frames - 24000.0).abs() < 1.0,
+            "period {}",
+            fit.period_frames
+        );
+        assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
+    }
+
+    #[test]
+    fn fit_gate_rejects_a_middle_disagreement() {
+        // Five spans agree on the global grid, three in the MIDDLE sit 0.3 beats
+        // off: aggregate coverage 0.625 passes, but a middle quarter has no
+        // agreeing votes. No metrical level merges a 0.3-beat offset, and no end
+        // trim can remove a middle section — every retry fails.
+        let mut spans: Vec<TempoSpan> = (0..8).map(|i| span(i * 24000, 120.0, 6000.0)).collect();
+        for (i, sp) in spans.iter_mut().enumerate().skip(3).take(3) {
+            *sp = span(i as u64 * 24000, 120.0, 6000.0 + 0.3 * 24000.0);
+        }
+        let map = TempoMap { spans };
+        assert!(map.fit_phase_signal(48_000, 0.1).is_none());
+    }
+
+    #[test]
+    fn fit_level_retry_rescues_a_half_time_rated_map() {
+        // Spans rated 120 BPM whose grid origins sit on a 240 BPM pulse (every
+        // 12000 frames): the direct fit at 120 sees alternating phases (coverage
+        // 0.5) and fails; the M=2 retry fits the pulse perfectly and the
+        // reference is derived back at the track's beat level (120 BPM).
+        let map = TempoMap {
+            spans: (0..8).map(|i| span(i * 12000, 120.0, 0.0)).collect(),
+        };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        assert_eq!(fit.fit_ratio, 2.0, "rescued at double time");
+        assert_eq!(fit.fit_trim, 0.0);
+        assert!(
+            (fit.fit_bpm - 240.0).abs() < 0.01,
+            "fit-level bpm {}",
+            fit.fit_bpm
+        );
+        assert!((fit.bpm - 120.0).abs() < 1e-9, "reference bpm {}", fit.bpm);
+        assert!(
+            (fit.period_frames - 24000.0).abs() < 1e-6,
+            "reference period {}",
+            fit.period_frames
+        );
+        assert!(fit.origin_frame.abs() < 1e-6, "origin {}", fit.origin_frame);
+        let half = fit.phase_at(12000, 0.0);
+        assert!((half - 0.5).abs() < 1e-6, "half-beat phase {half}");
+    }
+
+    #[test]
+    fn fit_level_retry_rescues_a_subdivision_snap_map() {
+        // Spans rated 120 BPM whose grid origins sit on a 1/6-beat subdivision
+        // grid (every 4000 frames = 1/6 of the 24000-frame beat): the direct fit
+        // and the coarser ratios see the votes spread across six phases, but the
+        // M=6 retry fits the subdivision grid perfectly and the reference is
+        // derived back at the beat level (ADR-0054 amendment 2027-01-02).
+        let map = TempoMap {
+            spans: (0..12).map(|i| span(i * 4000, 120.0, 0.0)).collect(),
+        };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        assert_eq!(fit.fit_ratio, 6.0, "rescued at the 1/6-beat subdivision");
+        assert_eq!(fit.fit_trim, 0.0);
+        assert!((fit.bpm - 120.0).abs() < 1e-9, "reference bpm {}", fit.bpm);
+        assert!(
+            (fit.period_frames - 24000.0).abs() < 1e-6,
+            "reference period {}",
+            fit.period_frames
+        );
+        assert!(fit.origin_frame.abs() < 1e-6, "origin {}", fit.origin_frame);
+        assert!(fit.coverage > 0.99, "fit-level coverage {}", fit.coverage);
+    }
+
+    /// Two regions at the same tempo but phases 0.31 beats apart: every global
+    /// retry fails (no ratio merges 0.31 within tolerance, trims cannot isolate
+    /// a middle boundary), but the piecewise fit segments at the boundary and
+    /// chains both grids with continuous phase.
+    #[test]
+    fn fit_piecewise_rescues_a_two_region_map() {
+        let mut spans: Vec<TempoSpan> = (0..8).map(|i| span(i * 24000, 120.0, 6000.0)).collect();
+        // second region: same tempo, phase shifted +0.31 beats
+        spans.extend((8..16).map(|i| span(i * 24000, 120.0, 6000.0 + 0.31 * 24000.0)));
+        let map = TempoMap { spans };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        let segs = fit.segments.as_ref().expect("piecewise reference");
+        assert_eq!(segs.len(), 2, "two regions -> two segments");
+        assert_eq!(segs[0].chain, 0.0);
+        assert!(
+            (segs[1].chain - 0.31).abs() < 0.005,
+            "chain {}",
+            segs[1].chain
+        );
+        assert!((fit.bpm - 120.0).abs() < 0.01, "dominant bpm {}", fit.bpm);
+        // phase is continuous across the boundary (205440 = first region-B vote)
+        let boundary = segs[1].start_frame as u64;
+        let before = fit.phase_at(boundary - 1, 0.0);
+        let at = fit.phase_at(boundary, 0.0);
+        let step = (f64::from(at) - f64::from(before) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(step.abs() < 0.001, "phase step at boundary: {step}");
+        // align lookup works inside the second segment
+        let target = fit.phase_at(boundary + 24000, 0.0);
+        let f = fit
+            .frame_at_phase(target, boundary + 24000, 0.0, 400_000, None)
+            .unwrap();
+        assert!(
+            (f as i64 - (boundary as i64 + 24000)).abs() <= 1,
+            "align frame {f}"
+        );
+        // beats are emitted with monotonic chained indices across the boundary
+        let mut idx = Vec::new();
+        let mut frames_b = Vec::new();
+        fit.for_each_beat(0..400_000, 0.0, |_, b| {
+            idx.push(b.index);
+            if b.frame as f64 >= segs[1].start_frame {
+                frames_b.push(b.frame);
+            }
+        });
+        assert!(idx.windows(2).all(|w| w[1] > w[0]), "monotonic indices");
+        // region-B beats sit on region B's own grid (origin + k * period)
+        let seg_b = &segs[1];
+        assert!(!frames_b.is_empty(), "beats in region B");
+        for f in &frames_b {
+            let k = ((*f as f64 - seg_b.origin_frame) / seg_b.period_frames).round();
+            let on_grid = seg_b.origin_frame + k * seg_b.period_frames;
+            assert!(
+                (*f as f64 - on_grid).abs() <= 1.0,
+                "beat {f} off region-B grid (nearest grid frame {on_grid})"
+            );
+        }
+    }
+
+    #[test]
+    fn fit_gate_rejects_a_single_vote() {
+        // One vote cannot demonstrate whole-track coverage (zero vote range).
+        let map = TempoMap {
+            spans: vec![span(0, 120.0, 6000.0)],
+        };
+        assert!(map.fit_phase_signal(48_000, 0.1).is_none());
+    }
+
+    #[test]
+    fn fitted_phase_respects_the_offbeat_shift() {
+        let fit = steady_map().fit_phase_signal(48_000, 0.1).unwrap();
+        let plain = fit.phase_at(12000, 0.0);
+        let shifted = fit.phase_at(12000, 0.5);
+        let diff = (f64::from(shifted) - f64::from(plain)).rem_euclid(1.0);
+        assert!((diff - 0.5).abs() < 0.001, "shift {plain} -> {shifted}");
+    }
+
+    #[test]
+    fn fitted_for_each_beat_emits_the_global_grid() {
+        let fit = steady_map().fit_phase_signal(48_000, 0.1).unwrap();
+        let mut out = Vec::new();
+        fit.for_each_beat(0..100_000, 0.0, |_, beat| {
+            out.push((beat.frame, beat.index))
+        });
+        // The consensus origin sits at ~6000 with a ~24000-frame period.
+        assert_eq!(out.len(), 4, "beats in range: {out:?}");
+        assert!(
+            (out[0].0 as i64 - 6000).abs() < 2000,
+            "first beat near the origin: {out:?}"
+        );
+        for w in out.windows(2) {
+            let step = w[1].0 as i64 - w[0].0 as i64;
+            assert!((step - 24000).abs() < 100, "uniform period: {out:?}");
+        }
+        let indices: Vec<i64> = out.iter().map(|(_, i)| *i).collect();
+        assert_eq!(
+            indices,
+            (indices[0]..indices[0] + 4).collect::<Vec<_>>(),
+            "consecutive: {indices:?}"
+        );
+        // Range clipping: a narrow range yields only the beats inside it.
+        let mut narrow = Vec::new();
+        fit.for_each_beat(30_000..31_000, 0.0, |_, beat| narrow.push(beat.frame));
+        assert!(narrow.len() <= 1, "narrow range: {narrow:?}");
+        // The offbeat shift moves every beat by half a period.
+        let mut shifted = Vec::new();
+        fit.for_each_beat(0..100_000, 0.5, |_, beat| shifted.push(beat.frame));
+        let plain: Vec<u64> = out.iter().map(|(f, _)| *f).collect();
+        assert_eq!(shifted.len(), plain.len(), "same beat count");
+        for (a, b) in plain.iter().zip(shifted.iter()) {
+            let d = (*b as i64 - *a as i64).abs();
+            assert!((d - 12000).abs() < 2000, "half-beat shift: {a} -> {b}");
+        }
+    }
+
+    #[test]
+    fn fitted_align_round_trips_and_stays_inside_bounds() {
+        let fit = steady_map().fit_phase_signal(48_000, 0.1).unwrap();
+        let frames = 192000;
+        // Phase-0 frames sit at origin + k * period (~6000 + k * 24000).
+        let f = fit.frame_at_phase(0.0, 40000, 0.0, frames, None).unwrap();
+        let d = (f64::from(fit.phase_at(f, 0.0)) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(d.abs() < 0.02, "round-trip phase {d}");
+        assert!(
+            (f as i64 - 30000).abs() < 24000 / 2,
+            "nearest to 40000: {f}"
+        );
+        // Bounds containing the nearest match keep it; bounds excluding every
+        // match yield None.
+        let inside = Region::new(Frame(28000), Frame(36000)).unwrap();
+        assert_eq!(
+            fit.frame_at_phase(0.0, 40000, 0.0, frames, Some(inside)),
+            Some(f)
+        );
+        let outside = Region::new(Frame(32000), Frame(40000)).unwrap();
+        assert_eq!(
+            fit.frame_at_phase(0.0, 40000, 0.0, frames, Some(outside)),
+            None
+        );
     }
 }

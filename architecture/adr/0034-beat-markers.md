@@ -2,7 +2,9 @@
 
 - Status: accepted; amended 2026-12-26 (per-section level of detail, thinning by powers of four,
   and grid mode extrapolating into unconfident spans, plus an offbeat half-beat
-  shift — see Amendments)
+  shift — see Amendments); amended 2027-01-01 (grid mode redefined: the
+  extrapolation amendment is superseded and removed, grid mode now draws the
+  fitted global grid of ADR-0054 as a bottom ruler — see Amendments)
 - Date: 2026-12-24
 - View: adr_0034 (`architecture/images/adr/adr_0034.png`)
 - Extends: ADR-0012 (tempo facet), ADR-0017 (tempo map), ADR-0033 (confidence caching)
@@ -120,6 +122,11 @@ Two changes to the frontend rule after seeing the markers in use:
 The 6 px floor and the confidence gate (`TempoSpan::beat_grid`, shared by `TempoMap::beats` and
 the frontend) are unchanged.
 
+> **SUPERSEDED (2027-01-01)** — grid-mode extrapolation was removed (it did not work
+> well in practice); grid mode now draws the fitted global grid of ADR-0054 as a
+> bottom ruler. See the 2027-01-01 amendment below. The level-of-detail and
+> offbeat amendments still stand.
+
 ## Amendment (2026-12-26): grid mode extrapolates into unconfident spans
 
 Grid mode (setting `grid_mode`, a bound key, status-bar pill) fills spans below the confidence floor
@@ -139,3 +146,18 @@ grids shift together and any future consumer (the deferred snapping ADR) inherit
 indices became absolute `i64` grid indices — negative when a shifted or backward-extended grid
 reaches before its origin — so thinning phases stay stable while the view scrolls. The measured
 facets are untouched: no re-analysis, no cache invalidation.
+
+## Amendment (2027-01-01): grid mode draws the fitted global grid; extrapolation removed
+
+Grid mode (setting `grid_mode`, a bound key, status-bar pill) no longer extrapolates
+per-span grids into unconfident spans — that amendment above is superseded and the
+code path removed (`TempoMap::for_each_beat` lost its `extrapolate` parameter and
+`nearest_grid_span`). Instead, when the track's fitted global grid of ADR-0054 passed
+its whole-track coverage gate, grid mode draws that grid as a second ruler along the
+bottom edge of the waveform: ticks rising from the bottom, thinned by the fitted tempo
+with the same powers-of-four stride as the top ruler, shifted by the offbeat toggle
+like every other grid. The top ruler keeps the current behavior — confident spans'
+own grids with per-section thinning. When no fitted grid exists (the gate rejected
+the track), the bottom stays empty: there is no fallback, since extrapolation was
+excluded. The fitted grid reaches the frontend through `NowPlaying.fitted_grid`,
+filled by sb-app from its per-track fit cache. Crate span: sb-core, sb-app, sb-egui.

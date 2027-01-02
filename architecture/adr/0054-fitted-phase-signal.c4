@@ -1,0 +1,8 @@
+views {
+  view adr_0054 {
+    title 'ADR-0054: fitted phase signal — a steady per-track beat reference'
+    include user, sb.egui, sb.app, sb.app.sync, sb.peerSync, sb.audio, sb.core
+    exclude * -> *
+    include * -> * where metadata.adr is 'ADR-0054'
+  }
+}

@@ -13,10 +13,11 @@ use egui::{
 };
 use sb_core::fakes::{DemoApp, FakeAnalysis, FakeOutputDevices, ManualClock, MemStateStore};
 use sb_core::{
-    Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FolderTempo,
-    Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak, LiveTempo,
-    LiveTempoPoint, Mods, NowPlaying, OutputTarget, Pane, PlayState, ScanCoverage, StateKey, Tempo,
-    TempoMap, TempoPane, TempoReading, TempoSource, TempoSpan, TreeRow, ViewModel, ViewsState,
+    Action, AppHandle, Basis, BeatPhase, EntryKind, Facet, FacetKind, FacetValue, FittedGrid,
+    FolderTempo, Frame, IndexPersistence, IndexStatus, Input, Key, KeyPress, ListView, LivePeak,
+    LiveTempo, LiveTempoPoint, Mods, NowPlaying, OutputTarget, Pane, PhaseState, PlayState,
+    ScanCoverage, StateKey, SyncPane, SyncPeerRow, Tempo, TempoMap, TempoPane, TempoReading,
+    TempoSource, TempoSpan, TreeRow, ViewModel, ViewsState,
 };
 
 use super::*;
@@ -1466,6 +1467,7 @@ fn unconfident_gap_view(
             properties: None,
             peaks: None,
             tempo: vec![signal],
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -1494,46 +1496,45 @@ fn beat_markers_survive_the_playhead_entering_an_unconfident_section() {
 }
 
 #[test]
-fn grid_mode_extrapolates_markers_into_unconfident_spans() {
-    let mut h = Harness::showing(unconfident_gap_view(true, Some(1.0), false));
-    let wave = h.rect(Id::unique(WAVEFORM_ID));
-    let output = h.frame(vec![]);
-    let ticks = beat_tick_marks(&output, wave);
-    // The confident half keeps its three beats; the unconfident half inherits its 600 BPM grid,
-    // extended from frame 0: beats at 22_050, 26_460, …, 48_510, seven in view.
-    assert_eq!(
-        ticks.len(),
-        10,
-        "the gap fills from the confident grid: {ticks:?}"
-    );
-    let right_of_centre = ticks.iter().filter(|(x, _)| *x >= wave.center().x).count();
-    assert_eq!(
-        right_of_centre, 5,
-        "extrapolated ticks reach past the playhead into the unconfident half: {ticks:?}"
-    );
-}
-
-#[test]
-fn grid_mode_requires_overall_track_confidence() {
-    for confidence in [None, Some(0.05)] {
-        let mut h = Harness::showing(unconfident_gap_view(true, confidence, false));
+fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
+    // 600 BPM at 44.1 kHz is a 4410-frame beat; the fitted grid starts at frame 0.
+    let fit = FittedGrid {
+        period_frames: 4410.0,
+        origin_frame: 0.0,
+        bpm: 600.0,
+        coverage: 0.9,
+        spread_beats: 0.01,
+        min_quarter_coverage: 0.8,
+        fit_ratio: 1.0,
+        fit_trim: 0.0,
+        fit_bpm: 600.0,
+        segments: None,
+    };
+    let bottom_ticks = |grid_mode: bool, fitted: Option<FittedGrid>| {
+        let mut view = unconfident_gap_view(grid_mode, Some(1.0), false);
+        view.now_playing.as_mut().unwrap().fitted_grid = fitted;
+        let mut h = Harness::showing(view);
         let wave = h.rect(Id::unique(WAVEFORM_ID));
         let output = h.frame(vec![]);
-        assert_eq!(
-            beat_ticks(&output, wave),
-            3,
-            "overall confidence {confidence:?} does not reach the floor: no extrapolation"
-        );
-    }
-    // And the toggle itself off means no extrapolation even with full confidence.
-    let mut h = Harness::showing(unconfident_gap_view(false, Some(1.0), false));
-    let wave = h.rect(Id::unique(WAVEFORM_ID));
-    let output = h.frame(vec![]);
-    assert_eq!(
-        beat_ticks(&output, wave),
-        3,
-        "grid mode off: no extrapolation"
+        let marks = fitted_tick_marks(&output, wave);
+        (marks.len(), beat_ticks(&output, wave))
+    };
+    // Grid mode on with a fit: bottom ruler drawn, top markers unchanged (3).
+    let (bottom, top) = bottom_ticks(true, Some(fit.clone()));
+    assert!(
+        bottom > 0,
+        "the fitted ruler draws ticks along the bottom edge"
     );
+    assert_eq!(
+        top, 3,
+        "the top ruler keeps the confident spans' markers: {top}"
+    );
+    // Grid mode off: no bottom ruler even with a fit.
+    let (bottom, _) = bottom_ticks(false, Some(fit.clone()));
+    assert_eq!(bottom, 0, "grid mode off: no bottom ruler");
+    // No fit (the gate rejected the track): nothing at the bottom, however the toggle.
+    let (bottom, _) = bottom_ticks(true, None);
+    assert_eq!(bottom, 0, "no fit: the bottom stays empty");
 }
 
 /// The source frame a screen x maps to, for a whole-file view centred on `position`.
@@ -1599,6 +1600,7 @@ fn beat_markers_persist_at_whole_file_zoom_where_bars_would_crowd() {
             properties: None,
             peaks: None,
             tempo: vec![signal],
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -1643,6 +1645,7 @@ fn the_rate_fader_bpm_is_a_sky_pill() {
             properties: None,
             peaks: None,
             tempo: vec![signal],
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -1680,6 +1683,7 @@ fn the_range_switch_sits_next_to_reset_below_the_fader() {
             properties: None,
             peaks: None,
             tempo: Vec::new(),
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -1901,6 +1905,7 @@ fn two_tempo_sections_view(position_s: f64) -> ViewModel {
             properties: None,
             peaks: None,
             tempo: vec![signal],
+            fitted_grid: None,
             pcm: None,
             hold: None,
             loop_region: None,
@@ -2128,6 +2133,31 @@ fn beat_tick_marks(output: &FullOutput, rect: Rect) -> Vec<(f32, bool)> {
 
 fn beat_ticks(output: &FullOutput, rect: Rect) -> usize {
     beat_tick_marks(output, rect).len()
+}
+
+/// Tick marks rising from the bottom edge (the fitted grid ruler, ADR-0034 amendment
+/// 2027-01-01): vertical 1px lines whose first point sits on the rect's bottom.
+fn fitted_tick_marks(output: &FullOutput, rect: Rect) -> Vec<(f32, bool)> {
+    fn collect(shape: &Shape, rect: Rect, out: &mut Vec<(f32, bool)>) {
+        match shape {
+            Shape::LineSegment { points, stroke }
+                if stroke.width == 1.0
+                    && points[0].x == points[1].x
+                    && points[0].y == rect.bottom()
+                    && points[1].y > rect.top() =>
+            {
+                let long = points[0].y - points[1].y > rect.height() * 0.2;
+                out.push((points[0].x, long));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, rect, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, rect, &mut out);
+    }
+    out
 }
 
 #[test]
@@ -2642,7 +2672,7 @@ fn status_pills_show_tooltips_on_hover() {
     for (name, hint) in [
         ("hold", "click or b to cycle"),
         ("loop", "loop points (L)"),
-        ("grid", "extrapolate beat markers"),
+        ("grid", "fitted grid"),
         ("offbeat", "half a beat"),
         ("play next", "shift+A"),
         ("play on select", "as soon as you select it (a)"),
@@ -5684,6 +5714,7 @@ fn long_now_playing(name: &str) -> NowPlaying {
         }),
         peaks: None,
         tempo: vec![reading(120.0, Basis::Signal)],
+        fitted_grid: None,
         pcm: None,
         hold: None,
         loop_region: None,
@@ -5859,8 +5890,8 @@ struct RealApp {
 fn real_app(files: &[&str]) -> RealApp {
     use sb_app::{App, Ports, Startup};
     use sb_core::fakes::{
-        FakeExporter, FakeLibrary, FakeLiveInput, FakeOutputDevices, FakePlayer, LoadReply,
-        MemSettingsStore, MemShelfStore, MemStateStore,
+        FakeExporter, FakeLibrary, FakeLiveInput, FakeOutputDevices, FakePlayer, FakeSyncPeers,
+        LoadReply, MemSettingsStore, MemShelfStore, MemStateStore,
     };
     use sb_core::{Settings, ShelfSet, ShelvesState, ViewsState, event_channel};
     use std::path::Path;
@@ -5889,6 +5920,7 @@ fn real_app(files: &[&str]) -> RealApp {
         clock: Box::new(clock.clone()),
         live_input: Box::new(FakeLiveInput::new()),
         outputs: Box::new(outputs.clone()),
+        sync: Box::new(FakeSyncPeers::new("0000000000000001", "test-host")),
         file_exists: Box::new(|_| true),
     };
     let startup = Startup {
@@ -8648,4 +8680,113 @@ fn the_output_popup_sizes_to_its_widest_row_without_wrapping() {
         widest.right() <= 1334.0,
         "the popup escaped the window: {widest:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The sync selector (ADR-0053): the status-bar pill's visibility rule and the
+// peer popup's painting, driven through the DemoApp harness.
+// ---------------------------------------------------------------------------
+
+fn sync_view(pill: &str, rows: Vec<SyncPeerRow>, popup: bool) -> ViewModel {
+    ViewModel {
+        now_playing: Some(long_now_playing("a.wav")),
+        sync: SyncPane {
+            pill: pill.to_owned(),
+            rows,
+            popup,
+            self_name: "test-host".to_owned(),
+            self_id_short: "00000000".to_owned(),
+            followed_by: 1,
+            notice: Some("cycle refused: studio follows you".to_owned()),
+            phase_ms: Some(4.0),
+            phase_state: PhaseState::Locked,
+            ..SyncPane::default()
+        },
+        ..ViewModel::default()
+    }
+}
+
+fn peer_row(id: &str, label: &str, following: bool) -> SyncPeerRow {
+    SyncPeerRow {
+        id: Some(id.to_owned()),
+        label: label.to_owned(),
+        detail: "120.0 BPM · playing · +4 ms".to_owned(),
+        following,
+    }
+}
+
+#[test]
+fn the_sync_pill_is_hidden_when_idle_and_shown_with_peers_or_a_follow() {
+    // Idle: no peers, not following — the pill stays out of the capacity-limited bar.
+    let mut idle = Harness::showing(ViewModel::default());
+    let shown = rendered_text(&idle.frame(vec![]));
+    assert!(
+        !shown.contains("sync:"),
+        "idle bar shows no sync pill:\n{shown}"
+    );
+
+    // Peers discovered: the pill appears, dim, with the off label.
+    let mut with_peers = Harness::showing(sync_view(
+        "sync: off",
+        vec![
+            SyncPeerRow {
+                id: None,
+                label: "None (free rate)".to_owned(),
+                detail: String::new(),
+                following: true,
+            },
+            peer_row("aaaaaaaaaaaaaaaa", "studio · aaaaaaaa", false),
+        ],
+        false,
+    ));
+    let shown = rendered_text(&with_peers.frame(vec![]));
+    assert!(shown.contains("sync: off"), "{shown}");
+
+    // Following: the pill shows the leader and the transport badge the phase error.
+    let mut following = Harness::showing(sync_view(
+        "sync: ▶ studio",
+        vec![
+            SyncPeerRow {
+                id: None,
+                label: "None (free rate)".to_owned(),
+                detail: String::new(),
+                following: false,
+            },
+            peer_row("aaaaaaaaaaaaaaaa", "studio · aaaaaaaa", true),
+        ],
+        false,
+    ));
+    let shown = rendered_text(&following.frame(vec![]));
+    assert!(shown.contains("sync: ▶ studio"), "{shown}");
+    assert!(shown.contains("sync +4 ms"), "phase badge: {shown}");
+}
+
+#[test]
+fn the_sync_popup_paints_the_self_row_peers_and_notice() {
+    let mut h = Harness::showing(sync_view(
+        "sync: ▶ studio",
+        vec![
+            SyncPeerRow {
+                id: None,
+                label: "None (free rate)".to_owned(),
+                detail: String::new(),
+                following: false,
+            },
+            peer_row("aaaaaaaaaaaaaaaa", "studio · aaaaaaaa", true),
+        ],
+        true,
+    ));
+    let shown = rendered_text(&h.frame(vec![]));
+    for expected in [
+        "you: test-host · 00000000 · followed by 1",
+        "None (free rate)",
+        "studio · aaaaaaaa",
+        "120.0 BPM · playing · +4 ms",
+        "cycle refused: studio follows you",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "missing {expected:?} in:\n{shown}"
+        );
+    }
 }
