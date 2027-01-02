@@ -7,11 +7,6 @@ Format: `- [ ] <crate>: <what> — <why>`
 
 ## Open
 
-- [ ] ADR-0053 decision 4 amendment (2027-01-02), sb-core: `TempoPane::rate`'s doc comment in
-  `crates/sb-core/src/view.rs` still reads "source ÷ track, clamped to the port range" — since
-  the ratio-aware matching amendment the rate is source·k ÷ track at the closest metrical ratio
-  k in {1, 1/2, 2}, clamped after the choice. Doc-comment only; no contract change. sb-app
-  cannot edit sb-core, so the comment is flagged here for the coordinator.
 - [ ] ADR-0053 (2027-01-01), sb-core: `Player::output_latency() -> Duration` — player sync
   publishes each instance's output latency in its heartbeat so followers can compensate
   systematic phase offset (latency differences map 1:1 into phase error). The `Player`
@@ -20,6 +15,11 @@ Format: `- [ ] <crate>: <what> — <why>`
   need the new method.
 
 ## Resolved
+
+- [x] ADR-0053 decision 4 amendment (landed 2027-01-02), sb-core: `TempoPane::rate`'s doc
+  comment in `crates/sb-core/src/view.rs` now describes the ratio-aware match — source·k ÷
+  track at the closest metrical ratio k in {1, 1/2, 2} minimizing |source·k − track|,
+  clamped to the port range after the choice. Doc-comment only; no contract change.
 
 - [x] ADR-0044 (landed 2026-12-26), sb-core: the `LiveInput` port, `AdapterEvent::LiveInputLevel`
   / `LiveInputTempo` / `LiveInputError`, `TempoSource`, `Action::SelectTempoSource` /
