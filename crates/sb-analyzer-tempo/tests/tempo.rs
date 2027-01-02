@@ -83,7 +83,7 @@ fn factory_describes_a_mono_44k_tempo_analyzer() {
     assert!(factory.snap_loops);
     let info = factory.info();
     assert_eq!(info.id, "tempo");
-    assert_eq!(info.version, "5");
+    assert_eq!(info.version, "6");
     assert_eq!(info.cost, Cost::Moderate);
     assert_eq!(info.produces, [FacetKind::Tempo]);
     let analyzer = factory.create();

@@ -352,6 +352,7 @@ mod tests {
                             offset,
                             confidence: 1.0,
                         }),
+                        candidates: Vec::new(),
                     }],
                 })),
             },
@@ -368,6 +369,7 @@ mod tests {
                 offset,
                 confidence: 1.0,
             }),
+            candidates: Vec::new(),
         }
     }
 
@@ -446,6 +448,7 @@ mod tests {
                         bpm: 120.0,
                         confidence: 1.0,
                         beat: None,
+                        candidates: Vec::new(),
                     }],
                 })),
             },
@@ -466,6 +469,7 @@ mod tests {
                             offset: 0.0,
                             confidence: 1.0,
                         }),
+                        candidates: Vec::new(),
                     }],
                 })),
             },

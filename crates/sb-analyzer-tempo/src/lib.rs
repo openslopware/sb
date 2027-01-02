@@ -35,7 +35,7 @@ use std::sync::Arc;
 use onset::{HOP, OnsetDetector};
 use period::{MAX_PERIOD, MIN_PERIOD, PERIODS, period_of};
 
-const VERSION: &str = "5";
+const VERSION: &str = "6";
 const RATE: u32 = 44_100;
 /// Detection-function samples per second.
 const ONSET_RATE: f64 = RATE as f64 / HOP as f64;
@@ -143,7 +143,7 @@ impl Analyzer for TempoAnalyzer {
             .iter()
             .map(|r| {
                 let start = (r.start as f64 * source_frames_per_onset).round() as u64;
-                let beat = r.beat.map(|grid| {
+                let to_phase = |grid: &beat::Grid| {
                     let first =
                         ((r.start as f64 + grid.offset) * source_frames_per_onset).round() as u64;
                     BeatPhase {
@@ -152,12 +152,15 @@ impl Analyzer for TempoAnalyzer {
                         // noise can raise either alone, but not both.
                         confidence: (r.salience * grid.confidence) as f32,
                     }
-                });
+                };
+                let candidates: Vec<BeatPhase> = r.candidates.iter().map(to_phase).collect();
                 TempoSpan {
                     start,
                     bpm: bpm_of(r.period) as f32,
                     confidence: r.salience as f32,
-                    beat,
+                    // The primary grid is the best-scoring candidate (ADR-0056).
+                    beat: candidates.first().copied(),
+                    candidates,
                 }
             })
             .collect();
@@ -183,8 +186,9 @@ struct Reading {
     start: usize,
     period: f64,
     salience: f64,
-    /// The window's beat grid, attached by [`estimate`] once all windows are read.
-    beat: Option<beat::Grid>,
+    /// The window's candidate beat grids, best-scoring first, attached by [`estimate`] once
+    /// all windows are read (ADR-0056).
+    candidates: Vec<beat::Grid>,
 }
 
 fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
@@ -231,8 +235,8 @@ fn estimate(values: &[f32], seconds: f64) -> Result<Estimate, String> {
     let triple = prefers_duple.then_some(period * 1.5);
     let mut map = tempo_map(&onsets, &windows, &combs, &map_path, triple);
     let spans: Vec<(usize, f64)> = map.iter().map(|r| (r.start, r.period)).collect();
-    for (reading, grid) in map.iter_mut().zip(beat::extract(&onsets, &windows, &spans)) {
-        reading.beat = Some(grid);
+    for (reading, grids) in map.iter_mut().zip(beat::extract(&onsets, &windows, &spans)) {
+        reading.candidates = grids;
     }
     Ok(Estimate {
         bpm: bpm_of(period),
@@ -278,7 +282,7 @@ fn tempo_map(
                 },
                 period,
                 salience: window_salience(comb, period),
-                beat: None,
+                candidates: Vec::new(),
             }
         })
         .collect()

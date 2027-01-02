@@ -1443,6 +1443,7 @@ fn unconfident_gap_view(
                     offset: 0.0,
                     confidence: 1.0,
                 }),
+                candidates: Vec::new(),
             },
             TempoSpan {
                 start: 22_050,
@@ -1452,6 +1453,7 @@ fn unconfident_gap_view(
                     offset: 0.0,
                     confidence: 0.05,
                 }),
+                candidates: Vec::new(),
             },
         ],
     }));
@@ -1586,6 +1588,7 @@ fn beat_markers_persist_at_whole_file_zoom_where_bars_would_crowd() {
                 offset: 0.0,
                 confidence: 1.0,
             }),
+            candidates: Vec::new(),
         }],
     }));
     let mut h = Harness::showing(ViewModel {
@@ -1883,6 +1886,7 @@ fn two_tempo_sections_view(position_s: f64) -> ViewModel {
                     offset: 0.0,
                     confidence: 1.0,
                 }),
+                candidates: Vec::new(),
             },
             TempoSpan {
                 start: (30.0 * f64::from(RATE)) as u64,
@@ -1892,6 +1896,7 @@ fn two_tempo_sections_view(position_s: f64) -> ViewModel {
                     offset: 0.0,
                     confidence: 1.0,
                 }),
+                candidates: Vec::new(),
             },
         ],
     }));
@@ -3415,6 +3420,7 @@ fn a_tree_row_uses_file_bpm_without_a_live_map_suffix() {
             bpm: 140.2,
             confidence: 1.0,
             beat: None,
+            candidates: Vec::new(),
         }],
     }));
     let mut h = Harness::showing(tree_with(vec![tree_row("kick.wav", Some(mapped), &[])]));
