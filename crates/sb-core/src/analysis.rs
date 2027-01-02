@@ -276,9 +276,43 @@ pub const FIT_TAU_BEATS: f64 = 0.05;
 /// The smallest consensus coverage (weighted share of votes inside the tolerance)
 /// the fit gate accepts (ADR-0054 spike).
 pub const FIT_MIN_COVERAGE: f64 = 0.6;
-/// The largest median inlier deviation, in beats, the fit gate accepts (ADR-0054
-/// spike).
-pub const FIT_MAX_SPREAD_BEATS: f64 = 0.02;
+/// One detection sample of the tempo analyzer, in milliseconds: its onset
+/// detection function emits one value per 512 samples at its fixed 44.1 kHz mono
+/// analysis rate (sb-analyzer-tempo), i.e. ~11.61 ms. This is the quantum of the
+/// analyzer's per-span phase estimates — their step is ~1 detection sample by
+/// design and their measured accuracy floor is ~10 ms (issue-1 fit-side
+/// investigation).
+const FIT_DETECTION_SAMPLE_MS: f64 = 512.0 / 44_100.0 * 1000.0;
+/// The analyzer's phase precision floor, in milliseconds: 1.5 detection samples
+/// (~17.4 ms). The spread gate never tightens below this at normal fit tempos
+/// (issue-1 fit-side fix, ADR-0054 amendment 2027-01-02): the pre-fix 0.02-beat
+/// bound equaled 13.95 ms at 86 BPM — 1.2 detection samples, BELOW the
+/// analyzer's own noise floor — so steady tracks failed the gate on the
+/// analyzer's quantization noise (corpus: the old bound sat at the median of
+/// real consensus attempts, rejecting ~half of them).
+pub const FIT_MAX_SPREAD_MS: f64 = 1.5 * FIT_DETECTION_SAMPLE_MS;
+/// The largest median inlier deviation the fit gate accepts, in beats at the fit
+/// tempo: 0.03 (recalibrated from the pre-fix 0.02, issue-1 fit-side fix). This
+/// is the gate's ceiling at fast fit levels, where a bound expressed only in
+/// milliseconds grows without limit in beats and would let high metrical levels
+/// launder cluster-merge folds (a beat-level phase offset D appears at metrical
+/// level M as D*M mod 1, so exact few-vote maps can fold onto one phase at some
+/// level; real votes carry ~1-sample scatter that suppresses most such folds).
+pub const FIT_MAX_SPREAD_BEATS: f64 = 0.03;
+/// The pre-fix spread bound, kept as the gate's floor at very slow fit tempos
+/// (below ~69 BPM, mostly half-time rescues): the millisecond floor above would
+/// otherwise TIGHTEN the old gate there (17.4 ms is a small beat fraction at
+/// slow tempos) and regress currently accepted tracks. The gate never rejects
+/// what the pre-fix gate accepted.
+const FIT_MIN_SPREAD_BEATS: f64 = 0.02;
+/// The spread gate bound in beats at fit tempo `bpm`: the analyzer's noise floor
+/// `FIT_MAX_SPREAD_MS` converted to beats, clamped to never exceed
+/// `FIT_MAX_SPREAD_BEATS` (fast levels) and never fall below `FIT_MIN_SPREAD_BEATS`
+/// (very slow levels). Three regimes: the pre-fix 0.02 beats below ~69 BPM, the
+/// 17.4 ms noise floor from ~69 to ~103 BPM, and the 0.03-beat ceiling above.
+fn spread_bound_beats(bpm: f64) -> f64 {
+    FIT_MAX_SPREAD_BEATS.min(FIT_MIN_SPREAD_BEATS.max(FIT_MAX_SPREAD_MS * bpm / 60_000.0))
+}
 /// Into how many equal time segments the vote range is divided for the
 /// whole-track distribution check (ADR-0054).
 pub const FIT_QUARTERS: usize = 4;
@@ -707,6 +741,14 @@ impl SortedPhases {
     }
 }
 
+/// A median inlier deviation in beats, converted to milliseconds at the given
+/// period and sample rate. Used where deviations mix tempi (piecewise segments):
+/// each vote's deviation is converted at its own segment's period before the
+/// median, so the gate compares like with like.
+fn spread_ms(spread_beats: f64, period_frames: f64, rate: u32) -> f64 {
+    spread_beats * period_frames / f64::from(rate) * 1000.0
+}
+
 /// One fit attempt at `center`: the coarse-to-fine tempo search, mode-seeking
 /// origin, and gate over the given votes. With `distribution_check` the
 /// whole-track quarter check applies (global fits); piecewise segment fits skip
@@ -743,7 +785,7 @@ fn fit_at(votes: &[FitVote], center: f64, rate: u32, distribution_check: bool) -
     let (_, coverage, phi, spread, bpm) = best?;
     let period = 60.0 * f64::from(rate) / bpm;
     if !distribution_check {
-        return (coverage >= FIT_MIN_COVERAGE && spread <= FIT_MAX_SPREAD_BEATS).then_some(
+        return (coverage >= FIT_MIN_COVERAGE && spread <= spread_bound_beats(bpm)).then_some(
             RawFit {
                 period_frames: period,
                 origin_frame: phi * period,
@@ -786,7 +828,7 @@ fn fit_at(votes: &[FitVote], center: f64, rate: u32, distribution_check: bool) -
         })
         .fold(1.0f64, f64::min);
     (coverage >= FIT_MIN_COVERAGE
-        && spread <= FIT_MAX_SPREAD_BEATS
+        && spread <= spread_bound_beats(bpm)
         && min_quarter_coverage >= FIT_MIN_QUARTER_COVERAGE)
         .then_some(RawFit {
             period_frames: period,
@@ -934,8 +976,12 @@ fn piecewise_segment(
 }
 
 /// Post-hoc gate statistics of a piecewise reference over all votes:
-/// (coverage, spread, min-quarter) of the chained grid.
-fn piecewise_stats(segs: &[GridSegment], votes: &[FitVote]) -> (f64, f64, f64) {
+/// (coverage, spread in beats, spread in milliseconds, min-quarter) of the
+/// chained grid. Deviations are measured against each vote's own segment grid
+/// (the chained phase of an inlier vote is chain + integer); the millisecond
+/// spread converts each vote's deviation at its own segment's period, so the
+/// gate compares like with like across segments of different tempi.
+fn piecewise_stats(segs: &[GridSegment], votes: &[FitVote], rate: u32) -> (f64, f64, f64, f64) {
     let total: f64 = votes.iter().map(|v| v.weight).sum();
     let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
     let fmax = votes
@@ -944,6 +990,7 @@ fn piecewise_stats(segs: &[GridSegment], votes: &[FitVote]) -> (f64, f64, f64) {
         .fold(f64::NEG_INFINITY, f64::max);
     let range = fmax - fmin;
     let mut devs: Vec<f64> = Vec::new();
+    let mut devs_ms: Vec<f64> = Vec::new();
     let mut inlier_weight = 0.0f64;
     let mut quarter_total = [0.0f64; FIT_QUARTERS];
     let mut quarter_inlier = [0.0f64; FIT_QUARTERS];
@@ -964,16 +1011,23 @@ fn piecewise_stats(segs: &[GridSegment], votes: &[FitVote]) -> (f64, f64, f64) {
         quarter_total[q] += v.weight;
         if d < FIT_TAU_BEATS {
             devs.push(d);
+            devs_ms.push(spread_ms(d, seg.period_frames, rate));
             inlier_weight += v.weight;
             quarter_inlier[q] += v.weight;
         }
     }
     devs.sort_by(f64::total_cmp);
+    devs_ms.sort_by(f64::total_cmp);
     let coverage = inlier_weight / total;
     let spread = if devs.is_empty() {
         1.0
     } else {
         devs[devs.len() / 2]
+    };
+    let ms_spread = if devs_ms.is_empty() {
+        f64::INFINITY
+    } else {
+        devs_ms[devs_ms.len() / 2]
     };
     let minq = (0..FIT_QUARTERS)
         .map(|q| {
@@ -984,15 +1038,24 @@ fn piecewise_stats(segs: &[GridSegment], votes: &[FitVote]) -> (f64, f64, f64) {
             }
         })
         .fold(1.0f64, f64::min);
-    (coverage, spread, minq)
+    (coverage, spread, ms_spread, minq)
 }
 
-/// Piecewise fit (ADR-0054 amendment 2027-01-02): recursive binary segmentation
+/// Piecewise fit (ADR-0054 amendment 2027-01-02, verdict gate amended
+/// 2027-01-02 with the issue-1 fit-side fix): recursive binary segmentation
 /// at the max-residual vote, a steady grid per segment (with metrical-ratio
 /// retry), chained phase across boundaries. Returns None unless there are at
-/// least two segments and every segment passes — a single passing segment would
-/// bypass the whole-track distribution gate, and partial fits keep the chained
-/// per-span fallback.
+/// least two segments, every segment passes its local gate, AND the chained
+/// reference passes the same global gate as a global fit, measured by
+/// `piecewise_stats` over all votes against the returned segment grids:
+/// coverage >= `FIT_MIN_COVERAGE`, median inlier deviation within
+/// `FIT_MAX_SPREAD_MS` (milliseconds) and `FIT_MAX_SPREAD_BEATS` (beats), and
+/// every time quarter >= `FIT_MIN_QUARTER_COVERAGE`.
+/// The local per-segment pass alone is not sufficient — it proved each segment
+/// internally steady but nothing checked that the chained reference actually
+/// explains the whole track (a single passing segment would bypass the
+/// whole-track distribution gate, and partial fits keep the chained per-span
+/// fallback).
 fn fit_piecewise(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
     let mut votes = votes.to_vec();
     votes.sort_by(|a, b| a.frame.total_cmp(&b.frame));
@@ -1026,7 +1089,20 @@ fn fit_piecewise(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
         });
         prev = Some(leaf);
     }
-    let (coverage, spread, minq) = piecewise_stats(&segs, &votes);
+    let (coverage, spread, ms_spread, minq) = piecewise_stats(&segs, &votes, rate);
+    // The verdict is gated on the chained reference's own global statistics,
+    // with the same thresholds as the global gate (issue-1 fit-side fix): the
+    // local per-segment passes do not imply the chained reference explains the
+    // whole track. Segments mix tempi, so the spread is checked both in
+    // milliseconds (each vote converted at its own segment's period) and in
+    // beats (the mixed-unit median, as reported in `FittedGrid.spread_beats`).
+    if coverage < FIT_MIN_COVERAGE
+        || ms_spread > FIT_MAX_SPREAD_MS
+        || spread > FIT_MAX_SPREAD_BEATS
+        || minq < FIT_MIN_QUARTER_COVERAGE
+    {
+        return None;
+    }
     let dom = &segs[dom_idx];
     Some(FittedGrid {
         period_frames: dom.period_frames,
@@ -1053,15 +1129,19 @@ impl TempoMap {
     /// level than the pulse the votes explain), then intro/outro trims
     /// (`FIT_TRIMS`, the first and last fraction of the vote range excluded —
     /// for tracks whose ends carry weak or misidentified beat reference). The
-    /// gate (`FIT_MIN_COVERAGE`, `FIT_MAX_SPREAD_BEATS`, and the whole-track
+    /// gate (`FIT_MIN_COVERAGE`, the spread bound `spread_bound_beats` — the
+    /// analyzer-noise-floor calibration of `FIT_MAX_SPREAD_MS` clamped by
+    /// `FIT_MAX_SPREAD_BEATS`/`FIT_MIN_SPREAD_BEATS` — and the whole-track
     /// distribution check `FIT_MIN_QUARTER_COVERAGE` over the fitted vote
-    /// range) is unchanged. The returned grid's primary fields are the
+    /// range) is unchanged by the retries. The returned grid's primary fields are the
     /// reference at the track's beat level: direct and trim fits keep their own
     /// grid; level rescues derive the beat-level grid from the fit (user-
     /// confirmed recommendation) so the reference and the bottom ruler stay at
     /// musical density — and per the confirmed option A the grid applies to the
     /// whole track. If every global retry fails, a piecewise fit segments the
-    /// votes and chains per-segment grids (ADR-0054 amendment 2027-01-02).
+    /// votes and chains per-segment grids (ADR-0054 amendment 2027-01-02),
+    /// itself gated on the chained reference's global statistics with the same
+    /// thresholds (issue-1 fit-side fix).
     /// `fit_ratio`/`fit_trim`/`fit_bpm` record how the grid was found; the gate
     /// statistics are those of the fit that produced it. Both instances compute
     /// the same deterministic fit from the same map, so their phases remain
@@ -1975,8 +2055,11 @@ mod fit_tests {
 
     #[test]
     fn fit_gate_rejects_a_split_consensus() {
-        // Half the spans sit 0.3 beats off the other half's grid: no single grid
-        // covers 60% of the votes, so the gate rejects the fit.
+        // Half the spans sit 0.3 beats off the other half's grid: the direct fit
+        // covers only 50% of the votes, and every metrical level that folds the
+        // two clusters together (a 0.3-beat offset appears at level M as
+        // 0.3*M mod 1) does so loosely — beyond the spread ceiling
+        // (`FIT_MAX_SPREAD_BEATS`) — so the gate rejects the fit.
         let map = TempoMap {
             spans: vec![
                 span(0, 120.0, 6000.0),
@@ -2012,16 +2095,33 @@ mod fit_tests {
         );
     }
 
+    /// Deterministic ~1-detection-sample scatter at 48 kHz (512 * 48000 / 44100 =
+    /// 557 frames): real analyzer votes carry this scatter, and it is what
+    /// keeps exact few-vote maps from folding degenerately at high metrical
+    /// levels (a beat-level offset D appears at level M as D*M mod 1).
+    const JITTER: [f32; 8] = [557.0, -557.0, 278.0, -278.0, 400.0, -400.0, 150.0, -150.0];
+
+    fn jitter(i: usize) -> f32 {
+        JITTER[i % 8]
+    }
+
     #[test]
     fn fit_trim_retry_rescues_an_outro_disagreement() {
-        // Six spans agree on the global grid, the last two sit 0.3 beats off:
-        // the direct fit fails the distribution check (the final quarter has no
-        // agreeing votes), and no metrical level merges a 0.3-beat offset — but
-        // trimming 5% at each end drops one inlier and one outlier, leaving a
-        // passing consensus. The retry rescues the track (ADR-0054 amendment).
-        let mut spans: Vec<TempoSpan> = (0..6).map(|i| span(i * 24000, 120.0, 6000.0)).collect();
-        spans.push(span(144000, 120.0, 6000.0 + 0.3 * 24000.0));
-        spans.push(span(168000, 120.0, 6000.0 + 0.3 * 24000.0));
+        // Six spans agree on the global grid; the outro spans run at a
+        // different tempo (132 BPM) on their own grid, so no metrical ratio
+        // merges them and the direct fit fails the distribution check (the
+        // final quarter has no agreeing votes). Trimming 5% at each end drops
+        // the outro, leaving a passing consensus — the trim retry rescues the
+        // track (ADR-0054 amendment). Votes carry the analyzer's ~1-sample
+        // scatter (see JITTER).
+        let mut spans: Vec<TempoSpan> = (0..6)
+            .map(|i| span(i * 24000, 120.0, 6000.0 + jitter(i as usize)))
+            .collect();
+        let mut frame = 144000u64;
+        for i in 6..8 {
+            spans.push(span(frame, 132.0, 6000.0 + jitter(i as usize)));
+            frame += (60.0 * 48000.0 / 132.0) as u64;
+        }
         let map = TempoMap { spans };
         let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
         assert_eq!(fit.fit_ratio, 1.0, "rescued by trim, not a level");
@@ -2099,27 +2199,31 @@ mod fit_tests {
         assert!(fit.coverage > 0.99, "fit-level coverage {}", fit.coverage);
     }
 
-    /// Two regions at the same tempo but phases 0.31 beats apart: every global
-    /// retry fails (no ratio merges 0.31 within tolerance, trims cannot isolate
-    /// a middle boundary), but the piecewise fit segments at the boundary and
-    /// chains both grids with continuous phase.
+    /// Two regions at the same tempo but phases 0.45 beats apart: every global
+    /// retry fails (no ratio merges 0.45 within tolerance — at level M the
+    /// offset appears as 0.45*M mod 1, never within the inlier window — and
+    /// trims cannot isolate a middle boundary), but the piecewise fit segments
+    /// at the boundary and chains both grids with continuous phase. (The
+    /// offset is 0.45 rather than the original 0.31 because the recalibrated
+    /// spread gate admits some high-level folds of smaller offsets; 0.45 stays
+    /// outside every level's merge window.)
     #[test]
     fn fit_piecewise_rescues_a_two_region_map() {
         let mut spans: Vec<TempoSpan> = (0..8).map(|i| span(i * 24000, 120.0, 6000.0)).collect();
-        // second region: same tempo, phase shifted +0.31 beats
-        spans.extend((8..16).map(|i| span(i * 24000, 120.0, 6000.0 + 0.31 * 24000.0)));
+        // second region: same tempo, phase shifted +0.45 beats
+        spans.extend((8..16).map(|i| span(i * 24000, 120.0, 6000.0 + 0.45 * 24000.0)));
         let map = TempoMap { spans };
         let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
         let segs = fit.segments.as_ref().expect("piecewise reference");
         assert_eq!(segs.len(), 2, "two regions -> two segments");
         assert_eq!(segs[0].chain, 0.0);
         assert!(
-            (segs[1].chain - 0.31).abs() < 0.005,
+            (segs[1].chain - 0.45).abs() < 0.005,
             "chain {}",
             segs[1].chain
         );
         assert!((fit.bpm - 120.0).abs() < 0.01, "dominant bpm {}", fit.bpm);
-        // phase is continuous across the boundary (205440 = first region-B vote)
+        // phase is continuous across the boundary (208800 = first region-B vote)
         let boundary = segs[1].start_frame as u64;
         let before = fit.phase_at(boundary - 1, 0.0);
         let at = fit.phase_at(boundary, 0.0);
@@ -2155,6 +2259,213 @@ mod fit_tests {
                 "beat {f} off region-B grid (nearest grid frame {on_grid})"
             );
         }
+    }
+
+    #[test]
+    fn fit_piecewise_verdict_rejects_a_low_global_coverage_result() {
+        // Corpus fixture: the confident spans of library track m00011 (rate
+        // 44100). Every global retry fails, and the piecewise segmentation
+        // returns two locally-passing segments — but the chained reference's
+        // own global statistics are poor (min-quarter coverage 0.0: whole time
+        // quarters hold no vote near their segment grid). Before the issue-1
+        // fit-side fix the verdict was returned ungated (a reference explaining
+        // no vote in some quarters); the verdict gate now rejects it.
+        let map = TempoMap {
+            spans: vec![
+                TempoSpan {
+                    start: 0,
+                    bpm: 78.9003,
+                    confidence: 0.6317,
+                    beat: Some(BeatPhase {
+                        offset: 12036.0,
+                        confidence: 0.5423,
+                    }),
+                },
+                TempoSpan {
+                    start: 163840,
+                    bpm: 79.0984,
+                    confidence: 0.4890,
+                    beat: Some(BeatPhase {
+                        offset: 15873.0,
+                        confidence: 0.3981,
+                    }),
+                },
+                TempoSpan {
+                    start: 229376,
+                    bpm: 79.5072,
+                    confidence: 0.3332,
+                    beat: Some(BeatPhase {
+                        offset: 17406.0,
+                        confidence: 0.2519,
+                    }),
+                },
+                TempoSpan {
+                    start: 491520,
+                    bpm: 76.3725,
+                    confidence: 0.2145,
+                    beat: Some(BeatPhase {
+                        offset: 29183.0,
+                        confidence: 0.1065,
+                    }),
+                },
+                TempoSpan {
+                    start: 688128,
+                    bpm: 78.3026,
+                    confidence: 0.1878,
+                    beat: Some(BeatPhase {
+                        offset: 8194.0,
+                        confidence: 0.1136,
+                    }),
+                },
+                TempoSpan {
+                    start: 1081344,
+                    bpm: 81.3853,
+                    confidence: 0.1908,
+                    beat: Some(BeatPhase {
+                        offset: 22530.0,
+                        confidence: 0.1027,
+                    }),
+                },
+                TempoSpan {
+                    start: 1540096,
+                    bpm: 78.3026,
+                    confidence: 0.2086,
+                    beat: Some(BeatPhase {
+                        offset: 17408.0,
+                        confidence: 0.1071,
+                    }),
+                },
+                TempoSpan {
+                    start: 1933312,
+                    bpm: 78.3026,
+                    confidence: 0.1673,
+                    beat: Some(BeatPhase {
+                        offset: 28660.0,
+                        confidence: 0.1144,
+                    }),
+                },
+                TempoSpan {
+                    start: 2064384,
+                    bpm: 81.3853,
+                    confidence: 0.2209,
+                    beat: Some(BeatPhase {
+                        offset: 13313.0,
+                        confidence: 0.1235,
+                    }),
+                },
+                TempoSpan {
+                    start: 2195456,
+                    bpm: 73.1303,
+                    confidence: 0.1378,
+                    beat: Some(BeatPhase {
+                        offset: 3242.0,
+                        confidence: 0.1157,
+                    }),
+                },
+                TempoSpan {
+                    start: 2850816,
+                    bpm: 77.9060,
+                    confidence: 0.1905,
+                    beat: Some(BeatPhase {
+                        offset: 3074.0,
+                        confidence: 0.1157,
+                    }),
+                },
+                TempoSpan {
+                    start: 3047424,
+                    bpm: 81.1706,
+                    confidence: 0.2184,
+                    beat: Some(BeatPhase {
+                        offset: 6823.0,
+                        confidence: 0.1231,
+                    }),
+                },
+                TempoSpan {
+                    start: 3178496,
+                    bpm: 78.3026,
+                    confidence: 0.1790,
+                    beat: Some(BeatPhase {
+                        offset: 12799.0,
+                        confidence: 0.1126,
+                    }),
+                },
+                TempoSpan {
+                    start: 3309568,
+                    bpm: 74.8981,
+                    confidence: 0.1798,
+                    beat: Some(BeatPhase {
+                        offset: 16893.0,
+                        confidence: 0.1132,
+                    }),
+                },
+                TempoSpan {
+                    start: 3375104,
+                    bpm: 75.2603,
+                    confidence: 0.2045,
+                    beat: Some(BeatPhase {
+                        offset: 21678.0,
+                        confidence: 0.1295,
+                    }),
+                },
+            ],
+        };
+        assert!(map.fit_phase_signal(44_100, 0.1).is_none());
+    }
+
+    #[test]
+    fn fit_spread_gate_accepts_votes_at_the_analyzer_noise_floor() {
+        // A steady 120 BPM map whose votes carry ~1.5 detection samples of
+        // scatter (median deviation ~0.025 beats = ~12.5 ms): above the pre-fix
+        // 0.02-beat bound (which rejected it as "unsteady" on the analyzer's own
+        // noise) but within the recalibrated bound — the noise floor
+        // `FIT_MAX_SPREAD_MS` at this tempo, under the `FIT_MAX_SPREAD_BEATS`
+        // ceiling.
+        const SCATTER: [f32; 8] = [700.0, -700.0, 500.0, -500.0, 600.0, -600.0, 400.0, -400.0];
+        let map = TempoMap {
+            spans: (0..16)
+                .map(|i| span(i * 24000, 120.0, 6000.0 + SCATTER[(i % 8) as usize]))
+                .collect(),
+        };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        assert_eq!(fit.fit_ratio, 1.0, "direct fit");
+        assert!(
+            fit.spread_beats > FIT_MIN_SPREAD_BEATS,
+            "scatter {} beats exceeds the pre-fix bound, so the old gate rejected this steady map",
+            fit.spread_beats
+        );
+        assert!(
+            fit.spread_beats <= spread_bound_beats(fit.fit_bpm),
+            "spread {} within the recalibrated bound {}",
+            fit.spread_beats,
+            spread_bound_beats(fit.fit_bpm)
+        );
+        assert!(
+            spread_ms(fit.spread_beats, fit.period_frames, 48_000) <= FIT_MAX_SPREAD_MS,
+            "spread within the analyzer noise floor"
+        );
+        assert!(fit.coverage > 0.99, "coverage {}", fit.coverage);
+    }
+
+    #[test]
+    fn fit_spread_gate_rejects_genuinely_unsteady_votes() {
+        // Votes alternate +-0.04 beats around the grid (inside the inlier
+        // tolerance, so coverage is perfect) with ~1-sample scatter on top:
+        // the median deviation (~19 ms at 120 BPM) exceeds the analyzer noise
+        // floor at every metrical level, so no retry produces a consensus.
+        let map = TempoMap {
+            spans: (0..16)
+                .map(|i| {
+                    span(
+                        i * 24000,
+                        120.0,
+                        6000.0
+                            + if i % 2 == 0 { 0.04 } else { -0.04 } * 24000.0
+                            + jitter(i as usize),
+                    )
+                })
+                .collect(),
+        };
+        assert!(map.fit_phase_signal(48_000, 0.1).is_none());
     }
 
     #[test]
