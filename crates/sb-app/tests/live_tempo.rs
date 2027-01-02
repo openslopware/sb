@@ -153,7 +153,7 @@ fn the_source_selector_action_switches_the_source() {
 }
 
 #[test]
-fn source_switches_keep_the_flag_and_do_not_revert() {
+fn source_switches_keep_the_flag_and_the_rate() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     to_ext(&mut h);
@@ -162,7 +162,7 @@ fn source_switches_keep_the_flag_and_do_not_revert() {
     let rates = set_rates(&mut h);
     assert_eq!(rates.len(), 1, "Ext+auto tracks the reading");
     assert!((rates[0] - 1.2).abs() < 1e-6);
-    // Ext+auto → Tap: the flag persists, the rate stays (no revert), capture stops.
+    // Ext+auto → Tap: the flag persists, the rate stays, capture stops.
     h.ch('e');
     let pane = tempo_pane(&h);
     assert_eq!(pane.source, TempoSource::Tap);
@@ -170,7 +170,7 @@ fn source_switches_keep_the_flag_and_do_not_revert() {
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
         1.2,
-        "no revert on a source switch (ADR-0047 amendment)"
+        "the rate is unchanged by a source switch (ADR-0047 amendment)"
     );
     assert_eq!(set_rates(&mut h), [], "the switch itself sets no rate");
     assert_eq!(
@@ -627,7 +627,7 @@ fn flag_off_keeps_the_rate_and_stops_tracking() {
 }
 
 #[test]
-fn flag_on_re_captures_the_held_rate_and_applies_a_computable_rate() {
+fn flag_on_applies_a_computable_rate_at_once_and_esc_keeps_it() {
     // In Tap with an estimate already computable, turning the flag on applies it at once.
     let mut h = playing();
     track_tempo(&mut h, 100.0);
@@ -643,13 +643,19 @@ fn flag_on_re_captures_the_held_rate_and_applies_a_computable_rate() {
     );
     assert!((rates[0] - 1.2).abs() < 1e-6, "rate {}", rates[0]);
     assert!(tempo_pane(&h).auto_apply);
-    // Esc reverts to the rate held when tracking started (1.0 here).
+    // Esc stops tracking but keeps the tracked rate (2027-01 decision: no revert).
     h.press(Key::Esc);
-    let rates = set_rates(&mut h);
-    assert_eq!(rates.len(), 1, "expected the revert SetRate, got {rates:?}");
-    assert!((rates[0] - 1.0).abs() < 1e-6, "rate {}", rates[0]);
-    // Re-capture proof: track to 1.2 in Ext+auto, flag off (keep 1.2), flag on again —
-    // the held rate is re-captured as 1.2, so Esc reverts to 1.2, not the original 1.0.
+    assert_eq!(
+        set_rates(&mut h),
+        [],
+        "Esc sets no rate: the tracked rate is kept"
+    );
+    assert!(
+        (h.view().now_playing.as_ref().unwrap().rate - 1.2).abs() < 1e-6,
+        "the rate stays at the tracked value"
+    );
+    // Re-apply proof: track to 1.2 in Ext+auto, flag off (keep 1.2), flag on again —
+    // the computable rate is re-applied at once, and Esc keeps it too.
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     to_ext(&mut h);
@@ -668,17 +674,19 @@ fn flag_on_re_captures_the_held_rate_and_applies_a_computable_rate() {
     assert_eq!(rates.len(), 1, "flag on re-applies the computable rate");
     assert!((rates[0] - 1.2).abs() < 1e-6);
     h.press(Key::Esc);
-    let rates = set_rates(&mut h);
-    assert_eq!(rates.len(), 1, "expected the revert SetRate, got {rates:?}");
+    assert_eq!(
+        set_rates(&mut h),
+        [],
+        "Esc sets no rate: the tracked rate is kept"
+    );
     assert!(
-        (rates[0] - 1.2).abs() < 1e-6,
-        "the held rate was re-captured when the flag turned on: rate {}",
-        rates[0]
+        (h.view().now_playing.as_ref().unwrap().rate - 1.2).abs() < 1e-6,
+        "the rate stays at the tracked value"
     );
 }
 
 #[test]
-fn esc_with_the_flag_on_reverts_to_the_held_rate() {
+fn esc_with_the_flag_on_keeps_the_tracked_rate() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     h.act(Action::SetRate(0.8));
@@ -691,17 +699,19 @@ fn esc_with_the_flag_on_reverts_to_the_held_rate() {
     assert_eq!(rates.len(), 1);
     assert!((rates[0] - 1.2).abs() < 1e-6);
     h.press(Key::Esc);
-    let rates = set_rates(&mut h);
-    assert_eq!(rates.len(), 1, "expected the revert SetRate, got {rates:?}");
-    assert!(
-        (rates[0] - 0.8).abs() < 1e-6,
-        "Esc reverts to the rate held when tracking started (ADR-0044)"
+    assert_eq!(
+        set_rates(&mut h),
+        [],
+        "Esc sets no rate: the tracked rate is kept, not reverted to the pre-tracking 0.8"
     );
     let pane = tempo_pane(&h);
     assert!(h.view().tempo.is_some(), "Esc keeps the pane visible");
     assert_eq!(pane.source, TempoSource::Tap);
     assert!(!pane.auto_apply, "Esc resets the flag");
-    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 0.8);
+    assert!(
+        (h.view().now_playing.as_ref().unwrap().rate - 1.2).abs() < 1e-6,
+        "the rate stays at the tracked value"
+    );
     assert_eq!(
         h.live_input.take_calls(),
         [LiveInputCall::Start, LiveInputCall::Stop]
@@ -709,7 +719,7 @@ fn esc_with_the_flag_on_reverts_to_the_held_rate() {
 }
 
 #[test]
-fn esc_with_the_flag_off_does_not_revert() {
+fn esc_with_the_flag_off_keeps_the_rate() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     to_ext(&mut h);
@@ -719,7 +729,7 @@ fn esc_with_the_flag_off_does_not_revert() {
     assert_eq!(
         set_rates(&mut h),
         [],
-        "flag off: nothing was tracked, nothing reverts"
+        "flag off: nothing was tracked, the rate is untouched"
     );
     let pane = tempo_pane(&h);
     assert!(h.view().tempo.is_some(), "Esc keeps the pane visible");
@@ -733,7 +743,7 @@ fn esc_with_the_flag_off_does_not_revert() {
 }
 
 #[test]
-fn hiding_the_pane_with_the_flag_on_reverts_the_rate() {
+fn hiding_the_pane_with_the_flag_on_keeps_the_tracked_rate() {
     let mut h = playing();
     track_tempo(&mut h, 100.0);
     h.act(Action::SetRate(0.8));
@@ -745,14 +755,16 @@ fn hiding_the_pane_with_the_flag_on_reverts_the_rate() {
     assert_eq!(rates.len(), 1);
     assert!((rates[0] - 1.2).abs() < 1e-6);
     h.ch('p');
-    let rates = set_rates(&mut h);
-    assert_eq!(rates.len(), 1, "expected the revert SetRate, got {rates:?}");
-    assert!(
-        (rates[0] - 0.8).abs() < 1e-6,
-        "hiding reverts a tracked rate to the held rate (ADR-0047)"
+    assert_eq!(
+        set_rates(&mut h),
+        [],
+        "hiding sets no rate: the tracked rate is kept, not reverted to the pre-tracking 0.8"
     );
     assert!(h.view().tempo.is_none());
-    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 0.8);
+    assert!(
+        (h.view().now_playing.as_ref().unwrap().rate - 1.2).abs() < 1e-6,
+        "the rate stays at the tracked value"
+    );
     assert_eq!(
         h.live_input.take_calls(),
         [LiveInputCall::Start, LiveInputCall::Stop],
@@ -784,7 +796,7 @@ fn hiding_the_pane_with_the_flag_off_keeps_the_rate() {
     assert_eq!(
         set_rates(&mut h),
         [],
-        "flag off at hide time: no revert (ADR-0047 amendment)"
+        "flag off at hide time: the rate is untouched"
     );
     assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.2);
     assert!(h.view().tempo.is_none());

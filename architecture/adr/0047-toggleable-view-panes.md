@@ -1,6 +1,10 @@
 # ADR-0047: Toggleable view panes
 
-- Status: accepted
+- Status: accepted (decision 3 amended 2027-01 by user product decision, recorded with
+  ADR-0053's decision 7 amendment: the held-rate re-capture and the hide/cancel rate
+  revert are removed — stopping tempo tracking, by hiding the pane or cancel, keeps the
+  current rate, so the tempo pane and player sync cannot diverge; the revert mechanism
+  inherited from ADR-0044 no longer stands)
 - Date: 2026-12-29
 - View: adr_0047 (`architecture/images/adr/adr_0047.png`)
 - Supersedes in part: ADR-0046 (the search input's always-visible decision), ADR-0043 (the

@@ -4,7 +4,11 @@
   broadcast does not deliver on the Linux loopback; the heartbeat timestamp is the
   phase sample time, not the send time; decision 4's phase is chained across tempo-map
   spans for continuity; loop handling amended — align seeks are loop-bounded and loop
-  regions snap to the chained grid while following)
+  regions snap to the chained grid while following; decision 7 amended 2027-01 by user
+  product decision: unfollow keeps the current tempo-matched rate instead of reverting
+  to the rate held at follow time — the ADR-0047 revert pattern is dropped, and the
+  tempo pane's stop-tracking keeps the current rate the same way so the two subsystems
+  cannot diverge; see ADR-0047's status line)
 - Date: 2027-01-01
 - View: adr_0053 (`architecture/images/adr/adr_0053.png`)
 - Builds on: ADR-0001 (hexagonal core), ADR-0005 (sync core, asynchronous adapters),
