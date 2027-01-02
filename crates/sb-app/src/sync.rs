@@ -41,9 +41,6 @@ pub(crate) struct SyncState {
     /// This instance's peer id and display name, cached from the port.
     pub own_id: String,
     pub name: String,
-    /// The rate to revert to on unfollow (ADR-0047 revert pattern): the rate held when
-    /// the follow started.
-    pub held_rate: f32,
     /// The phase-control mode, mirrored into the view's badge state.
     pub mode: PhaseState,
     /// The latest signed phase error in milliseconds, for the badge.
@@ -76,7 +73,6 @@ impl Default for SyncState {
             notice: None,
             own_id: String::new(),
             name: String::new(),
-            held_rate: 1.0,
             mode: PhaseState::Hidden,
             phase_ms: None,
             own_pos: None,

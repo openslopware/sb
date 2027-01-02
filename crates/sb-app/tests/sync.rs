@@ -189,13 +189,24 @@ fn a_cycle_is_refused_with_a_notice() {
 }
 
 #[test]
-fn unfollow_reverts_to_the_held_rate() {
+fn unfollow_keeps_the_tempo_matched_rate() {
     let mut h = playing_at(0);
-    h.act(Action::SetRate(1.5));
-    h.player.take_calls();
-    let peer = leader(&h, 120.0, 0.0, PeerTransport::Playing);
+    // Leader at 150 BPM: the tempo match is a rate of 1.25 on our 120 BPM grid.
+    let peer = leader(&h, 150.0, 0.0, PeerTransport::Paused);
     emit_peer(&mut h, peer);
     h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.player.take_calls();
+    h.advance_ms(60);
+    h.tick();
+    let rates = rate_calls(&h);
+    assert!(
+        rates.iter().any(|r| (*r - 1.25).abs() < 1e-4),
+        "tempo match applied while following: {rates:?}"
+    );
+    assert!(
+        (h.view().now_playing.as_ref().unwrap().rate - 1.25).abs() < 1e-4,
+        "the follow moved the rate to the tempo-matched value"
+    );
     h.player.take_calls();
     h.act(Action::SelectSyncPeer(None));
     assert_eq!(
@@ -203,10 +214,14 @@ fn unfollow_reverts_to_the_held_rate() {
         Some(&SyncPeersCall::Follow(None)),
         "the unfollow is broadcast"
     );
+    assert_eq!(
+        rate_calls(&h),
+        [],
+        "unfollow sets no rate: the tempo-matched rate is kept, not reverted"
+    );
     assert!(
-        rate_calls(&h).contains(&1.5),
-        "the rate reverts to the held rate: {:?}",
-        rate_calls(&h)
+        (h.view().now_playing.as_ref().unwrap().rate - 1.25).abs() < 1e-4,
+        "the rate stays at the tempo-matched value after unfollow"
     );
     assert_eq!(h.view().sync.pill, "sync: off");
 }

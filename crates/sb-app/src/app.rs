@@ -182,8 +182,8 @@ impl OutputState {
 
 /// The tempo pane's state machine (ADR-0043, extended by ADR-0044; presented as a pane
 /// inside the player region since ADR-0047, formerly the tap-tempo modal). Independent of
-/// [`Mode`]: the state survives hiding and re-showing the pane, which only stops the capture,
-/// reverts a tracked rate and resets flag and source (ADR-0047).
+/// [`Mode`]: the state survives hiding and re-showing the pane, which only stops the capture
+/// and resets flag and source, keeping the current rate (ADR-0047, amended 2027-01).
 struct TempoState {
     /// The active tempo source; a hidden pane is always back in `Tap`.
     source: TempoSource,
@@ -211,12 +211,6 @@ struct TempoState {
     reading: Option<(f32, f32)>,
     /// A domain notice, such as the live input failing to start.
     notice: Option<String>,
-    /// The rate a tracked-rate revert returns to (ADR-0044): the rate held when tracking
-    /// started — the last rate set outside tracking (the rate control, Enter with the flag
-    /// off, a fresh load's 1.0), re-captured when the flag turns on. Tracking the rate
-    /// (rather than capturing it once when the pane is shown) keeps the revert correct
-    /// while the pane stays visible across rate changes.
-    held_rate: f32,
 }
 
 impl Default for TempoState {
@@ -231,7 +225,6 @@ impl Default for TempoState {
             history: VecDeque::new(),
             reading: None,
             notice: None,
-            held_rate: 1.0,
         }
     }
 }
@@ -1042,9 +1035,9 @@ impl App {
 
     /// Hides a toggleable view and persists the change (ADR-0047). Hiding the focused pane
     /// moves focus to the next visible pane in the order Tree, Shelves, Tempo. Hiding the
-    /// tempo pane stops its capture, reverts the rate when the auto-apply flag is on, and
-    /// resets flag and source to off/Tap, preserving the tap series and the reading
-    /// history; hiding the tree pane clears the search focus but keeps the term filtering.
+    /// tempo pane stops its capture, keeps the current rate, and resets flag and source to
+    /// off/Tap, preserving the tap series and the reading history; hiding the tree pane
+    /// clears the search focus but keeps the term filtering.
     fn hide_pane(&mut self, pane: Pane) {
         match pane {
             Pane::Tree => {
@@ -1139,9 +1132,6 @@ impl App {
             started: play,
             origin,
         });
-        // The player resets its rate per load; the held rate a live-apply revert returns
-        // to follows (ADR-0044, ADR-0047).
-        self.tempo.held_rate = 1.0;
     }
 
     fn play_from_start(&mut self, path: PathBuf, origin: Origin) {
@@ -1347,10 +1337,9 @@ impl App {
     }
 
     /// Toggles the auto-apply flag (ADR-0047 amendment), resolved while the pane is visible
-    /// whatever the focus. Turning it on re-captures the held rate — the revert reference —
-    /// and applies a computable rate at once (the tapped estimate in Tap, the latest
-    /// reading in Ext); turning it off keeps the current rate and stops tracking, while the
-    /// capture runs on in Ext.
+    /// whatever the focus. Turning it on applies a computable rate at once (the tapped
+    /// estimate in Tap, the latest reading in Ext); turning it off keeps the current rate
+    /// and stops tracking, while the capture runs on in Ext.
     fn toggle_auto_apply(&mut self) {
         if !self.views.tempo {
             return;
@@ -1360,7 +1349,6 @@ impl App {
             // Turning off keeps the current rate; tracking simply stops.
             return;
         }
-        self.tempo.held_rate = self.current.as_ref().map_or(1.0, |cur| cur.rate);
         if let Some(rate) = self.estimated_rate() {
             self.set_rate(rate);
         }
@@ -1379,7 +1367,7 @@ impl App {
     }
 
     /// Esc while the tempo pane holds focus (ADR-0047): a full reset — stop the capture,
-    /// revert the rate when the flag is on, clear the tap series, the tap graphs and the
+    /// keep the current rate, clear the tap series, the tap graphs and the
     /// live rings, back to the Tap source with the flag off — but the pane stays visible.
     fn cancel_tempo(&mut self) {
         self.stop_tempo_tracking();
@@ -1391,16 +1379,12 @@ impl App {
         self.tempo.reading = None;
     }
 
-    /// Stops tempo tracking: reverts the rate to the rate held when tracking started when
-    /// the auto-apply flag is on (ADR-0044's revert, keyed on the flag since the ADR-0047
-    /// amendment), stops the capture and clears the notice when the Ext source is active,
+    /// Stops tempo tracking: keeps the current rate — stopping never resets the tempo
+    /// (ADR-0053 decision 7 as amended 2027-01, applied here so the pane and sync cannot
+    /// diverge) — stops the capture and clears the notice when the Ext source is active,
     /// and resets source and flag to Tap/off. Shared by hiding the pane (which keeps the
     /// tap series and the rings, ADR-0047) and Esc in the focused pane (which clears them).
     fn stop_tempo_tracking(&mut self) {
-        if self.tempo.auto_apply {
-            let held_rate = self.tempo.held_rate;
-            self.set_rate(held_rate);
-        }
         if self.tempo.source == TempoSource::Ext {
             self.ports.live_input.stop();
             self.tempo.notice = None;
@@ -1414,8 +1398,8 @@ impl App {
     /// session — empty rings and notice, then `start`; failures arrive as `LiveInputError`
     /// events, which become the notice. Leaving Ext stops the capture and clears the notice,
     /// so Tap stays unaffected. The tap series is preserved across switches, the auto-apply
-    /// flag persists, and no revert happens: if tracking stops with the switch, the rate
-    /// simply stays (ADR-0047 amendment). Ignored while the pane is hidden.
+    /// flag persists, and no rate change happens: if tracking stops with the switch, the
+    /// rate simply stays. Ignored while the pane is hidden.
     fn select_tempo_source(&mut self, source: TempoSource) {
         if !self.views.tempo || self.tempo.source == source {
             return;
@@ -1597,7 +1581,6 @@ impl App {
                     return;
                 }
                 self.sync.follow = Some(id.clone());
-                self.sync.held_rate = self.current.as_ref().map_or(1.0, |c| c.rate);
                 self.sync.mode = PhaseState::Aligning;
                 self.ports.sync.follow(Some(&id));
                 // Snap an active loop to the beat grid so its wraps preserve phase.
@@ -1607,12 +1590,11 @@ impl App {
         }
     }
 
-    /// Unfollows (ADR-0053): the rate reverts to the held rate (ADR-0047 revert pattern).
+    /// Unfollows (ADR-0053, decision 7 as amended 2027-01): the current rate is kept — the
+    /// tempo-matched rate stays instead of jumping back to a rate held at follow time.
     fn unfollow_sync(&mut self) {
         if self.sync.follow.take().is_some() {
             self.ports.sync.follow(None);
-            let held = self.sync.held_rate;
-            self.set_rate(held);
         }
         self.sync.mode = PhaseState::Hidden;
         self.sync.phase_ms = None;
@@ -2143,9 +2125,7 @@ impl App {
 
     /// Sets the manual playback rate (ADR-0040): source frames per output frame, pitch
     /// following speed. Clamped to the range the `Player` port accepts; forwarded at once
-    /// so the heard audio and the drawn playhead stay together. A rate set while the
-    /// auto-apply flag is off becomes the held rate a tracked-rate revert returns to
-    /// (ADR-0044, ADR-0047); tracking sets (flag on) leave it alone.
+    /// so the heard audio and the drawn playhead stay together.
     fn set_rate(&mut self, rate: f32) {
         let rate = rate.clamp(MIN_RATE, MAX_RATE);
         // A manual rate change while following breaks the follow (ADR-0053): explicit
@@ -2157,9 +2137,6 @@ impl App {
             return;
         };
         cur.rate = rate;
-        if !self.tempo.auto_apply {
-            self.tempo.held_rate = rate;
-        }
         self.ports.player.set_rate(rate);
     }
 
