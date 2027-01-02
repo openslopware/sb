@@ -243,8 +243,9 @@ pub struct NowPlaying {
     /// At most one reading per [`Basis`](crate::Basis), the `Signal` reading first.
     pub tempo: Vec<TempoReading>,
     /// The fitted global beat grid of ADR-0054 when its whole-track gate passed;
-    /// the waveform's grid mode draws it as the bottom ruler. `None` when the gate
-    /// rejected the track or the fit has not been computed yet.
+    /// the waveform's top ruler draws it while it exists, and grid mode also draws it
+    /// as the bottom ruler. `None` when the gate rejected the track or the fit has not
+    /// been computed yet.
     pub fitted_grid: Option<FittedGrid>,
     /// The player's decoded audio of this file, for zoomed detail (ADR-0015).
     pub pcm: Option<Pcm>,
