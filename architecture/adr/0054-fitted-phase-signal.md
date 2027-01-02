@@ -6,7 +6,10 @@
   listening test on the Gridlok album before acceptance); amended 2027-01-01
   (decision 6: displayed markers now draw the fitted grid as the waveform's
   bottom ruler in grid mode, per ADR-0034's 2027-01-01 amendment — see the
-  amendment section below)
+  amendment section below); amended 2027-01-02 (retry mechanisms: metrical-level
+  and intro/outro-trim retries, corpus-validated on all 16,107 library tracks;
+  beat-level reference derivation for level rescues; option A extrapolation —
+  see the amendment section below)
 - Date: 2027-01-01
 - View: adr_0054 (`architecture/images/adr/adr_0054.png`)
 - Builds on: ADR-0017 and ADR-0034 (tempo readings and beat grids), ADR-0053
@@ -151,3 +154,53 @@ into unconfident spans was removed at the same time (ADR-0034's 2027-01-01
 amendment). When the gate rejected the track, the bottom stays empty. The fitted
 grid reaches the frontend as `NowPlaying.fitted_grid`, filled by sb-app from its
 per-track fit cache.
+
+## Amendment (2027-01-02): retry mechanisms — metrical levels and intro/outro trims
+
+Corpus-validated on all 16,107 library tracks (offline scan against the real
+index facets, per-track sample rates), then implemented in
+`TempoMap::fit_phase_signal` with the user's confirmed semantics. On gate
+failure the fit retries, in order:
+
+1. **Metrical levels** (`FIT_LEVEL_RATIOS` = 2, ½, 1.5, ⅔, 4/3, ¾, 3, 4; first
+   pass wins): the search center scaled by the ratio, fitting at that metrical
+   level — for tracks whose spans are rated at a different metrical level than
+   the pulse their grid origins explain (double/half time, 4:3 metric
+   modulations). Corpus: 3,486 of 9,417 rejections rescued (acceptance 41.5% →
+   63.2%), dominated by M=2 (2,890 — the analyzer locks half-time on a large
+   share of the library), then M=3 (320), M=4 (259, the tatum family);
+   near-perfect quality (median coverage 0.99, 95% ≥ 0.8).
+2. **Intro/outro trims** (`FIT_TRIMS` = 5, 10, 15, 20, 25% per end; first pass
+   wins, cap 25%): the first and last fraction of the vote range excluded — for
+   tracks whose ends carry weak or misidentified beat reference (user
+   hypothesis, confirmed). Corpus: 2,370 rescues (acceptance → 56.2%), quality
+   strong at every trim depth (median coverage ~0.92).
+
+Combined, either mechanism rescues 4,251 of the 9,417 original rejections →
+**67.9% library acceptance**; 5,166 tracks resist both. A combined trim×level
+scan was not run (future work if the remaining rejections matter).
+
+**Reference level (user-confirmed recommendation):** the fit runs at whatever
+level explains the votes (the tatum for 4:3 tracks), but the returned grid's
+primary fields are the **reference at the track's beat level**: direct and trim
+fits keep their own grid; level rescues derive the beat-level grid — period
+from the median span tempo, origin mode-sought from the votes folded at that
+period (the majority section's phase) — so the sync reference and the bottom
+ruler stay at musical density and both instances derive it deterministically.
+`FittedGrid` gains `fit_ratio`/`fit_trim`/`fit_bpm` diagnostics; the gate
+statistics (`coverage`, `spread_beats`, `min_quarter_coverage`) are those of the
+fit that produced the grid (fit level for ratio rescues).
+
+**Option A extrapolation (user-confirmed):** the grid applies to the whole
+track, including trimmed intro/outro regions and sections at other metrical
+levels — the reference is a deterministic function of the map, so instances
+stay comparable; musical correctness outside the trusted region is accepted as
+a known limitation (the alternative, restricting the reference to the trusted
+range, was considered and set aside by the user).
+
+**Performance:** the mode-seeking origin scan was rewritten as sorted-phase
+window queries (same semantics, ~8× faster) because retries multiply the fit
+cost; worst case is ~14 fit attempts per track, measured ~53 ms in debug builds
+on a 256-span track, cached per track path (cap 32) in sb-app. Direct accepts
+are bit-identical to the pre-amendment behavior; the corpus re-scan diffs
+verdicts against the pre-amendment scans to prove equivalence.

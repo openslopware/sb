@@ -55,11 +55,12 @@ pub(crate) struct SyncState {
     /// Deadlines for the throttled publish and control steps.
     pub next_publish: Option<Instant>,
     pub next_control: Option<Instant>,
-    /// The fitted phase signals cached per track path (ADR-0054); a `None` fit means
-    /// the gate rejected the track and the chained map remains the reference.
-    /// Recomputed on load and tempo facets; bounded so preview scrolling cannot
+    /// The fitted phase signals cached per track path (ADR-0054): (tempo-map
+    /// identity, fit) — a `None` fit means no retry produced a grid and the
+    /// chained map remains the reference. Recomputed on load and tempo facets
+    /// only when the map identity changed; bounded so preview scrolling cannot
     /// grow it without limit.
-    pub fit_cache: HashMap<PathBuf, Option<FittedGrid>>,
+    pub fit_cache: HashMap<PathBuf, (usize, Option<FittedGrid>)>,
 }
 
 /// The most track fits kept in `SyncState::fit_cache` (ADR-0054).

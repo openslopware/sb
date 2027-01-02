@@ -1680,7 +1680,7 @@ impl App {
             .sync
             .fit_cache
             .get(&cur.path)
-            .and_then(|fit| fit.as_ref());
+            .and_then(|(_, fit)| fit.as_ref());
         let grid = sync::grid_at(&cur.tempo, at, self.sync_grid(sample_rate), fit)?;
         Some((grid, frames, sample_rate))
     }
@@ -1697,23 +1697,39 @@ impl App {
         };
         let path = cur.path.clone();
         let readings = cur.tempo.clone();
+        let signal = readings.iter().find(|r| r.tempo.basis == Basis::Signal);
+        let map_ptr = signal
+            .and_then(|r| r.tempo.map.as_ref())
+            .map_or(0, |m| std::sync::Arc::as_ptr(m) as usize);
+        if self
+            .sync
+            .fit_cache
+            .get(&path)
+            .is_some_and(|(ptr, _)| *ptr == map_ptr)
+        {
+            return; // same tempo map already fitted
+        }
         let started = std::time::Instant::now();
-        let fit = readings
-            .iter()
-            .find(|r| r.tempo.basis == Basis::Signal)
+        let fit = signal
             .and_then(|r| r.tempo.map.as_ref())
             .and_then(|map| map.fit_phase_signal(sample_rate, hold::MIN_CONFIDENCE));
         log::debug!(target: "sync", "fit {path:?} ({:?}): {}", started.elapsed(), match &fit {
             Some(f) => format!(
-                "accepted bpm={:.3} coverage={:.2} spread={:.4} min_quarter={:.2}",
-                f.bpm, f.coverage, f.spread_beats, f.min_quarter_coverage
+                "accepted bpm={:.3} coverage={:.2} spread={:.4} min_quarter={:.2} ratio={:.3} trim={:.2} fit_bpm={:.1}",
+                f.bpm,
+                f.coverage,
+                f.spread_beats,
+                f.min_quarter_coverage,
+                f.fit_ratio,
+                f.fit_trim,
+                f.fit_bpm
             ),
             None => "rejected (gate or no grid)".to_owned(),
         });
         if self.sync.fit_cache.len() >= sync::FIT_CACHE_CAP {
             self.sync.fit_cache.clear();
         }
-        self.sync.fit_cache.insert(path, fit);
+        self.sync.fit_cache.insert(path, (map_ptr, fit));
     }
 
     /// Jump-aligns to the followed peer (ADR-0053): while both play, seeks to the nearest
@@ -3714,7 +3730,14 @@ impl App {
                     .get(&cur.path)
                     .copied()
                     .filter(|_| self.settings.looping),
-                ..now_playing(cur, self.sync.fit_cache.get(&cur.path).copied().flatten())
+                ..now_playing(
+                    cur,
+                    self.sync
+                        .fit_cache
+                        .get(&cur.path)
+                        .copied()
+                        .and_then(|(_, fit)| fit),
+                )
             }),
             modal,
             tempo,

@@ -1505,6 +1505,9 @@ fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
         coverage: 0.9,
         spread_beats: 0.01,
         min_quarter_coverage: 0.8,
+        fit_ratio: 1.0,
+        fit_trim: 0.0,
+        fit_bpm: 600.0,
     };
     let bottom_ticks = |grid_mode: bool, fitted: Option<FittedGrid>| {
         let mut view = unconfident_gap_view(grid_mode, Some(1.0), false);
