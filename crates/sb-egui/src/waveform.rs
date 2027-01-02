@@ -1,8 +1,11 @@
 //! The waveform painter: min/max columns, band envelopes or a sample line, a playhead and a
 //! loading placeholder; for a zoomed view also the minimap window and the visible range's times.
 
+use std::ops::Range;
+
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rangef, Rect, Stroke, StrokeKind, pos2};
 
+use sb_core::analysis::FIT_TAU_BEATS;
 use sb_core::{FittedGrid, Frame, PeakBucket, Region, TempoMap};
 
 use crate::detail::Picture;
@@ -299,29 +302,140 @@ fn beat_stride(px_per_beat: f64) -> u32 {
     stride
 }
 
-/// Beat marker modes (ADR-0034 amendments): grid mode draws the fitted global grid
-/// (ADR-0054) as a ruler along the bottom edge; offbeat shifts every grid by half a
-/// beat. The old grid-mode extrapolation into below-floor spans was removed by
-/// ADR-0034's 2027-01-01 amendment.
+/// Beat marker modes (ADR-0034 amendments): while the fit gate passed, `fitted` is the
+/// top ruler's grid source, and grid mode also draws it as a ruler along the bottom
+/// edge; offbeat shifts every grid by half a beat. The old grid-mode extrapolation
+/// into below-floor spans was removed by ADR-0034's 2027-01-01 amendment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BeatModes {
-    /// Draw the fitted global grid as the bottom ruler (the grid-mode toggle).
+    /// Also draw the fitted global grid as the bottom ruler (the grid-mode toggle).
     pub grid: bool,
     /// In beats; 0.5 for the offbeat toggle.
     pub phase_shift: f64,
-    /// The fitted global grid (ADR-0054) when its gate passed; drawn as the bottom
-    /// ruler while `grid` is set.
+    /// The fitted global grid (ADR-0054) when its gate passed: the top ruler's grid
+    /// source while it exists, and the bottom ruler while `grid` is set.
     pub fitted: Option<FittedGrid>,
 }
 
-/// Beat markers (ADR-0034) with per-section level of detail: each confident span is thinned by
-/// its own tempo — a ruler tick at every grid beat when they fit, then every fourth beat (bars),
-/// every 4 bars, 16 bars and so on, by powers of four — so one section's crowding never hides or
-/// over-densifies another's markers, and a section's markers stay the same as the playhead moves
-/// through other sections. Spans below the confidence floor contribute no markers. When
-/// `modes.grid` is set and `modes.fitted` is given, the fitted global grid (ADR-0054) is drawn
-/// as a second ruler along the bottom edge (ADR-0034 amendment 2027-01-01). `modes.phase_shift`
-/// moves every grid by that many beats (the offbeat toggle).
+/// One ruler tick: a grid beat to mark, thinned by its grid's own tempo. `deviation`
+/// marks the disagreement overlay — a per-span primary that sits more than
+/// [`FIT_TAU_BEATS`] off the fitted grid, drawn dimmed while the fit-derived grid is
+/// the top ruler.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RulerTick {
+    frame: u64,
+    stride: u32,
+    deviation: bool,
+}
+
+/// How much a deviation marker is dimmed against the grid ticks, so analyzer
+/// ambiguity stays visible without dominating the fit-derived ruler.
+const DEVIATION_DIM: f32 = 0.35;
+
+/// The fitted grid's ticks over `range`, thinned per segment by the segment's own
+/// tempo (powers of four, [`beat_stride`]); `px_per_frame` is the view's scale.
+fn fitted_ticks(
+    fit: &FittedGrid,
+    range: Range<u64>,
+    phase_shift: f64,
+    px_per_frame: f64,
+) -> Vec<RulerTick> {
+    let mut ticks = Vec::new();
+    fit.for_each_beat(range, phase_shift, |period, beat| {
+        let stride = beat_stride(period * px_per_frame);
+        if stride != 0 && beat.index % i64::from(stride) == 0 {
+            ticks.push(RulerTick {
+                frame: beat.frame,
+                stride,
+                deviation: false,
+            });
+        }
+    });
+    ticks
+}
+
+/// The per-span primary grid's ticks over `range`, each confident span thinned by
+/// its own tempo (ADR-0034, amendment 2026-12-26); spans below the confidence floor
+/// contribute nothing.
+fn primary_ticks(
+    map: &TempoMap,
+    range: Range<u64>,
+    rate: u32,
+    phase_shift: f64,
+    px_per_frame: f64,
+) -> Vec<RulerTick> {
+    let mut ticks = Vec::new();
+    map.for_each_beat(
+        range,
+        rate,
+        format::MIN_CONFIDENCE,
+        phase_shift,
+        |span, beat| {
+            let stride = beat_stride(span.period_frames(rate) * px_per_frame);
+            if stride != 0 && beat.index % i64::from(stride) == 0 {
+                ticks.push(RulerTick {
+                    frame: beat.frame,
+                    stride,
+                    deviation: false,
+                });
+            }
+        },
+    );
+    ticks
+}
+
+/// Whether a per-span primary beat at `frame` sits more than [`FIT_TAU_BEATS`] from
+/// the nearest fitted grid beat, in beats — the disagreement overlay's threshold.
+/// Both grids carry `phase_shift`, as the displayed markers do.
+fn primary_deviates(fit: &FittedGrid, frame: u64, phase_shift: f64) -> bool {
+    let phase = f64::from(fit.phase_at(frame, phase_shift));
+    phase.min(1.0 - phase) > FIT_TAU_BEATS
+}
+
+/// The top ruler's ticks (the consumption rule): while the fit gate passes (`fit`
+/// given) the ruler draws the fit-derived grid — one steady consensus over the whole
+/// track — and the per-span primaries are hidden except as dimmed deviation markers
+/// where a primary sits more than [`FIT_TAU_BEATS`] off the fit, so analyzer ambiguity
+/// stays visible without dominating. With no fit the per-span primary grid is the
+/// fallback. Each grid is thinned by its own tempo.
+fn top_ruler_ticks(
+    map: &TempoMap,
+    fit: Option<&FittedGrid>,
+    range: Range<u64>,
+    rate: u32,
+    phase_shift: f64,
+    px_per_frame: f64,
+) -> Vec<RulerTick> {
+    match fit {
+        Some(fit) => {
+            let mut ticks = fitted_ticks(fit, range.clone(), phase_shift, px_per_frame);
+            ticks.extend(
+                primary_ticks(map, range, rate, phase_shift, px_per_frame)
+                    .into_iter()
+                    .filter(|tick| primary_deviates(fit, tick.frame, phase_shift))
+                    .map(|tick| RulerTick {
+                        deviation: true,
+                        ..tick
+                    }),
+            );
+            ticks
+        }
+        None => primary_ticks(map, range, rate, phase_shift, px_per_frame),
+    }
+}
+
+/// Beat markers (ADR-0034) with per-grid level of detail: each grid is thinned by its
+/// own tempo — a ruler tick at every grid beat when they fit, then every fourth beat
+/// (bars), every 4 bars, 16 bars and so on, by powers of four — so one section's
+/// crowding never hides or over-densifies another's markers, and a section's markers
+/// stay the same as the playhead moves through other sections. The top ruler's grid
+/// source is the consumption rule: the fit-derived grid while the fit gate passed
+/// (`modes.fitted`, ADR-0054), with the per-span primaries hidden except as dimmed
+/// deviation markers beyond [`FIT_TAU_BEATS`]; the per-span primary grid when no fit
+/// exists, where spans below the confidence floor contribute no markers. When
+/// `modes.grid` is set and `modes.fitted` is given, the fitted global grid is also
+/// drawn as a second ruler along the bottom edge (ADR-0034 amendment 2027-01-01).
+/// `modes.phase_shift` moves every grid by that many beats (the offbeat toggle).
 pub(crate) fn paint_beats(
     painter: &Painter,
     rect: Rect,
@@ -332,33 +446,34 @@ pub(crate) fn paint_beats(
     colors: &Colors,
 ) {
     let range = (visible.start.max(0.0) as u64)..(visible.end().max(0.0) as u64);
-    map.for_each_beat(
+    let px_per_frame = f64::from(rect.width()) / visible.frames;
+    for tick in top_ruler_ticks(
+        map,
+        modes.fitted.as_ref(),
         range,
         rate,
-        format::MIN_CONFIDENCE,
         modes.phase_shift,
-        |span, beat| {
-            // Each span is thinned by its own tempo (ADR-0034, amendment 2026-12-26).
-            let px_per_beat = f64::from(rect.width()) * span.period_frames(rate) / visible.frames;
-            let stride = beat_stride(px_per_beat);
-            if stride == 0 || beat.index % i64::from(stride) != 0 {
-                return;
-            }
-            let x = visible.x_of(beat.frame as f64, rect.left(), rect.width());
-            if !rect.x_range().contains(x) {
-                return;
-            }
-            // A ruler along the top: short ticks for beats, longer ones for bars and coarser.
-            let depth = if stride == 1 { 0.12 } else { 0.3 };
-            painter.line_segment(
-                [
-                    pos2(x, rect.top()),
-                    pos2(x, rect.top() + rect.height() * depth),
-                ],
-                Stroke::new(1.0, colors.beat),
-            );
-        },
-    );
+        px_per_frame,
+    ) {
+        let x = visible.x_of(tick.frame as f64, rect.left(), rect.width());
+        if !rect.x_range().contains(x) {
+            continue;
+        }
+        // A ruler along the top: short ticks for beats, longer ones for bars and coarser.
+        let depth = if tick.stride == 1 { 0.12 } else { 0.3 };
+        let color = if tick.deviation {
+            colors.beat.gamma_multiply(DEVIATION_DIM)
+        } else {
+            colors.beat
+        };
+        painter.line_segment(
+            [
+                pos2(x, rect.top()),
+                pos2(x, rect.top() + rect.height() * depth),
+            ],
+            Stroke::new(1.0, color),
+        );
+    }
     if modes.grid
         && let Some(fit) = modes.fitted
     {
@@ -379,18 +494,13 @@ fn paint_fitted_ruler(
     colors: &Colors,
 ) {
     let range = (visible.start.max(0.0) as u64)..(visible.end().max(0.0) as u64);
-    fit.for_each_beat(range, phase_shift, |period, beat| {
-        // Thin per segment: each segment's own tempo sets the tick spacing.
-        let px_per_beat = f64::from(rect.width()) * period / visible.frames;
-        let stride = beat_stride(px_per_beat);
-        if stride == 0 || beat.index % i64::from(stride) != 0 {
-            return;
-        }
-        let x = visible.x_of(beat.frame as f64, rect.left(), rect.width());
+    let px_per_frame = f64::from(rect.width()) / visible.frames;
+    for tick in fitted_ticks(fit, range, phase_shift, px_per_frame) {
+        let x = visible.x_of(tick.frame as f64, rect.left(), rect.width());
         if !rect.x_range().contains(x) {
-            return;
+            continue;
         }
-        let depth = if stride == 1 { 0.12 } else { 0.3 };
+        let depth = if tick.stride == 1 { 0.12 } else { 0.3 };
         painter.line_segment(
             [
                 pos2(x, rect.bottom()),
@@ -398,7 +508,7 @@ fn paint_fitted_ruler(
             ],
             Stroke::new(1.0, colors.beat),
         );
-    });
+    }
 }
 
 /// Shades `region` lightly, with a line at each end in view.
@@ -447,6 +557,7 @@ pub(crate) fn paint_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sb_core::{BeatPhase, TempoSpan};
 
     const TOTAL: f64 = 100_000.0;
     const LEFT: f32 = 10.0;
@@ -471,6 +582,115 @@ mod tests {
         assert_eq!(beat_stride(0.3), 64, "every 16 bars");
         assert_eq!(beat_stride(0.0), 0, "nothing drawable");
         assert_eq!(beat_stride(f64::NAN), 0);
+    }
+
+    /// One confident span at 112.5 BPM (a binary-exact 25600-frame beat at 48 kHz)
+    /// whose primary grid starts `offset` frames into the span.
+    fn span(offset: f32) -> TempoMap {
+        TempoMap {
+            spans: vec![TempoSpan {
+                start: 0,
+                bpm: 112.5,
+                confidence: 1.0,
+                beat: Some(BeatPhase {
+                    offset,
+                    confidence: 1.0,
+                }),
+                candidates: Vec::new(),
+            }],
+        }
+    }
+
+    /// A fitted grid of one 25600-frame beat starting at `origin_frame`.
+    fn fit(origin_frame: f64) -> FittedGrid {
+        FittedGrid {
+            period_frames: 25_600.0,
+            origin_frame,
+            bpm: 112.5,
+            coverage: 1.0,
+            spread_beats: 0.0,
+            min_quarter_coverage: 1.0,
+            fit_ratio: 1.0,
+            fit_trim: 0.0,
+            fit_bpm: 112.5,
+            segments: None,
+        }
+    }
+
+    /// Four beats over the range, at a scale that keeps every beat drawable.
+    const RANGE: Range<u64> = 0..102_400;
+    const PX_PER_FRAME: f64 = 0.001;
+
+    fn frames(ticks: &[RulerTick], deviation: bool) -> Vec<u64> {
+        ticks
+            .iter()
+            .filter(|t| t.deviation == deviation)
+            .map(|t| t.frame)
+            .collect()
+    }
+
+    #[test]
+    fn the_top_ruler_falls_back_to_the_per_span_primary_without_a_fit() {
+        let ticks = top_ruler_ticks(&span(0.0), None, RANGE, 48_000, 0.0, PX_PER_FRAME);
+        assert_eq!(frames(&ticks, false), [0, 25_600, 51_200, 76_800]);
+        assert!(frames(&ticks, true).is_empty());
+    }
+
+    #[test]
+    fn the_top_ruler_draws_the_fit_grid_while_the_gate_passes() {
+        // The primary sits half a beat off the fit: the ruler follows the fit, and
+        // the deviating primaries stay visible as dimmed markers.
+        let fit = fit(0.0);
+        let ticks = top_ruler_ticks(
+            &span(12_800.0),
+            Some(&fit),
+            RANGE,
+            48_000,
+            0.0,
+            PX_PER_FRAME,
+        );
+        assert_eq!(
+            frames(&ticks, false),
+            [0, 25_600, 51_200, 76_800],
+            "the fit-derived grid is the ruler"
+        );
+        assert_eq!(
+            frames(&ticks, true),
+            [12_800, 38_400, 64_000, 89_600],
+            "the deviating primaries stay visible"
+        );
+    }
+
+    #[test]
+    fn conforming_primaries_are_hidden_while_the_fit_is_the_ruler() {
+        let fit = fit(0.0);
+        let ticks = top_ruler_ticks(&span(0.0), Some(&fit), RANGE, 48_000, 0.0, PX_PER_FRAME);
+        assert_eq!(ticks.len(), 4, "only the fit grid's ticks");
+        assert!(frames(&ticks, true).is_empty());
+        // The offbeat shift moves both grids together: a conforming primary stays hidden.
+        let ticks = top_ruler_ticks(&span(0.0), Some(&fit), RANGE, 48_000, 0.5, PX_PER_FRAME);
+        assert_eq!(frames(&ticks, false), [12_800, 38_400, 64_000, 89_600]);
+        assert!(frames(&ticks, true).is_empty());
+    }
+
+    #[test]
+    fn deviation_markers_start_beyond_the_fit_tolerance() {
+        // Offsets binary-exact in f32: 3/64 beat (1200 frames, inside FIT_TAU_BEATS)
+        // and 13/256 beat (1300 frames, beyond it) of the 25600-frame beat.
+        let fit = fit(0.0);
+        assert!(!primary_deviates(&fit, 1_200, 0.0), "inside the tolerance");
+        assert!(primary_deviates(&fit, 1_300, 0.0), "beyond the tolerance");
+        let ticks = top_ruler_ticks(&span(1_200.0), Some(&fit), RANGE, 48_000, 0.0, PX_PER_FRAME);
+        assert!(
+            frames(&ticks, true).is_empty(),
+            "a primary within TAU stays hidden"
+        );
+        let ticks = top_ruler_ticks(&span(1_300.0), Some(&fit), RANGE, 48_000, 0.0, PX_PER_FRAME);
+        assert_eq!(
+            frames(&ticks, true),
+            [1_300, 26_900, 52_500, 78_100],
+            "a primary beyond TAU is marked"
+        );
     }
 
     #[test]

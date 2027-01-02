@@ -79,9 +79,10 @@ pub struct TempoSpan {
     pub bpm: f32,
     /// In `0.0..=1.0`.
     pub confidence: f32,
-    /// The span's primary beat grid (ADR-0034); `None` for maps without one. This is the
-    /// consumption rule for the top ruler and the chained sync fallback (ADR-0056): the
-    /// best-scoring candidate grid.
+    /// The span's primary beat grid (ADR-0034); `None` for maps without one: the
+    /// best-scoring candidate grid (ADR-0056). The fallback consumption rule when no
+    /// fitted grid exists for the track — the top ruler draws the fit-derived grid
+    /// while the fit gate passes (ADR-0054) — and the chained sync fallback.
     pub beat: Option<BeatPhase>,
     /// The span's top-N candidate grids (ADR-0056), best-scoring first. A window's phase-score
     /// landscape is multimodal in real music — beat against offbeat, or rival tatum positions —

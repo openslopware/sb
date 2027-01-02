@@ -2266,7 +2266,8 @@ fn transport(
         && let Some(map) = reading.tempo.map.as_deref()
     {
         // The offbeat toggle shifts every grid by half a beat (ADR-0034 amendment);
-        // grid mode draws the fitted global grid (ADR-0054) as the bottom ruler.
+        // while a fit exists the top ruler draws the fit-derived grid, and grid mode
+        // also draws the fitted global grid (ADR-0054) as the bottom ruler.
         let modes = waveform::BeatModes {
             grid: view.grid_mode,
             phase_shift: if view.offbeat { 0.5 } else { 0.0 },
