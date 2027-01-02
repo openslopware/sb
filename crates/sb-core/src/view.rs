@@ -511,10 +511,13 @@ pub struct TempoPane {
     /// lower plot's reference line.
     pub track_bpm: Option<f32>,
     /// The rate the apply key applies when the flag is off, or the currently tracked
-    /// rate when it is on: source ÷ track, clamped to the port range. `None` when no
-    /// estimate or no track tempo exists — the apply key then applies nothing. The rate
-    /// preview renders only this factor: the track BPM is the lower plot's reference
-    /// line and the corrected target BPM equals the detected BPM shown in the pill.
+    /// rate when it is on: source·k ÷ track at the closest metrical ratio k in
+    /// {1, 1/2, 2} minimizing |source·k − track| — the source heard at 1:1, half-time
+    /// or double-time — clamped to the port range after the choice. `None` when no
+    /// estimate or no track tempo exists — the apply key then applies nothing. The
+    /// rate preview renders only this factor: the track BPM is the lower plot's
+    /// reference line and the corrected target BPM equals the detected BPM shown in
+    /// the pill.
     pub rate: Option<f32>,
     /// A domain notice, such as the live input failing to start (ADR-0044).
     pub notice: Option<String>,
