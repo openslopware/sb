@@ -1497,12 +1497,12 @@ fn beat_markers_survive_the_playhead_entering_an_unconfident_section() {
     );
 }
 
-#[test]
-fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
-    // 600 BPM at 44.1 kHz is a 4410-frame beat; the fitted grid starts at frame 0.
-    let fit = FittedGrid {
+/// The fitted grid of the ruler tests: 600 BPM at 44.1 kHz is a 4410-frame beat,
+/// starting at `origin_frame`.
+fn fitted_grid_at(origin_frame: f64) -> FittedGrid {
+    FittedGrid {
         period_frames: 4410.0,
-        origin_frame: 0.0,
+        origin_frame,
         bpm: 600.0,
         coverage: 0.9,
         spread_beats: 0.01,
@@ -1511,7 +1511,11 @@ fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
         fit_trim: 0.0,
         fit_bpm: 600.0,
         segments: None,
-    };
+    }
+}
+
+#[test]
+fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
     let bottom_ticks = |grid_mode: bool, fitted: Option<FittedGrid>| {
         let mut view = unconfident_gap_view(grid_mode, Some(1.0), false);
         view.now_playing.as_mut().unwrap().fitted_grid = fitted;
@@ -1521,22 +1525,47 @@ fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
         let marks = fitted_tick_marks(&output, wave);
         (marks.len(), beat_ticks(&output, wave))
     };
-    // Grid mode on with a fit: bottom ruler drawn, top markers unchanged (3).
-    let (bottom, top) = bottom_ticks(true, Some(fit.clone()));
+    // Grid mode on with a fit: bottom ruler drawn.
+    let (bottom, top) = bottom_ticks(true, Some(fitted_grid_at(0.0)));
     assert!(
         bottom > 0,
         "the fitted ruler draws ticks along the bottom edge"
     );
+    // The top ruler draws the fit-derived grid while the gate passes: it spans the
+    // whole visible range, including the unconfident half the per-span primaries
+    // skip, and the conforming primaries add no deviation markers.
+    assert_eq!(top, 10, "the top ruler draws the fit-derived grid: {top}");
+    // Grid mode off: no bottom ruler even with a fit.
+    let (bottom, _) = bottom_ticks(false, Some(fitted_grid_at(0.0)));
+    assert_eq!(bottom, 0, "grid mode off: no bottom ruler");
+    // No fit (the gate rejected the track): nothing at the bottom, however the
+    // toggle, and the top ruler falls back to the confident spans' primary markers.
+    let (bottom, top) = bottom_ticks(true, None);
+    assert_eq!(bottom, 0, "no fit: the bottom stays empty");
     assert_eq!(
         top, 3,
-        "the top ruler keeps the confident spans' markers: {top}"
+        "no fit: the top ruler falls back to the primaries: {top}"
     );
-    // Grid mode off: no bottom ruler even with a fit.
-    let (bottom, _) = bottom_ticks(false, Some(fit.clone()));
-    assert_eq!(bottom, 0, "grid mode off: no bottom ruler");
-    // No fit (the gate rejected the track): nothing at the bottom, however the toggle.
-    let (bottom, _) = bottom_ticks(true, None);
-    assert_eq!(bottom, 0, "no fit: the bottom stays empty");
+}
+
+/// The disagreement overlay: while the fit gate passes, a per-span primary that
+/// deviates from the fit by more than the fit tolerance stays visible as a dimmed
+/// marker on the top ruler.
+#[test]
+fn the_top_ruler_marks_primaries_that_deviate_from_the_fit() {
+    // The fit sits half a beat (2205 frames) off the confident span's primary grid.
+    let mut view = unconfident_gap_view(false, Some(1.0), false);
+    view.now_playing.as_mut().unwrap().fitted_grid = Some(fitted_grid_at(2205.0));
+    let mut h = Harness::showing(view);
+    let wave = h.rect(Id::unique(WAVEFORM_ID));
+    let output = h.frame(vec![]);
+    // The fit-derived grid draws 10 ticks across the visible range; the confident
+    // span's 3 in-view primary beats each sit half a beat off it and draw as markers.
+    assert_eq!(
+        beat_ticks(&output, wave),
+        13,
+        "fit grid ticks plus deviation markers"
+    );
 }
 
 /// The source frame a screen x maps to, for a whole-file view centred on `position`.
