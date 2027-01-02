@@ -4,12 +4,13 @@
 > the player region; and (b) the three-source model (Decision 1's Tap/Live/Live-apply sources
 > and Decision 6's per-source apply semantics) — [ADR-0047](0047-toggleable-view-panes.md)
 > replaces it with two sources (Tap, Ext) plus an independent auto-apply flag. The live
-> capture mechanism (Decisions 2–4) and the revert mechanism stand, the revert now keyed on
-> the flag. Body unchanged for history.
+> capture mechanism (Decisions 2–4) stands; the revert mechanism no longer stands — stopping
+> tracking keeps the current rate (ADR-0047's status-line amendment, 2027-01). Body unchanged
+> for history.
 
 # ADR-0044: Live input beat detection as a tempo source for the rate match
 
-- Status: superseded in part by ADR-0047 (modal presentation and the three-source model; the live capture mechanism and the revert mechanism stand, the revert now keyed on the flag)
+- Status: superseded in part by ADR-0047 (modal presentation and the three-source model; the live capture mechanism stands — the revert mechanism no longer stands, stopping tracking keeps the current rate per ADR-0047's 2027-01 status-line amendment; decision 6's rate match amended 2027-01-02 by user product decision, with ADR-0053's decision 4 amendment: the detected beat is matched at the closest metrical ratio k in {1, 1/2, 2}, clamped to the port range after the choice)
 - Date: 2026-12-26
 - View: adr_0044 (`architecture/images/adr/adr_0044.png`)
 - Builds on: ADR-0043 (tap tempo — iteration 1 of the tempo match, this is iteration 2),

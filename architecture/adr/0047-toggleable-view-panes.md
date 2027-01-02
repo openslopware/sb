@@ -4,7 +4,11 @@
   ADR-0053's decision 7 amendment: the held-rate re-capture and the hide/cancel rate
   revert are removed — stopping tempo tracking, by hiding the pane or cancel, keeps the
   current rate, so the tempo pane and player sync cannot diverge; the revert mechanism
-  inherited from ADR-0044 no longer stands)
+  inherited from ADR-0044 no longer stands; decision 3 amended again 2027-01-02 by user
+  product decision, with ADR-0053's decision 4 amendment: the tracked rate in both
+  sources matches the tapped or detected beat at the closest metrical ratio k in
+  {1, 1/2, 2} — 1:1, half-time or double-time, not forced 1:1 — clamped to the port
+  range after the choice)
 - Date: 2026-12-29
 - View: adr_0047 (`architecture/images/adr/adr_0047.png`)
 - Supersedes in part: ADR-0046 (the search input's always-visible decision), ADR-0043 (the

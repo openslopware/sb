@@ -3229,7 +3229,7 @@ pub(crate) fn tempo_source_tooltip(pane: &TempoPane, source: TempoSource) -> Str
 /// Known to tests.
 pub(crate) fn tempo_auto_apply_tooltip(pane: &TempoPane) -> String {
     format!(
-        "Auto-apply: while on, the rate follows the tapped or detected beat continuously. Toggle with {}; {} reverts while on.",
+        "Auto-apply: while on, the rate follows the tapped or detected beat continuously. Toggle with {}; {} stops tracking, keeping the current rate.",
         pane.flag, pane.cancel
     )
 }

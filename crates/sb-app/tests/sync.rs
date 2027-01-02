@@ -621,3 +621,269 @@ fn offbeat_shifts_the_published_phase_by_half_a_beat() {
         "offbeat shifts the published phase by half a beat: {plain} -> {shifted}"
     );
 }
+
+/// The tempo match of a paused leader at `bpm` against the 120 BPM grid: the rate the
+/// control loop applies, through the real App.
+fn matched_rate(bpm: f32) -> f32 {
+    let mut h = playing_at(0);
+    let peer = leader(&h, bpm, 0.0, PeerTransport::Paused);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.player.take_calls();
+    h.advance_ms(60);
+    h.tick();
+    h.view().now_playing.as_ref().unwrap().rate
+}
+
+#[test]
+fn the_tempo_match_picks_the_closest_metrical_ratio() {
+    // Ratio-aware matching (ADR-0053 decision 4 amendment 2027-01-02): the leader is
+    // heard at the closest of 1:1, half-time and double-time, not forced 1:1.
+    // Half-time leader: the track keeps its natural rate (old forced match: 0.5).
+    assert!((matched_rate(60.0) - 1.0).abs() < 1e-4, "60 over 120");
+    // Double-time leader: likewise (old forced match: 2.0).
+    assert!((matched_rate(240.0) - 1.0).abs() < 1e-4, "240 over 120");
+    // In between, the plain 1:1 match wins.
+    assert!((matched_rate(90.0) - 0.75).abs() < 1e-4, "90 over 120");
+    assert!((matched_rate(150.0) - 1.25).abs() < 1e-4, "150 over 120");
+    // 200 is closer to the grid at half-time (100 vs 120) than 1:1 (200 vs 120).
+    assert!(
+        (matched_rate(200.0) - 100.0 / 120.0).abs() < 1e-4,
+        "200 over 120"
+    );
+    // Tie at 160 (equidistant at k = 1 and k = 1/2): breaks toward k = 1.
+    assert!(
+        (matched_rate(160.0) - 160.0 / 120.0).abs() < 1e-4,
+        "160 over 120 tie"
+    );
+}
+
+#[test]
+fn the_tempo_match_clamp_interacts_with_the_ratio_choice() {
+    // 30 over 120: double-time gives 60, rate 0.5 — feasible, where the old forced
+    // 1:1 match clamped to MIN_RATE (0.25).
+    assert!((matched_rate(30.0) - 0.5).abs() < 1e-4, "30 over 120");
+    // No candidate rate inside the port range: all clamp to the same bound.
+    assert!((matched_rate(1000.0) - 4.0).abs() < 1e-4, "1000 over 120");
+    assert!((matched_rate(10.0) - 0.25).abs() < 1e-4, "10 over 120");
+}
+
+/// Steps the phase control loop once: 60 ms on, the own position parked at `frame`,
+/// the leader's heartbeat re-emitted at `leader_phase`.
+fn step(h: &mut H, bpm: f32, leader_phase: f32, frame: u64) {
+    h.advance_ms(60);
+    h.player.set_position(Some(Frame(frame)));
+    let peer = leader(h, bpm, leader_phase, PeerTransport::Playing);
+    emit_peer(h, peer);
+}
+
+#[test]
+fn the_phase_hold_tracks_the_k_scaled_leader_phase_double_time() {
+    // Leader at 60 BPM against the 120 BPM grid: k = 2, match rate 1.0. The own
+    // phase advances two own beats per leader beat; the ratio-aware error stays at
+    // zero instead of sawtoothing.
+    let mut h = playing_at(0);
+    let peer = leader(&h, 60.0, 0.0, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.player.take_calls();
+
+    // In step: 60 ms is 0.12 own beats (frame 2880) and 0.06 leader beats.
+    for (frame, leader_phase) in [(2880, 0.06), (5760, 0.12), (8640, 0.18)] {
+        step(&mut h, 60.0, leader_phase, frame);
+        assert_eq!(h.view().sync.phase_state, PhaseState::Locked, "{frame}");
+        let ms = h.view().sync.phase_ms.expect("phase error shown");
+        assert!(ms.abs() <= 10.0, "in step at {frame}: {ms} ms");
+    }
+    assert!(
+        rate_calls(&h).iter().all(|r| (*r - 1.0).abs() < 1e-4),
+        "no offset when in step: {:?}",
+        rate_calls(&h)
+    );
+
+    // Own behind by 0.1 own beats (phase 0.38 against the locked 0.48): speed up,
+    // clamped to +5%, and the error reads real time on the matched 120 BPM period.
+    h.player.take_calls();
+    step(&mut h, 60.0, 0.24, 9120);
+    let rates = rate_calls(&h);
+    assert!(
+        rates.iter().any(|r| (*r - 1.05).abs() < 1e-4),
+        "speed up when behind at k = 2: {rates:?}"
+    );
+    assert_eq!(h.view().sync.phase_state, PhaseState::Drifting);
+    let ms = h.view().sync.phase_ms.expect("phase error shown");
+    assert!((ms + 50.0).abs() < 1.0, "0.1 own beats at 120 BPM: {ms} ms");
+
+    // The hold converges: integrate the own position at the applied rate while the
+    // leader advances; the error decays to locked within a few time constants.
+    let mut frame = 9120u64;
+    let mut leader_phase = 0.24f32;
+    for _ in 0..200 {
+        h.advance_ms(60);
+        let rate = h.view().now_playing.as_ref().unwrap().rate;
+        frame += (0.06 * rate * 48_000.0) as u64;
+        leader_phase = (leader_phase + 0.06) % 1.0;
+        h.player.set_position(Some(Frame(frame)));
+        let peer = leader(&h, 60.0, leader_phase, PeerTransport::Playing);
+        emit_peer(&mut h, peer);
+    }
+    assert_eq!(
+        h.view().sync.phase_state,
+        PhaseState::Locked,
+        "the hold converged at k = 2"
+    );
+    let ms = h.view().sync.phase_ms.expect("phase error shown");
+    assert!(ms.abs() <= 10.0, "converged: {ms} ms");
+}
+
+#[test]
+fn the_phase_hold_tracks_the_k_scaled_leader_phase_half_time() {
+    // Leader at 240 BPM against the 120 BPM grid: k = 1/2, match rate 1.0. One own
+    // beat per two leader beats; the parity-safe error stays at zero across the
+    // leader's phase wraps.
+    let mut h = playing_at(0);
+    let peer = leader(&h, 240.0, 0.0, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.player.take_calls();
+
+    // In step: 60 ms is 0.12 own beats (frame 2880) and 0.24 leader beats.
+    for (frame, leader_phase) in [(2880, 0.24), (5760, 0.48), (8640, 0.72), (11520, 0.96)] {
+        step(&mut h, 240.0, leader_phase, frame);
+        assert_eq!(h.view().sync.phase_state, PhaseState::Locked, "{frame}");
+        let ms = h.view().sync.phase_ms.expect("phase error shown");
+        assert!(ms.abs() <= 10.0, "in step at {frame}: {ms} ms");
+    }
+    assert!(
+        rate_calls(&h).iter().all(|r| (*r - 1.0).abs() < 1e-4),
+        "no offset when in step: {:?}",
+        rate_calls(&h)
+    );
+
+    // Own behind by 0.1 own beats (phase 0.50 against the locked 0.60, the leader
+    // having wrapped to 0.20): speed up.
+    h.player.take_calls();
+    step(&mut h, 240.0, 0.20, 12000);
+    let rates = rate_calls(&h);
+    assert!(
+        rates.iter().any(|r| (*r - 1.05).abs() < 1e-4),
+        "speed up when behind at k = 1/2: {rates:?}"
+    );
+    assert_eq!(h.view().sync.phase_state, PhaseState::Drifting);
+    let ms = h.view().sync.phase_ms.expect("phase error shown");
+    assert!((ms + 50.0).abs() < 1.0, "0.1 own beats at 120 BPM: {ms} ms");
+
+    // The hold converges across the leader's phase wraps.
+    let mut frame = 12000u64;
+    let mut leader_phase = 0.20f32;
+    for _ in 0..200 {
+        h.advance_ms(60);
+        let rate = h.view().now_playing.as_ref().unwrap().rate;
+        frame += (0.06 * rate * 48_000.0) as u64;
+        leader_phase = (leader_phase + 0.24) % 1.0;
+        h.player.set_position(Some(Frame(frame)));
+        let peer = leader(&h, 240.0, leader_phase, PeerTransport::Playing);
+        emit_peer(&mut h, peer);
+    }
+    assert_eq!(
+        h.view().sync.phase_state,
+        PhaseState::Locked,
+        "the hold converged at k = 1/2"
+    );
+    let ms = h.view().sync.phase_ms.expect("phase error shown");
+    assert!(ms.abs() <= 10.0, "converged: {ms} ms");
+}
+
+#[test]
+fn jump_align_lands_on_the_k_scaled_target() {
+    // Double-time (leader 60, k = 2): leader phase 0.5 targets own phase 0.0 — the
+    // nearest beat boundary, not the old 1:1 half-beat target.
+    let mut h = playing_at(6000);
+    let peer = leader(&h, 60.0, 0.5, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    let seeks: Vec<Frame> = h
+        .player
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::Seek(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeks, [Frame(0)], "k = 2 jump-align target");
+
+    // Half-time (leader 240, k = 1/2): leader phase 0.5 targets own phase 0.25.
+    let mut h = playing_at(0);
+    let peer = leader(&h, 240.0, 0.5, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    let seeks: Vec<Frame> = h
+        .player
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::Seek(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeks, [Frame(6000)], "k = 1/2 jump-align target");
+}
+
+#[test]
+fn quantized_start_lands_on_the_k_scaled_target() {
+    // Paused at frame 6000, following a double-time leader at phase 0.5: the silent
+    // seek targets own phase 0.0 (nearest beat boundary), then playback starts.
+    let mut h = playing_at(6000);
+    h.act(Action::TogglePlay);
+    h.tick();
+    let peer = leader(&h, 60.0, 0.5, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.player.take_calls();
+
+    h.act(Action::TogglePlay);
+    let calls = h.player.calls();
+    let seek_at = calls.iter().position(|c| matches!(c, PlayerCall::Seek(_)));
+    let play_at = calls.iter().position(|c| matches!(c, PlayerCall::Play));
+    assert!(
+        seek_at.zip(play_at).is_some_and(|(s, p)| s < p),
+        "the silent seek precedes play: {calls:?}"
+    );
+    let seek = calls.iter().find_map(|c| match c {
+        PlayerCall::Seek(frame) => Some(*frame),
+        _ => None,
+    });
+    assert_eq!(seek, Some(Frame(0)), "k = 2 quantized-start target");
+}
+
+#[test]
+fn unfollow_after_a_ratio_match_keeps_the_rate() {
+    // The PR #17 keep-rate semantics hold at k != 1 too: unfollowing a half-time
+    // leader keeps the matched rate instead of reverting.
+    let mut h = playing_at(0);
+    let peer = leader(&h, 60.0, 0.0, PeerTransport::Paused);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.advance_ms(60);
+    h.tick();
+    assert!(
+        (h.view().now_playing.as_ref().unwrap().rate - 1.0).abs() < 1e-4,
+        "the half-time match keeps the natural rate"
+    );
+    // A 1:1 match at a non-natural rate, then unfollow: the rate stays.
+    let mut h = playing_at(0);
+    let peer = leader(&h, 90.0, 0.0, PeerTransport::Paused);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.advance_ms(60);
+    h.tick();
+    assert!((h.view().now_playing.as_ref().unwrap().rate - 0.75).abs() < 1e-4);
+    h.player.take_calls();
+    h.act(Action::SelectSyncPeer(None));
+    assert_eq!(rate_calls(&h), [], "unfollow sets no rate");
+    assert!(
+        (h.view().now_playing.as_ref().unwrap().rate - 0.75).abs() < 1e-4,
+        "the matched rate is kept after unfollow"
+    );
+}

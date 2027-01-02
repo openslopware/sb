@@ -554,27 +554,30 @@ fn ext_auto_follows_each_confident_reading_and_holds_on_dropout() {
     let rates = set_rates(&mut h);
     assert_eq!(rates.len(), 1);
     assert!((rates[0] - 1.2).abs() < 1e-6, "rate {}", rates[0]);
+    // 150 detected over the 100 track matches at half-time (ratio-aware matching,
+    // ADR-0053/0044 amendment 2027-01-02): 75 is closer to 100 than 150 is, so the
+    // rate is 0.75, not the old forced 1:1 match of 1.5.
     reading(&mut h, 150.0, 0.9);
     let rates = set_rates(&mut h);
     assert_eq!(rates.len(), 1);
-    assert!((rates[0] - 1.5).abs() < 1e-6, "rate {}", rates[0]);
+    assert!((rates[0] - 0.75).abs() < 1e-6, "rate {}", rates[0]);
     // ctrl+Enter with the flag on keeps the tracked rate even while a rate is computable.
     h.ctrl_enter();
     assert_eq!(set_rates(&mut h), [], "ctrl+Enter keeps the tracked rate");
     // A low-confidence reading holds the last rate.
     reading(&mut h, 200.0, 0.05);
     assert_eq!(set_rates(&mut h), [], "low confidence holds the last rate");
-    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.5);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 0.75);
     assert_eq!(
         tempo_pane(&h).rate,
-        Some(1.5),
+        Some(0.75),
         "with the flag on the pane shows the tracked rate"
     );
     // A dropout (no reading) holds it too.
     h.advance_ms(5_000);
     h.tick();
     assert_eq!(set_rates(&mut h), []);
-    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.5);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 0.75);
     // ctrl+Enter with the flag on keeps the tracked rate and changes nothing.
     h.ctrl_enter();
     assert_eq!(set_rates(&mut h), []);
@@ -582,7 +585,7 @@ fn ext_auto_follows_each_confident_reading_and_holds_on_dropout() {
         h.view().tempo.is_some(),
         "ctrl+Enter keeps the pane visible"
     );
-    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.5);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 0.75);
     assert_eq!(
         h.live_input.take_calls(),
         [LiveInputCall::Start],
@@ -596,24 +599,26 @@ fn flag_off_keeps_the_rate_and_stops_tracking() {
     track_tempo(&mut h, 100.0);
     to_ext(&mut h);
     h.ctrl('a');
+    // 150 over the 100 track matches at half-time: rate 0.75 (ratio-aware matching,
+    // ADR-0053/0044 amendment 2027-01-02).
     reading(&mut h, 150.0, 0.9);
     let rates = set_rates(&mut h);
     assert_eq!(rates.len(), 1);
-    assert!((rates[0] - 1.5).abs() < 1e-6);
+    assert!((rates[0] - 0.75).abs() < 1e-6);
     // Turning the flag off keeps the current rate (explicit action = keep).
     h.ctrl('a');
     let pane = tempo_pane(&h);
     assert!(!pane.auto_apply);
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
-        1.5,
+        0.75,
         "the rate is kept"
     );
     assert_eq!(set_rates(&mut h), [], "the flag toggle itself sets no rate");
     // Tracking has stopped: further readings display but never move the rate.
     reading(&mut h, 120.0, 0.9);
     assert_eq!(set_rates(&mut h), [], "flag off: readings no longer track");
-    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.5);
+    assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 0.75);
     assert_eq!(
         tempo_pane(&h).live.as_ref().unwrap().bpm,
         Some(120.0),
@@ -840,4 +845,51 @@ fn ctrl_enter_with_the_flag_on_keeps_the_capture_running() {
     // Hiding the pane stops it.
     h.ch('p');
     assert_eq!(h.live_input.take_calls(), [LiveInputCall::Stop]);
+}
+
+#[test]
+fn ext_half_time_and_double_time_readings_keep_the_natural_rate() {
+    // Ratio-aware matching (ADR-0053/0044 amendment 2027-01-02): a detected beat an
+    // octave away from the track matches at half- or double-time.
+    // Half-time detection (60 BPM) over a 120 BPM track: k = 2, rate 1.0 (old: 0.5).
+    let mut h = playing();
+    track_tempo(&mut h, 120.0);
+    to_ext(&mut h);
+    reading(&mut h, 60.0, 0.9);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.track_bpm, Some(120.0));
+    assert_eq!(
+        pane.rate,
+        Some(1.0),
+        "60 detected over 120 track at double-time"
+    );
+    h.player.take_calls();
+    h.ctrl_enter();
+    assert_eq!(set_rates(&mut h), [1.0], "the natural rate is applied");
+
+    // Double-time detection (240 BPM): k = 1/2, rate 1.0 (old: 2.0).
+    let mut h = playing();
+    track_tempo(&mut h, 120.0);
+    to_ext(&mut h);
+    reading(&mut h, 240.0, 0.9);
+    assert_eq!(
+        tempo_pane(&h).rate,
+        Some(1.0),
+        "240 detected over 120 track at half-time"
+    );
+
+    // With the auto-apply flag on, the tracking applies the ratio-matched rate.
+    let mut h = playing();
+    track_tempo(&mut h, 120.0);
+    to_ext(&mut h);
+    h.ctrl('a');
+    h.player.take_calls();
+    reading(&mut h, 60.0, 0.9);
+    let rates = set_rates(&mut h);
+    assert_eq!(rates.len(), 1, "Ext+auto tracks the reading");
+    assert!(
+        (rates[0] - 1.0).abs() < 1e-6,
+        "60 detected over 120 track at double-time: {}",
+        rates[0]
+    );
 }

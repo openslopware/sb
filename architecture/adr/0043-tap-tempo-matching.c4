@@ -3,7 +3,7 @@ views {
     title 'ADR-0043: tap tempo matches the rate of the loaded track to an external beat'
     user -> sb.egui 'the open binding opens the tap-tempo modal; each further press of the tap binding taps the beat'
     sb.egui -> sb.app 'OpenTapTempo / TapTempo / ApplyTapTempo; the cancel binding cancels'
-    sb.app -> sb.audio 'SetRate: tapped ÷ source tempo under the playhead, clamped 0.25–4.0'
+    sb.app -> sb.audio 'SetRate: tapped × k ÷ source tempo under the playhead at the closest metrical ratio k in {1, 1/2, 2}, clamped 0.25–4.0'
     sb.app -> sb.egui 'Modal::TapTempo: taps, estimated BPM, track BPM, rate, key labels'
   }
 }

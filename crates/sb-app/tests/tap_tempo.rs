@@ -237,14 +237,16 @@ fn tap_auto_sets_the_rate_on_each_tap_without_enter() {
     assert_eq!(set_rates(&mut h), [], "ctrl+Enter keeps the tracked rate");
     assert_eq!(h.view().now_playing.as_ref().unwrap().rate, 1.2);
     // A new interval moves the tracked rate: taps at 0/500/1000/1250 ms average
-    // 416.7 ms → 144 bpm over the 100 bpm track.
+    // 416.7 ms → 144 bpm over the 100 bpm track. Ratio-aware matching (ADR-0053/0043
+    // amendment 2027-01-02): 144 matches at half-time — 72 is closer to 100 than
+    // 144 is — so the rate is 0.72, not the old forced 1:1 match of 1.44.
     h.advance_ms(250);
     h.ch('t');
     let rates = set_rates(&mut h);
     assert_eq!(rates.len(), 1);
     assert!(
-        (rates[0] - 1.44).abs() < 1e-6,
-        "144 tapped over 100 track: {}",
+        (rates[0] - 0.72).abs() < 1e-6,
+        "144 tapped over 100 track at half-time: {}",
         rates[0]
     );
 }
@@ -502,5 +504,61 @@ fn enter_with_tempo_focus_toggles_the_tree_cursor_directory() {
         h.tree(),
         vec!["dir/".to_string(), "z.wav".to_string()],
         "Enter again collapses it"
+    );
+}
+
+#[test]
+fn half_time_and_double_time_taps_keep_the_natural_rate() {
+    // Ratio-aware matching (ADR-0053/0043 amendment 2027-01-02): a tapped beat an
+    // octave away from the track matches at half- or double-time, so the track keeps
+    // its natural rate instead of being shifted an octave by a forced 1:1 match.
+    // Half-time tap (60 BPM) over a 120 BPM track: k = 2, rate 1.0 (old: 0.5).
+    let mut h = playing();
+    track_tempo(&mut h, 120.0);
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 1000, 2000]);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.tapped_bpm, Some(60.0));
+    assert_eq!(
+        pane.rate,
+        Some(1.0),
+        "60 tapped over 120 track at double-time"
+    );
+    h.player.take_calls();
+    h.ctrl_enter();
+    assert_eq!(set_rates(&mut h), [1.0], "the natural rate is applied");
+
+    // Double-time tap (240 BPM) over the same track: k = 1/2, rate 1.0 (old: 2.0).
+    let mut h = playing();
+    track_tempo(&mut h, 120.0);
+    focus_tempo(&mut h);
+    tap_at(&mut h, &[0, 250, 500]);
+    let pane = tempo_pane(&h);
+    assert_eq!(pane.tapped_bpm, Some(240.0));
+    assert_eq!(
+        pane.rate,
+        Some(1.0),
+        "240 tapped over 120 track at half-time"
+    );
+    h.player.take_calls();
+    h.ctrl_enter();
+    assert_eq!(set_rates(&mut h), [1.0], "the natural rate is applied");
+}
+
+#[test]
+fn tap_auto_applies_the_ratio_matched_rate() {
+    // With the auto-apply flag on, a half-time tap series tracks at the natural rate.
+    let mut h = playing();
+    track_tempo(&mut h, 120.0);
+    focus_tempo(&mut h);
+    h.ctrl('a');
+    h.player.take_calls();
+    tap_at(&mut h, &[0, 1000]);
+    let rates = set_rates(&mut h);
+    assert_eq!(rates.len(), 1, "Tap+auto applies the estimate on the tap");
+    assert!(
+        (rates[0] - 1.0).abs() < 1e-6,
+        "60 tapped over 120 track at double-time: {}",
+        rates[0]
     );
 }
