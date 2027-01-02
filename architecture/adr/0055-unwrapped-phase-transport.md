@@ -1,6 +1,7 @@
 # ADR-0055: Unwrapped leader-phase transport for ratio-aware sync follow
 
-- Status: proposed
+- Status: proposed (amended 2027-01-02 — exploration spike complete; kept proposed per
+  user decision, see the amendment section below)
 - Date: 2027-01-02
 - Builds on: ADR-0053 (player sync — decision 2's heartbeat beat maps and
   decision 4's phase math), ADR-0054 (fitted phase signal — the phase reference
@@ -65,3 +66,47 @@ If accepted:
   NTP/PTP-grade clock synchronization). Unwrapped *beat phase* is beat counts,
   not clock time, but the epoch-alignment question must still be answered in
   the spike.
+
+## Amendment 2027-01-02 — spike complete; kept proposed (user decision)
+
+The exploration spike ran (two read-only code investigations plus a numeric check
+against the exact merged sync formulas). Findings:
+
+- **Core claim confirmed.** With the leader phase transported unwrapped, the
+  literal `wrap(own − k·leader)` is continuous for any k — numeric check on a
+  perfectly locked follower: constant error at k ∈ {½, 1, 2}, where mod-1
+  transport oscillates by a full half-beat every other leader beat at k = ½.
+  Ratios beyond {½, 1, 2} would become phase-safe and the k < 1 special case
+  deletable — but only if the own phase is also unwrapped on the same epoch
+  (`Grid.phase` / `SyncPeer.phase` / `OwnSyncState.phase` are f32 mod 1 today;
+  the type change spans sb-core, sb-app, sb-sync).
+- **Compat design solved without a version bump.** The 128-byte heartbeat has
+  32 reserved bytes (codec.rs 96..128, never read by decode) and 7 free flag
+  bits: a dual-field message — mod-1 phase untouched plus an unwrapped count
+  (f64) in the reserved bytes marked by a flags bit — is fully backward
+  compatible (old receivers ignore the reserved bytes) and broadcast-compatible.
+  Separately, decode should return a failure-reason enum: today a version
+  mismatch is silent mutual invisibility (codec.rs:96, sb-sync lib.rs:209-211).
+- **Wire width.** f32 phase quantizes with magnitude (ulp ≈ 3.9 ms at ~18 h of
+  beats, above LOCK_MS within days) — an unwrapped field must be f64 or a
+  wrap counter.
+- **Blocker — epoch semantics.** No shared epoch exists today; comparability
+  comes from both instances computing the same deterministic function of the
+  same tempo map. An absolute count needs a session-negotiated epoch
+  (re-epoching on re-follow/leader restart; chained follows compound offsets).
+  An epoch disagreement of odd D leader beats is a persistent half-beat error
+  at k = ½ that sits outside the ±0.25 capture range — the hold saturates and
+  never locks.
+- **Blocker — seeks and loop wraps.** A seek destroys an absolute count; a loop
+  wrap makes it non-monotonic, and k = ½ with an odd loop length (in leader
+  beats) re-injects exactly the half-beat discontinuity this ADR exists to
+  remove, once per wrap. Implementation would need re-epoch semantics at every
+  position jump (the landing-window machinery in sb-app already detects these
+  events).
+
+**Decision (user, 2027-01-02): keep this ADR proposed.** The shipped parity-safe
+formula works today for {½, 1, 2}; unwrapped transport's remaining benefits are
+formula simplicity and future wider ratios, and it does not fully solve k = ½
+(loop wraps re-inject the discontinuity unless re-epoching is solved). Revisit
+if ratios beyond {½, 1, 2} are ever wanted; acceptance would additionally need
+the epoch and re-epoch designs above.
