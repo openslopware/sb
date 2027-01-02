@@ -162,14 +162,25 @@ index facets, per-track sample rates), then implemented in
 `TempoMap::fit_phase_signal` with the user's confirmed semantics. On gate
 failure the fit retries, in order:
 
-1. **Metrical levels** (`FIT_LEVEL_RATIOS` = 2, ½, 1.5, ⅔, 4/3, ¾, 3, 4; first
-   pass wins): the search center scaled by the ratio, fitting at that metrical
-   level — for tracks whose spans are rated at a different metrical level than
-   the pulse their grid origins explain (double/half time, 4:3 metric
-   modulations). Corpus: 3,486 of 9,417 rejections rescued (acceptance 41.5% →
-   63.2%), dominated by M=2 (2,890 — the analyzer locks half-time on a large
-   share of the library), then M=3 (320), M=4 (259, the tatum family);
-   near-perfect quality (median coverage 0.99, 95% ≥ 0.8).
+1. **Metrical levels** (`FIT_LEVEL_RATIOS` = 2, ½, 1.5, ⅔, 4/3, ¾, 3, 4, then
+   subdivision ratios 5, 6, 8, 12 appended 2027-01-02; first pass wins): the
+   search center scaled by the ratio, fitting at that metrical level — for
+   tracks whose spans are rated at a different metrical level than the pulse
+   their grid origins explain (double/half time, 4:3 metric modulations, and
+   beat-subdivision snapping such as 1/6-beat grids). Beat-level ratios corpus:
+   3,486 of 9,417 rejections rescued (acceptance 41.5% → 63.2%), dominated by
+   M=2 (2,890 — the analyzer locks half-time on a large share of the library),
+   then M=3 (320), M=4 (259, the tatum family); near-perfect quality (median
+   coverage 0.99, 95% ≥ 0.8). Subdivision ratios add 67 more rescues among the
+   still-rejected (M=5: 32, M=6: 20, M=8: 11, M=12: 4; median coverage 0.89;
+   27 further tracks switch from trim to level rescue since levels are tried
+   first) — e.g. "Supersolid State", whose per-span phase estimates snap to
+   1/6-beat subdivisions (jump sizes are exact multiples of 1/6 beat; M=6 fits
+   with coverage 1.000, reference derived at 93.96 BPM). Final library
+   acceptance with all mechanisms: 68.8% (11,077 of 16,107). Caveat: at
+   subdivision rescues the beat-level phase is ambiguous (votes spread across
+   subdivision phases; the mode picks the majority one) — listening validation
+   pending.
 2. **Intro/outro trims** (`FIT_TRIMS` = 5, 10, 15, 20, 25% per end; first pass
    wins, cap 25%): the first and last fraction of the vote range excluded — for
    tracks whose ends carry weak or misidentified beat reference (user

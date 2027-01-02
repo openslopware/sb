@@ -436,10 +436,26 @@ struct RawFit {
     min_quarter_coverage: f64,
 }
 
-/// Metrical ratios for the level retry (ADR-0054 amendment 2027-01-01): the
-/// search center scaled by the ratio fits at that metrical level. Order
-/// matters — first pass wins. Corpus-validated order.
-pub const FIT_LEVEL_RATIOS: [f64; 8] = [2.0, 0.5, 1.5, 2.0 / 3.0, 4.0 / 3.0, 0.75, 3.0, 4.0];
+/// Metrical ratios for the level retry (ADR-0054 amendments 2027-01-01 and
+/// 2027-01-02): the search center scaled by the ratio fits at that metrical
+/// level — beat-level ratios first (double/half time, 4:3 modulations), then
+/// subdivision ratios (5, 6, 8, 12 — for tracks whose per-span phase estimates
+/// snap to beat subdivisions, e.g. 1/6-beat grids). Order matters — first pass
+/// wins; existing ratios keep their positions so prior rescues are unchanged.
+pub const FIT_LEVEL_RATIOS: [f64; 12] = [
+    2.0,
+    0.5,
+    1.5,
+    2.0 / 3.0,
+    4.0 / 3.0,
+    0.75,
+    3.0,
+    4.0,
+    5.0,
+    6.0,
+    8.0,
+    12.0,
+];
 
 /// Trim fractions (per end of the vote range) for the intro/outro retry
 /// (ADR-0054 amendment 2027-01-01). Order matters — first pass wins.
@@ -1706,6 +1722,29 @@ mod fit_tests {
         assert!(fit.origin_frame.abs() < 1e-6, "origin {}", fit.origin_frame);
         let half = fit.phase_at(12000, 0.0);
         assert!((half - 0.5).abs() < 1e-6, "half-beat phase {half}");
+    }
+
+    #[test]
+    fn fit_level_retry_rescues_a_subdivision_snap_map() {
+        // Spans rated 120 BPM whose grid origins sit on a 1/6-beat subdivision
+        // grid (every 4000 frames = 1/6 of the 24000-frame beat): the direct fit
+        // and the coarser ratios see the votes spread across six phases, but the
+        // M=6 retry fits the subdivision grid perfectly and the reference is
+        // derived back at the beat level (ADR-0054 amendment 2027-01-02).
+        let map = TempoMap {
+            spans: (0..12).map(|i| span(i * 4000, 120.0, 0.0)).collect(),
+        };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        assert_eq!(fit.fit_ratio, 6.0, "rescued at the 1/6-beat subdivision");
+        assert_eq!(fit.fit_trim, 0.0);
+        assert!((fit.bpm - 120.0).abs() < 1e-9, "reference bpm {}", fit.bpm);
+        assert!(
+            (fit.period_frames - 24000.0).abs() < 1e-6,
+            "reference period {}",
+            fit.period_frames
+        );
+        assert!(fit.origin_frame.abs() < 1e-6, "origin {}", fit.origin_frame);
+        assert!(fit.coverage > 0.99, "fit-level coverage {}", fit.coverage);
     }
 
     #[test]
