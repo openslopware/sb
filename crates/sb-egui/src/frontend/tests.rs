@@ -1739,7 +1739,7 @@ fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
         FacetKind::Tempo,
         Ok(Facet {
             value: FacetValue::Tempo(Tempo {
-                bpm: 120.0,
+                bpm: 200.0,
                 basis: Basis::Signal,
                 map: None,
             }),
@@ -1748,9 +1748,11 @@ fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
     );
     play_first_file(&mut h);
     // Tempo apply end to end: p hides the view, t shows and focuses it, and three taps
-    // one second apart estimate 60 BPM against the track's 120 — rate 0.5, outside the
-    // fader's ±25% travel (ADR-0043 clamps to the port range, not the fader travel).
-    // Apply is the global-while-visible ctrl+Return binding (ADR-0047 amendment).
+    // one second apart estimate 60 BPM against the track's 200 — matched at
+    // double-time (ratio-aware matching, ADR-0053/0043 amendment 2027-01-02), rate
+    // 0.6, outside the fader's ±25% travel (ADR-0043 clamps to the port range, not
+    // the fader travel). Apply is the global-while-visible ctrl+Return binding
+    // (ADR-0047 amendment).
     h.frame(vec![text("p")]);
     h.frame(vec![text("t")]);
     for _ in 0..3 {
@@ -1760,8 +1762,8 @@ fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
     h.frame(vec![ctrl_key(egui::Key::Enter)]);
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
-        0.5,
-        "the tempo pane applied 0.5"
+        0.6,
+        "the tempo pane applied 0.6"
     );
     // Untouched, the fader must not override the applied rate (ADR-0040: the fader is a
     // control, the rate lives in the port range): no SetRate is emitted and the rate
@@ -1771,7 +1773,7 @@ fn an_applied_rate_outside_the_fader_travel_persists_untouched() {
         h.frame(vec![]);
         assert_eq!(
             h.view().now_playing.as_ref().unwrap().rate,
-            0.5,
+            0.6,
             "the applied rate persists"
         );
     }
@@ -7358,7 +7360,7 @@ fn the_source_selector_pills_explain_their_shortcuts_on_hover() {
     );
     assert_eq!(
         tempo_auto_apply_tooltip(&pane),
-        "Auto-apply: while on, the rate follows the tapped or detected beat continuously. Toggle with Ctrl+a; Esc reverts while on."
+        "Auto-apply: while on, the rate follows the tapped or detected beat continuously. Toggle with Ctrl+a; Esc stops tracking, keeping the current rate."
     );
     assert_eq!(
         tempo_apply_tooltip(&pane),
@@ -7782,7 +7784,7 @@ fn clicking_the_apply_button_applies_in_the_real_app() {
         FacetKind::Tempo,
         Ok(Facet {
             value: FacetValue::Tempo(Tempo {
-                bpm: 120.0,
+                bpm: 100.0,
                 basis: Basis::Signal,
                 map: None,
             }),
@@ -7791,7 +7793,8 @@ fn clicking_the_apply_button_applies_in_the_real_app() {
     );
     play_first_file(&mut h);
     // Focus the tempo pane and record three taps one second apart: 60 BPM against the
-    // track's 120 — a computable rate of 0.5.
+    // track's 100 — matched at double-time (ratio-aware matching, ADR-0053/0043
+    // amendment 2027-01-02), a computable rate of 1.2.
     h.frame(vec![text("p")]);
     h.frame(vec![text("t")]);
     for _ in 0..3 {
@@ -7810,8 +7813,8 @@ fn clicking_the_apply_button_applies_in_the_real_app() {
     h.settle();
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
-        0.5,
-        "the Apply button applied 0.5"
+        1.2,
+        "the Apply button applied 1.2"
     );
     // With the flag on, apply keeps the tracked rate: the flag applies the computable
     // rate at once, and clicking Apply then changes nothing.
@@ -7824,7 +7827,7 @@ fn clicking_the_apply_button_applies_in_the_real_app() {
     );
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
-        0.5,
+        1.2,
         "the flag applied the computable rate at once"
     );
     let at = h.rect(tempo_apply_button_id()).center();
@@ -7832,7 +7835,7 @@ fn clicking_the_apply_button_applies_in_the_real_app() {
     h.settle();
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
-        0.5,
+        1.2,
         "apply keeps the tracked rate with the flag on"
     );
     assert!(
@@ -7848,7 +7851,7 @@ fn ctrl_return_applies_while_tree_focused_with_the_pane_visible() {
         FacetKind::Tempo,
         Ok(Facet {
             value: FacetValue::Tempo(Tempo {
-                bpm: 120.0,
+                bpm: 100.0,
                 basis: Basis::Signal,
                 map: None,
             }),
@@ -7858,7 +7861,9 @@ fn ctrl_return_applies_while_tree_focused_with_the_pane_visible() {
     play_first_file(&mut h);
     // The pane is visible by default and the tree holds focus: the tap key records
     // taps without stealing focus (the TempoTap context), and ctrl+Return applies
-    // through the global-while-visible TempoGlobal context.
+    // through the global-while-visible TempoGlobal context. Three taps one second
+    // apart estimate 60 BPM against the track's 100 — matched at double-time
+    // (ratio-aware matching, ADR-0053/0043 amendment 2027-01-02), rate 1.2.
     assert_eq!(h.view().focus, Pane::Tree);
     for _ in 0..3 {
         h.frame(vec![text("t")]);
@@ -7879,8 +7884,8 @@ fn ctrl_return_applies_while_tree_focused_with_the_pane_visible() {
     );
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
-        0.5,
-        "ctrl+Return applied 0.5 while tree-focused"
+        1.2,
+        "ctrl+Return applied 1.2 while tree-focused"
     );
     assert_eq!(h.view().focus, Pane::Tree, "focus stayed with the tree");
 }
@@ -8045,12 +8050,15 @@ fn enter_repeat() -> Event {
 }
 
 /// Scripts a 120 BPM track tempo into the analysis fake.
+/// Scripts a 100 BPM track tempo: three taps one second apart (60 BPM) then match at
+/// double-time (ratio-aware matching, ADR-0053/0043 amendment 2027-01-02), a
+/// computable rate of 1.2.
 fn script_track_tempo(analysis: &FakeAnalysis) {
     analysis.script(
         FacetKind::Tempo,
         Ok(Facet {
             value: FacetValue::Tempo(Tempo {
-                bpm: 120.0,
+                bpm: 100.0,
                 basis: Basis::Signal,
                 map: None,
             }),
@@ -8127,7 +8135,7 @@ fn ctrl_return_applies_during_a_hold_while_tree_focused() {
     );
     assert_eq!(
         h.view().now_playing.as_ref().unwrap().rate,
-        0.5,
+        1.2,
         "ctrl+Return applied the computable rate during the hold"
     );
 }

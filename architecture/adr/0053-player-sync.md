@@ -8,7 +8,21 @@
   product decision: unfollow keeps the current tempo-matched rate instead of reverting
   to the rate held at follow time — the ADR-0047 revert pattern is dropped, and the
   tempo pane's stop-tracking keeps the current rate the same way so the two subsystems
-  cannot diverge; see ADR-0047's status line)
+  cannot diverge; see ADR-0047's status line; decisions 4 and 5 amended 2027-01-02 by
+  user product decision (reading (a)): the tempo match picks the metrical ratio k in
+  {1, 1/2, 2} minimizing |leader_bpm·k − track_grid_bpm| — the leader heard at the
+  closest of 1:1, half-time and double-time, not forced 1:1 — and match_rate =
+  leader_bpm·k ÷ track_grid_bpm is clamped to the port range after the choice (the
+  clamp cannot change it: the minimizing k has the candidate rate closest to 1, so it
+  is in range whenever any candidate is, and when none is, every candidate clamps to
+  the same bound); the phase hold, jump-align and quantized-start scale the leader
+  phase by k, the phase error staying continuous mod 1 at k = 1/2 by scaling the own
+  phase up by 1/k (integer coefficients) and rescaling to own beats — a deviation from
+  the literal wrap(own − k·leader), which sawtooths at every leader wrap when k = 1/2;
+  LOCK_MS and the badge error read real-time milliseconds on the matched beat period
+  (leader_bpm·k), a basis decision flagged for user review; the same k-choice governs
+  the Tap and Ext followers (ADR-0043/0044/0047 status-line amendments of the same
+  date))
 - Date: 2027-01-01
 - View: adr_0053 (`architecture/images/adr/adr_0053.png`)
 - Builds on: ADR-0001 (hexagonal core), ADR-0005 (sync core, asynchronous adapters),

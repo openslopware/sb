@@ -8,6 +8,6 @@ views {
     sb.audio -> sb.tempo 'feeds mono 44.1 kHz blocks to the realtime estimator'
     sb.audio -[async]-> sb.app 'level peaks + tempo readings (bpm, confidence)'
     sb.app -> sb.egui 'Modal::TapTempo: mode, waveform ring, BPM history, track reference'
-    sb.app -> sb.audio 'SetRate: snapshot on the confirm binding, continuous in live-apply, reverted on the cancel binding'
+    sb.app -> sb.audio 'SetRate: snapshot on the confirm binding, continuous while the auto-apply flag is on, kept (not reverted) on the cancel binding'
   }
 }

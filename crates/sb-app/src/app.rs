@@ -1716,8 +1716,9 @@ impl App {
     }
 
     /// Jump-aligns to the followed peer (ADR-0053): while both play, seeks to the nearest
-    /// frame whose phase matches the leader's now. While paused, the own play press
-    /// aligns instead (`sync_quantized_start`).
+    /// frame whose phase matches the leader's now — at the match ratio k, the leader
+    /// phase scaled by k (decision 4 amendment 2027-01-02). While paused, the own play
+    /// press aligns instead (`sync_quantized_start`).
     fn sync_jump_align(&mut self) {
         let now = self.ports.clock.now();
         let Some(follow) = self.sync.follow.clone() else {
@@ -1732,6 +1733,13 @@ impl App {
         let Some((grid, frames, sample_rate)) = self.own_grid(now) else {
             return;
         };
+        // Ratio-aware align target (ADR-0053 decision 4 amendment 2027-01-02): the
+        // leader phase scaled by the match ratio k, wrapped into the own grid's phase.
+        // leader_phase_now guarantees a usable leader BPM here.
+        let k = leader
+            .bpm
+            .map_or(1.0, |bpm| tap_tempo::match_ratio(bpm, grid.bpm).0);
+        let target = sync::scaled_phase_target(target, k);
         // Stay inside the active loop when one is in effect (ADR-0053 loop handling).
         let bounds = self.active_loop();
         let grid_params = self.sync_grid(sample_rate);
@@ -1757,7 +1765,8 @@ impl App {
     }
 
     /// Quantized start on the own play press while following (ADR-0053): a silent seek
-    /// aligns the phase with the leader before playback starts. No-ops when not
+    /// aligns the phase with the leader before playback starts — at the match ratio k,
+    /// to the k-scaled leader phase (decision 4 amendment 2027-01-02). No-ops when not
     /// following, when the leader is not playing, or when no usable grid exists.
     fn sync_quantized_start(&mut self) {
         if self.sync.follow.is_none() {
@@ -1776,6 +1785,13 @@ impl App {
         let Some((grid, frames, sample_rate)) = self.own_grid(now) else {
             return;
         };
+        // Ratio-aware align target (ADR-0053 decision 4 amendment 2027-01-02): the
+        // leader phase scaled by the match ratio k, wrapped into the own grid's phase.
+        // leader_phase_now guarantees a usable leader BPM here.
+        let k = leader
+            .bpm
+            .map_or(1.0, |bpm| tap_tempo::match_ratio(bpm, grid.bpm).0);
+        let target = sync::scaled_phase_target(target, k);
         // Stay inside the active loop when one is in effect (ADR-0053 loop handling).
         let bounds = self.active_loop();
         let grid_params = self.sync_grid(sample_rate);
@@ -1904,8 +1920,10 @@ impl App {
         }
     }
 
-    /// The phase control loop (ADR-0053): tempo-match the leader and hold the phase with
-    /// a temporary rate offset while the leader plays. Transport is never touched.
+    /// The phase control loop (ADR-0053): tempo-match the leader at the closest
+    /// metrical ratio — 1:1, half-time or double-time (decision 4 amendment
+    /// 2027-01-02) — and hold the phase with a temporary rate offset while the leader
+    /// plays. Transport is never touched.
     fn sync_control(&mut self, now: Instant) {
         let Some(follow) = self.sync.follow.clone() else {
             self.sync.mode = PhaseState::Hidden;
@@ -1930,8 +1948,10 @@ impl App {
             self.sync.phase_ms = None;
             return;
         };
-        // Tempo match: effective BPM = source tempo × rate.
-        let match_rate = (leader_bpm / grid.bpm).clamp(MIN_RATE, MAX_RATE);
+        // Tempo match (ADR-0053 decision 4 amendment 2027-01-02): the leader heard at
+        // the closest of 1:1, half-time and double-time — k · leader_bpm against the
+        // own grid — instead of a forced 1:1 match. Effective BPM = source tempo × rate.
+        let (k, match_rate) = tap_tempo::match_ratio(leader_bpm, grid.bpm);
         let playing = self
             .current
             .as_ref()
@@ -1942,8 +1962,14 @@ impl App {
             // A frozen phase is not chased; the tempo match persists (ADR-0053).
             (PhaseState::Pending, None, match_rate)
         } else if let Some(target) = sync::leader_phase_now(&leader, now) {
-            let error_beats = sync::wrap_beats(grid.phase - target);
-            let error_ms = error_beats * 60_000.0 / leader_bpm;
+            // Ratio-aware phase hold (decision 4 amendment 2027-01-02): the own phase
+            // against the k-scaled leader phase — at k != 1 the 1:1 error sawtooths and
+            // the proportional hold would fight the match.
+            let error_beats = sync::phase_error_beats(grid.phase, target, k);
+            // Real-time milliseconds on the matched beat period (leader_bpm · k), so
+            // LOCK_MS reads real time at any ratio (basis decision, amendment
+            // 2027-01-02).
+            let error_ms = sync::phase_error_ms(error_beats, leader_bpm, k);
             let mode = if error_ms.abs() <= sync::LOCK_MS {
                 PhaseState::Locked
             } else {
@@ -2036,7 +2062,7 @@ impl App {
                 format!("sync: {glyph} {}", self.peer_name(id))
             }
         };
-        let own_phase = self.own_grid(now).map(|(grid, _, _)| grid.phase);
+        let own = self.own_grid(now);
         let own_playing = self
             .current
             .as_ref()
@@ -2055,13 +2081,17 @@ impl App {
                 }
                 _ => sync::transport_label(p.transport).to_owned(),
             };
-            // The viewer's signed phase error to this peer, while both play.
+            // The viewer's signed phase error to this peer, while both play —
+            // ratio-aware, as the control loop computes it for the followed peer
+            // (ADR-0053 decision 4 amendment 2027-01-02).
             if own_playing
                 && p.transport == PeerTransport::Playing
-                && let (Some(own_phase), Some(target), Some(bpm)) =
-                    (own_phase, sync::leader_phase_now(p, now), p.bpm)
+                && let (Some((grid, _, _)), Some(target), Some(bpm)) =
+                    (own.as_ref(), sync::leader_phase_now(p, now), p.bpm)
             {
-                let error = sync::wrap_beats(own_phase - target) * 60_000.0 / bpm;
+                let k = tap_tempo::match_ratio(bpm, grid.bpm).0;
+                let error =
+                    sync::phase_error_ms(sync::phase_error_beats(grid.phase, target, k), bpm, k);
                 detail.push_str(&format!(" · {error:+.0} ms"));
             }
             SyncPeerRow {
@@ -2091,9 +2121,10 @@ impl App {
     }
 
     /// The rate the pane currently estimates (ADR-0043, ADR-0044): the tapped tempo in
-    /// the Tap source, the latest confident reading in Ext, each over the track's source
-    /// tempo at the playhead. `None` when no estimate or no usable track tempo exists —
-    /// the apply key then applies nothing.
+    /// the Tap source, the latest confident reading in Ext, each matched to the track's
+    /// source tempo at the playhead at the closest metrical ratio — 1:1, half-time or
+    /// double-time (ADR-0053/0043/0044 amendments 2027-01-02). `None` when no estimate
+    /// or no usable track tempo exists — the apply key then applies nothing.
     fn estimated_rate(&self) -> Option<f32> {
         match self.tempo.source {
             TempoSource::Tap => self.tap_rate(),
@@ -2101,8 +2132,9 @@ impl App {
         }
     }
 
-    /// The rate the tap source estimates: the tapped tempo over the track's source tempo at
-    /// the playhead, when both exist (ADR-0043).
+    /// The rate the tap source estimates: the tapped tempo matched to the track's source
+    /// tempo at the playhead at the closest metrical ratio, when both exist (ADR-0043,
+    /// ratio-aware since the 2027-01-02 amendment).
     fn tap_rate(&self) -> Option<f32> {
         let tapped = tap_tempo::estimate_bpm(&self.tempo.taps)?;
         let cur = self.current.as_ref()?;
@@ -2110,9 +2142,10 @@ impl App {
         Some(tap_tempo::matching_rate(tapped, track))
     }
 
-    /// The rate the Ext source estimates (ADR-0044): the current detected tempo over the
-    /// track's source tempo at the playhead, once the reading's confidence reaches the
-    /// floor and the track tempo is usable.
+    /// The rate the Ext source estimates (ADR-0044): the current detected tempo matched to
+    /// the track's source tempo at the playhead at the closest metrical ratio (ratio-aware
+    /// since the 2027-01-02 amendment), once the reading's confidence reaches the floor
+    /// and the track tempo is usable.
     fn live_rate(&self) -> Option<f32> {
         let (bpm, confidence) = self.tempo.reading?;
         if confidence < hold::MIN_CONFIDENCE {
@@ -3390,6 +3423,8 @@ impl App {
                     && let Some(cur) = self.current.as_ref()
                     && let Some(track_bpm) = hold::bpm_at(&cur.tempo, cur.position.0)
                 {
+                    // Ratio-aware matching, as the Tap source and the sync follower
+                    // (ADR-0053/0043/0044 amendments 2027-01-02).
                     let rate = tap_tempo::matching_rate(bpm, track_bpm);
                     self.set_rate(rate);
                 }

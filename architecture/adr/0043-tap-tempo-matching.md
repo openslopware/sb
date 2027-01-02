@@ -13,7 +13,7 @@
 
 # ADR-0043: Tap tempo matches the loaded track's rate to an external beat
 
-- Status: superseded in part by ADR-0047 (modal presentation) and ADR-0053 (decision 4's beat-phase-sync deferral); the tap-matching mechanism stands
+- Status: superseded in part by ADR-0047 (modal presentation) and ADR-0053 (decision 4's beat-phase-sync deferral); the tap-matching mechanism stands (decision 2 amended 2027-01-02 by user product decision, with ADR-0053's decision 4 amendment: the applied rate is tapped_bpm·k ÷ track_bpm at the metrical ratio k in {1, 1/2, 2} minimizing |tapped_bpm·k − track_bpm| — the tapped beat heard at the closest of 1:1, half-time and double-time, not forced 1:1 — clamped to the port range after the choice, which the clamp cannot change)
 - Date: 2026-12-26
 - View: adr_0043 (`architecture/images/adr/adr_0043.png`)
 - Builds on: ADR-0040 (manual playback rate — this lands its reserved tempo-match),

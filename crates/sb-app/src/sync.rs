@@ -17,7 +17,9 @@ use sb_core::{
 pub(crate) const PUBLISH_EVERY: Duration = Duration::from_millis(100);
 /// How often the phase control loop runs.
 pub(crate) const CONTROL_EVERY: Duration = Duration::from_millis(50);
-/// A phase error within this many milliseconds counts as locked (mockup D6).
+/// A phase error within this many milliseconds of real time counts as locked (mockup
+/// D6). Real-time basis at any match ratio since the ADR-0053 decision 4 amendment
+/// 2027-01-02 — see `phase_error_ms`.
 pub(crate) const LOCK_MS: f32 = 10.0;
 /// The largest temporary rate offset the phase hold applies around the tempo-match rate.
 pub(crate) const MAX_OFFSET: f32 = 0.05;
@@ -190,6 +192,56 @@ pub(crate) fn wrap_beats(d: f32) -> f32 {
     (d + 0.5).rem_euclid(1.0) - 0.5
 }
 
+/// The ratio-aware phase error in own beats (ADR-0053 decision 4 amendment
+/// 2027-01-02): the own phase against the leader phase at the match ratio `k` from
+/// `tap_tempo::match_ratio`. At `k != 1` the plain 1:1 difference sawtooths — the own
+/// phase advances `k` times per leader beat — and the proportional hold would fight
+/// the tempo match instead of holding it.
+///
+/// The formula keeps both phase coefficients integers so the signal stays continuous
+/// mod 1 under either side's phase wrap (a non-integer coefficient makes the error
+/// jump at every wrap of the faster side — at `k = 1/2` the naive
+/// `wrap(own - k·leader)` reads a full half-beat error every other leader beat even
+/// when perfectly locked, because the leader's mod-1 phase wrap moves `k·leader` by
+/// half a beat):
+/// - `k >= 1` (1, 2): `wrap(own - k·leader)` — integer `k` is continuous as is.
+/// - `k < 1` (1/2): `wrap(own/k - leader)·k` — the own phase scaled up by `1/k`
+///   (integer coefficients), rescaled back to own beats. Capture range is ±k/2 own
+///   beats (±0.25 at k = 1/2), ample for the drift the hold closes after a
+///   jump-align lands on target.
+///
+/// Positive means own ahead, so the hold slows down. At `k = 1` this is the
+/// pre-amendment error. Deviation from the handoff's literal `wrap(own - k·leader)`
+/// at `k = 1/2`, flagged for user review in the PR description.
+pub(crate) fn phase_error_beats(own_phase: f32, leader_phase: f32, k: f32) -> f32 {
+    if k >= 1.0 {
+        wrap_beats(own_phase - k * leader_phase)
+    } else {
+        wrap_beats(own_phase / k - leader_phase) * k
+    }
+}
+
+/// The phase error in real-time milliseconds (ADR-0053 decision 4 amendment
+/// 2027-01-02): `error_beats` are own beats, converted on the matched beat period —
+/// the own effective tempo `leader_bpm * k`. LOCK_MS and the phase badge therefore
+/// read real time at any ratio (10 ms is a real-time perceptual threshold, not a
+/// beat fraction); at `k = 1` this is the pre-amendment formula. Basis decision
+/// flagged for user review in the PR description.
+pub(crate) fn phase_error_ms(error_beats: f32, leader_bpm: f32, k: f32) -> f32 {
+    error_beats * 60_000.0 / (leader_bpm * k)
+}
+
+/// The own-grid phase target of a jump-align or quantized start at ratio `k`
+/// (ADR-0053 decision 4 amendment 2027-01-02): the leader phase scaled by `k`,
+/// wrapped into the own grid's `0..1` phase — the own beat that coincides with the
+/// leader's current phase at the matched ratio. At `k = 1/2` two half-time
+/// alignments exist (the own beat on either leader beat of the two-beat cycle); the
+/// target picks one deterministically, and both read zero error to
+/// [`phase_error_beats`], so the hold keeps whichever it lands in.
+pub(crate) fn scaled_phase_target(leader_phase: f32, k: f32) -> f32 {
+    (k * leader_phase).rem_euclid(1.0)
+}
+
 /// The leader's phase extrapolated to `now`, `0.0..1.0`; `None` unless it is playing with
 /// a known tempo — a frozen phase is a position, not a time reference (ADR-0053).
 pub(crate) fn leader_phase_now(peer: &SyncPeer, now: Instant) -> Option<f32> {
@@ -205,9 +257,12 @@ pub(crate) fn leader_phase_now(peer: &SyncPeer, now: Instant) -> Option<f32> {
 }
 
 /// The rate the phase hold applies (ADR-0053): the tempo-match rate plus a proportional
-/// offset from the wrapped phase error in beats, clamped to the offset bound and the
-/// port's rate range. The error is own minus leader, so a positive error (own ahead)
-/// slows down and lets the leader catch up.
+/// offset from the wrapped phase error in own beats (ratio-aware since the decision 4
+/// amendment 2027-01-02 — `phase_error_beats`), clamped to the offset bound and the
+/// port's rate range. The error is own minus k·leader, so a positive error (own ahead)
+/// slows down and lets the leader catch up. The gain needs no ratio scaling: the error
+/// is measured in own beats and the rate offset acts on the own tempo directly, so the
+/// time constant 60 / (track_bpm · GAIN) is the same at any k.
 pub(crate) fn hold_rate(match_rate: f32, error_beats: f32) -> f32 {
     (match_rate - (GAIN * error_beats).clamp(-MAX_OFFSET, MAX_OFFSET)).clamp(MIN_RATE, MAX_RATE)
 }
@@ -431,6 +486,70 @@ mod tests {
         assert_eq!(wrap_beats(0.75), -0.25);
         assert_eq!(wrap_beats(-0.75), 0.25);
         assert!((wrap_beats(1.1) - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_ratio_aware_error_does_not_sawtooth() {
+        // Double-time (k = 2): the own phase advances two own beats per leader beat.
+        // Stepping both in step keeps the error at zero, where the 1:1 difference
+        // would sawtooth through a whole beat.
+        let mut own = 0.0f32;
+        let mut leader = 0.0f32;
+        for _ in 0..10 {
+            own = (own + 0.12) % 1.0;
+            leader = (leader + 0.06) % 1.0;
+            assert!(
+                phase_error_beats(own, leader, 2.0).abs() < 1e-5,
+                "own {own} leader {leader}"
+            );
+        }
+        // Half-time (k = 1/2): one own beat per two leader beats. The parity-safe
+        // form stays at zero across the leader's phase wraps, where the naive
+        // wrap(own - k·leader) would read a half-beat error every other leader beat.
+        let mut own = 0.0f32;
+        let mut leader = 0.0f32;
+        let mut naive_max: f32 = 0.0;
+        for _ in 0..10 {
+            own = (own + 0.06) % 1.0;
+            leader = (leader + 0.12) % 1.0;
+            assert!(
+                phase_error_beats(own, leader, 0.5).abs() < 1e-5,
+                "own {own} leader {leader}"
+            );
+            naive_max = naive_max.max(wrap_beats(own - 0.5 * leader).abs());
+        }
+        assert!(
+            naive_max > 0.4,
+            "the naive form sawtooths at leader wraps: max {naive_max}"
+        );
+        // The sign stays own-minus-leader: own ahead is positive, at both ratios.
+        assert!((phase_error_beats(0.3, 0.1, 2.0) - 0.1).abs() < 1e-6);
+        assert!((phase_error_beats(0.1, 0.1, 2.0) + 0.1).abs() < 1e-6);
+        // Half-time: own phase 0.25 against leader 0.3 is 0.1 own beats ahead
+        // (locked own phase would be 0.15).
+        assert!((phase_error_beats(0.25, 0.3, 0.5) - 0.1).abs() < 1e-6);
+        assert!((phase_error_beats(0.05, 0.3, 0.5) + 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_error_ms_reads_real_time_on_the_matched_beat_period() {
+        // 0.1 own beats at a matched 120 BPM (leader 60 at k = 2, or leader 120 at
+        // k = 1) is 50 ms of real time either way.
+        assert!((phase_error_ms(0.1, 60.0, 2.0) - 50.0).abs() < 1e-4);
+        assert!((phase_error_ms(0.1, 120.0, 1.0) - 50.0).abs() < 1e-4);
+        // Half-time: leader 240 at k = 1/2 also matches 120 BPM.
+        assert!((phase_error_ms(0.1, 240.0, 0.5) - 50.0).abs() < 1e-4);
+        // The old leader-bpm basis would read 100 ms and 25 ms for the same real
+        // 50 ms at k = 2 and k = 1/2.
+        assert!((0.1f32 * 60_000.0 / 60.0 - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_scaled_target_wraps_into_the_own_phase() {
+        assert_eq!(scaled_phase_target(0.5, 2.0), 0.0);
+        assert_eq!(scaled_phase_target(0.5, 0.5), 0.25);
+        assert!((scaled_phase_target(0.75, 2.0) - 0.5).abs() < 1e-6);
+        assert_eq!(scaled_phase_target(0.3, 1.0), 0.3);
     }
 
     #[test]
