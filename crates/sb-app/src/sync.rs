@@ -158,7 +158,7 @@ pub(crate) fn grid_at(
         return Some(Grid {
             phase: fit.phase_at(at, grid.phase_shift),
             bpm: fit.bpm as f32,
-            reference: SyncRef::Fitted(*fit),
+            reference: SyncRef::Fitted(fit.clone()),
         });
     }
     let (phase, bpm) = map.sync_phase(at, grid)?;

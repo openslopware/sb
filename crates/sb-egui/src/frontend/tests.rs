@@ -1508,6 +1508,7 @@ fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
         fit_ratio: 1.0,
         fit_trim: 0.0,
         fit_bpm: 600.0,
+        segments: None,
     };
     let bottom_ticks = |grid_mode: bool, fitted: Option<FittedGrid>| {
         let mut view = unconfident_gap_view(grid_mode, Some(1.0), false);
@@ -1519,7 +1520,7 @@ fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
         (marks.len(), beat_ticks(&output, wave))
     };
     // Grid mode on with a fit: bottom ruler drawn, top markers unchanged (3).
-    let (bottom, top) = bottom_ticks(true, Some(fit));
+    let (bottom, top) = bottom_ticks(true, Some(fit.clone()));
     assert!(
         bottom > 0,
         "the fitted ruler draws ticks along the bottom edge"
@@ -1529,7 +1530,7 @@ fn grid_mode_draws_the_fitted_grid_as_a_bottom_ruler() {
         "the top ruler keeps the confident spans' markers: {top}"
     );
     // Grid mode off: no bottom ruler even with a fit.
-    let (bottom, _) = bottom_ticks(false, Some(fit));
+    let (bottom, _) = bottom_ticks(false, Some(fit.clone()));
     assert_eq!(bottom, 0, "grid mode off: no bottom ruler");
     // No fit (the gate rejected the track): nothing at the bottom, however the toggle.
     let (bottom, _) = bottom_ticks(true, None);

@@ -2270,7 +2270,7 @@ fn transport(
         let modes = waveform::BeatModes {
             grid: view.grid_mode,
             phase_shift: if view.offbeat { 0.5 } else { 0.0 },
-            fitted: np.fitted_grid,
+            fitted: np.fitted_grid.clone(),
         };
         waveform::paint_beats(ui.painter(), rect, visible, map, rate.get(), modes, &colors);
     }

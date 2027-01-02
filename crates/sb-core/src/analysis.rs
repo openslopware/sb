@@ -299,7 +299,30 @@ const FIT_TEMPO_PREFERENCE: f64 = 0.05;
 /// level (direct and trim fits keep their own grid; metrical-level rescues
 /// derive it — see `fit_phase_signal`); per the confirmed option A the grid
 /// applies to the whole track.
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// One segment of a piecewise reference grid (ADR-0054 amendment 2027-01-02):
+/// a steady grid fitted to the segment's votes, chained so the reference phase
+/// stays continuous and monotonic across segment boundaries. The segment
+/// applies from `start_frame` up to the next segment's start; the last segment
+/// extends indefinitely (option A extrapolation), and frames before the first
+/// segment's start extrapolate the first segment backward.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridSegment {
+    /// First source frame this segment's grid applies to (0.0 for the first).
+    pub start_frame: f64,
+    /// Source frames per beat within the segment.
+    pub period_frames: f64,
+    /// A source frame whose unchained phase is 0 within the segment.
+    pub origin_frame: f64,
+    /// Accumulated phase offset in beats chaining this segment onto the
+    /// previous ones (0.0 for the first).
+    pub chain: f64,
+    /// The segment's reference tempo (beat level).
+    pub bpm: f64,
+    /// Metrical ratio of the fit that produced this segment (1.0 = direct).
+    pub ratio: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct FittedGrid {
     /// Source frames per beat of the reference grid.
     pub period_frames: f64,
@@ -322,6 +345,11 @@ pub struct FittedGrid {
     pub fit_trim: f64,
     /// The tempo of the fit level (diagnostics, ADR-0054 amendment 2027-01-01).
     pub fit_bpm: f64,
+    /// Piecewise reference segments (ADR-0054 amendment 2027-01-02): `None`
+    /// for a single global grid (direct, level, or trim fits); `Some` for a
+    /// piecewise fit — time-ordered, phase-chained segments. The scalar fields
+    /// then describe the dominant (most votes) segment, for display.
+    pub segments: Option<Vec<GridSegment>>,
 }
 
 impl FittedGrid {
@@ -338,6 +366,7 @@ impl FittedGrid {
             fit_ratio,
             fit_trim,
             fit_bpm: raw.bpm,
+            segments: None,
         }
     }
 }
@@ -346,6 +375,15 @@ impl FittedGrid {
     /// The fitted phase at source frame `frame`, `0.0..1.0`, shifted by `phase_shift`
     /// beats (0.5 for the offbeat toggle), as the chained reference is.
     pub fn phase_at(&self, frame: u64, phase_shift: f64) -> f32 {
+        if let Some(segs) = &self.segments {
+            let seg = segs
+                .iter()
+                .rev()
+                .find(|s| frame as f64 >= s.start_frame)
+                .unwrap_or(&segs[0]);
+            return (seg.chain + (frame as f64 - seg.origin_frame) / seg.period_frames + phase_shift)
+                .rem_euclid(1.0) as f32;
+        }
         ((frame as f64 - self.origin_frame) / self.period_frames + phase_shift).rem_euclid(1.0)
             as f32
     }
@@ -366,6 +404,38 @@ impl FittedGrid {
             bounds.map_or((0, frames), |r| (r.start().0, r.end().0.min(frames)));
         if lo_bound >= hi_bound {
             return None;
+        }
+        if let Some(segs) = &self.segments {
+            // chained phase(f) == target <=> f = origin + (target - chain + k) * period
+            let mut best: Option<(u64, u64)> = None;
+            for (i, seg) in segs.iter().enumerate() {
+                let seg_start = seg.start_frame.max(lo_bound as f64);
+                let seg_end = segs
+                    .get(i + 1)
+                    .map_or(hi_bound as f64, |n| n.start_frame.min(hi_bound as f64));
+                if seg_start >= seg_end {
+                    continue;
+                }
+                let base =
+                    seg.origin_frame + (target - seg.chain).rem_euclid(1.0) * seg.period_frames;
+                let k_near = ((near as f64 - base) / seg.period_frames).round() as i64;
+                let k_min = ((seg_start - base) / seg.period_frames).ceil() as i64;
+                let k_max = ((seg_end - base) / seg.period_frames).floor() as i64;
+                let lo = (k_near - 2).max(k_min);
+                let hi = (k_near + 2).min(k_max);
+                for k in lo..=hi {
+                    let f = (base + k as f64 * seg.period_frames).round() as i64;
+                    if f < seg_start as i64 || f >= seg_end as i64 {
+                        continue;
+                    }
+                    let f = f as u64;
+                    let dist = f.abs_diff(near);
+                    if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                        best = Some((f, dist));
+                    }
+                }
+            }
+            return best.map(|(frame, _)| frame);
         }
         // phase(f) == target <=> f = origin + (target + k) * period for integer k.
         let base = self.origin_frame + target * self.period_frames;
@@ -390,21 +460,56 @@ impl FittedGrid {
     }
 
     /// Calls `f` for each fitted grid beat inside `range` (ADR-0034 amendment
-    /// 2027-01-01: the bottom ruler of the waveform in grid mode). Beats sit at
+    /// 2027-01-01: the bottom ruler of the waveform in grid mode), passing the
+    /// segment's period so the caller can thin per segment. Beats sit at
     /// `origin_frame + phase_shift * period + k * period`; indices are the absolute
     /// grid indices `k` and can be negative when the shift reaches back before the
-    /// origin. Unlike the per-span grids, one fitted grid covers the whole track.
-    pub fn for_each_beat(&self, range: Range<u64>, phase_shift: f64, mut f: impl FnMut(Beat)) {
+    /// origin. For piecewise references the index is the chained (global) beat
+    /// index, monotonic across segments. One fitted grid covers the whole track.
+    pub fn for_each_beat(&self, range: Range<u64>, phase_shift: f64, mut f: impl FnMut(f64, Beat)) {
+        if let Some(segs) = &self.segments {
+            // Each segment's own grid beats: f = origin + (k + shift) * period.
+            // The index is the chained phase at the beat (rounded), monotonic
+            // across segments for stable thinning.
+            for (i, seg) in segs.iter().enumerate() {
+                let seg_end = segs.get(i + 1).map_or(f64::INFINITY, |n| n.start_frame);
+                let start = (range.start as f64).max(seg.start_frame);
+                let end = (range.end as f64).min(seg_end);
+                if start >= end {
+                    continue;
+                }
+                let origin = seg.origin_frame + phase_shift * seg.period_frames;
+                let k_min = ((start - origin) / seg.period_frames).floor() as i64 - 1;
+                let k_max = ((end - origin) / seg.period_frames).ceil() as i64 + 1;
+                for k in k_min..=k_max {
+                    let frame = origin + k as f64 * seg.period_frames;
+                    if frame >= start && frame < end {
+                        let index = (seg.chain + k as f64 + phase_shift).round() as i64;
+                        f(
+                            seg.period_frames,
+                            Beat {
+                                frame: frame.round() as u64,
+                                index,
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
         let origin = self.origin_frame + phase_shift * self.period_frames;
         let k_min = ((range.start as f64 - origin) / self.period_frames).floor() as i64 - 1;
         let k_max = ((range.end as f64 - origin) / self.period_frames).ceil() as i64 + 1;
         for k in k_min..=k_max {
             let frame = origin + k as f64 * self.period_frames;
             if frame >= range.start as f64 && frame < range.end as f64 {
-                f(Beat {
-                    frame: frame.round() as u64,
-                    index: k,
-                });
+                f(
+                    self.period_frames,
+                    Beat {
+                        frame: frame.round() as u64,
+                        index: k,
+                    },
+                );
             }
         }
     }
@@ -603,9 +708,11 @@ impl SortedPhases {
 }
 
 /// One fit attempt at `center`: the coarse-to-fine tempo search, mode-seeking
-/// origin, gate, and whole-track distribution check over the given votes.
-/// Returns the raw grid and gate statistics, or None when the gate rejects.
-fn fit_at(votes: &[FitVote], center: f64, rate: u32) -> Option<RawFit> {
+/// origin, and gate over the given votes. With `distribution_check` the
+/// whole-track quarter check applies (global fits); piecewise segment fits skip
+/// it (meaningless inside small segments). Returns the raw grid and gate
+/// statistics, or None when the gate rejects.
+fn fit_at(votes: &[FitVote], center: f64, rate: u32, distribution_check: bool) -> Option<RawFit> {
     let total: f64 = votes.iter().map(|v| v.weight).sum();
     // One candidate period: (score, coverage, origin phase, spread, bpm).
     let eval = |period: f64| -> (f64, f64, f64, f64, f64) {
@@ -635,6 +742,18 @@ fn fit_at(votes: &[FitVote], center: f64, rate: u32) -> Option<RawFit> {
     }
     let (_, coverage, phi, spread, bpm) = best?;
     let period = 60.0 * f64::from(rate) / bpm;
+    if !distribution_check {
+        return (coverage >= FIT_MIN_COVERAGE && spread <= FIT_MAX_SPREAD_BEATS).then_some(
+            RawFit {
+                period_frames: period,
+                origin_frame: phi * period,
+                bpm,
+                coverage,
+                spread_beats: spread,
+                min_quarter_coverage: 1.0,
+            },
+        );
+    }
     // Whole-track distribution check (ADR-0054): the consensus must span the
     // entire vote range, not one section — every segment needs votes and a
     // majority of them inside the tolerance.
@@ -691,6 +810,238 @@ fn beat_level_reference(bpm_beat: f64, votes: &[FitVote], rate: u32) -> (f64, f6
     (period, phi * period, bpm_beat)
 }
 
+/// Median rated tempo of the votes (the track's beat-level tempo proxy).
+fn median_bpm(votes: &[FitVote]) -> f64 {
+    let mut bpms: Vec<f64> = votes.iter().map(|v| v.bpm).collect();
+    bpms.sort_by(f64::total_cmp);
+    bpms[bpms.len() / 2]
+}
+
+/// Piecewise fit constants (ADR-0054 amendment 2027-01-02), spike-validated.
+pub const FIT_PIECE_MAX_DEPTH: usize = 4;
+pub const FIT_PIECE_SPLIT_BUDGET: usize = 24;
+pub const FIT_PIECE_RATIO_BUDGET: usize = 24;
+const FIT_PIECE_MIN_SPLIT_VOTES: usize = 12;
+const FIT_PIECE_MIN_LEAF_VOTES: usize = 6;
+
+/// One leaf of the piecewise segmentation: its reference grid when it passes.
+struct PieceLeaf {
+    pass: bool,
+    ratio: f64,
+    period_frames: f64,
+    origin_frame: f64,
+    bpm: f64,
+    fit_bpm: f64,
+    n_votes: usize,
+    start_frame: f64,
+}
+
+fn piece_leaf_from_raw(raw: RawFit, ratio: f64, n_votes: usize, start_frame: f64) -> PieceLeaf {
+    PieceLeaf {
+        pass: true,
+        ratio,
+        period_frames: raw.period_frames,
+        origin_frame: raw.origin_frame,
+        bpm: raw.bpm,
+        fit_bpm: raw.bpm,
+        n_votes,
+        start_frame,
+    }
+}
+
+/// Fit one segment leaf: direct at the segment's median tempo, then the
+/// metrical ratios (deriving the reference at the segment's beat level).
+fn piece_leaf(votes: &[FitVote], rate: u32, ratio_budget: &mut usize) -> PieceLeaf {
+    let start_frame = votes.first().map_or(0.0, |v| v.frame);
+    let n_votes = votes.len();
+    let center = median_bpm(votes);
+    let fail = || PieceLeaf {
+        pass: false,
+        ratio: 0.0,
+        period_frames: 0.0,
+        origin_frame: 0.0,
+        bpm: center,
+        fit_bpm: center,
+        n_votes,
+        start_frame,
+    };
+    if n_votes < FIT_PIECE_MIN_LEAF_VOTES {
+        return fail();
+    }
+    if let Some(raw) = fit_at(votes, center, rate, false) {
+        return piece_leaf_from_raw(raw, 1.0, n_votes, start_frame);
+    }
+    for m in FIT_LEVEL_RATIOS {
+        if *ratio_budget == 0 {
+            break;
+        }
+        *ratio_budget -= 1;
+        if let Some(raw) = fit_at(votes, center * m, rate, false) {
+            let (period, origin, bpm) = beat_level_reference(center, votes, rate);
+            return PieceLeaf {
+                pass: true,
+                ratio: m,
+                period_frames: period,
+                origin_frame: origin,
+                bpm,
+                fit_bpm: raw.bpm,
+                n_votes,
+                start_frame,
+            };
+        }
+    }
+    fail()
+}
+
+/// Recursive binary segmentation: split a failing segment at its max-residual
+/// vote (midpoint fallback), keeping FIT_PIECE_MIN_LEAF_VOTES per side.
+fn piecewise_segment(
+    votes: &[FitVote],
+    rate: u32,
+    depth: usize,
+    budget: &mut usize,
+    ratio_budget: &mut usize,
+) -> Vec<PieceLeaf> {
+    if votes.len() < FIT_PIECE_MIN_SPLIT_VOTES || depth >= FIT_PIECE_MAX_DEPTH || *budget == 0 {
+        return vec![piece_leaf(votes, rate, ratio_budget)];
+    }
+    *budget -= 1;
+    let center = median_bpm(votes);
+    if let Some(raw) = fit_at(votes, center, rate, false) {
+        return vec![piece_leaf_from_raw(raw, 1.0, votes.len(), votes[0].frame)];
+    }
+    // Split guidance: mode origin at the center period (one cheap pass).
+    let period0 = 60.0 * f64::from(rate) / center;
+    let sp = SortedPhases::new(votes, period0);
+    let (_, phi, _) = sp.mode_origin();
+    let mut worst_i = votes.len() / 2;
+    let mut worst_d = -1.0f64;
+    for (i, &p) in sp.phase.iter().enumerate() {
+        let d = phase_distance(p, phi).abs();
+        if d > worst_d {
+            worst_d = d;
+            worst_i = i;
+        }
+    }
+    let mid = worst_i.clamp(
+        FIT_PIECE_MIN_LEAF_VOTES,
+        votes.len() - FIT_PIECE_MIN_LEAF_VOTES,
+    );
+    let mut left = piecewise_segment(&votes[..mid], rate, depth + 1, budget, ratio_budget);
+    let mut right = piecewise_segment(&votes[mid..], rate, depth + 1, budget, ratio_budget);
+    left.append(&mut right);
+    left
+}
+
+/// Post-hoc gate statistics of a piecewise reference over all votes:
+/// (coverage, spread, min-quarter) of the chained grid.
+fn piecewise_stats(segs: &[GridSegment], votes: &[FitVote]) -> (f64, f64, f64) {
+    let total: f64 = votes.iter().map(|v| v.weight).sum();
+    let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
+    let fmax = votes
+        .iter()
+        .map(|v| v.frame)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let range = fmax - fmin;
+    let mut devs: Vec<f64> = Vec::new();
+    let mut inlier_weight = 0.0f64;
+    let mut quarter_total = [0.0f64; FIT_QUARTERS];
+    let mut quarter_inlier = [0.0f64; FIT_QUARTERS];
+    for v in votes {
+        // Deviation from the vote's own segment grid (the chained phase of an
+        // inlier vote is chain + integer, so measure against the segment grid).
+        let seg = segs
+            .iter()
+            .rev()
+            .find(|s| v.frame >= s.start_frame)
+            .unwrap_or(&segs[0]);
+        let d = phase_distance((v.frame - seg.origin_frame) / seg.period_frames, 0.0).abs();
+        let q = if range > 0.0 {
+            (((v.frame - fmin) / range * FIT_QUARTERS as f64) as usize).min(FIT_QUARTERS - 1)
+        } else {
+            0
+        };
+        quarter_total[q] += v.weight;
+        if d < FIT_TAU_BEATS {
+            devs.push(d);
+            inlier_weight += v.weight;
+            quarter_inlier[q] += v.weight;
+        }
+    }
+    devs.sort_by(f64::total_cmp);
+    let coverage = inlier_weight / total;
+    let spread = if devs.is_empty() {
+        1.0
+    } else {
+        devs[devs.len() / 2]
+    };
+    let minq = (0..FIT_QUARTERS)
+        .map(|q| {
+            if quarter_total[q] > 0.0 {
+                quarter_inlier[q] / quarter_total[q]
+            } else {
+                0.0
+            }
+        })
+        .fold(1.0f64, f64::min);
+    (coverage, spread, minq)
+}
+
+/// Piecewise fit (ADR-0054 amendment 2027-01-02): recursive binary segmentation
+/// at the max-residual vote, a steady grid per segment (with metrical-ratio
+/// retry), chained phase across boundaries. Returns None unless there are at
+/// least two segments and every segment passes — a single passing segment would
+/// bypass the whole-track distribution gate, and partial fits keep the chained
+/// per-span fallback.
+fn fit_piecewise(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
+    let mut votes = votes.to_vec();
+    votes.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+    let mut budget = FIT_PIECE_SPLIT_BUDGET;
+    let mut ratio_budget = FIT_PIECE_RATIO_BUDGET;
+    let leaves = piecewise_segment(&votes, rate, 0, &mut budget, &mut ratio_budget);
+    if leaves.len() < 2 || leaves.iter().any(|l| !l.pass) {
+        return None;
+    }
+    // Chain the segment grids so the reference phase is continuous.
+    let mut segs: Vec<GridSegment> = Vec::with_capacity(leaves.len());
+    let mut chain = 0.0f64;
+    let mut prev: Option<&PieceLeaf> = None;
+    let mut dom_idx = 0usize;
+    for (i, leaf) in leaves.iter().enumerate() {
+        let start = if i == 0 { 0.0 } else { leaf.start_frame };
+        if let Some(p) = prev {
+            let prev_phase = chain + (start - p.origin_frame) / p.period_frames;
+            chain = prev_phase - (start - leaf.origin_frame) / leaf.period_frames;
+        }
+        if leaf.n_votes > leaves[dom_idx].n_votes {
+            dom_idx = i;
+        }
+        segs.push(GridSegment {
+            start_frame: start,
+            period_frames: leaf.period_frames,
+            origin_frame: leaf.origin_frame,
+            chain,
+            bpm: leaf.bpm,
+            ratio: leaf.ratio,
+        });
+        prev = Some(leaf);
+    }
+    let (coverage, spread, minq) = piecewise_stats(&segs, &votes);
+    let dom = &segs[dom_idx];
+    Some(FittedGrid {
+        period_frames: dom.period_frames,
+        origin_frame: dom.origin_frame,
+        bpm: dom.bpm,
+        coverage,
+        spread_beats: spread,
+        min_quarter_coverage: minq,
+        fit_ratio: dom.ratio,
+        fit_trim: 0.0,
+        fit_bpm: leaves[dom_idx].fit_bpm,
+        segments: Some(segs),
+    })
+}
+
 impl TempoMap {
     /// Fits a steady phase signal to the map's span-grid votes (ADR-0054,
     /// amended 2027-01-01 with the corpus-validated retry mechanisms): one vote
@@ -709,10 +1060,12 @@ impl TempoMap {
     /// grid; level rescues derive the beat-level grid from the fit (user-
     /// confirmed recommendation) so the reference and the bottom ruler stay at
     /// musical density — and per the confirmed option A the grid applies to the
-    /// whole track. `fit_ratio`/`fit_trim`/`fit_bpm` record how the grid was
-    /// found; the gate statistics are those of the fit that produced it. Both
-    /// instances compute the same deterministic fit from the same map, so their
-    /// phases remain comparable.
+    /// whole track. If every global retry fails, a piecewise fit segments the
+    /// votes and chains per-segment grids (ADR-0054 amendment 2027-01-02).
+    /// `fit_ratio`/`fit_trim`/`fit_bpm` record how the grid was found; the gate
+    /// statistics are those of the fit that produced it. Both instances compute
+    /// the same deterministic fit from the same map, so their phases remain
+    /// comparable.
     pub fn fit_phase_signal(&self, rate: u32, min_confidence: f32) -> Option<FittedGrid> {
         if rate == 0 {
             return None;
@@ -737,17 +1090,15 @@ impl TempoMap {
         } else {
             votes
         };
-        let mut bpms: Vec<f64> = votes.iter().map(|v| v.bpm).collect();
-        bpms.sort_by(f64::total_cmp);
-        let bpm_beat = bpms[bpms.len() / 2];
+        let bpm_beat = median_bpm(&votes);
 
         // 1. Direct fit at the track's own tempo.
-        if let Some(raw) = fit_at(&votes, bpm_beat, rate) {
+        if let Some(raw) = fit_at(&votes, bpm_beat, rate, true) {
             return Some(FittedGrid::from_raw(raw, 1.0, 0.0));
         }
         // 2. Metrical levels.
         for ratio in FIT_LEVEL_RATIOS {
-            if let Some(raw) = fit_at(&votes, bpm_beat * ratio, rate) {
+            if let Some(raw) = fit_at(&votes, bpm_beat * ratio, rate, true) {
                 let (period, origin, bpm) = beat_level_reference(bpm_beat, &votes, rate);
                 return Some(FittedGrid {
                     period_frames: period,
@@ -759,6 +1110,7 @@ impl TempoMap {
                     fit_ratio: ratio,
                     fit_trim: 0.0,
                     fit_bpm: raw.bpm,
+                    segments: None,
                 });
             }
         }
@@ -783,14 +1135,13 @@ impl TempoMap {
             if sub.is_empty() {
                 continue;
             }
-            let mut sub_bpms: Vec<f64> = sub.iter().map(|v| v.bpm).collect();
-            sub_bpms.sort_by(f64::total_cmp);
-            let center = sub_bpms[sub_bpms.len() / 2];
-            if let Some(raw) = fit_at(&sub, center, rate) {
+            let center = median_bpm(&sub);
+            if let Some(raw) = fit_at(&sub, center, rate, true) {
                 return Some(FittedGrid::from_raw(raw, 1.0, trim));
             }
         }
-        None
+        // 4. Piecewise: steady grid per segment, chained phase across boundaries.
+        fit_piecewise(&votes, rate)
     }
 }
 
@@ -1605,6 +1956,7 @@ mod fit_tests {
     #[test]
     fn fit_finds_the_consensus_grid_on_a_steady_map() {
         let fit = steady_map().fit_phase_signal(48_000, 0.1).unwrap();
+        assert!(fit.segments.is_none(), "direct fit stays a single grid");
         assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
         assert!(fit.coverage > 0.99, "coverage {}", fit.coverage);
         assert!(fit.spread_beats < 0.001, "spread {}", fit.spread_beats);
@@ -1747,6 +2099,64 @@ mod fit_tests {
         assert!(fit.coverage > 0.99, "fit-level coverage {}", fit.coverage);
     }
 
+    /// Two regions at the same tempo but phases 0.31 beats apart: every global
+    /// retry fails (no ratio merges 0.31 within tolerance, trims cannot isolate
+    /// a middle boundary), but the piecewise fit segments at the boundary and
+    /// chains both grids with continuous phase.
+    #[test]
+    fn fit_piecewise_rescues_a_two_region_map() {
+        let mut spans: Vec<TempoSpan> = (0..8).map(|i| span(i * 24000, 120.0, 6000.0)).collect();
+        // second region: same tempo, phase shifted +0.31 beats
+        spans.extend((8..16).map(|i| span(i * 24000, 120.0, 6000.0 + 0.31 * 24000.0)));
+        let map = TempoMap { spans };
+        let fit = map.fit_phase_signal(48_000, 0.1).unwrap();
+        let segs = fit.segments.as_ref().expect("piecewise reference");
+        assert_eq!(segs.len(), 2, "two regions -> two segments");
+        assert_eq!(segs[0].chain, 0.0);
+        assert!(
+            (segs[1].chain - 0.31).abs() < 0.005,
+            "chain {}",
+            segs[1].chain
+        );
+        assert!((fit.bpm - 120.0).abs() < 0.01, "dominant bpm {}", fit.bpm);
+        // phase is continuous across the boundary (205440 = first region-B vote)
+        let boundary = segs[1].start_frame as u64;
+        let before = fit.phase_at(boundary - 1, 0.0);
+        let at = fit.phase_at(boundary, 0.0);
+        let step = (f64::from(at) - f64::from(before) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(step.abs() < 0.001, "phase step at boundary: {step}");
+        // align lookup works inside the second segment
+        let target = fit.phase_at(boundary + 24000, 0.0);
+        let f = fit
+            .frame_at_phase(target, boundary + 24000, 0.0, 400_000, None)
+            .unwrap();
+        assert!(
+            (f as i64 - (boundary as i64 + 24000)).abs() <= 1,
+            "align frame {f}"
+        );
+        // beats are emitted with monotonic chained indices across the boundary
+        let mut idx = Vec::new();
+        let mut frames_b = Vec::new();
+        fit.for_each_beat(0..400_000, 0.0, |_, b| {
+            idx.push(b.index);
+            if b.frame as f64 >= segs[1].start_frame {
+                frames_b.push(b.frame);
+            }
+        });
+        assert!(idx.windows(2).all(|w| w[1] > w[0]), "monotonic indices");
+        // region-B beats sit on region B's own grid (origin + k * period)
+        let seg_b = &segs[1];
+        assert!(!frames_b.is_empty(), "beats in region B");
+        for f in &frames_b {
+            let k = ((*f as f64 - seg_b.origin_frame) / seg_b.period_frames).round();
+            let on_grid = seg_b.origin_frame + k * seg_b.period_frames;
+            assert!(
+                (*f as f64 - on_grid).abs() <= 1.0,
+                "beat {f} off region-B grid (nearest grid frame {on_grid})"
+            );
+        }
+    }
+
     #[test]
     fn fit_gate_rejects_a_single_vote() {
         // One vote cannot demonstrate whole-track coverage (zero vote range).
@@ -1769,7 +2179,9 @@ mod fit_tests {
     fn fitted_for_each_beat_emits_the_global_grid() {
         let fit = steady_map().fit_phase_signal(48_000, 0.1).unwrap();
         let mut out = Vec::new();
-        fit.for_each_beat(0..100_000, 0.0, |beat| out.push((beat.frame, beat.index)));
+        fit.for_each_beat(0..100_000, 0.0, |_, beat| {
+            out.push((beat.frame, beat.index))
+        });
         // The consensus origin sits at ~6000 with a ~24000-frame period.
         assert_eq!(out.len(), 4, "beats in range: {out:?}");
         assert!(
@@ -1788,11 +2200,11 @@ mod fit_tests {
         );
         // Range clipping: a narrow range yields only the beats inside it.
         let mut narrow = Vec::new();
-        fit.for_each_beat(30_000..31_000, 0.0, |beat| narrow.push(beat.frame));
+        fit.for_each_beat(30_000..31_000, 0.0, |_, beat| narrow.push(beat.frame));
         assert!(narrow.len() <= 1, "narrow range: {narrow:?}");
         // The offbeat shift moves every beat by half a period.
         let mut shifted = Vec::new();
-        fit.for_each_beat(0..100_000, 0.5, |beat| shifted.push(beat.frame));
+        fit.for_each_beat(0..100_000, 0.5, |_, beat| shifted.push(beat.frame));
         let plain: Vec<u64> = out.iter().map(|(f, _)| *f).collect();
         assert_eq!(shifted.len(), plain.len(), "same beat count");
         for (a, b) in plain.iter().zip(shifted.iter()) {

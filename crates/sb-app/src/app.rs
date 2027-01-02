@@ -1715,14 +1715,15 @@ impl App {
             .and_then(|map| map.fit_phase_signal(sample_rate, hold::MIN_CONFIDENCE));
         log::debug!(target: "sync", "fit {path:?} ({:?}): {}", started.elapsed(), match &fit {
             Some(f) => format!(
-                "accepted bpm={:.3} coverage={:.2} spread={:.4} min_quarter={:.2} ratio={:.3} trim={:.2} fit_bpm={:.1}",
+                "accepted bpm={:.3} coverage={:.2} spread={:.4} min_quarter={:.2} ratio={:.3} trim={:.2} fit_bpm={:.1} segs={}",
                 f.bpm,
                 f.coverage,
                 f.spread_beats,
                 f.min_quarter_coverage,
                 f.fit_ratio,
                 f.fit_trim,
-                f.fit_bpm
+                f.fit_bpm,
+                f.segments.as_ref().map_or(1, |s| s.len())
             ),
             None => "rejected (gate or no grid)".to_owned(),
         });
@@ -3735,7 +3736,7 @@ impl App {
                     self.sync
                         .fit_cache
                         .get(&cur.path)
-                        .copied()
+                        .cloned()
                         .and_then(|(_, fit)| fit),
                 )
             }),

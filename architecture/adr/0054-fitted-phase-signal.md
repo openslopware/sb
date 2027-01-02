@@ -215,3 +215,42 @@ cost; worst case is ~14 fit attempts per track, measured ~53 ms in debug builds
 on a 256-span track, cached per track path (cap 32) in sb-app. Direct accepts
 are bit-identical to the pre-amendment behavior; the corpus re-scan diffs
 verdicts against the pre-amendment scans to prove equivalence.
+
+## Amendment (2027-01-02, later same day): piecewise fit — steady grid per section, chained across boundaries
+
+Spike-validated on the corpus, then implemented (user confirmed the
+recommendation). When every global retry (direct, metrical levels, trims) fails,
+`fit_piecewise` segments the votes and fits each segment:
+
+- **Segmentation**: recursive binary splits at the max-residual vote
+  (`FIT_PIECE_MAX_DEPTH` = 4, split budget 24, ≥ 12 votes to split, ≥ 6 per
+  side). A segment that passes the local gate (coverage ≥ 0.6, spread ≤ 0.02 —
+  the quarter check is meaningless inside small segments) stays whole; failing
+  segments split. Failing leaves retry the metrical ratios (budget 24).
+- **Per-segment grids**: steady within the segment (constant tempo + phase);
+  ratio-rescued segments derive their reference at the segment's beat level,
+  as global level rescues do.
+- **Chaining (user-confirmed recommendation)**: tempo is free per section;
+  phase is chained continuous and monotonic across boundaries (`GridSegment`
+  carries `chain`), so followers never see correction jumps at boundaries.
+- **Verdict**: the piecewise reference is returned only when there are ≥ 2
+  segments and every segment passes — a single passing segment would bypass
+  the whole-track distribution gate, and partial fits keep the chained
+  per-span fallback. Option A extrapolation applies outside the first/last
+  segment.
+- **Data model**: `FittedGrid.segments: Option<Vec<GridSegment>>` — `None`
+  keeps the single-grid behavior bit-identical; `Some` makes `phase_at`,
+  `frame_at_phase` and `for_each_beat` segment-aware (the ruler thins per
+  segment tempo; beat indices are the chained global index). The scalar fields
+  describe the dominant (most votes) segment for display. `FittedGrid` drops
+  `Copy` for `Clone` accordingly.
+- **Spike results** (5,024 still-rejected tracks + 300 accept sanity sample):
+  1,815 of 3,455 processable rejects fully rescued (52.5%), 1,592 partial,
+  48 fail; 1,569 rejects have < 6 confident votes (nothing to fit — analyzer
+  coverage question). 300/300 accept-sample tracks stay 1 segment (no
+  over-fragmentation). Mean 4.9 segments per reject track, mean 18 ms per
+  track. Combined with the implemented mechanisms: 80.0% of the library fully
+  rescued, plus partials. Scatterbrain: 4/5 segments pass in the spike.
+- **Open**: boundary semantics for real implementation review (tempo free per
+  section, phase chained — implemented as recommended), listening validation of
+  piecewise-rescued tracks, and whether partial fits should ever be returned.

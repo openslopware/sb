@@ -303,7 +303,7 @@ fn beat_stride(px_per_beat: f64) -> u32 {
 /// (ADR-0054) as a ruler along the bottom edge; offbeat shifts every grid by half a
 /// beat. The old grid-mode extrapolation into below-floor spans was removed by
 /// ADR-0034's 2027-01-01 amendment.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BeatModes {
     /// Draw the fitted global grid as the bottom ruler (the grid-mode toggle).
     pub grid: bool,
@@ -379,13 +379,11 @@ fn paint_fitted_ruler(
     colors: &Colors,
 ) {
     let range = (visible.start.max(0.0) as u64)..(visible.end().max(0.0) as u64);
-    let px_per_beat = f64::from(rect.width()) * fit.period_frames / visible.frames;
-    let stride = beat_stride(px_per_beat);
-    if stride == 0 {
-        return;
-    }
-    fit.for_each_beat(range, phase_shift, |beat| {
-        if beat.index % i64::from(stride) != 0 {
+    fit.for_each_beat(range, phase_shift, |period, beat| {
+        // Thin per segment: each segment's own tempo sets the tick spacing.
+        let px_per_beat = f64::from(rect.width()) * period / visible.frames;
+        let stride = beat_stride(px_per_beat);
+        if stride == 0 || beat.index % i64::from(stride) != 0 {
             return;
         }
         let x = visible.x_of(beat.frame as f64, rect.left(), rect.width());
