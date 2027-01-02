@@ -704,6 +704,7 @@ struct PlayerState {
     calls: Vec<PlayerCall>,
     position: Option<Frame>,
     pcm: Option<Pcm>,
+    output_latency: Duration,
     default_reply: LoadReply,
     replies: HashMap<PathBuf, LoadReply>,
 }
@@ -717,6 +718,7 @@ impl FakePlayer {
                 calls: Vec::new(),
                 position: None,
                 pcm: None,
+                output_latency: Duration::ZERO,
                 default_reply: LoadReply::Silent,
                 replies: HashMap::new(),
             })),
@@ -738,6 +740,11 @@ impl FakePlayer {
 
     pub fn set_pcm(&self, pcm: Option<Pcm>) {
         lock(&self.state).pcm = pcm;
+    }
+
+    /// Scripts the latency [`Player::output_latency`] reports (ADR-0053); zero until set.
+    pub fn set_output_latency(&self, latency: Duration) {
+        lock(&self.state).output_latency = latency;
     }
 
     pub fn calls(&self) -> Vec<PlayerCall> {
@@ -837,6 +844,10 @@ impl Player for FakePlayer {
 
     fn position(&self) -> Option<Frame> {
         lock(&self.state).position
+    }
+
+    fn output_latency(&self) -> Duration {
+        lock(&self.state).output_latency
     }
 
     fn pcm(&self) -> Option<Pcm> {

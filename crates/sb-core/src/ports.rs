@@ -75,6 +75,12 @@ pub trait Library {
 ///   compensated for output latency (approximate, for the playhead). Between `load` and
 ///   `Loaded` it is `Some(Frame(0))`, or the newest pending seek target. `None` = nothing
 ///   loaded; after `PlayerError` it is `None` until the next `load`.
+/// - `output_latency()` is the playhead-to-speaker latency (ADR-0053): the time between the
+///   frame `position()` reports and that frame being heard at the output — the residue the
+///   position compensation leaves. Player sync publishes it in the heartbeat so a follower
+///   can compensate systematic phase offset: latency differences between instances map 1:1
+///   into phase error. An implementor that cannot measure it returns its best estimate from
+///   the output configuration, documented as an estimate on the implementation.
 /// - `set_loop(Some(r))` loops `r` gaplessly: frame `r.end - 1` is followed directly by
 ///   `r.start`, with no gap, click or dropped frame, and no `PlaybackEnded`. A seek past
 ///   `r.end` plays on to the end of the file, then wraps to `r.start`. Setting, changing or
@@ -148,6 +154,15 @@ pub trait Player {
     /// and `scrub_end` resumes it. Every call returns immediately.
     fn set_rate(&mut self, rate: f32);
     fn position(&self) -> Option<Frame>;
+    /// The playhead-to-speaker output latency (ADR-0053): the time between the frame
+    /// [`position()`](Player::position) reports and that frame being heard at the output —
+    /// the residue the position compensation leaves. Player sync publishes it in the
+    /// heartbeat (ADR-0053 decision 2) so a follower can compensate systematic phase
+    /// offset: latency differences between instances map 1:1 into phase error. An
+    /// implementor that cannot measure the latency returns its best estimate from the
+    /// output configuration, documented as an estimate on the implementation. Cheap and
+    /// non-blocking.
+    fn output_latency(&self) -> Duration;
     fn pcm(&self) -> Option<Pcm>;
 }
 
@@ -276,7 +291,8 @@ pub struct SyncPeer {
     pub at: Instant,
     /// The peer's transport state; the phase hold runs only while this is `Playing`.
     pub transport: PeerTransport,
-    /// The peer's output latency; differences between instances map 1:1 into phase offset.
+    /// The peer's output latency (its [`Player::output_latency`]); differences between
+    /// instances map 1:1 into phase offset.
     pub output_latency: Duration,
     /// The peer this peer follows, if any (cycle detection, follower count).
     pub follows: Option<String>,
@@ -293,7 +309,7 @@ pub struct OwnSyncState {
     pub at: Instant,
     /// Own transport state.
     pub transport: PeerTransport,
-    /// Own output latency.
+    /// Own output latency (this instance's [`Player::output_latency`]).
     pub output_latency: Duration,
 }
 

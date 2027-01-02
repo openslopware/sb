@@ -38,7 +38,7 @@ use sb_core::{AdapterEvent, EventSink, Frame, OutputDevices, Pcm, Player, Region
 use deck::{Deck, Playhead};
 #[cfg(feature = "fake-output")]
 use fake_output::FakeOutput;
-use output::OutputEngine;
+use output::{OutputEngine, Publications};
 #[cfg(feature = "pipewire-output")]
 use output_devices::OutputRoute;
 #[cfg(feature = "pipewire-input")]
@@ -69,6 +69,8 @@ pub struct AudioPlayer {
     /// The engine's published playhead: heard frames, interpolated with the wall clock
     /// between the engine's updates.
     heard: Arc<AtomicU64>,
+    /// The engine's published playhead-to-speaker latency in microseconds (ADR-0053).
+    output_latency: Arc<AtomicU64>,
     /// Whether the engine is the PipeWire one, which alone enumerates and routes outputs
     /// (ADR-0052).
     selectable: bool,
@@ -100,8 +102,11 @@ impl AudioPlayer {
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
         let gate = Arc::new(Gate::new(events));
         let output = PipeWireOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
-        let heard = output.position();
-        Self::spawn(rx, tx, deck, gate, Box::new(output), heard, true)
+        let publications = Publications {
+            heard: output.position(),
+            output_latency: output.latency(),
+        };
+        Self::spawn(rx, tx, deck, gate, Box::new(output), publications, true)
     }
 
     #[cfg(feature = "fake-output")]
@@ -110,8 +115,14 @@ impl AudioPlayer {
         let deck = Arc::new(Mutex::new(Deck::new(tx.clone())));
         let gate = Arc::new(Gate::new(events));
         let output = FakeOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
-        let heard = output.heard();
-        Self::spawn(rx, tx, deck, gate, Box::new(output), heard, false)
+        // The fake engine renders in real time into memory with no device chain: its
+        // position() is already the heard frame, so its latency is honestly zero and
+        // nothing ever writes the latency atomic.
+        let publications = Publications {
+            heard: output.heard(),
+            output_latency: Arc::new(AtomicU64::new(0)),
+        };
+        Self::spawn(rx, tx, deck, gate, Box::new(output), publications, false)
     }
 
     fn spawn(
@@ -120,7 +131,7 @@ impl AudioPlayer {
         deck: Arc<Mutex<Deck>>,
         gate: Arc<Gate>,
         output: Box<dyn OutputEngine>,
-        heard: Arc<AtomicU64>,
+        publications: Publications,
         selectable: bool,
     ) -> Result<Self, InitError> {
         let worker = Worker::new(
@@ -140,7 +151,8 @@ impl AudioPlayer {
             tx,
             deck,
             gate,
-            heard,
+            heard: publications.heard,
+            output_latency: publications.output_latency,
             selectable,
             generation: 0,
             seq: 0,
@@ -354,8 +366,12 @@ fn fake_capture_player(events: EventSink) -> Result<(AudioPlayer, Capture), Init
     let gate = Arc::new(Gate::new(events));
     let output = FakeOutput::new(deck.clone(), tx.clone()).map_err(InitError)?;
     let capture = output.capture();
-    let heard = output.heard();
-    let player = AudioPlayer::spawn(rx, tx, deck, gate, Box::new(output), heard, false)?;
+    // The fake engine's latency is honestly zero (see with_fake); nothing writes it.
+    let publications = Publications {
+        heard: output.heard(),
+        output_latency: Arc::new(AtomicU64::new(0)),
+    };
+    let player = AudioPlayer::spawn(rx, tx, deck, gate, Box::new(output), publications, false)?;
     Ok((player, Capture::Fake(capture)))
 }
 
@@ -463,6 +479,16 @@ impl Player for AudioPlayer {
                 Some(Frame(deck::lock(&self.deck).source_frame(out)))
             }
         }
+    }
+
+    /// The playhead-to-speaker latency (ADR-0053). The PipeWire engine publishes the
+    /// stream clock's measured delay to the device, refreshed with the heard frames;
+    /// until the first stream reports its clock it publishes the estimate from the buffer
+    /// configuration (the requested quantum at the stream rate). The fake engine renders
+    /// in real time into memory with no device chain — its `position()` is already the
+    /// heard frame, so its latency is zero.
+    fn output_latency(&self) -> Duration {
+        Duration::from_micros(self.output_latency.load(Ordering::Relaxed))
     }
 
     fn pcm(&self) -> Option<Pcm> {

@@ -176,6 +176,31 @@ fn following_a_peer_records_the_choice_and_jump_aligns() {
 }
 
 #[test]
+fn the_jump_align_lands_ahead_by_the_output_latency_difference() {
+    // Own latency 20 ms against a zero-latency leader at 120 BPM: the hold rests 0.04
+    // beats ahead (the own speaker hears everything 20 ms later), so the align seeks
+    // there too (ADR-0053 decision 2).
+    let mut h = playing_at(0);
+    h.player.set_output_latency(Duration::from_millis(20));
+    let peer = leader(&h, 120.0, 0.5, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    let seeks: Vec<Frame> = h
+        .player
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            PlayerCall::Seek(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeks.len(), 1, "one jump-align seek");
+    // Leader phase 0.5 plus the 0.04-beat latency offset, on the 24000-frame beat.
+    let expected = Frame((0.54 * period(120.0)).round() as u64);
+    assert_eq!(seeks[0], expected);
+}
+
+#[test]
 fn a_cycle_is_refused_with_a_notice() {
     let mut h = playing_at(0);
     let mut peer = leader(&h, 120.0, 0.0, PeerTransport::Playing);
@@ -310,6 +335,57 @@ fn the_phase_hold_offsets_toward_the_leader_and_locks() {
 }
 
 #[test]
+fn the_phase_hold_compensates_the_output_latency_difference() {
+    // ADR-0053 decision 2: latency differences map 1:1 into phase error. Own latency
+    // 20 ms against a zero-latency leader at 120 BPM means the own speaker hears
+    // everything 20 ms later, so the hold must run the own position-domain phase 0.04
+    // beats AHEAD; with the position phases aligned, the compensated error reads
+    // own-behind and the hold speeds up.
+    let step = |h: &mut H, leader_phase: f32, own_frame: u64, leader_latency: Duration| {
+        h.advance_ms(60);
+        h.player.set_position(Some(Frame(own_frame)));
+        let mut peer = leader(h, 120.0, leader_phase, PeerTransport::Playing);
+        peer.output_latency = leader_latency;
+        emit_peer(h, peer);
+    };
+
+    let mut h = playing_at(0);
+    h.player.set_output_latency(Duration::from_millis(20));
+    let peer = leader(&h, 120.0, 0.0, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.player.take_calls();
+
+    // Position phases aligned (own frame 2880 is phase 0.12, matching the leader): the
+    // compensated error is -0.04 beats = -20 ms, so the hold speeds up 2%.
+    step(&mut h, 0.12, 2880, Duration::ZERO);
+    let rates = rate_calls(&h);
+    assert!(
+        rates.iter().any(|r| (*r - 1.02).abs() < 1e-4),
+        "speed up to lead by the latency: {rates:?}"
+    );
+    assert_eq!(h.view().sync.phase_state, PhaseState::Drifting);
+    let ms = h.view().sync.phase_ms.expect("phase error shown");
+    assert!(
+        (ms + 20.0).abs() < 1.0,
+        "the badge reads the compensated error: {ms}"
+    );
+
+    // The mirror image: a zero-latency follower against a 20 ms leader slows down.
+    let mut h = playing_at(0);
+    let peer = leader(&h, 120.0, 0.0, PeerTransport::Playing);
+    emit_peer(&mut h, peer);
+    h.act(Action::SelectSyncPeer(Some(LEADER_ID.to_owned())));
+    h.player.take_calls();
+    step(&mut h, 0.12, 2880, Duration::from_millis(20));
+    let rates = rate_calls(&h);
+    assert!(
+        rates.iter().any(|r| (*r - 0.98).abs() < 1e-4),
+        "slow down against the leader's longer latency: {rates:?}"
+    );
+}
+
+#[test]
 fn the_own_play_press_starts_quantized_while_following() {
     let mut h = playing_at(0);
     // Pause, then follow a playing leader at phase 0.5.
@@ -383,6 +459,27 @@ fn the_own_heartbeat_is_published_at_the_cadence() {
             .all(|c| !matches!(c, SyncPeersCall::Publish(_))),
         "throttled inside the window"
     );
+}
+
+#[test]
+fn the_own_heartbeat_publishes_the_measured_output_latency() {
+    // ADR-0053 decision 2: the heartbeat carries the player's measured playhead-to-
+    // speaker latency, not the zero workaround.
+    let mut h = playing_at(0);
+    h.player.set_output_latency(Duration::from_millis(20));
+    h.sync.take_calls();
+    h.advance_ms(100);
+    h.tick();
+    let publishes: Vec<_> = h
+        .sync
+        .take_calls()
+        .into_iter()
+        .filter(|c| matches!(c, SyncPeersCall::Publish(_)))
+        .collect();
+    let SyncPeersCall::Publish(own) = &publishes[0] else {
+        panic!("expected a publish")
+    };
+    assert_eq!(own.output_latency, Duration::from_millis(20));
 }
 
 #[test]

@@ -7,14 +7,19 @@ Format: `- [ ] <crate>: <what> — <why>`
 
 ## Open
 
-- [ ] ADR-0053 (2027-01-01), sb-core: `Player::output_latency() -> Duration` — player sync
-  publishes each instance's output latency in its heartbeat so followers can compensate
-  systematic phase offset (latency differences map 1:1 into phase error). The `Player`
-  port exposes no latency today (`position()` is compensated internally). ADR-0053 v1
-  publishes zero as a workaround; all `Player` implementors and the conformance kit would
-  need the new method.
-
 ## Resolved
+
+- [x] ADR-0053 (landed 2027-01-02), sb-core: `Player::output_latency() -> Duration` — the
+  playhead-to-speaker latency (the time between the frame `position()` reports and that frame
+  being heard at the output), published in the sync heartbeat so followers compensate
+  systematic phase offset. Landed across sb-core (port, `FakePlayer` with scriptable latency,
+  the conformance kit's `RefPlayer` and a new `check_player` guarantee), sb-audio (the PipeWire
+  engine publishes the stream clock's measured delay to the device, with the requested quantum
+  at the stream rate as the documented estimate until the first clock report; the fake engine
+  honestly reports zero — its `position()` is already the heard frame), and sb-app (the
+  heartbeat publishes the real value; the phase hold, badge and jump-align/quantized-start
+  targets subtract/add the latency difference on the matched beat period). sb-sync needed no
+  change — the codec already carried the field.
 
 - [x] ADR-0053 decision 4 amendment (landed 2027-01-02), sb-core: `TempoPane::rate`'s doc
   comment in `crates/sb-core/src/view.rs` now describes the ratio-aware match — source·k ÷

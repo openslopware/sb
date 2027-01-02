@@ -1739,7 +1739,18 @@ impl App {
         let k = leader
             .bpm
             .map_or(1.0, |bpm| tap_tempo::match_ratio(bpm, grid.bpm).0);
-        let target = sync::scaled_phase_target(target, k);
+        // Latency-compensated align target (ADR-0053 decision 2): the hold rests where
+        // the compensated error is zero, so the align lands there too — the k-scaled
+        // leader phase plus the latency offset (own phase ahead when the own latency
+        // exceeds the leader's). leader_phase_now guarantees a usable leader BPM here.
+        let target = (sync::scaled_phase_target(target, k)
+            + sync::latency_offset_beats(
+                self.ports.player.output_latency(),
+                leader.output_latency,
+                leader.bpm.unwrap_or(grid.bpm),
+                k,
+            ))
+        .rem_euclid(1.0);
         // Stay inside the active loop when one is in effect (ADR-0053 loop handling).
         let bounds = self.active_loop();
         let grid_params = self.sync_grid(sample_rate);
@@ -1791,7 +1802,18 @@ impl App {
         let k = leader
             .bpm
             .map_or(1.0, |bpm| tap_tempo::match_ratio(bpm, grid.bpm).0);
-        let target = sync::scaled_phase_target(target, k);
+        // Latency-compensated align target (ADR-0053 decision 2): the hold rests where
+        // the compensated error is zero, so the align lands there too — the k-scaled
+        // leader phase plus the latency offset (own phase ahead when the own latency
+        // exceeds the leader's). leader_phase_now guarantees a usable leader BPM here.
+        let target = (sync::scaled_phase_target(target, k)
+            + sync::latency_offset_beats(
+                self.ports.player.output_latency(),
+                leader.output_latency,
+                leader.bpm.unwrap_or(grid.bpm),
+                k,
+            ))
+        .rem_euclid(1.0);
         // Stay inside the active loop when one is in effect (ADR-0053 loop handling).
         let bounds = self.active_loop();
         let grid_params = self.sync_grid(sample_rate);
@@ -1863,9 +1885,9 @@ impl App {
         self.ports.player.set_loop(Some(snapped));
     }
 
-    /// This instance's own heartbeat state (ADR-0053). Output latency is published as
-    /// zero until the `Player::output_latency` contract request lands (see
-    /// `docs/contract-requests.md`).
+    /// This instance's own heartbeat state (ADR-0053). The output latency is the player's
+    /// measured playhead-to-speaker latency (`Player::output_latency`), so followers can
+    /// compensate the systematic phase offset (ADR-0053 decision 2).
     fn own_sync_state(&self, now: Instant) -> OwnSyncState {
         let (transport, bpm, phase) = match self.current.as_ref() {
             None => (PeerTransport::Empty, None, 0.0),
@@ -1887,7 +1909,7 @@ impl App {
             phase,
             at: now,
             transport,
-            output_latency: Duration::ZERO,
+            output_latency: self.ports.player.output_latency(),
         }
     }
 
@@ -1965,7 +1987,18 @@ impl App {
             // Ratio-aware phase hold (decision 4 amendment 2027-01-02): the own phase
             // against the k-scaled leader phase — at k != 1 the 1:1 error sawtooths and
             // the proportional hold would fight the match.
-            let error_beats = sync::phase_error_beats(grid.phase, target, k);
+            // Latency-compensated (ADR-0053 decision 2): each instance's position() is
+            // true in its own domain, offset by the playhead-to-speaker residue it
+            // publishes, so the latency difference maps 1:1 into phase error. The hold
+            // rests where the compensated error is zero — own position-domain phase
+            // ahead by the offset when the own latency exceeds the leader's.
+            let error_beats = sync::phase_error_beats(grid.phase, target, k)
+                - sync::latency_offset_beats(
+                    self.ports.player.output_latency(),
+                    leader.output_latency,
+                    leader_bpm,
+                    k,
+                );
             // Real-time milliseconds on the matched beat period (leader_bpm · k), so
             // LOCK_MS reads real time at any ratio (basis decision, amendment
             // 2027-01-02).

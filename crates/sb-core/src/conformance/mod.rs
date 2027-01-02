@@ -662,7 +662,9 @@ fn player_fixtures(dir: &FixtureDir) -> Result<(Fixture, Fixture), ConformanceEr
 /// - `scrub` to a target beyond `max_lag` jumps there, and `scrub_end` right after such a target
 ///   plays on from it (ADR-0024);
 /// - after a `load` replaces a playing file, no event names the replaced file;
-/// - `pcm()` becomes complete and then holds exactly the source, at its rate and channel count.
+/// - `pcm()` becomes complete and then holds exactly the source, at its rate and channel count;
+/// - `output_latency()` is safe to call in every player state and cheap enough for the sync
+///   heartbeat's cadence (ADR-0053).
 ///
 /// `make` is called once per scenario, with a fresh event channel each time.
 pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
@@ -683,7 +685,34 @@ pub fn check_player(make: MakePlayer) -> Result<(), ConformanceError> {
     check_scrub(make, &impulse)?;
     check_scrub_jumps(make, &impulse)?;
     check_replacement(make, &noise, &impulse)?;
-    check_pcm(make, &noise)
+    check_pcm(make, &noise)?;
+    check_output_latency(make, &impulse)
+}
+
+/// Checks the [`Player::output_latency`] guarantee (ADR-0053): safe to call in every
+/// player state — before `load`, while playing, after `stop` — and cheap enough for the
+/// sync control loop, which reads it at its cadence: a call must return at once.
+fn check_output_latency(make: MakePlayer, fixture: &Fixture) -> Result<(), ConformanceError> {
+    let mut s = Session::new(make, "output latency");
+    const CALLS: u32 = 20;
+    let start = Instant::now();
+    for _ in 0..CALLS {
+        let _ = s.player.output_latency();
+    }
+    ensure(
+        start.elapsed() < Duration::from_millis(200),
+        &s.check,
+        "output latency is cheap and non-blocking",
+        || format!("{CALLS} calls before load took {:?}", start.elapsed()),
+    )?;
+    s.load_paused(fixture)?;
+    s.player.play();
+    s.pump();
+    let _ = s.player.output_latency();
+    s.player.stop();
+    s.pump();
+    let _ = s.player.output_latency();
+    Ok(())
 }
 
 const HOLD_CROSSFADE: u64 = 441;

@@ -73,6 +73,12 @@ fn plays_through_the_session_daemon() {
         }
         let position = player.position().map_or(0, |f| f.0);
         if matches!(phase, Phase::Playing | Phase::Resumed) && position > 0 {
+            // The stream clock reports a real delay to the device once playing
+            // (ADR-0053): the measured latency is non-zero, not the zero workaround.
+            assert!(
+                player.output_latency() > Duration::ZERO,
+                "the measured output latency is zero while playing"
+            );
             match watch {
                 Some((last, at)) if position == last => {
                     assert!(

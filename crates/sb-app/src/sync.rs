@@ -231,6 +231,24 @@ pub(crate) fn phase_error_ms(error_beats: f32, leader_bpm: f32, k: f32) -> f32 {
     error_beats * 60_000.0 / (leader_bpm * k)
 }
 
+/// The systematic phase offset from the output-latency difference (ADR-0053 decision 2),
+/// in own beats on the matched beat period. Each instance's `position()` is true in its
+/// own domain, and the domains are offset by the playhead-to-speaker residue each
+/// publishes (`Player::output_latency`), so latency differences map 1:1 into phase error.
+/// A follower whose own latency exceeds the leader's hears everything later and must run
+/// its position-domain phase AHEAD by this offset for both speakers to present the same
+/// frame at the same time; the control loop therefore subtracts it from the measured
+/// error, and the align targets add it to the k-scaled leader phase. Zero when both
+/// instances share the output chain (one machine, same engine).
+pub(crate) fn latency_offset_beats(
+    own: Duration,
+    leader: Duration,
+    leader_bpm: f32,
+    k: f32,
+) -> f32 {
+    (own.as_secs_f32() - leader.as_secs_f32()) * leader_bpm * k / 60.0
+}
+
 /// The own-grid phase target of a jump-align or quantized start at ratio `k`
 /// (ADR-0053 decision 4 amendment 2027-01-02): the leader phase scaled by `k`,
 /// wrapped into the own grid's `0..1` phase — the own beat that coincides with the
@@ -542,6 +560,42 @@ mod tests {
         // The old leader-bpm basis would read 100 ms and 25 ms for the same real
         // 50 ms at k = 2 and k = 1/2.
         assert!((0.1f32 * 60_000.0 / 60.0 - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_latency_offset_maps_the_difference_onto_the_matched_beat_period() {
+        // 20 ms at a matched 120 BPM is 0.04 beats, at any ratio.
+        assert!(
+            (latency_offset_beats(Duration::from_millis(20), Duration::ZERO, 120.0, 1.0) - 0.04)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (latency_offset_beats(Duration::from_millis(20), Duration::ZERO, 60.0, 2.0) - 0.04)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (latency_offset_beats(Duration::from_millis(20), Duration::ZERO, 240.0, 0.5) - 0.04)
+                .abs()
+                < 1e-6
+        );
+        // The leader's longer latency reads negative; equal latencies read zero (one
+        // machine, same output chain: the compensation is a no-op).
+        assert!(
+            (latency_offset_beats(Duration::ZERO, Duration::from_millis(20), 120.0, 1.0) + 0.04)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(
+            latency_offset_beats(
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                120.0,
+                1.0
+            ),
+            0.0
+        );
     }
 
     #[test]
