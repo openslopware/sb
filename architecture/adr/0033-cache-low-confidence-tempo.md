@@ -1,6 +1,6 @@
 # ADR-0033: Completed low-confidence tempo estimates are cacheable successes
 
-- Status: accepted
+- Status: accepted (amended 2027-01-02 — one consumer exception for the fit, see amendment below)
 - Date: 2026-12-24
 - View: adr_0033 (`architecture/images/adr/adr_0033.png`)
 - Amends: ADR-0017 (only its low-confidence steady-window gate), ADR-0012 (provider versioning)
@@ -64,3 +64,12 @@ policy should distinguish those cases instead of introducing a negative-result f
   and the existing tempo row already represent the completed result without a migration.
 - **Remove the whole ADR-0017 live-map decision:** rejected as out of scope. Only its low-confidence
   steady-window gate is amended; map construction and playhead lookup remain valid.
+
+## Amendment 2027-01-02 — fit consumer exception (ADR-0057, PR #31)
+
+The decision "consumers keep their existing confidence floor" now has one
+exception: the fitted phase signal (ADR-0054). Per ADR-0057 (accepted
+2027-01-02, implemented in PR #31),  admits sub-0.1 votes at
+down-weighted weight in a rescue pass that runs only when the confident pass
+fails. Display (sb-egui), hold and sync consumers are unchanged and keep the
+0.1 floor. Bodies unchanged.

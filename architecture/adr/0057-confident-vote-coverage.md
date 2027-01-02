@@ -1,6 +1,8 @@
 # ADR-0057: Confident-vote coverage — giving scarce-vote tracks a fitted reference
 
-- Status: proposed
+- Status: accepted (implemented 2027-01-02 as the two-pass vote collection in
+  PR #31; user reviewed the PR and approved the merge — overall precision judged
+  good enough, edge cases still problematic; see the amendment section below)
 - Date: 2027-01-02
 - Builds on: ADR-0054 (fitted phase signal — the fit whose vote collection this
   ADR examines; its 2027-01-02 amendments fixed the fit-side gates and left the
@@ -216,3 +218,31 @@ If accepted:
   reference stay empty for a tenth of the library, concentrated in whole
   genres and whole albums (37 runs of ≥ 5 consecutive ids), which users
   experience as the feature being broken for those albums.
+
+## Amendment 2027-01-02 — accepted and implemented (PR #31)
+
+Implemented as a two-pass  (sb-core , sb-app call
+site): the confident pass is bit-identical to the pre-amendment behavior; only
+when it fails does a rescue pass re-run the same retry chain admitting sub-floor
+votes at down-weighted weight (full weight × beat.confidence / 0.1 — linear below
+the floor, continuous at it, vanishing at hard zero; hard-zero grids never vote).
+Markers, hold and sync keep the 0.1 floor (ADR-0033 unchanged for those
+consumers).
+
+Corpus validation (all 16,107 tracks; scanner baseline reproducing the
+pre-change scan exactly): **0 previously-FIT tracks changed** (all 11,986
+bit-identical, verdict + every parameter); **603 tracks gain fits** (238 from
+the low-vote population + 365 near-miss tracks with ≥ 6 confident votes).
+
+User review judgment (2027-01-02): overall precision good enough to merge; the
+edge cases remain problematic — 169 of the gains sit below 0.7 coverage and some
+are high-ratio rescues (r ≥ 5, fit_bpm up to ~1169), all flagged in PR #31's
+listening-candidate list for ear validation.
+
+Still open after this acceptance: the diagnostic spike showed only ~142 of the
+1,563 low-vote tracks fit at ANY floor × any metrical level — most named
+representatives (Skyrim, Handel, Panzer, Nuhr) reject even at floor 0.0, so the
+dominant population needs the analyzer-side contrast remap (provider version
+bump + full re-index), not a vote floor; 91 tracks are geometry-limited
+(< 6 spans) and unreachable by any vote floor. The salience² vote-weight
+double-count remains recorded, not fixed.
