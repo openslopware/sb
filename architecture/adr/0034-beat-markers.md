@@ -1,6 +1,6 @@
 # ADR-0034: Beat markers come from beat grids inside the tempo map, drawn with level of detail
 
-- Status: accepted; amended 2026-12-26 (per-section level of detail, thinning by powers of four,
+- Status: accepted (amended 2027-01-02 — top-ruler consumption rule, see amendment below); amended 2026-12-26 (per-section level of detail, thinning by powers of four,
   and grid mode extrapolating into unconfident spans, plus an offbeat half-beat
   shift — see Amendments); amended 2027-01-01 (grid mode redefined: the
   extrapolation amendment is superseded and removed, grid mode now draws the
@@ -161,3 +161,14 @@ own grids with per-section thinning. When no fitted grid exists (the gate reject
 the track), the bottom stays empty: there is no fallback, since extrapolation was
 excluded. The fitted grid reaches the frontend through `NowPlaying.fitted_grid`,
 filled by sb-app from its per-track fit cache. Crate span: sb-core, sb-app, sb-egui.
+
+## Amendment 2027-01-02 — top-ruler consumption rule (ADR-0056, PRs #29/#33)
+
+The top ruler's grid source changed with ADR-0056 (accepted 2027-01-02):
+when the ADR-0054 fit gate passes, the top ruler draws the FIT-DERIVED grid
+(the global consensus) instead of the per-span primary, with per-span primary
+ticks deviating from the fit by more than TAU (0.05 beats) drawn as dimmed
+hollow markers; when no fit exists it falls back to the per-span primary
+(best-scoring candidate). User chose this via mockup iteration (mockup B +
+optional C overlay, 2027-01-02); implemented in PR #33. The bottom ruler
+(grid mode) and the sync reference are unchanged. Bodies unchanged.

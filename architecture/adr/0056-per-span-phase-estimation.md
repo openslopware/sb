@@ -1,6 +1,8 @@
 # ADR-0056: Per-span phase estimation emits candidate grids instead of one carried argmax
 
-- Status: proposed
+- Status: accepted (implemented 2027-01-02 as PR #29, a breaking change;
+  follow-ups PR #33 consumption rule and PR #34 gate semantics merged same day;
+  user approved the merges — see the amendment section below)
 - Date: 2027-01-02
 - Builds on: ADR-0012 (tempo facet), ADR-0017 (tempo map), ADR-0034 (beat grids
   from the detection function), ADR-0054 (fitted phase signal — the global
@@ -208,3 +210,60 @@ windows; (6) longer context than one window for phase scoring.
   beat-level grid explains only 1/6 of tatum onset energy, so which
   subdivision is "the beat" is not decidable from energy alone at any context
   length.
+
+## Amendment 2027-01-02 — accepted and implemented (PR #29 + follow-ups #33/#34)
+
+Implemented as one atomic breaking change (PR #29, head d75437d after a
+semantic rebase onto the merged two-pass vote floor of PR #31): `TempoSpan`
+gains `candidates: Vec<BeatPhase>` (top-N = 6, score band 0.10 relative,
+refined deduplicated local maxima; `beat` stays the primary = candidates[0]);
+the greedy continuity carry is removed entirely; the ADR-0054 fit votes with
+one `FitVote` per candidate so the existing machinery chooses level and mode
+globally; sb-index stores a format-tagged variable-length tempo-map blob (no
+schema bump — rows are provider-version-keyed and the format byte rejects old
+blobs loudly); analyzer provider VERSION "5" → "6". Crate span at
+implementation: sb-analyzer-tempo, sb-core, sb-index, sb-app, sb-egui,
+samplebrowser (mechanical in the last three) — wider than the anticipated span
+in Consequences, flagged in the PR.
+
+Exploration-scope outcomes vs this ADR's spike list:
+- Top-N emission measured on the finding tracks: Supersolid State (m09339)
+  fits at M=6 with coverage 0.996 with explicit candidates; 8 unit tests pin
+  both listening-validated mechanisms (tatum rotating accents; half-beat
+  rivals). The ranked-2 alternative (absolute-time carry + hysteresis re-tune
+  + state-run refinement) was NOT implemented for comparison — the user gave
+  the implementation go directly (2027-01-02); recorded here as not done.
+- Fallback/display consumption rule: DEFINED and implemented — user chose
+  mockup B (+ optional C overlay) after ASCII mockup iteration: the top ruler
+  draws the fit-derived grid when the gate passes (per-span primaries hidden,
+  deviating primaries > TAU drawn as dimmed hollow markers), falls back to the
+  best-scoring candidate when no fit exists; sync reference unchanged (fit
+  when the gate passes); chained fallback keeps the best-scoring candidate.
+  Implemented in PR #33. The top/bottom ruler duplication call (both drawn)
+  was flagged in PR #33 for user review.
+- Listening validation on the finding tracks: round 1 (14 of 27 checklist
+  tracks) ran pre-v6 and motivated this ADR plus ADR-0058; v6 listening
+  validation remains pending post-re-index (Dance And Play / ASURA / Sounds
+  grid shapes under the new gates are the flagged ears-check).
+
+Follow-ups landed same day: PR #34 (O7 gate semantics — bounded per-span
+weights, span-level winning-mode coverage, piecewise-path protection,
+span-aware vote cap) fixed both measured regressions (Dance And Play m00169
+reject→FIT trim 0.20 cov 0.8026; ASURA m00443 reject→FIT direct cov 0.7213,
+flagged likely false positive → ADR-0058 direction D) and improved Sounds
+m00080 6→2 segments; 11/11 validation tracks FIT after vs 9/11 before, no
+previously-FIT track regressed. PR #33 implemented the consumption rule above.
+
+Open after this acceptance: FIT_MIN_COVERAGE 0.6 was calibrated vote-level
+(PR #20) and span-level coverage runs systematically higher on multi-candidate
+maps — corpus recalibration open; the piecewise short-circuit floor
+(FIT_PIECE_BEST_SHARE_FLOOR = 0.5) measured inert on the 11-track set
+(keep/retune/drop open); full 16,107-track corpus validation only possible
+post-re-index; ADR-0058 implementation thread (trim full-range distribution,
+unchained piecewise_stats origin defect, phase-concentration low-pulse gate
+for the ASURA-class false positive PR #34 readmits); the full re-index
+itself (user decision: after the follow-ups — they have now landed).
+
+LikeC4 mirror: the proposal added no model.c4 elements (verified: no ADR-0056
+metadata in model.c4), so there is nothing to flip at acceptance; noted here
+per the mirror rule.
