@@ -9,7 +9,11 @@
   amendment section below); amended 2027-01-02 (retry mechanisms: metrical-level
   and intro/outro-trim retries, corpus-validated on all 16,107 library tracks;
   beat-level reference derivation for level rescues; option A extrapolation —
-  see the amendment section below)
+  see the amendment section below); amended 2027-01-02 (issue-1 fit-side fixes
+  per the user's scope decision, analyzer-side work deferred: spread gate
+  recalibrated to the analyzer's detection-grid noise floor with beats ceiling
+  and floor, and the piecewise verdict gated on the chained reference's global
+  statistics — see the amendment section below)
 - Date: 2027-01-01
 - View: adr_0054 (`architecture/images/adr/adr_0054.png`)
 - Builds on: ADR-0017 and ADR-0034 (tempo readings and beat grids), ADR-0053
@@ -254,3 +258,65 @@ recommendation). When every global retry (direct, metrical levels, trims) fails,
 - **Open**: boundary semantics for real implementation review (tempo free per
   section, phase chained — implemented as recommended), listening validation of
   piecewise-rescued tracks, and whether partial fits should ever be returned.
+
+## Amendment (2027-01-02, later same day): issue-1 fit-side fixes — spread-gate calibration and the piecewise verdict gate
+
+Implements the issue-1 fit-side investigation under the user's scope decision
+(analyzer-side fixes deferred). Two rule changes in `TempoMap::fit_phase_signal`
+(sb-core), both corpus-validated on all 16,107 library tracks with before/after
+scans:
+
+1. **Spread gate recalibrated to the analyzer's precision.** The pre-fix bound
+   (median inlier deviation ≤ 0.02 beats) sat below the analyzer's own noise
+   floor at normal tempos — 13.95 ms at 86 BPM = 1.2 detection samples, against
+   a ~1-detection-sample phase step and ~10 ms measured accuracy floor — and
+   corpus measurement showed it sat near the median of real consensus attempts,
+   rejecting about half of them on the analyzer's own quantization noise. The
+   bound is now `spread_bound_beats(fit_bpm)` = min(0.03, max(0.02, 17.4 ms
+   converted to beats at the fit tempo)): the analyzer's noise floor (1.5
+   detection samples ≈ 17.4 ms; one detection sample is 512 samples at the
+   analyzer's fixed 44.1 kHz mono rate ≈ 11.61 ms) in the middle regime, never
+   looser than 0.03 beats (`FIT_MAX_SPREAD_BEATS`) at fast fit levels — a
+   millisecond-only bound grows without limit in beats there and would let high
+   metrical levels launder cluster-merge folds (a beat-level offset D appears
+   at level M as D·M mod 1) — and never tighter than the pre-fix 0.02 beats
+   (`FIT_MIN_SPREAD_BEATS`) at very slow fit levels (below ~69 BPM, mostly
+   half-time rescues), so no previously accepted track regresses. Corpus:
+   0 previously accepted global fits lost; 98.5% of real coverage-passing
+   attempts admitted (was ~50%); 450 tracks flip to global fits, all with
+   steady-tempo profiles (weighted MAD of log2 span BPM p50 0.0001, vs 0.012
+   for tracks that stay rejected); known-steady tracks validated — Full Circle
+   (M=4) and Supersolid State (M=6) unchanged, Scatterbrain now fits globally
+   at M=2 (coverage 0.890, spread 10.3 ms, min-quarter 0.677) instead of a
+   4-segment piecewise rescue. 1,886 accepted tracks change retry path, all
+   toward earlier/simpler attempts (988 move from M=2 rescues to direct fits).
+
+2. **The piecewise verdict is gated on its own global statistics.** Previously
+   `fit_piecewise` returned a reference whenever ≥ 2 segments passed locally;
+   `piecewise_stats` (coverage, spread, min-quarter of the chained grid over
+   all votes, each vote measured against its own segment grid) was diagnostic
+   only — 726 of the 1,130 corpus piecewise fits failed at least one global
+   threshold (714 min-quarter, 160 coverage, 59 spread) while still being
+   returned as the track's sync reference. The verdict now requires the
+   chained reference to pass the same global gate as a global fit: coverage
+   ≥ `FIT_MIN_COVERAGE`, median inlier deviation within `FIT_MAX_SPREAD_MS`
+   (each vote converted at its own segment's period) and `FIT_MAX_SPREAD_BEATS`,
+   and every time quarter ≥ `FIT_MIN_QUARTER_COVERAGE`. Corpus: 679 of the
+   1,130 previous piecewise fits now reject (min-quarter-dominated); 236
+   piecewise fits pass the gate; 215 move to global fits via fix 1; 219
+   previously rejected tracks gain gated piecewise fits (the recalibrated leaf
+   gate lets their segments pass locally). Net library acceptance 12,211 →
+   11,986 of 16,107 — fewer, but every returned reference now meets the
+   whole-track standard.
+
+**Known limitation (flagged, not fixed here):** with exact (scatter-free)
+votes, few-vote maps can fold onto one phase at some metrical level (D·M mod 1
+≈ 0) and pass with fit-level statistics, returning the majority-phase
+beat-level grid; real analyzer votes carry ~1-detection-sample scatter that
+suppresses most such folds (the inlier window in milliseconds shrinks below
+the scatter above ~258 BPM fit tempo), and the after-scan shows no
+population-level degradation (beat-level coverage of returned grids: p50 0.918
+after vs 0.891 before). An inner-window spread variant (median over a ±τ/2
+window) was evaluated and rejected: it catches only empty-window bimodal
+folds, not tight ones. Listening validation of newly accepted tracks remains
+pending, as does the analyzer-side work deferred by the user.
