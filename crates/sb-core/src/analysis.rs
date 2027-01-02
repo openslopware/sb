@@ -1120,10 +1120,17 @@ fn fit_piecewise(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
 
 impl TempoMap {
     /// Fits a steady phase signal to the map's span-grid votes (ADR-0054,
-    /// amended 2027-01-01 with the corpus-validated retry mechanisms): one vote
-    /// per confident span (its grid origin, weighted by tempo x grid
-    /// confidence), a coarse-to-fine tempo search with a log-gaussian
-    /// preference, and a mode-seeking origin. On gate failure the fit retries,
+    /// amended 2027-01-01 with the corpus-validated retry mechanisms, and
+    /// 2027-01-02 by ADR-0057 with the sub-floor rescue pass): one vote per
+    /// confident span (its grid origin, weighted by tempo x grid confidence),
+    /// a coarse-to-fine tempo search with a log-gaussian preference, and a
+    /// mode-seeking origin. The vote collection runs in two passes (ADR-0057):
+    /// the confident-vote pass first — spans at or above `min_confidence`, the
+    /// ADR-0054 collection, so every previously accepted fit is unchanged —
+    /// and, only when that pass fails, a rescue pass that also admits
+    /// sub-floor votes at down-weighted weight (see `fit_votes`). Markers,
+    /// hold and sync keep `min_confidence` as their admission gate; only the
+    /// fit reasons about down-weighted evidence. On gate failure the fit retries,
     /// in order: metrical levels (`FIT_LEVEL_RATIOS`, the search center scaled
     /// by the ratio — for tracks whose spans are rated at a different metrical
     /// level than the pulse the votes explain), then intro/outro trims
@@ -1150,79 +1157,151 @@ impl TempoMap {
         if rate == 0 {
             return None;
         }
+        // ADR-0057: the confident-vote pass first — the ADR-0054 collection,
+        // unchanged, so every previously accepted fit is bit-identical.
+        let confident = self.fit_votes(rate, min_confidence, false);
+        if let Some(fit) = fit_with_votes(&confident, rate) {
+            return Some(fit);
+        }
+        // Rescue pass (ADR-0057): only when the confident votes fail, the same
+        // retry chain runs again on the expanded vote set — confident votes at
+        // full weight plus sub-floor votes at down-weighted weight, so the
+        // weighted gates still let the confident votes dominate the consensus.
+        // A map without sub-floor votes is unaffected (the sets are identical).
+        let expanded = self.fit_votes(rate, min_confidence, true);
+        if expanded.len() == confident.len() {
+            return None;
+        }
+        fit_with_votes(&expanded, rate)
+    }
+
+    /// The fit's vote collection (ADR-0054, amended by ADR-0057). With
+    /// `admit_sub_floor` false, only spans whose tempo and beat-grid
+    /// confidences both reach `min_confidence` vote, at full weight
+    /// (`span.confidence * beat.confidence`) — the ADR-0054 collection, which
+    /// markers, hold and sync keep as their admission gate. With it true,
+    /// spans below the floor also vote when their beat-grid confidence is
+    /// strictly above hard zero, at down-weighted weight: the full weight
+    /// scaled by `beat.confidence / min_confidence` — linear in the grid
+    /// confidence below the floor, continuous at the floor, vanishing at hard
+    /// zero. Hard-zero grids (phase-score contrast at or below the analyzer's
+    /// floor, ADR-0034) carry no phase evidence and never vote, at any floor.
+    ///
+    /// Open observation (ADR-0057, recorded, not fixed): the full weight
+    /// double-counts salience — `beat.confidence = span.confidence *
+    /// grid.confidence` (sb-analyzer-tempo) and `span.confidence` is the window
+    /// salience, so the weight is salience^2 * grid confidence. The sub-floor
+    /// curve multiplies by `beat.confidence / min_confidence`, compounding the
+    /// square for sub-floor votes; whether the square is intended deserves its
+    /// own decision.
+    fn fit_votes(&self, rate: u32, min_confidence: f32, admit_sub_floor: bool) -> Vec<FitVote> {
         let mut votes: Vec<FitVote> = Vec::new();
         for span in &self.spans {
-            let Some(beat) = span.beat_grid(min_confidence, rate) else {
+            if let Some(beat) = span.beat_grid(min_confidence, rate) {
+                votes.push(FitVote {
+                    frame: span.start as f64 + f64::from(beat.offset),
+                    weight: f64::from(span.confidence * beat.confidence),
+                    bpm: f64::from(span.bpm),
+                });
+                continue;
+            }
+            if !admit_sub_floor {
+                continue;
+            }
+            let Some(beat) = span.beat else {
                 continue;
             };
+            let grid_confidence = beat.confidence;
+            // Strictly positive (hard-zero grids never vote) and strictly below
+            // the floor; NaN confidences fail both comparisons, and a floor at
+            // or below zero leaves no sub-floor band (no division by zero).
+            if !(grid_confidence > 0.0 && grid_confidence < min_confidence) {
+                continue;
+            }
+            if !(span.confidence > 0.0 && span.bpm.is_finite() && span.bpm > 0.0) {
+                continue;
+            }
+            let period = span.period_frames(rate);
+            if !(period.is_finite() && period > 0.0) {
+                continue;
+            }
+            let down_weight = f64::from(grid_confidence) / f64::from(min_confidence);
             votes.push(FitVote {
                 frame: span.start as f64 + f64::from(beat.offset),
-                weight: f64::from(span.confidence * beat.confidence),
+                weight: f64::from(span.confidence * grid_confidence) * down_weight,
                 bpm: f64::from(span.bpm),
             });
         }
-        if votes.is_empty() {
-            return None;
-        }
-        let votes = if votes.len() > FIT_VOTE_CAP {
-            let stride = votes.len().div_ceil(FIT_VOTE_CAP);
-            votes.iter().step_by(stride).copied().collect::<Vec<_>>()
-        } else {
-            votes
-        };
-        let bpm_beat = median_bpm(&votes);
-
-        // 1. Direct fit at the track's own tempo.
-        if let Some(raw) = fit_at(&votes, bpm_beat, rate, true) {
-            return Some(FittedGrid::from_raw(raw, 1.0, 0.0));
-        }
-        // 2. Metrical levels.
-        for ratio in FIT_LEVEL_RATIOS {
-            if let Some(raw) = fit_at(&votes, bpm_beat * ratio, rate, true) {
-                let (period, origin, bpm) = beat_level_reference(bpm_beat, &votes, rate);
-                return Some(FittedGrid {
-                    period_frames: period,
-                    origin_frame: origin,
-                    bpm,
-                    coverage: raw.coverage,
-                    spread_beats: raw.spread_beats,
-                    min_quarter_coverage: raw.min_quarter_coverage,
-                    fit_ratio: ratio,
-                    fit_trim: 0.0,
-                    fit_bpm: raw.bpm,
-                    segments: None,
-                });
-            }
-        }
-        // 3. Intro/outro trims.
-        let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
-        let fmax = votes
-            .iter()
-            .map(|v| v.frame)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let range = fmax - fmin;
-        for trim in FIT_TRIMS {
-            let lo = fmin + trim * range;
-            let hi = fmax - trim * range;
-            if hi <= lo {
-                break;
-            }
-            let sub: Vec<FitVote> = votes
-                .iter()
-                .filter(|v| v.frame >= lo && v.frame <= hi)
-                .copied()
-                .collect();
-            if sub.is_empty() {
-                continue;
-            }
-            let center = median_bpm(&sub);
-            if let Some(raw) = fit_at(&sub, center, rate, true) {
-                return Some(FittedGrid::from_raw(raw, 1.0, trim));
-            }
-        }
-        // 4. Piecewise: steady grid per segment, chained phase across boundaries.
-        fit_piecewise(&votes, rate)
+        votes
     }
+}
+
+/// The fit's retry chain over a collected vote set (ADR-0054): the vote cap,
+/// the direct fit, the metrical-level retries, the intro/outro trims and the
+/// piecewise fit, in order. Extracted from `TempoMap::fit_phase_signal` so the
+/// ADR-0057 rescue pass re-runs the identical chain on the expanded vote set.
+fn fit_with_votes(votes: &[FitVote], rate: u32) -> Option<FittedGrid> {
+    if votes.is_empty() {
+        return None;
+    }
+    let votes = if votes.len() > FIT_VOTE_CAP {
+        let stride = votes.len().div_ceil(FIT_VOTE_CAP);
+        votes.iter().step_by(stride).copied().collect::<Vec<_>>()
+    } else {
+        votes.to_vec()
+    };
+    let bpm_beat = median_bpm(&votes);
+
+    // 1. Direct fit at the track's own tempo.
+    if let Some(raw) = fit_at(&votes, bpm_beat, rate, true) {
+        return Some(FittedGrid::from_raw(raw, 1.0, 0.0));
+    }
+    // 2. Metrical levels.
+    for ratio in FIT_LEVEL_RATIOS {
+        if let Some(raw) = fit_at(&votes, bpm_beat * ratio, rate, true) {
+            let (period, origin, bpm) = beat_level_reference(bpm_beat, &votes, rate);
+            return Some(FittedGrid {
+                period_frames: period,
+                origin_frame: origin,
+                bpm,
+                coverage: raw.coverage,
+                spread_beats: raw.spread_beats,
+                min_quarter_coverage: raw.min_quarter_coverage,
+                fit_ratio: ratio,
+                fit_trim: 0.0,
+                fit_bpm: raw.bpm,
+                segments: None,
+            });
+        }
+    }
+    // 3. Intro/outro trims.
+    let fmin = votes.iter().map(|v| v.frame).fold(f64::INFINITY, f64::min);
+    let fmax = votes
+        .iter()
+        .map(|v| v.frame)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let range = fmax - fmin;
+    for trim in FIT_TRIMS {
+        let lo = fmin + trim * range;
+        let hi = fmax - trim * range;
+        if hi <= lo {
+            break;
+        }
+        let sub: Vec<FitVote> = votes
+            .iter()
+            .filter(|v| v.frame >= lo && v.frame <= hi)
+            .copied()
+            .collect();
+        if sub.is_empty() {
+            continue;
+        }
+        let center = median_bpm(&sub);
+        if let Some(raw) = fit_at(&sub, center, rate, true) {
+            return Some(FittedGrid::from_raw(raw, 1.0, trim));
+        }
+    }
+    // 4. Piecewise: steady grid per segment, chained phase across boundaries.
+    fit_piecewise(&votes, rate)
 }
 
 /// One region of the continuous sync phase reference (ADR-0053): `start..end` source
@@ -2548,5 +2627,243 @@ mod fit_tests {
             fit.frame_at_phase(0.0, 40000, 0.0, frames, Some(outside)),
             None
         );
+    }
+
+    /// A span with explicit tempo and grid confidences (ADR-0057 tests).
+    fn conf_span(
+        start: u64,
+        bpm: f32,
+        offset: f32,
+        confidence: f32,
+        grid_confidence: f32,
+    ) -> TempoSpan {
+        TempoSpan {
+            start,
+            bpm,
+            confidence,
+            beat: Some(BeatPhase {
+                offset,
+                confidence: grid_confidence,
+            }),
+        }
+    }
+
+    #[test]
+    fn fit_votes_collects_only_confident_spans_at_full_weight() {
+        let rate = 48_000;
+        let map = TempoMap {
+            spans: vec![
+                conf_span(0, 120.0, 6000.0, 1.0, 1.0),
+                conf_span(1000, 120.0, 6000.0, 0.5, 0.05),
+                conf_span(2000, 120.0, 6000.0, 0.9, 0.05),
+                conf_span(3000, 120.0, 6000.0, 0.5, 0.0),
+            ],
+        };
+        let votes = map.fit_votes(rate, 0.1, false);
+        assert_eq!(votes.len(), 1, "only the confident span votes");
+        assert_eq!(
+            votes[0].weight, 1.0,
+            "full weight is tempo x grid confidence"
+        );
+        assert_eq!(votes[0].frame, 6000.0);
+    }
+
+    #[test]
+    fn fit_votes_admits_sub_floor_spans_at_down_weighted_weight() {
+        let rate = 48_000;
+        let map = TempoMap {
+            spans: vec![
+                conf_span(0, 120.0, 6000.0, 1.0, 1.0),
+                conf_span(1000, 120.0, 6000.0, 0.5, 0.05),
+                conf_span(2000, 120.0, 6000.0, 0.9, 0.09),
+                conf_span(3000, 120.0, 6000.0, 0.9, 0.05),
+                conf_span(4000, 120.0, 6000.0, 0.5, 0.0),
+                conf_span(5000, 120.0, 6000.0, 0.05, 0.5),
+                TempoSpan {
+                    start: 6000,
+                    bpm: 120.0,
+                    confidence: 0.5,
+                    beat: None,
+                },
+                conf_span(7000, 120.0, 6000.0, 0.5, f32::NAN),
+                conf_span(8000, 0.0, 6000.0, 0.5, 0.05),
+                conf_span(9000, f32::NAN, 6000.0, 0.5, 0.05),
+            ],
+        };
+        assert_eq!(map.fit_votes(rate, 0.1, false).len(), 1);
+        let expanded = map.fit_votes(rate, 0.1, true);
+        assert_eq!(
+            expanded.len(),
+            4,
+            "confident span plus three sub-floor spans vote: {expanded:?}"
+        );
+        let weight_at = |start: u64| {
+            expanded
+                .iter()
+                .find(|v| v.frame == start as f64 + 6000.0)
+                .map(|v| v.weight)
+        };
+        assert_eq!(weight_at(0), Some(1.0));
+        // The curve: full weight scaled by grid confidence / floor — linear
+        // below the floor, continuous at it, vanishing at hard zero.
+        assert!((weight_at(1000).unwrap() - 0.5 * 0.05 * 0.5).abs() < 1e-6);
+        assert!((weight_at(2000).unwrap() - 0.9 * 0.09 * 0.9).abs() < 1e-6);
+        assert!((weight_at(3000).unwrap() - 0.9 * 0.05 * 0.5).abs() < 1e-6);
+        // Excluded: hard-zero grid (4000), grid above the floor with the tempo
+        // below it (5000), no grid (6000), NaN grid confidence (7000), and
+        // unusable tempi (8000, 9000).
+        assert_eq!(weight_at(4000), None);
+        assert_eq!(weight_at(5000), None);
+        assert_eq!(weight_at(7000), None);
+        assert_eq!(weight_at(8000), None);
+        // Continuity at the floor: a grid confidence just below it weighs
+        // almost the full weight.
+        let near_floor = TempoMap {
+            spans: vec![conf_span(0, 120.0, 6000.0, 0.5, 0.099)],
+        };
+        let w = near_floor.fit_votes(rate, 0.1, true)[0].weight;
+        assert!(
+            (w - 0.5 * 0.099 * 0.99).abs() < 1e-6,
+            "near-floor weight {w}"
+        );
+        // A floor at or below zero leaves no sub-floor band.
+        let same = |a: &[FitVote], b: &[FitVote]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.frame == y.frame && x.weight == y.weight)
+        };
+        assert!(same(
+            &map.fit_votes(rate, 0.0, true),
+            &map.fit_votes(rate, 0.0, false)
+        ));
+        assert!(same(
+            &map.fit_votes(rate, -1.0, true),
+            &map.fit_votes(rate, -1.0, false)
+        ));
+    }
+
+    /// The ADR-0057 rescue map: three confident votes on one global grid
+    /// (period 24000 at 48 kHz, origin 6000) leave the second quarter empty,
+    /// so the confident pass fails; sub-floor votes on the same grid cover it,
+    /// while sub-floor votes half a period off stay outliers at down-weighted
+    /// weight.
+    fn rescue_map(grid_confidence: f32) -> TempoMap {
+        let sub = |start: u64, offset: f32| conf_span(start, 120.0, offset, 0.5, grid_confidence);
+        TempoMap {
+            spans: vec![
+                conf_span(0, 120.0, 6000.0, 1.0, 1.0),
+                sub(24000, 18000.0),
+                sub(48000, 6000.0),
+                sub(72000, 18000.0),
+                conf_span(96000, 120.0, 6000.0, 1.0, 1.0),
+                sub(120000, 6000.0),
+                sub(144000, 6000.0),
+                conf_span(192000, 120.0, 6000.0, 1.0, 1.0),
+                sub(216000, 18000.0),
+                sub(240000, 6000.0),
+            ],
+        }
+    }
+
+    #[test]
+    fn fit_rescue_pass_admits_sub_floor_votes_when_confident_votes_fail() {
+        let rate = 48_000;
+        let map = rescue_map(0.02);
+        // The confident pass alone cannot fit: the second quarter is empty.
+        let confident = map.fit_votes(rate, 0.1, false);
+        assert_eq!(confident.len(), 3);
+        assert!(fit_with_votes(&confident, rate).is_none());
+        // The rescue pass fits: sub-floor votes cover the empty quarter.
+        let fit = map.fit_phase_signal(rate, 0.1).expect("rescued fit");
+        assert_eq!(fit.fit_ratio, 1.0, "direct fit on the expanded votes");
+        assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
+        assert!(
+            (fit.period_frames - 24000.0).abs() < 1.0,
+            "period {}",
+            fit.period_frames
+        );
+        // The coverage pins the down-weight curve through the public API:
+        // each sub-floor vote weighs 0.5 * 0.02 * (0.02 / 0.1) = 0.002, so
+        // coverage is (3 + 4*0.002) / (3 + 7*0.002) ~ 0.99801 — full-weight
+        // sub-floor votes would read ~0.99023.
+        let expected = (3.0 + 4.0 * 0.002) / (3.0 + 7.0 * 0.002);
+        assert!(
+            (fit.coverage - expected).abs() < 0.001,
+            "coverage {} vs curve expectation {expected}",
+            fit.coverage
+        );
+    }
+
+    #[test]
+    fn fit_rescue_pass_can_fit_on_sub_floor_votes_alone() {
+        let rate = 48_000;
+        // No confident votes at all: every span is sub-floor but on one grid.
+        let map = TempoMap {
+            spans: (0..8u64)
+                .map(|i| conf_span(i * 24000, 120.0, 6000.0, 0.5, 0.05))
+                .collect(),
+        };
+        assert!(map.fit_votes(rate, 0.1, false).is_empty());
+        let fit = map
+            .fit_phase_signal(rate, 0.1)
+            .expect("sub-floor consensus fits");
+        assert!((fit.bpm - 120.0).abs() < 0.01, "bpm {}", fit.bpm);
+        assert!(fit.coverage > 0.99, "coverage {}", fit.coverage);
+    }
+
+    #[test]
+    fn fit_confident_pass_wins_so_previously_accepted_fits_are_unchanged() {
+        let rate = 48_000;
+        let plain = steady_map().fit_phase_signal(rate, 0.1).unwrap();
+        let mut with_outlier = steady_map();
+        // A wild sub-floor outlier (a quarter period off) must not change the
+        // fit: the confident pass already succeeds, so the rescue pass never
+        // runs and the outlier is never collected.
+        with_outlier
+            .spans
+            .push(conf_span(192000, 120.0, 12000.0, 0.05, 0.05));
+        assert_eq!(
+            with_outlier.fit_votes(rate, 0.1, true).len(),
+            5,
+            "the outlier is sub-floor admissible"
+        );
+        let fit = with_outlier.fit_phase_signal(rate, 0.1).unwrap();
+        assert_eq!(fit, plain, "the accepted fit is bit-identical");
+    }
+
+    #[test]
+    fn fit_rescue_leaves_marker_grids_at_the_floor() {
+        let rate = 48_000;
+        let map = rescue_map(0.02);
+        assert!(map.fit_phase_signal(rate, 0.1).is_some(), "the fit rescues");
+        // Markers still draw only the confident spans' grids (ADR-0033 floor):
+        // the sub-floor spans contribute nothing, before and after ADR-0057.
+        let mut starts = Vec::new();
+        map.for_each_beat(0..300_000, rate, 0.1, 0.0, |span, _| {
+            starts.push(span.start)
+        });
+        starts.sort_unstable();
+        starts.dedup();
+        assert_eq!(
+            starts,
+            [0, 96000, 192000],
+            "only confident spans emit markers"
+        );
+    }
+
+    #[test]
+    fn fit_hard_zero_grids_never_vote_at_any_floor() {
+        let rate = 48_000;
+        // A drone-style map: every grid hard-zeroes (phase-score contrast at
+        // or below the analyzer's floor, ADR-0034) — no vote exists at any
+        // floor, so the rescue pass has nothing to admit.
+        let map = TempoMap {
+            spans: (0..8u64)
+                .map(|i| conf_span(i * 24000, 120.0, 6000.0, 0.5, 0.0))
+                .collect(),
+        };
+        assert!(map.fit_votes(rate, 0.1, true).is_empty());
+        assert!(map.fit_phase_signal(rate, 0.1).is_none());
     }
 }

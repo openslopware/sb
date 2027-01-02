@@ -13,6 +13,8 @@ use sb_core::{
     SyncPeer, TempoMap, TempoReading,
 };
 
+use crate::hold;
+
 /// How often the core publishes its own sync state (ADR-0053 heartbeat cadence).
 pub(crate) const PUBLISH_EVERY: Duration = Duration::from_millis(100);
 /// How often the phase control loop runs.
@@ -64,6 +66,15 @@ pub(crate) struct SyncState {
 
 /// The most track fits kept in `SyncState::fit_cache` (ADR-0054).
 pub(crate) const FIT_CACHE_CAP: usize = 32;
+
+/// The confidence at and above which a fit vote carries its full weight
+/// (ADR-0057): the ADR-0033 consumer floor, which markers, hold and sync keep
+/// as their admission gate. The fit itself also admits sub-floor votes at
+/// down-weighted weight (sb-core `TempoMap::fit_phase_signal`), so for the fit
+/// this floor is the full-weight reference rather than an admission gate —
+/// named separately so a future change to one consumer's floor does not
+/// silently move the other's.
+pub(crate) const FIT_FULL_WEIGHT_CONFIDENCE: f32 = hold::MIN_CONFIDENCE;
 
 impl Default for SyncState {
     fn default() -> Self {
@@ -315,7 +326,6 @@ pub(crate) fn transport_label(transport: PeerTransport) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hold;
 
     fn sgrid(shift: f64) -> SyncGrid {
         SyncGrid {

@@ -1694,7 +1694,7 @@ impl App {
         let started = std::time::Instant::now();
         let fit = signal
             .and_then(|r| r.tempo.map.as_ref())
-            .and_then(|map| map.fit_phase_signal(sample_rate, hold::MIN_CONFIDENCE));
+            .and_then(|map| map.fit_phase_signal(sample_rate, sync::FIT_FULL_WEIGHT_CONFIDENCE));
         log::debug!(target: "sync", "fit {path:?} ({:?}): {}", started.elapsed(), match &fit {
             Some(f) => format!(
                 "accepted bpm={:.3} coverage={:.2} spread={:.4} min_quarter={:.2} ratio={:.3} trim={:.2} fit_bpm={:.1} segs={}",
