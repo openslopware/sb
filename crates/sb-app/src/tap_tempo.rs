@@ -38,7 +38,7 @@ pub(crate) fn estimate_bpm(taps: &[Instant]) -> Option<f32> {
     }
     let span = taps.last()?.saturating_duration_since(taps[0]);
     let mean = span.as_secs_f64() / (taps.len() - 1) as f64;
-    (mean > 0.0).then(|| (60.0 / mean) as f32)
+    (mean > 0.0).then_some((60.0 / mean) as f32)
 }
 
 /// The rate that makes the track sound at `tapped_bpm`: tapped ÷ track (ADR-0040:
